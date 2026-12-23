@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 An ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-30 modules, written in Blood, released together and made to work together.
+32 modules, written in Blood, released together and made to work together.
 
 ```blood
 let posts = artery.orm.query<Post>()
@@ -76,7 +76,9 @@ packages/
   artery-payments/           artery.payments            money, subscriptions, webhooks
   artery-cms/                artery.cms                 collections, drafts, versions
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
-  artery-agent/              artery.agent               tool registry, loop, governance
+  artery-mcp/                artery.mcp                 tools, schemas, MCP server
+  artery-ai/                 artery.ai                  messages, model providers, history
+  artery-agent/              artery.agent               agent loop, governance, guardrails
   artery-sail/               artery.sail                local envs, ports, compose
 examples/blog/               a blog API: ORM, tokens, cache, rate limit and traces
 examples/config-server/      a configuration service over HTTP and SQLite
@@ -124,7 +126,7 @@ which includes every test that records events.
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |
-| Config | `artery.config` | 52 | 46, 6 refused | 0 | HTTP routes/admin, vault resolvers, SQL stores |
+| Config | `artery.config` | 60 | 53, 7 refused | 0 | HTTP routes/admin, vault resolvers, SQL stores |
 | Flags | `artery.flags` | 65 | 62, 3 refused | 0 | stats module, storage/queues, HTTP/dashboard |
 | Authorization | `artery.authz` | 62 | 57, 5 refused | 0 | HTTP middleware/admin, SQL/Redis stores, Cerbos transport |
 | Filter | `artery.filter` | 63 | 59, 4 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
@@ -139,12 +141,14 @@ which includes every test that records events.
 | Payments | `artery.payments` | 75 | 66, 9 refused | 0 | vendor drivers (HTTP), persistence, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
-| Agent | `artery.agent` | 77 | 73, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
+| MCP | `artery.mcp` | 28 | 26, 2 refused | 0 | resources, prompts, sessions, streaming, protocol 2026-07-28 |
+| AI | `artery.ai` | 14 | 14 | 0 | provider SDKs (network) |
+| Agent | `artery.agent` | 52 | 48, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 7 | 1, 6 refused | 0 | TLS, HTTP/2, WebSockets, streaming, parallel requests |
 | ORM | `artery.orm` | 94 | 6, 88 refused | 0 | pivot extras, grouped counts, row locks, down migrations, PostgreSQL untested |
 | Config in SQL | `artery.config.sql` | 8 | 0, 8 refused | 0 | MySQL, tenant keys, PostgreSQL untested |
-| **Total** | **30 modules** | **1,318** | **1006, 312 refused** | **0** | |
+| **Total** | **32 modules** | **1,343** | **1028, 315 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
@@ -153,7 +157,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 30 built-in modules.
+is, the event bus, and a reference page for each of the 32 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md

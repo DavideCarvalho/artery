@@ -124,6 +124,35 @@ pub fn shell_quote(value: str) -> str
 pub fn dotenv_value(value: str) -> str fails { ConfigError }
 ```
 
+## MCP tools
+
+`tools.blood` offers this store's read side to [`artery.mcp`](../artery-mcp/README.md), ported
+from `adonis-config/packages/adonis/src/dev_tools.ts`. It is the package's only use of `artery.mcp`.
+
+```blood
+config_tools() -> artery.mcp.Toolset
+call_config_tool(store: MemoryStore, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+```
+
+| Tool | Arguments besides `app`, `environment`, `label` |
+| --- | --- |
+| `config_list_scopes` | none, and no `app` |
+| `config_list_entries` | `search`, `secret`, `reloadable`, `browser`, `page`, `limit` |
+| `config_get_entry` | `key` |
+| `config_list_versions` | `page`, `limit` |
+| `config_diff_versions` | `from`, `to` |
+| `config_list_audit` | `key`, `action`, `page`, `limit` |
+
+- All six are read-only and need the role `config:read`.
+- Secret and vault values are always masked; no argument reveals one. In diffs and the audit a
+  key that was *ever* secret or a vault reference stays masked in old versions too, which is
+  stricter than the TypeScript. A masked value that changed does not appear as a change.
+- A role covers every application. To restrict a caller to some, check `request.input`'s `app`
+  before calling, and filter `config_list_scopes`.
+- Nothing is revealed, so no event is published.
+- Not ported: `config_get_version`, the `updatedBy` filter, sorting, and the write tools
+  (`set_entry`, `unset_entry`, `rollback`). Only `MemoryStore` is covered, not the SQL stores.
+
 ## Other stores
 
 `plan_write`, `plan_rollback`, `PlannedWrite.publish`, `reveal_record`,
