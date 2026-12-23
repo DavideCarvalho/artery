@@ -172,6 +172,31 @@ fn guarded() -> artery.http.Router fails { artery.http.RouterError } {
 prefix on the group changes what the endpoints say or what `handle` recognizes, so write the
 whole path in the action instead.
 
+## Documentation
+
+`Docs` writes the OpenAPI 3.1 document of your controllers and serves it with a page to read and
+try it. You write nothing for it: paths, inputs with their rules, answers, failures and doc
+comments come from the services.
+
+```blood
+fn documentation() -> artery.controller.Docs fails { artery.openapi.Invalid } {
+    let info = artery.openapi.Info { title: "Blog", version: "1.0.0" }
+    artery.controller.Docs.new(info, [], artery.controller.operations([Posts.endpoints()]))?
+}
+```
+
+`docs.add_to(mut router)` adds `/docs` and `/openapi.json`, and `docs.handle(ctx)` answers them.
+Change `path`, `document_path` or `ui` on the value: `.Scalar` (the default), `.Swagger`,
+`.Redoc` or `.Elements`. [`artery.openapi`](../artery-openapi/README.md) says what each page
+loads and sends. To put the libraries of Artery in the same document, join
+`artery.api.operations(..)` to the list. For an action that needs a token, give the action
+`security: "token"` and the document `[artery.openapi.Scheme.bearer("token")]`.
+
+Two actions such as `GET /posts/:slug` and `PUT /posts/:id` are one path to OpenAPI. The router
+takes them, and `Docs.new` fails and says so: give the param one name.
+
+**Anybody can read both.** If your API is not public, check the caller before `docs.handle`.
+
 ## Describing the API
 
 `<Service>.endpoints()` needs no layer. An `Endpoint` has `method`, `path`, `action`,

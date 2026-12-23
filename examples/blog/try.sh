@@ -117,6 +117,13 @@ expect "a draft is saved" 201 "$(status "${ada[@]}" -X POST -d "$draft" "$url/po
 expect "nobody else sees it" 404 "$(status "${gus[@]}" "$url/posts/not-yet")"
 expect "its author does" 200 "$(status "${ada[@]}" "$url/posts/not-yet")"
 
+# Documentation
+has "the docs page opens" 'api-reference' "$(req "$url/docs")"
+document=$(req "$url/openapi.json")
+has "every route is described" '"operationId":"posts.comment"' "$document"
+has "with its rules" '"maxLength":120' "$document"
+has "and what it needs" '"security":[{"token":[]}]' "$document"
+
 # GraphQL
 gql() { local q=$1; shift; req "$@" -X POST -d "{\"query\":\"$q\"}" "$url/graphql"; }
 has "graphql lists with authors, tags and comments" '{"title":"Hello again","author":{"name":"Ada"},"tags":["news"],"comments":[{"body":' "$(gql '{ posts { data { title author { name } tags comments { body } } } }')"
