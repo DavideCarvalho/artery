@@ -1,0 +1,671 @@
+namespace artery.flags.sql
+
+fn shop() -> Scope {
+    Scope { app: "shop", environment: "production" }
+}
+
+fn by(actor: str) -> Author {
+    Author { actor: actor.clone(), reason: .Some("because"), now_ms: 1000 }
+}
+
+fn flag(on_by_default: bool) -> artery.flags.FlagDefinition {
+    let variants: Map<str, artery.flags.Value> = Map.new()
+    variants.insert("on", artery.flags.Value.from_bool(true))
+    variants.insert("off", artery.flags.Value.from_bool(false))
+    let served = if on_by_default { "on" } else { "off" }
+    artery.flags.FlagDefinition { variants, off_variant: "off", fallthrough: artery.flags.Serve.fixed(served) }
+}
+
+fn rules(keys: [str]) -> artery.flags.Ruleset {
+    let ruleset = artery.flags.empty_ruleset()
+    for key in keys {
+        ruleset.flags.insert(key.clone(), flag(false))
+    }
+    ruleset
+}
+
+fn serves(store: SqlStore, key: str) -> str needs { sql.Db } fails { sql.Error, StoreError } {
+    let .Some(found) = store.read(shop())? else { return "nothing" }
+    let .Some(definition) = found.ruleset.flags.get_view(key) else { return "missing" }
+    let served = definition.fallthrough.variant.clone() ?? "split"
+    if definition.enabled { served } else { "disabled" }
+}
+
+fn audit(store: SqlStore) -> Vec<AuditEntry> needs { sql.Db } fails { sql.Error } {
+    store.list_audit(shop(), AuditQuery {})?
+}
+
+test "publish makes numbered versions that read back" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        assert store.latest_version(shop())? == 0
+        assert store.read(shop())?.is_none()
+        assert store.export_json(shop())?.is_none()
+        assert store.publish(shop(), rules(["a", "b"]), 0, by("ana"))? == Written { number: 1, changed: true }
+        let .Some(first) = store.read(shop())? else { assert false; return }
+        assert first.number == 1
+        assert first.ruleset.version == "1"
+        assert first.ruleset.flags.len() == 2
+        assert store.latest_version(shop())? == 1
+        // The same content, whatever its own version says, is no change.
+        let again = rules(["a", "b"])
+        again.version = "99"
+        assert store.publish(shop(), again, 0, by("ana"))? == Written { number: 1, changed: false }
+        assert store.read(Scope { app: "shop", environment: "staging" })?.is_none()
+        assert store.latest_version(Scope { app: "other", environment: "production" })? == 0
+    }
+}
+
+test "a rich ruleset survives the database unchanged" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let text = "{\"schemaVersion\":1,\"version\":\"9\",\"flags\":{\"base\":{\"variants\":{\"on\":true},\"offVariant\":\"on\",\"fallthrough\":{\"variant\":\"on\"}},\"full\":{\"variants\":{\"a\":null,\"b\":{\"x\":[1,2.5,\"é\"]}},\"offVariant\":\"a\",\"overrides\":{\"u9\":\"b\"},\"rules\":[{\"id\":\"r1\",\"conditions\":[{\"segment\":\"beta\",\"negate\":true},{\"attribute\":\"plan\",\"op\":\"in\",\"values\":[\"pro\",null]}],\"serve\":{\"split\":[{\"variant\":\"a\",\"weight\":50},{\"variant\":\"b\",\"weight\":50}],\"bucketBy\":\"orgId\"}}],\"fallthrough\":{\"variant\":\"b\"},\"prerequisites\":[{\"flag\":\"base\",\"variant\":\"on\"}],\"salt\":\"s\",\"tags\":[\"web\"]}},\"segments\":{\"beta\":{\"included\":[\"u1\"],\"excluded\":[\"u2\"]}},\"holdout\":{\"percent\":2.5},\"metrics\":{\"buy\":{\"kind\":\"conversion\",\"event\":\"purchase\"}}}"
+        assert store.import_json(shop(), text, 0, by("ana"))?.number == 1
+        let .Some(found) = store.read(shop())? else { assert false; return }
+        let original = std.json.decode<artery.flags.Ruleset>(text)?
+        original.version = "1"
+        assert found.ruleset == original
+        let exported = store.export_json(shop())? ?? ""
+        assert std.json.decode<artery.flags.Ruleset>(exported)? == original
+        assert !store.import_json(shop(), exported, 1, by("ana"))?.changed
+        let refusal: Option<StoreError> = try {
+            let _ = store.import_json(shop(), "{", 1, by("ana"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(StoreError.NotJson)
+    }
+}
+
+test "an invalid ruleset is refused with its problems and stores nothing" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let bad = rules(["a"])
+        bad.flags.insert("b", artery.flags.FlagDefinition { off_variant: "nope", ..flag(false) })
+        let expected = StoreError.Invalid { issues: artery.flags.validate_ruleset(bad) }
+        let refusal: Option<StoreError> = try {
+            let _ = store.publish(shop(), bad, 0, by("ana"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(expected)
+        assert store.latest_version(shop())? == 0
+        assert audit(store)?.is_empty()
+
+        let _ = store.publish(shop(), rules(["a"]), 0, by("ana"))?
+        let broken = artery.flags.FlagDefinition { off_variant: "nope", ..flag(false) }
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_flag(shop(), "a", broken, 1, by("ana"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal.is_some()
+        assert store.latest_version(shop())? == 1
+        assert audit(store)?.len() == 1
+    }
+}
+
+test "two editors of different flags both succeed" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a", "b"]), 0, by("ana"))?
+        assert store.set_flag(shop(), "a", flag(true), 1, by("ana"))?.number == 2
+        assert store.set_flag(shop(), "b", flag(true), 1, by("bia"))?.number == 3
+        assert serves(store, "a")? == "on"
+        assert serves(store, "b")? == "on"
+        assert store.set_flag(shop(), "c", flag(true), 0, by("cid"))?.number == 4
+    }
+}
+
+test "the second editor of one flag gets a conflict and undoes nothing" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a", "b"]), 0, by("ana"))?
+        let _ = store.set_flag(shop(), "a", flag(true), 1, by("ana"))?
+        let lost = StoreError.Conflict { flag: .Some("a"), seen: 1, changed_in: 2 }
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_enabled(shop(), "a", false, 1, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(lost.clone())
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_flag(shop(), "a", flag(false), 1, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(lost.clone())
+        let refusal: Option<StoreError> = try {
+            let _ = store.delete_flag(shop(), "a", 1, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(lost)
+        assert serves(store, "a")? == "on"
+        assert store.latest_version(shop())? == 2
+        // Asking for what is already there undoes nothing.
+        assert !store.set_flag(shop(), "a", flag(true), 1, by("bia"))?.changed
+        // Having seen version 2, bia may change it.
+        assert store.set_enabled(shop(), "a", false, 2, by("bia"))?.changed
+        assert serves(store, "a")? == "disabled"
+        assert store.set_enabled(shop(), "a", true, 3, by("bia"))?.changed
+        assert serves(store, "a")? == "on"
+    }
+}
+
+test "changed and changed back still conflicts" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a"]), 0, by("ana"))?
+        let _ = store.set_enabled(shop(), "a", false, 1, by("ana"))?
+        let _ = store.set_enabled(shop(), "a", true, 2, by("ana"))?
+        let lost = StoreError.Conflict { flag: .Some("a"), seen: 1, changed_in: 3 }
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_flag(shop(), "a", flag(true), 1, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(lost)
+    }
+}
+
+test "deleted flags: conflicts, repeats and unknown keys" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let refusal: Option<StoreError> = try {
+            let _ = store.delete_flag(shop(), "a", 0, by("ana"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(StoreError.FlagNotFound { key: "a" })
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_enabled(shop(), "a", true, 0, by("ana"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(StoreError.FlagNotFound { key: "a" })
+        let _ = store.publish(shop(), rules(["a", "b"]), 0, by("ana"))?
+        assert store.delete_flag(shop(), "a", 1, by("ana"))? == Written { number: 2, changed: true }
+        assert store.delete_flag(shop(), "a", 1, by("ana"))? == Written { number: 2, changed: false }
+        let refusal: Option<StoreError> = try {
+            let _ = store.delete_flag(shop(), "a", 2, by("ana"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(StoreError.FlagNotFound { key: "a" })
+        let lost = StoreError.Conflict { flag: .Some("a"), seen: 1, changed_in: 2 }
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_enabled(shop(), "a", false, 1, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(lost.clone())
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_flag(shop(), "a", flag(true), 1, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(lost)
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_enabled(shop(), "zz", false, 2, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(StoreError.FlagNotFound { key: "zz" })
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_enabled(shop(), "b", false, 9, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(StoreError.VersionNotFound { version: 9 })
+    }
+}
+
+test "publish refuses to replace what the editor did not see" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a"]), 0, by("ana"))?
+        let _ = store.set_enabled(shop(), "a", false, 1, by("bia"))?
+        let lost = StoreError.Conflict { flag: .None, seen: 1, changed_in: 2 }
+        let refusal: Option<StoreError> = try {
+            let _ = store.publish(shop(), rules(["a", "b"]), 1, by("ana"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(lost)
+        assert serves(store, "a")? == "disabled"
+        assert store.publish(shop(), rules(["a", "b"]), 2, by("ana"))?.number == 3
+    }
+}
+
+test "rollback makes a new version with the old content" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a"]), 0, by("ana"))?
+        let _ = store.set_flag(shop(), "a", flag(true), 1, by("ana"))?
+        let lost = StoreError.Conflict { flag: .None, seen: 1, changed_in: 2 }
+        let refusal: Option<StoreError> = try {
+            let _ = store.rollback(shop(), 1, 1, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(lost)
+        assert store.rollback(shop(), 1, 2, by("bia"))? == Written { number: 3, changed: true }
+        assert serves(store, "a")? == "off"
+        let .Some(third) = store.read(shop())? else { assert false; return }
+        assert third.ruleset.version == "3"
+        // Running it again finds the content already there.
+        assert store.rollback(shop(), 1, 2, by("bia"))? == Written { number: 3, changed: false }
+        let refusal: Option<StoreError> = try {
+            let _ = store.rollback(shop(), 8, 3, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(StoreError.VersionNotFound { version: 8 })
+        // A flag the rollback touched conflicts for editors who saw it before.
+        let after = StoreError.Conflict { flag: .Some("a"), seen: 2, changed_in: 3 }
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_enabled(shop(), "a", false, 2, by("cid"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(after)
+    }
+}
+
+test "the audit trail says who, when, why, which flag and what" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["b", "a"]), 0, by("ana"))?
+        let _ = store.set_enabled(shop(), "a", false, 1, Author { actor: "bia", reason: .None, now_ms: 2000 })?
+        let next = rules(["b"])
+        next.segments.insert("beta", artery.flags.Segment { included: ["u1"] })
+        let _ = store.publish(shop(), next, 2, by("cid"))?
+        let all = audit(store)?
+        assert all.len() == 5
+        // Newest version first; inside one, the flags by key and the rest last.
+        assert all[0].number == 3 && all[0].flag == .None && all[0].operation == "publish"
+        assert (all[0].after ?? "").contains("beta") && !(all[0].before ?? "").contains("beta")
+        assert all[1].flag == .Some("a") && all[1].after == .None && all[1].before.is_some()
+        assert all[2].number == 2 && all[2].operation == "disable" && all[2].actor == "bia"
+        assert all[2].reason == .None && all[2].at_ms == 2000
+        assert (all[2].before ?? "").contains("\"enabled\":true")
+        assert (all[2].after ?? "").contains("\"enabled\":false")
+        assert all[3].flag == .Some("b") && all[4].flag == .Some("a")
+        assert all[4].before == .None && all[4].reason == .Some("because")
+
+        let of_a = store.list_audit(shop(), AuditQuery { flag: .Some("a") })?
+        assert of_a.len() == 3
+        let page = store.list_audit(shop(), AuditQuery { limit: 2 })?
+        assert page.len() == 2
+        let rest = store.list_audit(shop(), AuditQuery { after: .Some((page[1].number, page[1].seq)), limit: 10 })?
+        assert rest.len() == 3
+        assert rest[0].number == 2
+    }
+}
+
+test "versions page newest first" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a"]), 0, by("ana"))?
+        let _ = store.set_enabled(shop(), "a", false, 1, by("bia"))?
+        let _ = store.set_enabled(shop(), "a", true, 2, by("cid"))?
+        let page = store.list_versions(shop(), .None, 2)?
+        assert page.len() == 2 && page[0].number == 3 && page[1].number == 2
+        assert page[0].actor == "cid" && page[0].reason == .Some("because") && page[0].at_ms == 1000
+        let rest = store.list_versions(shop(), .Some(page[1].number), 2)?
+        assert rest.len() == 1 && rest[0].number == 1
+        assert store.list_versions(shop(), .None, 0)?.len() == 1
+        let .Some(first) = store.read_version(shop(), 1)? else { assert false; return }
+        assert first.number == 1 && first.ruleset.version == "1"
+        assert store.read_version(shop(), 4)?.is_none()
+    }
+}
+
+test "pruning keeps the current version, the audit trail and the conflicts" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        assert store.prune(shop(), 1, by("ana"))? == 0
+        let _ = store.publish(shop(), rules(["a", "b"]), 0, by("ana"))?
+        let _ = store.set_enabled(shop(), "a", false, 1, by("ana"))?
+        let _ = store.set_enabled(shop(), "b", false, 2, by("ana"))?
+        let _ = store.set_enabled(shop(), "b", true, 3, by("ana"))?
+        assert store.prune(shop(), 2, by("ops"))? == 2
+        assert store.prune(shop(), 2, by("ops"))? == 0
+        assert store.read_version(shop(), 2)?.is_none()
+        assert store.prune(shop(), 0, by("ops"))? == 1
+        assert store.latest_version(shop())? == 4
+        assert serves(store, "a")? == "disabled"
+        assert store.list_versions(shop(), .None, 10)?.len() == 1
+        // Version 1 is gone and the conflict is still seen.
+        let lost = StoreError.Conflict { flag: .Some("a"), seen: 1, changed_in: 2 }
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_enabled(shop(), "a", true, 1, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(lost)
+        let refusal: Option<StoreError> = try {
+            let _ = store.rollback(shop(), 1, 4, by("bia"))?
+            .None
+        } catch {
+            StoreError.Invalid { issues } => .Some(.Invalid { issues })
+            StoreError.Conflict { flag, seen, changed_in } => .Some(.Conflict { flag, seen, changed_in })
+            StoreError.FlagNotFound { key } => .Some(.FlagNotFound { key })
+            StoreError.VersionNotFound { version } => .Some(.VersionNotFound { version })
+            StoreError.NotJson => .Some(.NotJson)
+            _ => ?
+        }
+        assert refusal == .Some(StoreError.VersionNotFound { version: 1 })
+        let entries = audit(store)?
+        assert entries.len() == 7
+        assert entries[0].operation == "prune" && entries[1].operation == "prune"
+        assert entries[0].after == .Some("{\"deleted\":1,\"upTo\":3}")
+        assert store.set_enabled(shop(), "a", true, 4, by("bia"))?.number == 5
+    }
+}
+
+test "the snapshot answers the flags tools" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let request = artery.mcp.ToolRequest { name: "flags_list_flags" }
+        let empty = artery.flags.call_flags_tool(store.snapshot(shop(), request)?, request)
+        assert empty.is_ok()
+        let _ = store.publish(shop(), rules(["a", "b"]), 0, by("ana"))?
+        let .Ok(listed) = artery.flags.call_flags_tool(store.snapshot(shop(), request)?, request) else { assert false; return }
+        assert listed.contains("\"total\":2") && listed.contains("\"rulesetVersion\":\"1\"")
+    }
+}
+
+// How many statements each operation sends.
+test "statements per operation" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a", "b", "c"]), 0, by("ana"))?
+        provide { sql.QueryBudget(100) } {
+            let used = sql.QueryBudgetCtrl.used()
+            let _ = store.read(shop())?
+            let _ = store.latest_version(shop())?
+            let _ = store.export_json(shop())?
+            let _ = store.read_version(shop(), 1)?
+            let _ = store.list_versions(shop(), .None, 10)?
+            let _ = store.list_audit(shop(), AuditQuery {})?
+            assert sql.QueryBudgetCtrl.used() - used == 6
+            let before_publish = sql.QueryBudgetCtrl.used()
+            let _ = store.publish(shop(), rules(["x", "y", "z"]), 1, by("ana"))?
+            assert sql.QueryBudgetCtrl.used() - before_publish == 5
+            let before_set = sql.QueryBudgetCtrl.used()
+            let _ = store.set_enabled(shop(), "x", false, 2, by("ana"))?
+            assert sql.QueryBudgetCtrl.used() - before_set == 5
+            let before_stale = sql.QueryBudgetCtrl.used()
+            let _ = store.set_enabled(shop(), "y", false, 2, by("ana"))?
+            assert sql.QueryBudgetCtrl.used() - before_stale == 6
+            let before_rollback = sql.QueryBudgetCtrl.used()
+            let _ = store.rollback(shop(), 1, 4, by("ana"))?
+            assert sql.QueryBudgetCtrl.used() - before_rollback == 6
+            let before_prune = sql.QueryBudgetCtrl.used()
+            assert store.prune(shop(), 1, by("ana"))? == 4
+            assert sql.QueryBudgetCtrl.used() - before_prune == 5
+        }
+    }
+}
+
+@derive(Copy)
+struct Picture {
+    number: u64
+    versions: u64
+    entries: u64
+}
+
+fn picture(store: SqlStore) -> Picture needs { sql.Db } fails { sql.Error } {
+    Picture {
+        number: store.latest_version(shop())?
+        versions: store.list_versions(shop(), .None, 200)?.len()
+        entries: store.list_audit(shop(), AuditQuery { limit: 200 })?.len()
+    }
+}
+
+// The change dies after `allowed` statements, for every `allowed` until it goes
+// through: each time nothing is left behind, and running it again works.
+test "a change stopped between any two statements leaves nothing" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a", "b"]), 0, by("ana"))?
+        let _ = store.set_enabled(shop(), "b", false, 1, by("ana"))?
+        let stops: u64 = 0
+        for allowed in 0..20 {
+            let done = provide { sql.QueryBudget(allowed) } {
+                let ok: bool = try {
+                    let _ = store.set_enabled(shop(), "a", false, 1, by("bia"))?
+                    true
+                } catch {
+                    sql.Error.Usage => false
+                    _ => ?
+                }
+                ok
+            }
+            if done { break }
+            stops += 1
+            let now = picture(store)?
+            assert now.number == 2 && now.versions == 2 && now.entries == 3
+        }
+        assert stops == 6
+        let after = picture(store)?
+        assert after.number == 3 && after.versions == 3 && after.entries == 4
+        // The commit happened but the answer was lost: asking again changes nothing.
+        assert !store.set_enabled(shop(), "a", false, 1, by("bia"))?.changed
+    }
+}
+
+test "a rollback or prune stopped between any two statements leaves nothing" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a"]), 0, by("ana"))?
+        let _ = store.set_enabled(shop(), "a", false, 1, by("ana"))?
+        let rollback_stops: u64 = 0
+        for allowed in 0..20 {
+            let done = provide { sql.QueryBudget(allowed) } {
+                let ok: bool = try {
+                    let _ = store.rollback(shop(), 1, 2, by("bia"))?
+                    true
+                } catch {
+                    sql.Error.Usage => false
+                    _ => ?
+                }
+                ok
+            }
+            if done { break }
+            rollback_stops += 1
+            let now = picture(store)?
+            assert now.number == 2 && now.versions == 2 && now.entries == 2
+        }
+        assert rollback_stops == 6
+        let prune_stops: u64 = 0
+        for allowed in 0..20 {
+            let done = provide { sql.QueryBudget(allowed) } {
+                let ok: bool = try {
+                    let _ = store.prune(shop(), 1, by("ops"))?
+                    true
+                } catch {
+                    sql.Error.Usage => false
+                    _ => ?
+                }
+                ok
+            }
+            if done { break }
+            prune_stops += 1
+            let now = picture(store)?
+            assert now.number == 3 && now.versions == 3 && now.entries == 3
+        }
+        assert prune_stops == 5
+        let after = picture(store)?
+        assert after.versions == 1 && after.entries == 4
+        assert store.prune(shop(), 1, by("ops"))? == 0
+    }
+}
+
+test "the order of flags and variants is not a change" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a", "b"]), 0, by("ana"))?
+        assert !store.publish(shop(), rules(["b", "a"]), 1, by("ana"))?.changed
+    }
+}
+
+fn nested(depth: u64) -> artery.flags.Value {
+    let value = artery.flags.Value.from_bool(true)
+    for _ in 0..depth {
+        value = artery.flags.Value.from_list([value.clone()])
+    }
+    value
+}
+
+test "a value too deep to read back is not stored" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+        let store = SqlStore.new()
+        let _ = store.publish(shop(), rules(["a"]), 0, by("ana"))?
+        let deep = flag(false)
+        deep.variants.insert("on", nested(600))
+        let refusal: Option<StoreError> = try {
+            let _ = store.set_flag(shop(), "a", deep, 1, by("ana"))?
+            .None
+        } catch {
+            StoreError.Unreadable => .Some(.Unreadable)
+            _ => ?
+        }
+        assert refusal == .Some(.Unreadable)
+        assert store.latest_version(shop())? == 1
+    }
+}

@@ -1,0 +1,190 @@
+namespace artery.flags.sql
+
+// Every change runs in one transaction that first takes the scope's row in
+// `flags_heads`, so writers of one scope take turns: what one reads is what it
+// replaces. Nothing outside the database is called while it is held. A process that
+// dies before the commit leaves nothing behind.
+//
+// Statements: the lock, the current ruleset, then for a change the new version, the
+// head and one insert with every audit row (more only past 10000 bind values).
+
+enum Edit {
+    Publish { ruleset: artery.flags.Ruleset }
+    Put { key: str, flag: artery.flags.FlagDefinition }
+    Enable { key: str, enabled: bool }
+    Remove { key: str }
+    Restore { number: u64 }
+}
+
+fn operation_of(edit: Edit) -> str {
+    match edit {
+        .Publish { .. } => "publish"
+        .Put { .. } => "set_flag"
+        .Enable { enabled, .. } => if enabled { "enable" } else { "disable" }
+        .Remove { .. } => "delete_flag"
+        .Restore { .. } => "rollback"
+    }
+}
+
+/// The one flag an edit is about, `.None` when it replaces the whole ruleset.
+fn flag_of(edit: Edit) -> Option<str> {
+    match edit {
+        .Put { key, .. } => .Some(key.clone())
+        .Enable { key, .. } => .Some(key.clone())
+        .Remove { key } => .Some(key.clone())
+        _ => .None
+    }
+}
+
+/// Replace the whole ruleset. Fails `Invalid` when it does not validate, and `Conflict`
+/// when anything changed after `seen` (`0` for a scope that has none). The ruleset's own
+/// `version` is ignored: the store numbers it. 5 queries.
+pub fn SqlStore.publish(s: SqlStore, scope: Scope, ruleset: artery.flags.Ruleset, seen: u64, author: Author) -> Written
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    s.apply(scope, .Publish { ruleset: ruleset.clone() }, seen, author)?
+}
+
+/// `publish` the JSON `artery.flags` reads. Fields it does not know are dropped.
+pub fn SqlStore.import_json(s: SqlStore, scope: Scope, text: str, seen: u64, author: Author) -> Written
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    let ruleset = try {
+        std.json.decode<artery.flags.Ruleset>(text)?
+    } catch {
+        std.json.Bad { .. } => fail StoreError.NotJson
+    }
+    s.publish(scope, ruleset, seen, author)?
+}
+
+/// Create or replace one flag. Fails `Conflict` when this flag changed after `seen`;
+/// changes to other flags do not matter. 6 queries, 5 when `seen` is current.
+pub fn SqlStore.set_flag(s: SqlStore, scope: Scope, key: str, flag: artery.flags.FlagDefinition, seen: u64, author: Author) -> Written
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    s.apply(scope, .Put { key: key.clone(), flag: flag.clone() }, seen, author)?
+}
+
+/// Turn a flag on or off. Conflicts and costs as `set_flag`.
+pub fn SqlStore.set_enabled(s: SqlStore, scope: Scope, key: str, enabled: bool, seen: u64, author: Author) -> Written
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    s.apply(scope, .Enable { key: key.clone(), enabled }, seen, author)?
+}
+
+/// Remove a flag. Conflicts and costs as `set_flag`. Removing one that somebody else
+/// removed after `seen` changes nothing.
+pub fn SqlStore.delete_flag(s: SqlStore, scope: Scope, key: str, seen: u64, author: Author) -> Written
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    s.apply(scope, .Remove { key: key.clone() }, seen, author)?
+}
+
+/// Make a new version with the content of version `number`. Fails `Conflict` when
+/// anything changed after `seen`, as `publish`, and `Invalid` when that content no
+/// longer validates. 6 queries.
+pub fn SqlStore.rollback(s: SqlStore, scope: Scope, number: u64, seen: u64, author: Author) -> Written
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    s.apply(scope, .Restore { number }, seen, author)?
+}
+
+/// Takes the scope's row, making it when missing, until the transaction ends.
+fn lock_scope(scope: Scope) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO flags_heads (app, environment, version) VALUES (${scope.app}, ${scope.environment}, 0) ON CONFLICT (app, environment) DO UPDATE SET version = flags_heads.version".exec()?
+}
+
+fn SqlStore.apply(s: SqlStore, scope: Scope, edit: Edit, seen: u64, author: Author) -> Written
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    provide { artery.orm.Atomic() } {
+        lock_scope(scope)?
+        let found = s.read(scope)?
+        let number: u64 = match found {
+            .Some(stored) => stored.number
+            .None => 0
+        }
+        let current: artery.flags.Ruleset = match found {
+            .Some(stored) => stored.ruleset.clone()
+            .None => artery.flags.empty_ruleset()
+        }
+        if seen > number {
+            fail StoreError.VersionNotFound { version: seen }
+        }
+        let next = next_ruleset(scope, edit, current, seen, number)?
+        next.version = current.version.clone()
+        if next == current && number > 0 {
+            Written { number, changed: false }
+        } else {
+            check_unseen(scope, edit, seen, number)?
+            let issues = artery.flags.validate_ruleset(next)
+            if !issues.is_empty() {
+                fail StoreError.Invalid { issues }
+            }
+            let made = number + 1
+            next.version = "$made"
+            let text = std.json.encode(next)
+            check_readable(text)?
+            let _ = sql"INSERT INTO flags_rulesets (app, environment, version, ruleset, actor, reason, at) VALUES (${scope.app}, ${scope.environment}, $made, $text, ${author.actor}, ${author.reason}, ${author.now_ms})".exec()?
+            let _ = sql"UPDATE flags_heads SET version = $made WHERE app = ${scope.app} AND environment = ${scope.environment}".exec()?
+            insert_audit(scope, made, operation_of(edit), author, changes_between(current, next))?
+            Written { number: made, changed: true }
+        }
+    }
+}
+
+fn check_readable(text: str) -> () fails { StoreError } {
+    try {
+        let _ = std.json.decode<artery.flags.Ruleset>(text)?
+    } catch {
+        std.json.Bad { .. } => fail StoreError.Unreadable
+    }
+}
+
+/// What the edit makes of the current ruleset.
+fn next_ruleset(scope: Scope, edit: Edit, current: artery.flags.Ruleset, seen: u64, number: u64) -> artery.flags.Ruleset
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    let next: artery.flags.Ruleset = current.clone()
+    match edit {
+        .Publish { ruleset } => ruleset.clone()
+        .Put { key, flag } => {
+            next.flags.insert(key.clone(), flag.clone())
+            next
+        }
+        .Enable { key, enabled } => {
+            let .Some(flag) = current.flags.lookup(key) else {
+                // Somebody removed it, or it never was.
+                check_unseen(scope, edit, seen, number)?
+                fail StoreError.FlagNotFound { key: key.clone() }
+            }
+            next.flags.insert(key.clone(), artery.flags.FlagDefinition { enabled, ..flag })
+            next
+        }
+        .Remove { key } => {
+            if next.flags.remove(key).is_none() && changed_after(scope, key, seen)? == 0 {
+                fail StoreError.FlagNotFound { key: key.clone() }
+            }
+            next
+        }
+        .Restore { number: target } => {
+            let .Some(old) = stored_of(numbered(scope, target)?)? else {
+                fail StoreError.VersionNotFound { version: target }
+            }
+            old.ruleset.clone()
+        }
+    }
+}
+
+/// The newest version after `seen` that changed a flag, `0` when none did. The audit
+/// trail answers it, so it holds after versions are pruned.
+fn changed_after(scope: Scope, key: str, seen: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(version), 0) FROM flags_audit WHERE app = ${scope.app} AND environment = ${scope.environment} AND flag_key = $key AND version > $seen".scalar<u64>()?
+}
+
+/// Refuse to replace what the editor did not see.
+fn check_unseen(scope: Scope, edit: Edit, seen: u64, number: u64) -> () needs { sql.Db } fails { sql.Error, StoreError } {
+    if seen == number {
+        return
+    }
+    let flag = flag_of(edit)
+    let changed_in: u64 = match flag {
+        .Some(key) => changed_after(scope, key, seen)?
+        .None => number
+    }
+    if changed_in > 0 {
+        fail StoreError.Conflict { flag: flag.clone(), seen, changed_in }
+    }
+}

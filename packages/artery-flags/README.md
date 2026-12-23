@@ -5,6 +5,8 @@ deterministic bucketing, the ruleset model with JSON round-trips, the fail-close
 evaluation engine, regex safety/matching and ruleset validation. Depends only on `artery.diagnostics`,
 `artery.mcp` (for its tools) and `std`, no FFI, no `let mut`, no `dbg`.
 
+To keep rulesets in a SQL database, with versions, an audit trail and safe concurrent edits, see [`artery.flags.sql`](../artery-flags-sql/README.md).
+
 ## Files
 
 | File | Contents |
