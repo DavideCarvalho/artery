@@ -59,7 +59,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
     ]
@@ -91,7 +91,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.10.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.11.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -112,7 +112,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.10.0 is.** The logic of each module, running in memory. The ORM, the
+> **What 0.11.0 is.** The logic of each module, running in memory. The ORM, the
 > server, and config, flags, permissions, workflows and payments in SQL go further and use a
 > real database or port. Login and jobs keep theirs there too. The other modules have no database store yet, and there
 > are no Redis drivers. The drivers for Claude, OpenAI and Stripe, and the one that sends mail, have

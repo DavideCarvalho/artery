@@ -1,0 +1,276 @@
+namespace artery.cli
+
+/// A `.blood` file of the app, as it will be after the command.
+struct SourceFile {
+    path: str
+    text: str
+    created: bool = false
+    changed: bool = false
+}
+
+/// The app in memory. A command edits this, and only a command that finished is written, so
+/// a refusal half way changes nothing.
+struct App {
+    root: str
+    ns: str
+    manifest: str
+    files: Vec<SourceFile>
+}
+
+/// The folder with `package.blood`: here, or above.
+fn find_root(here: str) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let folder = here.clone()
+    for _ in 0..8 {
+        if std.sys.Fs.exists(join(folder, "package.blood"))? {
+            return folder
+        }
+        folder = if folder == "." { ".." } else { join(folder, "..") }
+    }
+    fail Refusal { message: "there is no package.blood here or above. Run this from your app's folder." }
+}
+
+fn load(here: str) -> App needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let root = find_root(here)?
+    let manifest = read(join(root, "package.blood"))?
+    let ns = package_name(manifest)
+    if ns.is_empty() {
+        fail Refusal { message: "package.blood has no `name:`" }
+    }
+    let app = App { root: root.clone(), ns: ns, manifest: manifest, files: [] }
+    walk(mut app, "", 0)?
+    app
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(found) = text else { fail Refusal { message: "`$path` is not text" } }
+    found
+}
+
+/// Every `.blood` file of the package. A folder with a `package.blood` is another package.
+fn walk(mut app: App, inside: str, depth: u64) -> () needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let folder = if inside.is_empty() { app.root.clone() } else { join(app.root, inside) }
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.name.starts_with(".") || entry.name == "target" {
+            continue
+        }
+        let path = if inside.is_empty() { entry.name.clone() } else { "$inside/${entry.name}" }
+        match entry.kind {
+            .Dir => {
+                if depth < 8 && !std.sys.Fs.exists(join(app.root, "$path/package.blood"))? {
+                    walk(mut app, path, depth + 1)?
+                }
+            }
+            .File => {
+                if entry.name.ends_with(".blood") && path != "package.blood" {
+                    let text = read(join(app.root, path))?
+                    app.files.push(SourceFile { path: path, text: text })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `name:` of the package, not of a dependency.
+fn package_name(manifest: str) -> str {
+    let code = code_only(manifest)
+    let depth: i64 = 0
+    let opens: u8 = '['
+    let closes: u8 = ']'
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        if c == opens {
+            depth += 1
+        } else if c == closes {
+            depth -= 1
+        } else if depth == 0 && starts_at(code, i, "name:") {
+            let start = (code.find_from("\"", i) ?? code.len()) + 1
+            let end = code.find_from("\"", start) ?? start
+            if end > start && end <= code.len() {
+                return code[start..end].clone()
+            }
+        }
+    }
+    ""
+}
+
+/// The text without `//` comments. A `//` inside a string is kept.
+fn code_only(text: str) -> str {
+    let out: Vec<str> = []
+    let quote: u8 = '"'
+    let slash: u8 = '/'
+    let escape: u8 = '\\'
+    for line in text.split("\n") {
+        let quoted = false
+        let skip = false
+        let end = line.len()
+        for i in 0..line.len() {
+            let c = line.byte(i)
+            if skip {
+                skip = false
+            } else if quoted && c == escape {
+                skip = true
+            } else if c == quote {
+                quoted = !quoted
+            } else if !quoted && c == slash && i + 1 < line.len() && line.byte(i + 1) == slash {
+                end = i
+                break
+            }
+        }
+        out.push(line[0..end].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// The name declared by a line, for the kinds of declaration that could clash.
+fn declared_by(line: str) -> str {
+    let rest = line.trim().clone()
+    if rest.starts_with("pub ") {
+        rest = rest[4..rest.len()].clone()
+    }
+    for kind in ["struct ", "enum ", "service ", "layer ", "trait ", "fn "] {
+        if rest.starts_with(kind) {
+            let name = rest[kind.len()..rest.len()].trim().clone()
+            let end: u64 = 0
+            while end < name.len() && (name_byte(name.byte(end)) || is_at(name, end, '.')) {
+                end += 1
+            }
+            return name[0..end].clone()
+        }
+    }
+    ""
+}
+
+/// The file that declares `name`.
+fn declared(app: App, name: str) -> Option<str> {
+    for file in app.files {
+        for line in file.text.split("\n") {
+            if declared_by(line) == name {
+                return .Some(file.path.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn check_free(app: App, name: str) -> () fails { Refusal } {
+    if declared(app, name) is .Some(path) {
+        fail Refusal { message: "`$name` is already declared, in $path" }
+    }
+}
+
+fn add_file(mut app: App, path: str, text: str) -> () needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    if std.sys.Fs.exists(join(app.root, path))? {
+        fail Refusal { message: "$path already exists" }
+    }
+    app.files.push(SourceFile { path: path.clone(), text: text.clone(), created: true })
+}
+
+/// Which file, and which line of it, is the marker.
+@derive(Copy)
+struct Place { file: u64, line: u64 }
+
+fn find_marker(app: App, marker: str) -> Place fails { Refusal } {
+    let found: Vec<Place> = []
+    for i in 0..app.files.len() {
+        let lines = app.files[i].text.split("\n")
+        for n in 0..lines.len() {
+            if lines[n].trim() == marker {
+                found.push(Place { file: i, line: n })
+            }
+        }
+    }
+    if found.len() == 0 {
+        fail Refusal { message: "the marker `$marker` is in no file of the app. Put it back on a line of its own, where new entries go." }
+    }
+    if found.len() > 1 {
+        fail Refusal { message: "the marker `$marker` is there ${found.len()} times. Keep one." }
+    }
+    Place { file: found[0].file, line: found[0].line }
+}
+
+/// The line with a comma after its code, when something is to follow it in a list.
+fn closed_entry(line: str) -> str {
+    let code = code_only(line)
+    let last = code.trim()
+    if last.is_empty() || last.ends_with(",") || last.ends_with("[") || last.ends_with("{") || last.ends_with("(") {
+        return line.clone()
+    }
+    let end = code.len()
+    while end > 0 && (is_at(code, end - 1, ' ') || is_at(code, end - 1, '\t') || is_at(code, end - 1, '\r')) {
+        end -= 1
+    }
+    "${line[0..end]},${line[end..line.len()]}"
+}
+
+/// Put `entry` above the marker, indented as the marker is.
+fn insert_above(mut app: App, marker: str, entry: str, listed: bool) -> () fails { Refusal } {
+    let place = find_marker(app, marker)?
+    let lines: Vec<str> = []
+    for line in app.files[place.file].text.split("\n") {
+        lines.push(line.clone())
+    }
+    if listed {
+        for back in 0..place.line {
+            let at = place.line - 1 - back
+            if !code_only(lines[at]).trim().is_empty() {
+                lines[at] = closed_entry(lines[at])
+                break
+            }
+        }
+    }
+    let at = lines[place.line].find("//") ?? 0
+    let indented = "${lines[place.line][0..at]}$entry"
+    let out: Vec<str> = []
+    for n in 0..lines.len() {
+        if n == place.line {
+            out.push(indented.clone())
+        }
+        out.push(lines[n].clone())
+    }
+    app.files[place.file].text = std.text.join(out, "\n")
+    app.files[place.file].changed = true
+}
+
+/// Write what the command made. When a write fails, what was written is put back.
+fn save(app: App) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let said: Vec<str> = []
+    let before: Vec<SourceFile> = []
+    let failed: Result<(), std.sys.IoError> = try write_all(app, mut before, mut said)
+    if failed is .Err(problem) {
+        for file in before {
+            let undone: Result<(), std.sys.IoError> = try undo(app.root, file)
+            let _ = undone.is_ok()
+        }
+        fail std.sys.IoError { kind: problem.kind, path: problem.path.clone() }
+    }
+    said
+}
+
+fn write_all(app: App, mut before: Vec<SourceFile>, mut said: Vec<str>) -> ()
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in app.files {
+        if !file.created && !file.changed {
+            continue
+        }
+        let path = join(app.root, file.path)
+        let old = SourceFile { path: file.path.clone(), text: "", created: file.created }
+        if !file.created {
+            let found: Option<str> = try std.sys.Fs.read_text(path)
+            old.text = found ?? ""
+        }
+        std.sys.Fs.make_dir_all(parent(path))?
+        std.sys.Fs.write(path, std.bytes.of_str(file.text))?
+        before.push(old)
+        said.push(if file.created { "created ${file.path}" } else { "updated ${file.path}" })
+    }
+}
+
+fn undo(root: str, file: SourceFile) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file.created {
+        std.sys.Fs.remove(join(root, file.path))?
+    } else {
+        std.sys.Fs.write(join(root, file.path), std.bytes.of_str(file.text))?
+    }
+}

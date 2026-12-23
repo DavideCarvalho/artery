@@ -41,7 +41,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.10.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.11.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see
@@ -55,6 +55,7 @@ PORTING.md                   Playbook + Blood 0.0.19 rules and pitfalls
 packages/
   artery/                    artery                     controllers and inputs: routes, rules, answers and /docs
   artery-all/                artery.all                 every module in one package
+  artery-cli/                artery.cli                 the `artery` command: new apps, models and CRUD
   artery-app/                artery.app                 one configuration that links the modules
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
@@ -179,14 +180,14 @@ which includes every test that records events.
 | Broadcast | `artery.broadcast` | 17 | 14, 3 refused | 0 | sharing between processes, presence |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
-| GraphQL | `artery.graphql` | 90 | 84, 6 refused | 0 | subscriptions, interfaces and unions from derives, uploads |
+| GraphQL | `artery.graphql` | 91 | 85, 6 refused | 0 | subscriptions, interfaces and unions from derives, uploads |
 | Library API | `artery.api` | 18 | 17, 1 refused | 0 | writes, CORS, an OpenAPI page |
 | MCP | `artery.mcp` | 55 | 53, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 28 | 3, 25 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
-| ORM | `artery.orm` | 94 | 6, 88 refused | 0 | pivot extras, grouped counts, row locks, down migrations |
+| ORM | `artery.orm` | 95 | 6, 89 refused | 0 | pivot extras, grouped counts, row locks, down migrations |
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
@@ -201,11 +202,12 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
+| Command line | `artery.cli` | 16 | 10, 6 refused | 0 | database changes, other databases, removing what it wrote |
 | Mail | `artery.mail` | 4 | 2, 2 refused | 0 | attachments, templates |
 | SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, attachments, pooling |
 | Login | `artery.login` | 15 | 2, 13 refused | 0 | e-mail change, second factor, pages |
 | Login in SQL | `artery.login.sql` | 4 | 0, 4 refused | 0 | MySQL |
-| **Total** | **50 modules** | **1,963** | **1,349, 614 refused** | **0** | |
+| **Total** | **57 modules** | **2,056** | **1,399, 657 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
