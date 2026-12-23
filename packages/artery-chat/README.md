@@ -9,11 +9,37 @@ It speaks the UI message stream protocol (v1), checked against `ai@7.1.18` and
 The browser is not trusted. It chooses the chat id and the text of its message; the history, the
 tool results and what an approval runs all come from the server's store.
 
+## Install
+
+For the program below, in `package.blood`; then run `blood pkg lock`:
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "artery.ai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-ai" } }
+        Dep { name: "artery.ai.anthropic", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-ai-anthropic" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.chat", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-chat" }, caps: [.Random] }
+        Dep { name: "artery.controller", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-controller" } }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-http" } }
+        Dep { name: "artery.mcp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-mcp" } }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.validate", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-validate" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
 ## A complete program
 
-The server. It needs `artery.agent`, `artery.ai`, `artery.ai.anthropic`, `artery.chat`,
-`artery.controller`, `artery.diagnostics`, `artery.http`, `artery.mcp`, `artery.server` and `http` (see
-[artery.ai.anthropic](../artery-ai-anthropic/README.md) for the capabilities they ask for).
+The server:
 
 ```blood
 namespace app
