@@ -85,7 +85,7 @@ expect "mcp: needs the token" 401 "$(status "${json[@]}" -d "$ping" "$url/mcp")"
 expect "mcp: a wrong token" 401 "$(status -H 'Authorization: Bearer nope' "${json[@]}" -d "$ping" "$url/mcp")"
 expect "mcp: another origin" 403 "$(status "${auth[@]}" "${json[@]}" -H 'Origin: http://evil.example' -d "$ping" "$url/mcp")"
 entry='key secret masked value'
-expect "rest: one entry" '{"key":"site.name","value":"Shop","secret":false' "$(get '/api/config/get_entry?app=shop&key=site.name' | cut -c1-49)"
+has "rest: one entry" '{"key":"site.name","value":"Shop","secret":false' "$(get '/api/config/get_entry?app=shop&key=site.name')"
 secret=$(get '/api/config/get_entry?app=shop&key=db.password')
 has "rest: a secret is masked" '"masked":true' "$secret"
 expect "rest: a wrong argument" 400 "$(status "${auth[@]}" "$url/api/config/list_entries?app=shop&limit=many")"
