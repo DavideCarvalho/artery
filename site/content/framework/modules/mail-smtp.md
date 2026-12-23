@@ -8,7 +8,7 @@ Package {
     name: "app"
     deps: [
         Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-mail" } }
-        Dep { name: "artery.mail.smtp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-mail-smtp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.mail.smtp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-mail-smtp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -66,7 +66,7 @@ it in a queue if a request must not wait.
 | STARTTLS | `.with_starttls()` | 587 |
 | No TLS, this machine only | `.with_plain(1025)` | any |
 
-For development without a server, `artery.mail.Mailer.Terminal` prints each message.
+For development without a server, `artery.mail.terminal.Terminal` prints each message.
 
 ## What `send` answers
 
