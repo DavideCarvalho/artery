@@ -208,6 +208,26 @@ IoC provider, OpenTelemetry/Telescope/diagnostics bridges, event triggers and
 fan-out subscribers, child workflows/entities/webhooks, the ESLint plugin and
 Python/JS SDKs.
 
+## Tools for agents
+
+`tools.blood` offers a `MemoryRunStore` (`Engine.store`) to [`artery.mcp`](../artery-mcp/README.md). Every tool is
+read-only and needs the role `durable:read`; list tools take `page` and `limit` (default 20, at most
+100) and return `{ items, next, total }`.
+
+```blood
+durable_tools() -> artery.mcp.Toolset
+call_durable_tool(store: MemoryRunStore, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `durable_list_runs` | `status`, `workflow`, `page`, `limit` |
+| `durable_get_run` | `id`, `page`, `limit` (of its steps, returned as `items`) |
+
+- Inputs, outputs, signal payloads and idempotency keys never leave; only byte sizes do.
+- Error messages do, with e-mail addresses masked and cut at 500 bytes. They are written by the
+  application: one that puts a secret in an error exposes it here.
+
 ## Events
 
 Published with lib `durable` through the `Events` service of `artery.diagnostics`.
@@ -254,4 +274,4 @@ events, pruning and invalid stored input.
 
 ## Module layout
 
-Package `artery-durable` (implementation in `durable.blood`; tests in `durable_tests.blood`).
+Package `artery-durable` (implementation in `durable.blood`, `tools.blood`; tests in `durable_tests.blood`, `tools_tests.blood`).

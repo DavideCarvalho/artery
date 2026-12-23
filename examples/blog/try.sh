@@ -113,6 +113,21 @@ expect "a draft is saved" 201 "$(status "${ada[@]}" -X POST -d "$draft" "$url/po
 expect "nobody else sees it" 404 "$(status "${gus[@]}" "$url/posts/not-yet")"
 expect "its author does" 200 "$(status "${ada[@]}" "$url/posts/not-yet")"
 
+# GraphQL
+gql() { local q=$1; shift; req "$@" -X POST -d "{\"query\":\"$q\"}" "$url/graphql"; }
+has "graphql lists with authors, tags and comments" '{"title":"Hello again","author":{"name":"Ada"},"tags":["news"],"comments":[{"body":' "$(gql '{ posts { data { title author { name } tags comments { body } } } }')"
+expect "graphql finds one" '{"data":{"post":{"slug":"hello-blood"}}}' "$(gql '{ post(slug: \"hello-blood\") { slug } }')"
+expect "a draft is no post to others" '{"data":{"post":null}}' "$(gql '{ post(slug: \"not-yet\") { slug } }')"
+expect "but it is to its author" '{"data":{"post":{"slug":"not-yet"}}}' "$(gql '{ post(slug: \"not-yet\") { slug } }' "${ada[@]}")"
+write='mutation { writePost(input: { title: \"From GraphQL\", body: \"Hi.\", tags: [\"news\"] }) { slug tags author { name } } }'
+has "writing needs a token" 'UNAUTHENTICATED' "$(gql "$write")"
+expect "and then works" '{"data":{"writePost":{"slug":"from-graphql","tags":["news"],"author":{"name":"Ada"}}}}' "$(gql "$write" "${ada[@]}")"
+has "twice is a conflict" 'CONFLICT' "$(gql "$write" "${ada[@]}")"
+has "the list knows the new post" 'from-graphql' "$(req "$url/posts")"
+has "a field that does not exist" 'Cannot query field' "$(gql '{ posts { nope } }')"
+has "the playground opens" 'GraphiQL.createFetcher' "$(req "$url/graphql")"
+expect "a body that is not GraphQL" 400 "$(status -X POST -d 'x' "$url/graphql")"
+
 expect "an unknown route" '{"error":"no such route"}' "$(req "$url/nope")"
 expect "a method the route does not take" 405 "$(status -X PATCH "$url/posts")"
 stop
@@ -120,7 +135,7 @@ expect "it stops cleanly" 0 "$?"
 
 unset BLOG_GUEST_TOKEN
 start
-has "posts survive a restart" '"total":7' "$(req "$url/posts")"
+has "posts survive a restart" '"total":8' "$(req "$url/posts")"
 has "comments too" '"body":"Good one."' "$(req "$url/posts/hello-blood")"
 expect "a token left out stops working" 401 "$(status "${gus[@]}" -X DELETE "$url/posts/hello-blood")"
 if cat "$DATABASE"* | grep -qa "$BLOG_TOKEN"; then kept=found; else kept=absent; fi

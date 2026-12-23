@@ -1,0 +1,388 @@
+namespace artery.config
+
+// Read-only MCP tools over `MemoryStore`, ported from the dev tools of @adonis-agora/config.
+// Secret values are always masked and no argument reveals one.
+
+/// The tools under their `config_` names. Each needs the `config:read` role.
+pub fn config_tools() -> artery.mcp.Toolset {
+    artery.mcp.Toolset {
+        lib: "config",
+        title: "Centralized configuration",
+        tools: [
+            config_tool(
+                "list_scopes",
+                "Every app, environment and label that holds configuration. Use them as arguments of the other config tools.",
+                artery.mcp.closed_input([], []),
+            ),
+            config_tool(
+                "list_entries",
+                "The entries of one scope, by key: value (masked for secrets), flags and last writer. Returns { items, next, total }.",
+                scoped_input([
+                    ("search", artery.mcp.Schema.string().with_description("Only keys or descriptions containing this text.")),
+                    ("secret", artery.mcp.Schema.boolean()),
+                    ("reloadable", artery.mcp.Schema.boolean()),
+                    ("browser", artery.mcp.Schema.boolean()),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], []),
+            ),
+            config_tool(
+                "get_entry",
+                "One entry of a scope. A secret value is always masked.",
+                scoped_input([("key", key_schema())], ["key"]),
+            ),
+            config_tool(
+                "list_versions",
+                "The versions of a scope, newest first: who, when, why, how many entries and secrets. Returns { items, next, total }.",
+                scoped_input([("page", artery.mcp.page_schema()), ("limit", artery.mcp.limit_schema())], []),
+            ),
+            config_tool(
+                "diff_versions",
+                "The keys added, removed and changed between two versions. Secret values are masked.",
+                scoped_input([("from", version_schema()), ("to", version_schema())], ["from", "to"]),
+            ),
+            config_tool(
+                "list_audit",
+                "The audit trail of a scope, newest first: who did what to which key, and why. Returns { items, next, total }.",
+                scoped_input([
+                    ("key", key_schema()),
+                    ("action", artery.mcp.Schema.string().with_enum(["set", "unset", "rollback", "reveal"])),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], []),
+            ),
+        ],
+    }
+}
+
+/// Answer one of `config_tools`, as JSON. It does not check `Caller` roles: the server or agent
+/// that routes the request does.
+pub fn call_config_tool(
+    store: MemoryStore,
+    request: artery.mcp.ToolRequest,
+) -> Result<str, artery.mcp.ToolFailure> {
+    let input = request.input.clone()
+    match request.name {
+        "config_list_scopes" => .Ok(scopes_json(store))
+        "config_list_entries" => answer_scoped(input, { scope => .Ok(entries_json(store, scope, input)) })
+        "config_get_entry" => answer_scoped(input, { scope => entry_json(store, scope, input) })
+        "config_list_versions" => answer_scoped(input, { scope => .Ok(versions_json(store, scope, input)) })
+        "config_diff_versions" => answer_scoped(input, { scope => diff_json(store, scope, input) })
+        "config_list_audit" => answer_scoped(input, { scope => .Ok(audit_json(store, scope, input)) })
+        _ => artery.mcp.tool_failure("unknown config tool \"${request.name}\"")
+    }
+}
+
+/// The scope a scoped tool's request names, with the defaults for what it leaves out.
+/// `.None` without an `app`, which `config_list_scopes` never takes.
+pub fn requested_scope(request: artery.mcp.ToolRequest) -> Option<ConfigScope> {
+    scope_in(request.input)
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+priv fn config_tool(name: str, description: str, schema: artery.mcp.Schema) -> artery.mcp.ToolDef {
+    artery.mcp.read_tool(name, description, schema, CONFIG_READ)
+}
+
+/// A scoped tool's arguments: `app`, `environment` and `label`, then its own.
+priv fn scoped_input(own: Vec<(str, artery.mcp.Schema)>, required: Vec<str>) -> artery.mcp.Schema {
+    let properties: Vec<(str, artery.mcp.Schema)> = [
+        ("app", artery.mcp.Schema.string().with_description("Application.")),
+        ("environment", artery.mcp.Schema.string().with_description("Default 'production'.")),
+        ("label", artery.mcp.Schema.string().with_description("Default 'main'.")),
+    ]
+    for pair in own {
+        properties.push((pair.0.clone(), pair.1.clone()))
+    }
+    let needed: Vec<str> = ["app"]
+    for name in required {
+        needed.push(name.clone())
+    }
+    artery.mcp.closed_input(properties, needed)
+}
+
+priv fn key_schema() -> artery.mcp.Schema {
+    artery.mcp.Schema.string().with_description("Entry key (dot path).")
+}
+
+priv fn version_schema() -> artery.mcp.Schema {
+    artery.mcp.Schema.integer().with_bounds(1.0, 1_000_000_000.0).with_description("Version number.")
+}
+
+// ---------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------
+
+priv fn answer_scoped(
+    input: std.json.Value,
+    answer: ConfigScope -> Result<str, artery.mcp.ToolFailure>,
+) -> Result<str, artery.mcp.ToolFailure> {
+    let .Some(scope) = scope_in(input) else { return artery.mcp.tool_failure("app is required") }
+    answer(scope)
+}
+
+priv fn scope_in(input: std.json.Value) -> Option<ConfigScope> {
+    let .Some(app) = artery.mcp.text_argument(input, "app") else { return .None }
+    .Some(ConfigScope {
+        app,
+        environment: artery.mcp.text_argument(input, "environment") ?? DEFAULT_ENVIRONMENT.clone(),
+        label: artery.mcp.text_argument(input, "label") ?? DEFAULT_LABEL.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Masking
+// ---------------------------------------------------------------------------
+
+/// Keys that held a secret or a vault reference in any version of the scope. Their old values
+/// stay masked in diffs and the audit, even from before they were marked.
+priv fn ever_hidden(store: MemoryStore, scope: ConfigScope) -> Set<str> {
+    let keys: Set<str> = Set.new()
+    let .Some(versions) = store.versions.get_view(scope_key(scope)) else { return keys }
+    for i in 0..versions.len() {
+        for key in versions[i].entries.keys_view() {
+            if versions[i].entries.get_view(key) is .Some(entry) && is_hidden_entry(entry.to_owned()) {
+                keys.insert(key.clone())
+            }
+        }
+    }
+    keys
+}
+
+priv fn withheld(view: ConfigEntryView, hide: bool) -> ConfigEntryView {
+    let masked = view.masked || (hide && view.value.is_some())
+    let value: Option<ConfigValue> = if masked { .None } else { view.value.clone() }
+    ConfigEntryView { value, masked, ..view.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+priv fn scopes_json(store: MemoryStore) -> str {
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("scopes")
+        w.array({ w =>
+            for scope in store.list_scopes() {
+                w.object({ w => write_scope_fields(mut w, scope) })
+            }
+        })
+    })
+    w.finish()
+}
+
+priv fn write_scope_fields(mut w: std.json.Writer, scope: ConfigScope) {
+    w.field_str("app", scope.app)
+    w.field_str("environment", scope.environment)
+    w.field_str("label", scope.label)
+}
+
+priv fn write_entry_fields(mut w: std.json.Writer, key: str, entry: ConfigEntryView) {
+    w.field_str("key", key)
+    if entry.value is .Some(value) {
+        w.key("value")
+        try { w.raw(json_stringify(value))? } catch { std.json.Bad { .. } => w.null() }
+    }
+    if entry.vault is .Some(reference) {
+        w.field_str("vault", reference)
+    }
+    if entry.sealed_to is .Some(sealed) {
+        w.key("sealedTo")
+        w.object({ w =>
+            w.field_str("app", sealed.app)
+            w.field_str("kid", sealed.kid)
+        })
+    }
+    w.field_bool("secret", entry.secret)
+    w.field_bool("reloadable", entry.reloadable)
+    w.field_bool("browser", entry.browser)
+    w.field_bool("masked", entry.masked)
+    if entry.description is .Some(text) {
+        w.field_str("description", text)
+    }
+    w.field_opt("createdAt", entry.created_at.clone())
+    w.field_str("updatedAt", entry.updated_at)
+    w.field_str("updatedBy", entry.updated_by)
+}
+
+priv fn matches_filters(key: str, entry: ConfigEntryState, input: std.json.Value) -> bool {
+    if artery.mcp.text_argument(input, "search") is .Some(search) {
+        let wanted = std.text.lower(search)
+        let description = entry.description ?? ""
+        if !std.text.lower(key).contains(wanted) && !std.text.lower(description).contains(wanted) {
+            return false
+        }
+    }
+    if artery.mcp.flag_argument(input, "secret") is .Some(wanted) && entry.secret != wanted {
+        return false
+    }
+    if artery.mcp.flag_argument(input, "reloadable") is .Some(wanted) && entry.reloadable != wanted {
+        return false
+    }
+    if artery.mcp.flag_argument(input, "browser") is .Some(wanted) && entry.browser != wanted {
+        return false
+    }
+    true
+}
+
+// `current_document` and `document_at` publish no `secret_read`: every value is masked here.
+priv fn entries_json(store: MemoryStore, scope: ConfigScope, input: std.json.Value) -> str {
+    let keys: Vec<str> = []
+    let found = store.current_document(scope)
+    if found is .Some(document) {
+        for key in document.entries.keys_view() {
+            if document.entries.get_view(key) is .Some(entry) && matches_filters(key, entry, input) {
+                keys.push(key.clone())
+            }
+        }
+    }
+    keys.sort()
+    let page = artery.mcp.page_of(input, keys.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            if found is .Some(document) {
+                for i in page.start..page.end {
+                    if document.entries.get_view(keys[i]) is .Some(entry) {
+                        w.object({ w => write_entry_fields(mut w, keys[i], mask_entry(entry.to_owned(), false)) })
+                    }
+                }
+            }
+        })
+        artery.mcp.write_paging(mut w, page, keys.len())
+    })
+    w.finish()
+}
+
+priv fn entry_json(store: MemoryStore, scope: ConfigScope, input: std.json.Value) -> Result<str, artery.mcp.ToolFailure> {
+    let key = artery.mcp.text_argument(input, "key") ?? ""
+    let found = store.current_document(scope)
+    if found is .Some(document) && document.entries.get_view(key) is .Some(entry) {
+        let w = std.json.Writer.new()
+        w.object({ w => write_entry_fields(mut w, key, mask_entry(entry.to_owned(), false)) })
+        return .Ok(w.finish())
+    }
+    artery.mcp.tool_failure("no entry \"$key\" in ${scope.app}/${scope.environment}/${scope.label}")
+}
+
+priv fn versions_json(store: MemoryStore, scope: ConfigScope, input: std.json.Value) -> str {
+    let versions = store.list_versions(scope)
+    let page = artery.mcp.page_of(input, versions.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for i in page.start..page.end {
+                w.object({ w =>
+                    w.field_u64("version", versions[i].version)
+                    w.field_str("createdAt", versions[i].created_at)
+                    w.field_str("createdBy", versions[i].created_by)
+                    w.field_opt("message", versions[i].message.clone())
+                    w.field_u64("entries", versions[i].entries)
+                    w.field_u64("secrets", versions[i].secrets)
+                })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, versions.len())
+    })
+    w.finish()
+}
+
+priv fn diff_json(store: MemoryStore, scope: ConfigScope, input: std.json.Value) -> Result<str, artery.mcp.ToolFailure> {
+    let from = artery.mcp.number_argument(input, "from") ?? 0
+    let to = artery.mcp.number_argument(input, "to") ?? 0
+    let .Some(before) = store.document_at(scope, from) else { return artery.mcp.tool_failure("no version $from") }
+    let .Some(after) = store.document_at(scope, to) else { return artery.mcp.tool_failure("no version $to") }
+    let rows = diff_documents(mask_document(before, false), mask_document(after, false))
+    let hidden = ever_hidden(store, scope)
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_u64("from", from)
+        w.field_u64("to", to)
+        w.key("rows")
+        w.array({ w =>
+            for row in rows {
+                w.object({ w =>
+                    w.field_str("key", row.key)
+                    w.field_str("kind", diff_kind_name(row.kind))
+                    let hide = hidden.contains(row.key)
+                    if row.before is .Some(entry) {
+                        w.key("before")
+                        w.object({ w => write_entry_fields(mut w, row.key, withheld(entry, hide)) })
+                    }
+                    if row.after is .Some(entry) {
+                        w.key("after")
+                        w.object({ w => write_entry_fields(mut w, row.key, withheld(entry, hide)) })
+                    }
+                })
+            }
+        })
+    })
+    .Ok(w.finish())
+}
+
+priv fn diff_kind_name(kind: ConfigDiffKind) -> str {
+    match kind {
+        .Added => "added"
+        .Removed => "removed"
+        .Changed => "changed"
+    }
+}
+
+priv fn action_name(action: ConfigAuditAction) -> str {
+    match action {
+        .Set => "set"
+        .Unset => "unset"
+        .Rollback => "rollback"
+        .Reveal => "reveal"
+    }
+}
+
+priv fn audit_json(store: MemoryStore, scope: ConfigScope, input: std.json.Value) -> str {
+    let rows: Vec<ConfigAuditRecord> = []
+    let key_filter = artery.mcp.text_argument(input, "key")
+    let action_filter = artery.mcp.text_argument(input, "action")
+    for row in store.list_audit(scope) {
+        let other_key = key_filter is .Some(key) && (row.key ?? "") != key
+        let other_action = action_filter is .Some(action) && action_name(row.action) != action
+        if !other_key && !other_action {
+            rows.push(row.clone())
+        }
+    }
+    let hidden = ever_hidden(store, scope)
+    let page = artery.mcp.page_of(input, rows.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for i in page.start..page.end {
+                w.object({ w =>
+                    let key = rows[i].key ?? ""
+                    let hide = hidden.contains(key)
+                    w.field_str("id", rows[i].id)
+                    w.field_str("actor", rows[i].actor)
+                    w.field_str("action", action_name(rows[i].action))
+                    w.field_opt("key", rows[i].key.clone())
+                    w.field_u64("version", rows[i].version)
+                    w.field_opt("message", rows[i].message.clone())
+                    w.field_str("at", rows[i].at)
+                    if rows[i].before is .Some(state) {
+                        w.key("before")
+                        w.object({ w => write_entry_fields(mut w, key, withheld(mask_entry(state.clone(), false), hide)) })
+                    }
+                    if rows[i].after is .Some(state) {
+                        w.key("after")
+                        w.object({ w => write_entry_fields(mut w, key, withheld(mask_entry(state.clone(), false), hide)) })
+                    }
+                })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, rows.len())
+    })
+    w.finish()
+}

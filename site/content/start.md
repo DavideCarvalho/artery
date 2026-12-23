@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. An ORM, an HTTP server, auth, sessions, payments, cache, locks, rate
-limits, feature flags, durable workflows, media, a CMS, agents and more: 30 modules
+limits, feature flags, durable workflows, media, a CMS, agents and more: 36 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -37,7 +37,7 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.3.0", path: "packages/artery" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.4.0", path: "packages/artery" }
             caps: [.Clock, .Random]
         }
     ]
@@ -64,7 +64,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.3.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.4.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -85,11 +85,11 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.3.0 is.** The logic of each module, running in memory. Three
-> go further: the ORM, the HTTP server and config in SQL use a real database or port. The other
-> modules have no database store yet, and there are no Redis or payment gateway drivers
-> and no dashboards. Each module page lists what is left out. Expect breaking changes
-> between versions.
+> **What 0.4.0 is.** The logic of each module, running in memory. The ORM, config in SQL
+> and the server go further and use a real database or port. The other modules have no
+> database store yet, and there are no Redis or payment gateway drivers and no dashboards.
+> The server answers one request at a time and has no TLS. Each module page lists what is
+> left out. Expect breaking changes between versions.
 
 ## Make the modules work together
 
@@ -104,6 +104,18 @@ See [App](/docs/modules/app/).
 [Config in SQL](/docs/modules/config-sql/) keeps configuration in a database. They are
 separate packages, so that a project without a network or a database does not have to
 allow either. `examples/config-server` in the repository puts both together.
+
+## Go live
+
+`serve_live` serves the same site and keeps [WebSocket](/docs/modules/websocket/) and
+[server-sent events](/docs/modules/sse/) connections open. Publish to a topic with
+[Broadcast](/docs/modules/broadcast/) and it reaches both. `examples/live` is a small chat.
+
+## Offer an API
+
+[GraphQL](/docs/modules/graphql/) builds one from your structs and services, with a
+playground. [MCP](/docs/modules/mcp/) does the same for agents, and the modules of Artery
+bring tools of their own.
 
 ## Keep your data in a database
 
@@ -128,7 +140,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   30 modules in total
+  ...                   36 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

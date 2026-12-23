@@ -1,0 +1,142 @@
+namespace artery.config
+
+priv fn shop() -> ConfigScope {
+    ConfigScope { app: "shop", environment: "production", label: "main" }
+}
+
+priv fn write(mut store: MemoryStore, key: str, value: str, secret: bool, at: str) -> () needs { artery.diagnostics.Events } fails { ConfigError } {
+    let context = WriteContext { actor: "ana", now: at.clone(), message: .Some("why") }
+    let _ = store.put(shop(), key, ConfigValue.Str(value.clone()), PutFlags { secret, reloadable: false }, context)?
+}
+
+/// v1 `db.host`, v2 a plain `api.key`, v3 the key marked secret, v4 the key rotated.
+priv fn seeded() -> MemoryStore needs { artery.diagnostics.Events } fails { ConfigError } {
+    let store = MemoryStore.new()
+    write(mut store, "db.host", "db.internal", false, "t1")?
+    write(mut store, "api.key", "sk-first", false, "t2")?
+    write(mut store, "api.key", "sk-second", true, "t3")?
+    write(mut store, "api.key", "sk-third", true, "t4")?
+    store
+}
+
+priv fn ask(store: MemoryStore, name: str, arguments: str) -> Result<str, artery.mcp.ToolFailure> {
+    let input = artery.mcp.parse_json_opt(arguments) ?? std.json.Value.Null
+    call_config_tool(store, artery.mcp.ToolRequest { name: name.clone(), arguments: arguments.clone(), input })
+}
+
+priv fn answer(store: MemoryStore, name: str, arguments: str) -> str {
+    match ask(store, name, arguments) {
+        .Ok(out) => out
+        .Err(failure) => "ERR ${failure.message}"
+    }
+}
+
+test "config_tools declares six read tools that need config:read" {
+    let set = config_tools()
+    assert set.lib == "config"
+    let defs = set.definitions()
+    assert defs.len() == 6
+    for def in defs {
+        assert def.kind == .Read
+        assert !def.confirm
+        assert def.roles == ["config:read"]
+        assert !def.input.additional_properties
+    }
+    for name in ["list_scopes", "list_entries", "get_entry", "list_versions", "diff_versions", "list_audit"] {
+        assert set.has("config_$name")
+    }
+}
+
+test "list_scopes and list_versions describe what is stored" {
+    provide { artery.diagnostics.Events.Silent } {
+        let store = seeded()?
+        assert answer(store, "config_list_scopes", "{}") == "{\"scopes\":[{\"app\":\"shop\",\"environment\":\"production\",\"label\":\"main\"}]}"
+        let versions = answer(store, "config_list_versions", "{\"app\":\"shop\",\"limit\":1}")
+        assert versions.contains("\"version\":4")
+        assert !versions.contains("\"version\":3")
+        assert versions.contains("\"next\":2,\"total\":4")
+        let empty = answer(store, "config_list_versions", "{\"app\":\"other\"}")
+        assert empty == "{\"items\":[],\"next\":null,\"total\":0}"
+    }
+}
+
+test "list_entries filters, sorts, pages and masks" {
+    provide { artery.diagnostics.Events.Silent } {
+        let store = seeded()?
+        let all = answer(store, "config_list_entries", "{\"app\":\"shop\"}")
+        assert all.starts_with("{\"items\":[{\"key\":\"api.key\"")
+        assert all.contains("db.internal")
+        assert !all.contains("sk-")
+        let secrets = answer(store, "config_list_entries", "{\"app\":\"shop\",\"secret\":true}")
+        assert secrets.contains("api.key") && !secrets.contains("db.host")
+        let found = answer(store, "config_list_entries", "{\"app\":\"shop\",\"search\":\"DB.\"}")
+        assert found.contains("db.host") && !found.contains("api.key")
+        let second = answer(store, "config_list_entries", "{\"app\":\"shop\",\"limit\":1,\"page\":2}")
+        assert second.contains("db.host") && !second.contains("api.key")
+        assert answer(store, "config_list_entries", "{\"app\":\"shop\",\"page\":99999999999}").contains("\"items\":[]")
+    }
+}
+
+test "get_entry masks a secret and reports a missing key" {
+    provide { artery.diagnostics.Events.Silent } {
+        let store = seeded()?
+        let secret = answer(store, "config_get_entry", "{\"app\":\"shop\",\"key\":\"api.key\",\"reveal\":true}")
+        assert secret.contains("\"masked\":true") && !secret.contains("\"value\"")
+        assert answer(store, "config_get_entry", "{\"app\":\"shop\",\"key\":\"db.host\"}").contains("\"value\":\"db.internal\"")
+        assert answer(store, "config_get_entry", "{\"app\":\"shop\",\"key\":\"nope\"}") == "ERR no entry \"nope\" in shop/production/main"
+        assert answer(store, "config_get_entry", "{\"key\":\"db.host\"}") == "ERR app is required"
+        assert answer(store, "config_nope", "{}").starts_with("ERR unknown config tool")
+    }
+}
+
+test "diff_versions never shows the value of a key that was ever secret" {
+    provide { artery.diagnostics.Events.Silent } {
+        let store = seeded()?
+        let marked = answer(store, "config_diff_versions", "{\"app\":\"shop\",\"from\":2,\"to\":3}")
+        assert marked.contains("\"kind\":\"changed\"")
+        assert !marked.contains("sk-")
+        let added = answer(store, "config_diff_versions", "{\"app\":\"shop\",\"from\":1,\"to\":2}")
+        assert added.contains("\"kind\":\"added\"")
+        assert !added.contains("sk-")
+        assert answer(store, "config_diff_versions", "{\"app\":\"shop\",\"from\":1,\"to\":9}") == "ERR no version 9"
+    }
+}
+
+test "list_audit filters by key and action and masks old values" {
+    provide { artery.diagnostics.Events.Silent } {
+        let store = seeded()?
+        let all = answer(store, "config_list_audit", "{\"app\":\"shop\"}")
+        assert all.contains("\"total\":4")
+        assert !all.contains("sk-")
+        assert all.contains("db.internal")
+        let keyed = answer(store, "config_list_audit", "{\"app\":\"shop\",\"key\":\"db.host\"}")
+        assert keyed.contains("\"total\":1") && !keyed.contains("api.key")
+        assert answer(store, "config_list_audit", "{\"app\":\"shop\",\"action\":\"unset\"}").contains("\"total\":0")
+    }
+}
+
+test "reading through the tools publishes no events" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let store = seeded()?
+        let _ = artery.diagnostics.EventLog.drain()
+        for name in ["config_list_entries", "config_list_versions", "config_list_audit"] {
+            let _ = ask(store, name, "{\"app\":\"shop\"}")
+        }
+        let _ = ask(store, "config_get_entry", "{\"app\":\"shop\",\"key\":\"api.key\"}")
+        let _ = ask(store, "config_diff_versions", "{\"app\":\"shop\",\"from\":1,\"to\":4}")
+        assert artery.diagnostics.EventLog.drain().is_empty()
+    }
+}
+
+test "the config toolset serves through McpServer to a caller with config:read" {
+    provide { artery.diagnostics.Events.Silent, std.sys.Clock.Fixed } {
+        let store = seeded()?
+        let server = artery.mcp.McpServer.new(artery.mcp.McpServerInfo { name: "s", version: "1" }, [config_tools()])?
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"config_get_entry\",\"arguments\":{\"app\":\"shop\",\"key\":\"db.host\"}}}"
+        let reader = artery.mcp.Caller { id: "ana", roles: ["config:read"] }
+        let out = server.handle(body, reader, { request => call_config_tool(store, request) }) ?? ""
+        assert out.contains("db.internal") && out.contains("\"isError\":false")
+        let denied = server.handle(body, artery.mcp.Caller { id: "bob" }, { request => call_config_tool(store, request) }) ?? ""
+        assert denied.contains("Unknown tool: config_get_entry")
+    }
+}

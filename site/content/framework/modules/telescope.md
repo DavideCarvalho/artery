@@ -232,6 +232,30 @@ pub fn encode_json(v: Json) -> str
   delegates to `list({ traceId })` and is newest-first — this is the one
   deliberate ordering divergence.
 
+## Tools for agents
+
+`tools.blood` offers what a `Telescope` recorded to [`artery.mcp`](../artery-mcp/README.md). Every tool is
+read-only and needs the role `telescope:read`; list tools take `page` and `limit` (default 20, at most
+100) and return `{ items, next, total }`.
+
+```blood
+telescope_tools() -> artery.mcp.Toolset
+call_telescope_tool(telescope: Telescope, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `telescope_list_entries` | `type`, `tag`, `familyHash`, `traceId`, `search`, `before`, `after`, `page`, `limit` |
+| `telescope_get_entry` | `id` |
+| `telescope_get_trace` | `traceId`, `page`, `limit` |
+| `telescope_get_stats` | none |
+
+- Listings carry no content. Content and tags go through the telescope's redaction again and have
+  e-mail addresses masked, so an entry written straight to the store is covered too. Content that
+  is not JSON cannot be redacted and is returned as `null`.
+- `search` looks only at what would be shown, so a hit cannot reveal a masked value.
+- Redaction is by key name and configured path: other personal data in a value still shows.
+
 ## Deliberately left out
 
 - HTTP server, SSE stream, inspector endpoints and request middleware/body
@@ -314,4 +338,4 @@ query/exception recording, and summary stats.
 
 ## Module layout
 
-Package `artery-telescope` (implementation in `alerts.blood`, `diagnostics.blood`, `fingerprint.blood`, `json.blood`, `recorder.blood`, `redact.blood`, `sampling.blood`, `store.blood`, `telescope.blood`; tests in `recorder_tests.blood`, `telescope_tests.blood`).
+Package `artery-telescope` (implementation in `alerts.blood`, `diagnostics.blood`, `fingerprint.blood`, `json.blood`, `recorder.blood`, `redact.blood`, `sampling.blood`, `store.blood`, `telescope.blood`, `tools.blood`; tests in `recorder_tests.blood`, `telescope_tests.blood`, `tools_tests.blood`).

@@ -11,7 +11,7 @@ Blood port of the Agora crypto server/client core from
 
 ## Files
 
-- `package.blood` — package `artery.crypto` (`0.3.0`).
+- `package.blood` — package `artery.crypto` (`0.4.0`).
 - `crypto.blood` — implementation, namespace `artery.crypto`.
 - `crypto_tests.blood` — sibling tests (55 tests).
 - `README.md` — this document.
@@ -303,6 +303,30 @@ or `invalid`; a failed decrypt is always `invalid`, whatever its cause. A stale
 envelope decrypts first, so it publishes `decrypted` and then `envelope_rejected`.
 `rewrap`, `generate_data_key`, `hmac`, the other key operations and denied or
 failed operations reach the audit trail only.
+
+## Tools for agents
+
+`tools.blood` offers a `MemoryStore` (`CryptoServer.store`), ported from the dev tools of `adonis-crypto`, to [`artery.mcp`](../artery-mcp/README.md). Every tool is
+read-only and needs the role `crypto:read`; list tools take `page` and `limit` (default 20, at most
+100) and return `{ items, next, total }`.
+
+```blood
+crypto_tools() -> artery.mcp.Toolset
+call_crypto_tool(store: MemoryStore, now_ms: u64, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `crypto_list_keys` | `app`, `search`, `page`, `limit` |
+| `crypto_get_key` | `app`, `key` |
+| `crypto_list_audit` | `app`, `key`, `operation`, `result`, `actor`, `page`, `limit` |
+| `crypto_overview` | `app` |
+
+- Keys show ids, versions, states and policy. Unlike the TypeScript, no public key is returned,
+  and the audit leaves out the caller-written `context`. Actor e-mail addresses are masked.
+- `crypto:read` covers every partition of the store. A host that must restrict a caller checks
+  `request.input`'s `app` before calling.
+- Reads go to the store, not through `CryptoServer`, so they add nothing to the audit trail.
 
 ## Intentional omissions
 

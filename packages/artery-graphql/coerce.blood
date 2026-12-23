@@ -1,0 +1,530 @@
+/// Input coercion of variables and literals, and output coercion of the built-in scalars.
+namespace artery.graphql
+
+/// A value after coercion. An `ID` is a `Str`; an object's absent fields are not listed.
+@derive(Eq)
+pub enum GqlValue {
+    Null
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Boolean(bool)
+    Enum(str)
+    List(Vec<GqlValue>)
+    Object(Vec<GqlField>)
+}
+
+@derive(Eq)
+pub struct GqlField {
+    pub name: str,
+    pub value: GqlValue,
+}
+
+/// Why one value could not be coerced. It names types and fields, never the value itself.
+pub struct CoercionError {
+    pub message: str,
+}
+
+/// Every variable that could not be coerced.
+pub struct VariableErrors {
+    pub errors: Vec<GraphqlError>,
+}
+
+const MAX_COERCION_DEPTH: u64 = 64
+
+const MIN_INT: i64 = -2147483648
+
+const MAX_INT: i64 = 2147483647
+
+/// The value stored under `name`.
+pub fn find_value(fields: Vec<GqlField>, name: str) -> Option<view GqlValue> {
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(fields[i].value) }
+    }
+    .None
+}
+
+priv fn refuse(message: str) -> CoercionError {
+    CoercionError { message: message.clone() }
+}
+
+priv fn copy_fields(fields: Vec<GqlField>, name: str) -> Option<GqlValue> {
+    if find_value(fields, name) is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+/// The variables of one operation from a request's JSON `variables` (`.Null` or an object).
+/// Variables with no value and no default are absent from the result.
+pub fn coerce_variables(schema: Schema, operation: Operation, input: std.json.Value) -> Vec<GqlField> fails { VariableErrors } {
+    let out: Vec<GqlField> = []
+    let errors: Vec<GraphqlError> = []
+    if !input.is_null() && !input.is_object() {
+        fail VariableErrors { errors: [GraphqlError.new("Variables must be an object.")] }
+    }
+    for v in operation.variables {
+        if errors.len() >= 50 { break }
+        let type_name = v.type_ref.name()
+        if !schema.is_input_type(type_name) {
+            errors.push(GraphqlError.at("Variable \"$$${v.name}\" cannot be of type \"${v.type_ref.to_str()}\".", v.location))
+            continue
+        }
+        if input.get_view(v.name) is .Some(raw) {
+            try {
+                let value = coerce_json_at(schema, v.type_ref, raw, 0)?
+                out.push(GqlField { name: v.name.clone(), value })
+            } catch {
+                CoercionError { message } => errors.push(GraphqlError.at("Variable \"$$${v.name}\" got an invalid value: $message", v.location)),
+            }
+        } else if v.default_value is .Some(d) {
+            let none: Vec<GqlField> = []
+            try {
+                let value = coerce_literal(schema, v.type_ref, d, none)?
+                out.push(GqlField { name: v.name.clone(), value })
+            } catch {
+                CoercionError { message } => errors.push(GraphqlError.at("Variable \"$$${v.name}\" has an invalid default: $message", v.location)),
+            }
+        } else if v.type_ref.is_non_null() {
+            errors.push(GraphqlError.at("Variable \"$$${v.name}\" of required type \"${v.type_ref.to_str()}\" was not provided.", v.location))
+        }
+    }
+    if !errors.is_empty() {
+        fail VariableErrors { errors }
+    }
+    out
+}
+
+priv fn coerce_json_at(schema: Schema, type_ref: TypeRef, raw: std.json.Value, depth: u64) -> GqlValue fails { CoercionError } {
+    if depth > MAX_COERCION_DEPTH { fail refuse("Value is nested too deeply.") }
+    match type_ref {
+        .NonNull(inner) => {
+            if raw.is_null() { fail refuse("Expected a non-null \"${type_ref.to_str()}\".") }
+            coerce_json_at(schema, inner.view(), raw, depth)?
+        },
+        .List(inner) => {
+            if raw.is_null() { return .Null }
+            let out: Vec<GqlValue> = []
+            match raw {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        out.push(coerce_json_at(schema, inner.view(), items.get(i), depth + 1)?)
+                    }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                    out.push(coerce_json_at(schema, inner.view(), raw, depth + 1)?)
+                },
+            }
+            .List(out)
+        },
+        .Named(name) => {
+            if raw.is_null() { return .Null }
+            coerce_json_named(schema, name, raw, depth)?
+        },
+    }
+}
+
+priv fn coerce_json_named(schema: Schema, name: str, raw: std.json.Value, depth: u64) -> GqlValue fails { CoercionError } {
+    let .Some(t) = schema.types.get_view(name) else { fail refuse("Unknown type \"$name\".") }
+    match t {
+        .Scalar(_) => {
+            if name == "Int" {
+                if raw is .Number { value } {
+                    return .Int(int32_text(value.text)?)
+                }
+                fail refuse("Int cannot represent a non-integer value.")
+            }
+            if name == "Float" {
+                if raw is .Number { value } {
+                    return .Float(finite_text(value.text)?)
+                }
+                fail refuse("Float cannot represent a non-numeric value.")
+            }
+            if name == "String" {
+                if raw is .Str { value } { return .Str(value.clone()) }
+                fail refuse("String cannot represent a non-string value.")
+            }
+            if name == "Boolean" {
+                if raw is .Bool { value } { return .Boolean(value) }
+                fail refuse("Boolean cannot represent a non-boolean value.")
+            }
+            if name == "ID" {
+                if raw is .Str { value } { return .Str(value.clone()) }
+                if raw is .Number { value } {
+                    if is_integer_text(value.text) { return .Str(value.text.clone()) }
+                }
+                fail refuse("ID cannot represent this value.")
+            }
+            json_to_gql(raw, depth)?
+        },
+        .Enum(e) => {
+            if raw is .Str { value } {
+                for v in e.values {
+                    if v.name == value { return .Enum(value.clone()) }
+                }
+            }
+            fail refuse("Expected a value of enum \"$name\".")
+        },
+        .Input(input) => {
+            let .Object { keys, values } = raw else { fail refuse("Expected an object of type \"$name\".") }
+            for i in 0..keys.len() {
+                let known: bool = false
+                for f in input.fields {
+                    if f.name == keys.get(i) { known = true }
+                }
+                if !known { fail refuse("Unknown field for input type \"$name\".") }
+            }
+            let out: Vec<GqlField> = []
+            for f in input.fields {
+                if raw.get_view(f.name) is .Some(given) {
+                    let value = coerce_json_at(schema, f.type_ref, given, depth + 1)?
+                    out.push(GqlField { name: f.name.clone(), value })
+                } else if f.default_value is .Some(d) {
+                    let none: Vec<GqlField> = []
+                    let value = coerce_literal_at(schema, f.type_ref, d, none, depth + 1)?
+                    out.push(GqlField { name: f.name.clone(), value })
+                } else if f.type_ref.is_non_null() {
+                    fail refuse("Field \"$name.${f.name}\" of required type \"${f.type_ref.to_str()}\" was not provided.")
+                }
+            }
+            .Object(out)
+        },
+        .Object(_) | .Interface(_) | .Union(_) => fail refuse("\"$name\" is not an input type."),
+    }
+}
+
+/// A custom scalar takes any JSON value; its own type checks it later.
+priv fn json_to_gql(raw: std.json.Value, depth: u64) -> GqlValue fails { CoercionError } {
+    if depth > MAX_COERCION_DEPTH { fail refuse("Value is nested too deeply.") }
+    match raw {
+        .Null => .Null,
+        .Bool { value } => .Boolean(value),
+        .Str { value } => .Str(value.clone()),
+        .Number { value } => number_value(value.text)?,
+        .List { items } => {
+            let out: Vec<GqlValue> = []
+            for i in 0..items.len() {
+                out.push(json_to_gql(items.get(i), depth + 1)?)
+            }
+            .List(out)
+        },
+        .Object { keys, values } => {
+            let out: Vec<GqlField> = []
+            for i in 0..keys.len() {
+                out.push(GqlField { name: keys.get(i).clone(), value: json_to_gql(values.get(i), depth + 1)? })
+            }
+            .Object(out)
+        },
+    }
+}
+
+priv fn is_integer_text(text: str) -> bool {
+    let start: u64 = if !text.is_empty() && text.byte(0) == '-' { 1 } else { 0 }
+    if text.len() == start { return false }
+    for i in start..text.len() {
+        if !is_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn number_value(text: str) -> GqlValue fails { CoercionError } {
+    if is_integer_text(text) {
+        let whole: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if whole is .Some(n) { return .Int(n) }
+    }
+    .Float(finite_text(text)?)
+}
+
+priv fn int32_text(text: str) -> i64 fails { CoercionError } {
+    if !is_integer_text(text) { fail refuse("Int cannot represent a non-integer value.") }
+    let n: i64 = try { std.num.parse_i64(text)? } catch {
+        std.Malformed { .. } => fail refuse("Int cannot represent a non-integer value."),
+        std.Overflow { .. } => fail refuse("Int cannot represent a non 32-bit signed integer value."),
+    }
+    if n < MIN_INT || n > MAX_INT {
+        fail refuse("Int cannot represent a non 32-bit signed integer value.")
+    }
+    n
+}
+
+priv fn finite_text(text: str) -> f64 fails { CoercionError } {
+    let n: f64 = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => fail refuse("Float cannot represent a non-numeric value."),
+    }
+    if !std.f64.is_finite(n) { fail refuse("Float cannot represent a non-finite value.") }
+    n
+}
+
+/// A literal of a document as a value of `type_ref`, with variables taken from `variables`
+/// (what `coerce_variables` returned). A literal that is a variable without a value gives null.
+pub fn coerce_literal(schema: Schema, type_ref: TypeRef, value: Literal, variables: Vec<GqlField>) -> GqlValue fails { CoercionError } {
+    coerce_literal_at(schema, type_ref, value, variables, 0)?
+}
+
+priv fn coerce_literal_at(schema: Schema, type_ref: TypeRef, value: Literal, variables: Vec<GqlField>, depth: u64) -> GqlValue fails { CoercionError } {
+    if depth > MAX_COERCION_DEPTH { fail refuse("Value is nested too deeply.") }
+    if value is .Variable(name) {
+        let found: GqlValue = copy_fields(variables, name) ?? .Null
+        if found == .Null && type_ref.is_non_null() {
+            fail refuse("Expected a non-null \"${type_ref.to_str()}\".")
+        }
+        return found
+    }
+    match type_ref {
+        .NonNull(inner) => {
+            if value is .Null { fail refuse("Expected a non-null \"${type_ref.to_str()}\".") }
+            coerce_literal_at(schema, inner.view(), value, variables, depth)?
+        },
+        .List(inner) => {
+            if value is .Null { return .Null }
+            let out: Vec<GqlValue> = []
+            if value is .List(items) {
+                for i in 0..items.len() {
+                    out.push(coerce_literal_at(schema, inner.view(), items[i], variables, depth + 1)?)
+                }
+            } else {
+                out.push(coerce_literal_at(schema, inner.view(), value, variables, depth + 1)?)
+            }
+            .List(out)
+        },
+        .Named(name) => {
+            if value is .Null { return .Null }
+            coerce_literal_named(schema, name, value, variables, depth)?
+        },
+    }
+}
+
+priv fn coerce_literal_named(schema: Schema, name: str, value: Literal, variables: Vec<GqlField>, depth: u64) -> GqlValue fails { CoercionError } {
+    let .Some(t) = schema.types.get_view(name) else { fail refuse("Unknown type \"$name\".") }
+    match t {
+        .Scalar(_) => {
+            if name == "Int" {
+                if value is .Int(text) { return .Int(int32_text(text)?) }
+                fail refuse("Int cannot represent a non-integer value.")
+            }
+            if name == "Float" {
+                if value is .Int(text) { return .Float(finite_text(text)?) }
+                if value is .Float(text) { return .Float(finite_text(text)?) }
+                fail refuse("Float cannot represent a non-numeric value.")
+            }
+            if name == "String" {
+                if value is .Str(s) { return .Str(s.clone()) }
+                fail refuse("String cannot represent a non-string value.")
+            }
+            if name == "Boolean" {
+                if value is .Boolean(b) { return .Boolean(b) }
+                fail refuse("Boolean cannot represent a non-boolean value.")
+            }
+            if name == "ID" {
+                if value is .Str(s) { return .Str(s.clone()) }
+                if value is .Int(text) { return .Str(text.clone()) }
+                fail refuse("ID cannot represent this value.")
+            }
+            literal_to_gql(value, variables, depth)?
+        },
+        .Enum(e) => {
+            if value is .Enum(chosen) {
+                for v in e.values {
+                    if v.name == chosen { return .Enum(chosen.clone()) }
+                }
+            }
+            fail refuse("Expected a value of enum \"$name\".")
+        },
+        .Input(input) => {
+            let .Object(given) = value else { fail refuse("Expected an object of type \"$name\".") }
+            let index: Map<str, u64> = Map.new()
+            for i in 0..given.len() {
+                if index.contains(given[i].name) { fail refuse("Duplicate field for input type \"$name\".") }
+                index.insert(given[i].name.clone(), i)
+            }
+            let used: u64 = 0
+            let out: Vec<GqlField> = []
+            for f in input.fields {
+                let at: Option<u64> = index.lookup(f.name)
+                if at.is_some() { used += 1 }
+                // A field given as a variable that has no value counts as not given.
+                let present: bool = if at is .Some(i) {
+                    if given[i].value is .Variable(v) { find_value(variables, v).is_some() } else { true }
+                } else {
+                    false
+                }
+                if present {
+                    let i: u64 = at ?? 0
+                    let coerced = coerce_literal_at(schema, f.type_ref, given[i].value, variables, depth + 1)?
+                    out.push(GqlField { name: f.name.clone(), value: coerced })
+                } else if f.default_value is .Some(d) {
+                    let none: Vec<GqlField> = []
+                    let coerced = coerce_literal_at(schema, f.type_ref, d, none, depth + 1)?
+                    out.push(GqlField { name: f.name.clone(), value: coerced })
+                } else if f.type_ref.is_non_null() {
+                    fail refuse("Field \"$name.${f.name}\" of required type \"${f.type_ref.to_str()}\" was not provided.")
+                }
+            }
+            if used != index.len() { fail refuse("Unknown field for input type \"$name\".") }
+            .Object(out)
+        },
+        .Object(_) | .Interface(_) | .Union(_) => fail refuse("\"$name\" is not an input type."),
+    }
+}
+
+priv fn literal_to_gql(value: Literal, variables: Vec<GqlField>, depth: u64) -> GqlValue fails { CoercionError } {
+    if depth > MAX_COERCION_DEPTH { fail refuse("Value is nested too deeply.") }
+    match value {
+        .Variable(name) => copy_fields(variables, name) ?? .Null,
+        .Int(text) => number_value(text)?,
+        .Float(text) => .Float(finite_text(text)?),
+        .Str(s) => .Str(s.clone()),
+        .Boolean(b) => .Boolean(b),
+        .Null => .Null,
+        .Enum(n) => .Enum(n.clone()),
+        .List(items) => {
+            let out: Vec<GqlValue> = []
+            for i in 0..items.len() {
+                out.push(literal_to_gql(items[i], variables, depth + 1)?)
+            }
+            .List(out)
+        },
+        .Object(fields) => {
+            let out: Vec<GqlField> = []
+            for i in 0..fields.len() {
+                out.push(GqlField { name: fields[i].name.clone(), value: literal_to_gql(fields[i].value, variables, depth + 1)? })
+            }
+            .Object(out)
+        },
+    }
+}
+
+/// The arguments of one field or directive use: what the resolver receives. Arguments with
+/// neither a value nor a default are absent.
+pub fn coerce_arguments(schema: Schema, defs: Vec<InputValue>, given: Vec<Argument>, variables: Vec<GqlField>) -> Vec<GqlField> fails { CoercionError } {
+    let out: Vec<GqlField> = []
+    for def in defs {
+        let found: Option<u64> = .None
+        for i in 0..given.len() {
+            if given[i].name == def.name { found = .Some(i) }
+        }
+        let present: bool = if found is .Some(i) {
+            if given[i].value is .Variable(v) { find_value(variables, v).is_some() } else { true }
+        } else {
+            false
+        }
+        if present {
+            let i: u64 = found ?? 0
+            let value: GqlValue = try { coerce_literal(schema, def.type_ref, given[i].value, variables)? } catch {
+                CoercionError { message } => fail refuse("Argument \"${def.name}\" got an invalid value: $message"),
+            }
+            out.push(GqlField { name: def.name.clone(), value })
+        } else if def.default_value is .Some(d) {
+            let none: Vec<GqlField> = []
+            let value = coerce_literal(schema, def.type_ref, d, none)?
+            out.push(GqlField { name: def.name.clone(), value })
+        } else if def.type_ref.is_non_null() {
+            fail refuse("Argument \"${def.name}\" of required type \"${def.type_ref.to_str()}\" was not provided.")
+        }
+    }
+    out
+}
+
+/// A resolver's leaf value as response JSON. `type_name` is a scalar or an enum; a custom scalar
+/// passes any value through. Lists and non-null are the executor's job.
+pub fn coerce_output(schema: Schema, type_name: str, value: GqlValue) -> std.json.Value fails { CoercionError } {
+    if value == .Null { return .Null }
+    let .Some(t) = schema.types.get_view(type_name) else { fail refuse("Unknown type \"$type_name\".") }
+    match t {
+        .Scalar(_) => {
+            if type_name == "Int" { return output_int(value)? }
+            if type_name == "Float" { return output_float(value)? }
+            if type_name == "String" { return output_text(value)? }
+            if type_name == "Boolean" {
+                if value is .Boolean(b) { return .Bool { value: b } }
+                fail refuse("Boolean cannot represent a non-boolean value.")
+            }
+            if type_name == "ID" {
+                if value is .Str(s) { return .Str { value: s.clone() } }
+                if value is .Int(n) {
+                    let text: str = "$n"
+                    return .Str { value: text }
+                }
+                fail refuse("ID cannot represent this value.")
+            }
+            gql_to_json(value, 0)?
+        },
+        .Enum(e) => {
+            let chosen: str = if value is .Enum(n) { n.clone() }
+                else if value is .Str(n) { n.clone() }
+                else { fail refuse("Enum \"$type_name\" cannot represent this value.") }
+            for v in e.values {
+                if v.name == chosen { return .Str { value: chosen.clone() } }
+            }
+            fail refuse("Enum \"$type_name\" cannot represent this value.")
+        },
+        .Object(_) | .Interface(_) | .Union(_) | .Input(_) => fail refuse("\"$type_name\" is not a leaf type."),
+    }
+}
+
+priv fn output_int(value: GqlValue) -> std.json.Value fails { CoercionError } {
+    let n: i64 = 0
+    if value is .Int(i) {
+        n = i
+    } else if value is .Float(f) {
+        if !std.f64.is_finite(f) || f < MIN_INT.to_f64() || f > MAX_INT.to_f64() || f.to_i64().to_f64() != f {
+            fail refuse("Int cannot represent a non 32-bit signed integer value.")
+        }
+        n = f.to_i64()
+    } else {
+        fail refuse("Int cannot represent a non-integer value.")
+    }
+    if n < MIN_INT || n > MAX_INT { fail refuse("Int cannot represent a non 32-bit signed integer value.") }
+    std.json.Value.from_i64(n)
+}
+
+priv fn output_float(value: GqlValue) -> std.json.Value fails { CoercionError } {
+    if value is .Int(i) { return std.json.Value.from_i64(i) }
+    if value is .Float(f) {
+        if std.f64.is_finite(f) { return std.json.Value.from_f64(f) }
+    }
+    fail refuse("Float cannot represent this value.")
+}
+
+priv fn output_text(value: GqlValue) -> std.json.Value fails { CoercionError } {
+    if value is .Str(s) { return .Str { value: s.clone() } }
+    if value is .Boolean(b) {
+        let text: str = if b { "true" } else { "false" }
+        return .Str { value: text }
+    }
+    if value is .Int(i) {
+        let text: str = "$i"
+        return .Str { value: text }
+    }
+    if value is .Float(f) {
+        if std.f64.is_finite(f) { return .Str { value: std.json.encode(std.json.Value.from_f64(f)) } }
+    }
+    fail refuse("String cannot represent this value.")
+}
+
+priv fn gql_to_json(value: GqlValue, depth: u64) -> std.json.Value fails { CoercionError } {
+    if depth > MAX_COERCION_DEPTH { fail refuse("Value is nested too deeply.") }
+    match value {
+        .Null => .Null,
+        .Int(n) => std.json.Value.from_i64(n),
+        .Float(f) => std.json.Value.from_f64(f),
+        .Str(s) => .Str { value: s.clone() },
+        .Boolean(b) => .Bool { value: b },
+        .Enum(n) => .Str { value: n.clone() },
+        .List(items) => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out.push(gql_to_json(items[i], depth + 1)?)
+            }
+            .List { items: out }
+        },
+        .Object(fields) => {
+            let out = std.json.object()
+            for i in 0..fields.len() {
+                out.push(fields[i].name, gql_to_json(fields[i].value, depth + 1)?)
+            }
+            std.json.ObjectBuilder.finish(move out)
+        },
+    }
+}

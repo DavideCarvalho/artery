@@ -1,0 +1,457 @@
+namespace artery.server
+
+/// One upgraded connection, owned by the loop. `fd` is closed by `shut_socket`.
+struct SocketPeer {
+    fd: i32
+    principal: str
+    conn: artery.websocket.Conn
+    /// Set once our side is shut: when to stop waiting for the peer to close its.
+    linger_until: Option<u64>
+}
+
+/// Every live connection, and the queue that says which sockets have bytes.
+struct Peers {
+    next: u64
+    sockets: Map<u64, SocketPeer>
+    streams: Map<u64, http.ConnId>
+    /// Member id of a stream by its connection.
+    stream_ids: Map<u64, u64>
+}
+
+/// Close one socket and forget it. `why` is set when the server gave up on it.
+fn shut_socket(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, why: str) needs { artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let found = peers.sockets.remove(id)
+    let .Some(peer) = move found else {
+        return
+    }
+    let held = std.os.from_raw(peer.fd)
+    reactor.unwatch_signal_fd(held.borrow())
+    let _ = std.os.into_raw(move held)
+    std.sys.Poll.deregister(mut poller, peer.fd) ?? ()
+    transport.close(peer.fd)
+    artery.broadcast.forget(id)
+    if !why.is_empty() {
+        artery.broadcast.dropped(why)
+    }
+}
+
+/// Watch `fd` for input, both to end the reactor's wait and to learn which socket it was.
+fn watch(mut reactor: http.Reactor, mut poller: std.sys.Poller, fd: i32, id: u64) -> bool needs { std.sys.Poll } {
+    let held = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move held) }
+    try {
+        // The reactor has no "watch this for me" call; a signal descriptor is one it
+        // wakes for and otherwise leaves alone, which is all that is needed.
+        reactor.watch_signal_fd(held.borrow())?
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Write what is queued, as far as the socket takes it. False when the socket failed.
+fn flush_socket(transport: http.SocketTransport, mut peer: SocketPeer, now_ms: u64) -> bool needs { std.sys.Net } {
+    while peer.conn.queued() > 0 {
+        match transport.write(peer.fd, peer.conn.tx, peer.conn.sent) {
+            .Moved { n } => peer.conn.wrote(n, now_ms)
+            .Blocked => {
+                peer.conn.stalled(now_ms)
+                break
+            }
+            .Ended | .Failed => return false
+        }
+    }
+    true
+}
+
+/// Queue `text` for socket `id`. A socket that cannot take it is dropped.
+fn tell(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, text: str, now_ms: u64) needs { artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let found = peers.sockets.remove(id)
+    let .Some(peer) = move found else {
+        return
+    }
+    let open = peer.conn.state == artery.websocket.State.Open
+    // Several messages can be queued in one turn: write before judging the peer slow.
+    if open && peer.conn.queued() + text.len() > peer.conn.limits.max_queue {
+        let _ = flush_socket(transport, mut peer, now_ms)
+    }
+    let sent = peer.conn.send(text)
+    peers.sockets.insert(id, move peer)
+    if open && !sent {
+        shut_socket(mut reactor, transport, mut poller, mut peers, id, "slow socket")
+    }
+}
+
+/// Act on one message of a client.
+fn handle_message(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, principal: str, text: str, now_ms: u64) needs { Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let parsed = artery.websocket.parse(text)
+    let .Some(message) = move parsed else {
+        tell(mut reactor, transport, mut poller, mut peers, id, artery.websocket.error_json("bad_message", ""), now_ms)
+        return
+    }
+    let topic: str = message.topic.clone()
+    let answers: Vec<str> = []
+    if message.op == "subscribe" {
+        if !permitted(live.rules, .Subscribe, principal, topic) {
+            artery.broadcast.denied(topic)
+            answers.push(artery.websocket.error_json("denied", topic))
+        } else if !artery.broadcast.subscribe(topic, id) {
+            answers.push(artery.websocket.error_json("refused", topic))
+        } else {
+            answers.push(artery.websocket.subscribed_json(topic, artery.broadcast.Broadcast.last_id()))
+            if message.after is .Some(after) {
+                let replay = artery.broadcast.Broadcast.replay([topic.clone()], after)
+                if !replay.complete {
+                    answers.push(artery.websocket.gap_json(topic, artery.broadcast.Broadcast.last_id()))
+                }
+                for event in replay.events {
+                    answers.push(artery.websocket.event_json(event))
+                }
+            }
+        }
+    } else if message.op == "unsubscribe" {
+        let _ = artery.broadcast.unsubscribe(topic, id)
+        answers.push(artery.websocket.unsubscribed_json(topic))
+    } else if message.op == "publish" {
+        if !live.client_publish || !permitted(live.rules, .Publish, principal, topic) {
+            artery.broadcast.denied(topic)
+            answers.push(artery.websocket.error_json("denied", topic))
+        } else if artery.broadcast.publish(topic, message.event, message.data) == 0 {
+            answers.push(artery.websocket.error_json("refused", topic))
+        }
+    } else if message.op == "message" {
+        let answer = Sockets.message(Peer { id, principal: principal.clone() }, message.data)
+        if answer is .Some(data) {
+            answers.push(artery.websocket.reply_json(data))
+        }
+    } else {
+        answers.push(artery.websocket.error_json("bad_message", ""))
+    }
+    for answer in answers {
+        tell(mut reactor, transport, mut poller, mut peers, id, answer, now_ms)
+    }
+}
+
+/// Feed bytes of socket `id` to its protocol and act on what they complete.
+fn take_bytes(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, bytes: [u8], now_ms: u64) needs { Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let found = peers.sockets.remove(id)
+    let .Some(peer) = move found else {
+        return
+    }
+    let inputs = peer.conn.receive(bytes, now_ms)
+    let principal = peer.principal.clone()
+    peers.sockets.insert(id, move peer)
+    for input in inputs {
+        match input {
+            .Message { text } => handle_message(live, mut reactor, transport, mut poller, mut peers, id, principal, text, now_ms)
+            // Nothing more is delivered to a socket that is closing.
+            .Closing { code: _ } => artery.broadcast.forget(id)
+        }
+    }
+}
+
+/// Read what a ready socket has, a bounded amount per turn.
+fn read_socket(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, now_ms: u64) needs { Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let rx = std.bytes.Bytes.new()
+    for _ in 0..8 {
+        let fd: i32 = match peers.sockets.get_view(id) {
+            .Some(peer) => peer.fd
+            .None => return
+        }
+        rx.clear()
+        match transport.read(fd, mut rx) {
+            .Moved { n: _ } => take_bytes(live, mut reactor, transport, mut poller, mut peers, id, rx.view_of(), now_ms)
+            .Blocked => return
+            .Ended | .Failed => {
+                shut_socket(mut reactor, transport, mut poller, mut peers, id, "")
+                return
+            }
+        }
+    }
+}
+
+/// Take over the streams and sockets the requests of this turn opened.
+fn welcome(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, now_ms: u64) needs { Sockets, Inbox, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    for arrival in Inbox.arrivals() {
+        match arrival {
+            .Streaming { conn, topics, after, resumed, retry_ms } => {
+                peers.next += 1
+                let id = peers.next
+                for topic in topics {
+                    let _ = artery.broadcast.subscribe(topic, id)
+                }
+                peers.streams.insert(id, conn)
+                peers.stream_ids.insert(conn.raw(), id)
+                let out = std.bytes.Bytes.new()
+                let replay = artery.broadcast.Broadcast.replay(topics, after)
+                artery.sse.encode_start(mut out, retry_ms, if resumed { .None } else { .Some(after) })
+                if resumed && !replay.complete {
+                    let at: Option<u64> = if replay.events.len() == 0 { .Some(artery.broadcast.Broadcast.last_id()) } else { .None }
+                    artery.sse.encode_gap(mut out, topics, at)
+                }
+                push_stream(mut reactor, transport, mut peers, id, out.view_of(), now_ms)
+                // One push per event, so a long replay is written as it goes.
+                for event in replay.events {
+                    out.clear()
+                    artery.sse.encode(mut out, event)
+                    push_stream(mut reactor, transport, mut peers, id, out.view_of(), now_ms)
+                }
+            }
+            .Upgraded { fd, early, topics, principal, after } => {
+                peers.next += 1
+                let id = peers.next
+                if !watch(mut reactor, mut poller, fd, id) {
+                    transport.close(fd)
+                    continue
+                }
+                peers.sockets.insert(id, SocketPeer { fd, principal: principal.clone(), conn: artery.websocket.Conn.new(live.socket, now_ms), linger_until: .None })
+                if reactor.is_draining() || peers.sockets.len() > live.max_sockets {
+                    close_socket(mut peers, id, 1013, now_ms)
+                    continue
+                }
+                for topic in topics {
+                    let _ = artery.broadcast.subscribe(topic, id)
+                    tell(mut reactor, transport, mut poller, mut peers, id, artery.websocket.subscribed_json(topic, artery.broadcast.Broadcast.last_id()), now_ms)
+                }
+                if after is .Some(seen) {
+                    let replay = artery.broadcast.Broadcast.replay(topics, seen)
+                    if !replay.complete {
+                        for topic in topics {
+                            tell(mut reactor, transport, mut poller, mut peers, id, artery.websocket.gap_json(topic, artery.broadcast.Broadcast.last_id()), now_ms)
+                        }
+                    }
+                    for event in replay.events {
+                        tell(mut reactor, transport, mut poller, mut peers, id, artery.websocket.event_json(event), now_ms)
+                    }
+                }
+                if early.len() > 0 {
+                    take_bytes(live, mut reactor, transport, mut poller, mut peers, id, early.view_of(), now_ms)
+                }
+            }
+            .Gone { conn } => {
+                if peers.stream_ids.remove(conn) is .Some(id) {
+                    let _ = peers.streams.remove(id)
+                    artery.broadcast.forget(id)
+                }
+            }
+        }
+    }
+}
+
+fn close_socket(mut peers: Peers, id: u64, code: u16, now_ms: u64) needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    let found = peers.sockets.remove(id)
+    let .Some(peer) = move found else {
+        return
+    }
+    peer.conn.close(code, now_ms)
+    peers.sockets.insert(id, move peer)
+    artery.broadcast.forget(id)
+}
+
+/// Drop stream `id`, closing its connection if the reactor still holds it.
+fn drop_stream(mut reactor: http.Reactor, transport: http.SocketTransport, mut peers: Peers, id: u64, why: str) needs { artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let found = peers.streams.remove(id)
+    let .Some(conn) = move found else {
+        return
+    }
+    let _ = peers.stream_ids.remove(conn.raw())
+    let _ = reactor.close_stream_sockets(transport, conn)
+    artery.broadcast.forget(id)
+    if !why.is_empty() {
+        artery.broadcast.dropped(why)
+    }
+}
+
+fn push_stream(mut reactor: http.Reactor, transport: http.SocketTransport, mut peers: Peers, id: u64, bytes: [u8], now_ms: u64) needs { artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let found = peers.streams.lookup(id)
+    let .Some(conn) = found else {
+        return
+    }
+    match reactor.push_sse_raw_sockets(transport, conn, bytes, now_ms) {
+        .Sent | .Queued => ()
+        .Overflow => drop_stream(mut reactor, transport, mut peers, id, "slow stream")
+        .Stale | .Closed => drop_stream(mut reactor, transport, mut peers, id, "")
+    }
+}
+
+/// Hand what was published to the streams and sockets that listen.
+fn deliver(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, now_ms: u64) needs { artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let batch = artery.broadcast.Broadcast.take()
+    // The listeners of one event come one after another: encode it once.
+    let encoded: u64 = 0
+    let json: str = ""
+    for d in batch.deliveries {
+        if peers.streams.contains(d.member) {
+            let out = std.bytes.Bytes.new()
+            artery.sse.encode(mut out, d.event)
+            push_stream(mut reactor, transport, mut peers, d.member, out.view_of(), now_ms)
+        } else {
+            if d.event.id != encoded {
+                encoded = d.event.id
+                json = artery.websocket.event_json(d.event)
+            }
+            tell(mut reactor, transport, mut poller, mut peers, d.member, json, now_ms)
+        }
+    }
+    for id in batch.lagged {
+        if peers.streams.contains(id) {
+            drop_stream(mut reactor, transport, mut peers, id, "lagged stream")
+        } else {
+            shut_socket(mut reactor, transport, mut poller, mut peers, id, "lagged socket")
+        }
+    }
+}
+
+/// Write, run the timers and close what is over.
+fn settle(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, now_ms: u64) needs { artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let ids: Vec<u64> = []
+    for id in peers.sockets.keys_view() {
+        ids.push(id)
+    }
+    for id in ids {
+        let found = peers.sockets.remove(id)
+        let .Some(peer) = move found else {
+            continue
+        }
+        let alive = peer.conn.tick(now_ms)
+        let writable = flush_socket(transport, mut peer, now_ms)
+        // Our side is shut once everything is out; closing outright while the peer
+        // is still sending would reset the connection and lose the close frame.
+        if writable && peer.conn.finished() && peer.linger_until.is_none() {
+            transport.shutdown_write(peer.fd)
+            peer.linger_until = .Some(now_ms + live.socket.close_ms)
+        }
+        let waited = match peer.linger_until {
+            .Some(until) => now_ms >= until
+            .None => false
+        }
+        let finished = peer.conn.finished()
+        peers.sockets.insert(id, move peer)
+        if !writable || waited {
+            shut_socket(mut reactor, transport, mut poller, mut peers, id, "")
+        } else if !alive && !finished {
+            shut_socket(mut reactor, transport, mut poller, mut peers, id, "timeout")
+        }
+    }
+}
+
+/// How soon the loop must wake without input.
+fn next_wait(peers: Peers) -> u64 {
+    for id in peers.sockets.keys_view() {
+        if peers.sockets.get_view(id) is .Some(peer) && peer.conn.queued() > 0 {
+            return 5
+        }
+    }
+    250
+}
+
+/// The serve loop: `http`'s own turn, plus the streams and sockets.
+fn live_loop(listener: std.os.Fd, signals: std.sys.SignalWatcher, settings: http.ServeOptions, live: Realtime) -> ()
+    needs { http.Exchange, http.SseHub, http.WorkerLane, http.PipeLane, Inbox, Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let router = http.compile_exchange()?
+    let session = http.ExchangeSession.new()
+    defer session.close()
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, settings)?
+    let peers = Peers { next: 0, sockets: Map.new(), streams: Map.new(), stream_ids: Map.new() }
+    defer {
+        cycle.close(mut reactor)
+        reactor.close_sockets(transport)
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    let stopping: Option<u64> = .None
+    let running = true
+    while running {
+        // Once stopping with the HTTP side empty, the reactor would sleep out its
+        // whole drain. Wait on the sockets alone, so their own deadlines count.
+        let http_done = stopping.is_some() && reactor.is_drained()
+        let now: http.Now = if http_done {
+            ready.clear()
+            let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(20_000_000))?
+            cycle.date.now()
+        } else {
+            let turn = cycle.begin(mut reactor, mut transport, signals)?
+            reactor.dispatch_exchange_sockets(transport, router, session, turn)?
+            turn
+        }
+        welcome(live, mut reactor, transport, mut poller, mut peers, now.ms)
+        ready.clear()
+        if peers.sockets.len() > 0 {
+            let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(0))?
+        }
+        for event in ready {
+            read_socket(live, mut reactor, transport, mut poller, mut peers, event.token.raw, now.ms)
+        }
+        deliver(mut reactor, transport, mut poller, mut peers, now.ms)
+        if reactor.is_draining() && stopping.is_none() {
+            stopping = .Some(now.ms + settings.drain_ms)
+            let ids: Vec<u64> = []
+            for id in peers.sockets.keys_view() {
+                ids.push(id)
+            }
+            for id in ids {
+                close_socket(mut peers, id, 1001, now.ms)
+            }
+        }
+        settle(live, mut reactor, transport, mut poller, mut peers, now.ms)
+        Inbox.occupancy(peers.sockets.len())
+        cycle.end(mut reactor, mut transport, now, http.TickAction.Continue)
+        cycle.next_tick_ms = now.ms + next_wait(peers)
+        if stopping is .Some(until) {
+            running = !(reactor.is_drained() && (peers.sockets.len() == 0 || now.ms >= until))
+        }
+    }
+    let left: Vec<u64> = []
+    for id in peers.sockets.keys_view() {
+        left.push(id)
+    }
+    for id in left {
+        shut_socket(mut reactor, transport, mut poller, mut peers, id, "")
+    }
+}
+
+/// Serve `Site` as `serve` does, and keep the event streams and sockets its routes
+/// ask for (`artery.sse.Stream`, `artery.websocket.Socket`). What is published to
+/// the provided `Broadcast` reaches both.
+///
+/// Stops on Ctrl+C or SIGTERM: streams are closed and sockets get close code 1001.
+pub fn serve_live(port: u16, options: Options, live: Realtime, ready: u16 -> ()) -> ()
+    needs { Site, Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let listener: std.os.Fd = http.listen_on(if options.public { http.ANY_ADDR } else { http.LOOPBACK }, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    ready(std.sys.Net.local_port(listener)?)
+    let settings = http.ServeOptions {
+        config: http.Config { max_body: options.max_body, idle_ms: options.read_ms }
+        drain_ms: options.drain_ms
+        tick_ms: .Some(250)
+    }
+    let failed = provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, Gateway(live) } {
+        run_live(listener, signals, settings, live)
+    }
+    if failed is .Some(e) {
+        fail e.clone()
+    }
+}
+
+/// `live_loop`, answering what went wrong so `serve_live` can close its handles first.
+fn run_live(listener: std.os.Fd, signals: std.sys.SignalWatcher, settings: http.ServeOptions, live: Realtime) -> Option<std.sys.IoError>
+    needs { http.Exchange, http.SseHub, http.WorkerLane, http.PipeLane, Inbox, Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    try {
+        live_loop(listener, signals, settings, live)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+        // The gateway registers no routes, so none can conflict.
+        http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some(std.sys.io(std.sys.IoKind.Invalid, "routes"))
+    }
+}

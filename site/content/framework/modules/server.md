@@ -55,6 +55,46 @@ pub fn main() -> () needs { std.sys.Host } fails { std.sys.IoError } {
 `examples/config-server` in the repository is a complete program: a router, a token
 check, config in SQLite and Telescope.
 
+## Streams and sockets
+
+`serve_live` serves the same `Site`, and keeps the connections open for responses
+made by `artery.sse.Stream` and `artery.websocket.Socket`. What is published with
+`artery.broadcast.publish` reaches both.
+
+```blood
+let rules = artery.broadcast.Rules.new().subscribe("rooms/:room", .Public)
+provide {
+    artery.diagnostics.Events.Silent,
+    artery.broadcast.Broadcast.Memory(artery.broadcast.Config { start_id: artery.server.start_id() }),
+    Shop,
+} {
+    artery.server.serve_live(3333, artery.server.Options {}, artery.server.Realtime.new(rules), { port =>
+        std.sys.Stdio.eprintln("listening on $port")
+    })?
+}
+```
+
+`Shop` publishes by declaring `needs { artery.broadcast.Broadcast }`. To decide
+`Access.Ask` topics or handle socket messages, provide a layer of
+`artery.server.Sockets`; the default allows and answers nothing. `examples/live` is a
+complete program.
+
+`Realtime`: `rules`, `origins`, `socket` (`artery.websocket.Limits`), `max_sockets`
+and `max_streams` (1000), `max_topics` (64), `stream_queue` (1 MiB),
+`stream_write_ms` (10 s), `client_publish` (off).
+
+- One thread does everything. A socket with input wakes the server at once; an idle
+  one costs no work beyond a timer four times a second.
+- A stream or socket that cannot keep up is disconnected. Nothing is buffered
+  without limit, but the worst case is large: 1 MiB for each slow connection.
+- On Ctrl+C or SIGTERM streams are closed and sockets get close code 1001. A socket
+  that does not answer is cut after `Limits.close_ms`.
+- Publishing happens while answering a request or a socket message. There is no
+  timer or background job that can publish yet.
+- To wake on socket input, the server registers each socket with the reactor of
+  Blood's `http` through `Reactor.watch_signal_fd`, the one public call that watches
+  a descriptor. It is meant for signals: check this when upgrading Blood.
+
 ## Public API
 
 | Name | What it is |
@@ -63,6 +103,8 @@ check, config in SQLite and Telescope.
 | `serve(port, options, ready)` | Serves until Ctrl+C or SIGTERM, then finishes open requests. `ready` gets the port in use |
 | `Options` | `public` (all interfaces, default off), `max_body` (1 MiB), `read_ms`, `drain_ms` |
 | `context_of(request, seed)` | The context for `artery.context.Scope.With`: continues the caller's trace, or starts one |
+| `serve_live(port, options, realtime, ready)` | `serve`, plus event streams and sockets |
+| `Realtime`, `Sockets`, `Peer`, `start_id()` | Its settings and the app's side of sockets |
 | `Bridge` | The layer that connects a `Site` to Blood's `http.App`, for a server or test kit of your own |
 
 ## Behaviour
@@ -79,7 +121,7 @@ check, config in SQLite and Telescope.
 
 ## Deliberately left out
 
-TLS, HTTP/2, WebSockets, streaming, file uploads and answering in parallel. Put a
+TLS, HTTP/2, other streaming responses, file uploads and answering in parallel. Put a
 proxy in front to serve the internet.
 
 ## Tests
@@ -87,8 +129,9 @@ proxy in front to serve the internet.
 ```sh
 blood test packages/artery-server
 examples/config-server/try.sh   # a real server over HTTP
+examples/live/try.sh            # streams and sockets, with curl and Node
 ```
 
 ## Module layout
 
-Package `artery-server` (implementation in `server.blood`; tests in `server_tests.blood`).
+Package `artery-server` (implementation in `gateway.blood`, `live.blood`, `server.blood`; tests in `live_tests.blood`, `server_tests.blood`).

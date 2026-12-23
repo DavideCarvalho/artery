@@ -1,0 +1,252 @@
+namespace artery.websocket
+
+fn client(mut out: std.bytes.Bytes, fin: bool, opcode: u8, payload: str) {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(payload)
+    encode_masked(mut out, fin, opcode, bytes.view_of(), [1u8, 2u8, 3u8, 4u8])
+}
+
+fn frame(fin: bool, opcode: u8, payload: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    client(mut out, fin, opcode, payload)
+    out
+}
+
+fn feed(mut c: Conn, fin: bool, opcode: u8, payload: str) -> Vec<Input> {
+    let bytes = frame(fin, opcode, payload)
+    c.receive(bytes.view_of(), 0)
+}
+
+fn closed_with(inputs: Vec<Input>, code: u16) -> bool {
+    inputs.len() == 1 && inputs[0] == Input.Closing { code }
+}
+
+/// The close code queued for the peer.
+fn queued_code(c: Conn) -> u16 {
+    let bytes = c.tx.view_of()
+    if bytes.len < 4 || bytes[0] != 0x88 {
+        return 0
+    }
+    bytes[2].to_u16() * 256 + bytes[3].to_u16()
+}
+
+test "the accept key of RFC 6455" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "a message, whole or a byte at a time" {
+    let c = Conn.new(Limits {}, 0)
+    assert feed(mut c, true, TEXT, "héllo") == [Input.Message { text: "héllo" }]
+    let bytes = frame(true, TEXT, "slow")
+    let got: Vec<Input> = []
+    for i in 0..bytes.len() {
+        for input in c.receive(bytes.view_of()[i..i + 1], 0) {
+            got.push(input.clone())
+        }
+    }
+    assert got == [Input.Message { text: "slow" }]
+}
+
+test "several frames in one read" {
+    let c = Conn.new(Limits {}, 0)
+    let bytes = std.bytes.Bytes.new()
+    client(mut bytes, true, TEXT, "a")
+    client(mut bytes, true, TEXT, "b")
+    assert c.receive(bytes.view_of(), 0).len() == 2
+}
+
+test "long payloads use the longer headers" {
+    for size in [125u64, 126, 65535, 65536] {
+        let text = "x".repeat(size)
+        let c = Conn.new(Limits { max_frame: 70_000, max_message: 70_000 }, 0)
+        assert feed(mut c, true, TEXT, text) == [Input.Message { text: text.clone() }]
+    }
+}
+
+test "fragments are assembled and a ping between them is answered" {
+    let c = Conn.new(Limits {}, 0)
+    assert feed(mut c, false, TEXT, "one ").len() == 0
+    assert feed(mut c, true, PING, "p").len() == 0
+    assert c.tx.view_of()[0] == 0x8a
+    assert feed(mut c, false, CONTINUATION, "two ").len() == 0
+    assert feed(mut c, true, CONTINUATION, "three") == [Input.Message { text: "one two three" }]
+}
+
+test "a split UTF-8 character is fine across fragments, a broken one is not" {
+    let c = Conn.new(Limits {}, 0)
+    let whole = std.bytes.Bytes.new()
+    whole.push_str("é")
+    let first = std.bytes.Bytes.new()
+    encode_masked(mut first, false, TEXT, whole.view_of()[0..1], [9u8, 8u8, 7u8, 6u8])
+    encode_masked(mut first, true, CONTINUATION, whole.view_of()[1..2], [9u8, 8u8, 7u8, 6u8])
+    assert c.receive(first.view_of(), 0) == [Input.Message { text: "é" }]
+    let broken = std.bytes.Bytes.new()
+    encode_masked(mut broken, true, TEXT, whole.view_of()[0..1], [9u8, 8u8, 7u8, 6u8])
+    assert closed_with(c.receive(broken.view_of(), 0), 1007)
+    assert queued_code(c) == 1007
+}
+
+test "a frame over the limit closes with 1009 from its header alone" {
+    let c = Conn.new(Limits { max_frame: 10 }, 0)
+    let bytes = frame(true, TEXT, "x".repeat(1000))
+    // Only the header has arrived.
+    assert closed_with(c.receive(bytes.view_of()[0..4], 0), 1009)
+    assert queued_code(c) == 1009
+    assert c.state == State.Done
+}
+
+test "a message over the limit closes with 1009" {
+    let c = Conn.new(Limits { max_message: 6 }, 0)
+    assert feed(mut c, false, TEXT, "1234").len() == 0
+    assert closed_with(feed(mut c, true, CONTINUATION, "567"), 1009)
+}
+
+test "endless empty fragments are cut off" {
+    let c = Conn.new(Limits { max_fragments: 3 }, 0)
+    assert feed(mut c, false, TEXT, "").len() == 0
+    assert feed(mut c, false, CONTINUATION, "").len() == 0
+    assert feed(mut c, false, CONTINUATION, "").len() == 0
+    assert closed_with(feed(mut c, false, CONTINUATION, ""), 1009)
+}
+
+test "protocol errors close with 1002" {
+    let unmasked = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+    encode(mut unmasked, TEXT, payload.view_of())
+    let c = Conn.new(Limits {}, 0)
+    assert closed_with(c.receive(unmasked.view_of(), 0), 1002)
+
+    let stray = Conn.new(Limits {}, 0)
+    assert closed_with(feed(mut stray, true, CONTINUATION, "x"), 1002)
+
+    let nested = Conn.new(Limits {}, 0)
+    assert feed(mut nested, false, TEXT, "x").len() == 0
+    assert closed_with(feed(mut nested, true, TEXT, "y"), 1002)
+
+    let split_ping = Conn.new(Limits {}, 0)
+    assert closed_with(feed(mut split_ping, false, PING, ""), 1002)
+
+    let reserved = Conn.new(Limits {}, 0)
+    assert closed_with(feed(mut reserved, true, 3, ""), 1002)
+}
+
+test "binary messages are not accepted" {
+    let c = Conn.new(Limits {}, 0)
+    assert closed_with(feed(mut c, true, BINARY, "x"), 1003)
+}
+
+test "a close from the peer is echoed and ends the connection" {
+    let c = Conn.new(Limits {}, 0)
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(3)
+    payload.push_byte(232)
+    let bytes = std.bytes.Bytes.new()
+    encode_masked(mut bytes, true, CLOSE, payload.view_of(), [0u8, 0u8, 0u8, 0u8])
+    assert closed_with(c.receive(bytes.view_of(), 0), 1000)
+    assert queued_code(c) == 1000
+    assert !c.finished()
+    c.wrote(c.queued(), 0)
+    assert c.finished()
+}
+
+test "our close waits for the peer's, but not for ever" {
+    let c = Conn.new(Limits { close_ms: 100 }, 0)
+    c.close(1001, 0)
+    assert queued_code(c) == 1001
+    assert !c.send("late")
+    assert c.tick(99)
+    assert !c.tick(100)
+    let answered = feed(mut c, true, CLOSE, "")
+    assert answered.len() == 0
+    assert c.state == State.Done
+}
+
+test "a quiet peer is pinged, and dropped when it does not answer" {
+    let c = Conn.new(Limits { ping_ms: 100, pong_ms: 50 }, 0)
+    assert c.tick(99)
+    assert c.queued() == 0
+    assert c.tick(100)
+    assert c.tx.view_of()[0] == 0x89
+    assert c.tick(149)
+    assert !c.tick(150)
+}
+
+test "an answered ping keeps the peer" {
+    let c = Conn.new(Limits { ping_ms: 100, pong_ms: 50 }, 0)
+    assert c.tick(100)
+    let bytes = frame(true, PONG, "")
+    assert c.receive(bytes.view_of(), 120).len() == 0
+    assert c.tick(160)
+}
+
+test "a full queue refuses the message" {
+    let c = Conn.new(Limits { max_queue: 10 }, 0)
+    assert c.send("12345")
+    assert !c.send("123456")
+}
+
+test "a write that makes no progress times out" {
+    let c = Conn.new(Limits { write_ms: 100 }, 0)
+    assert c.send("x")
+    c.stalled(0)
+    assert c.tick(50)
+    assert !c.tick(100)
+}
+
+test "origins" {
+    let own = Origins.same_host()
+    assert own.allows(.None, .Some("app.test"))
+    assert own.allows(.Some("http://app.test"), .Some("app.test"))
+    assert own.allows(.Some("https://APP.test"), .Some("app.test"))
+    assert own.allows(.Some("http://127.0.0.1:81"), .Some("127.0.0.1:81"))
+    assert !own.allows(.Some("http://127.0.0.1:82"), .Some("127.0.0.1:81"))
+    assert !own.allows(.Some("http://evil.test"), .Some("app.test"))
+    assert !own.allows(.Some("http://app.test.evil.test"), .Some("app.test"))
+    assert !own.allows(.Some("null"), .Some("app.test"))
+    assert !own.allows(.Some("app.test"), .Some("app.test"))
+    let listed = Origins { allow: ["https://front.test"], required: true }
+    assert listed.allows(.Some("https://front.test"), .Some("api.test"))
+    assert !listed.allows(.None, .Some("api.test"))
+}
+
+fn upgrade_request() -> artery.http.HttpRequest fails { artery.http.HttpError } {
+    artery.http.HttpRequest.get("/ws")?
+        .with_header("Host", "app.test")
+        .with_header("Upgrade", "websocket")
+        .with_header("Connection", "keep-alive, Upgrade")
+        .with_header("Sec-WebSocket-Version", "13")
+        .with_header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+fn status_of(request: artery.http.HttpRequest) -> u16 {
+    match handshake(request, Origins.same_host()) {
+        .Ok(_) => 101
+        .Err(refusal) => refusal.status
+    }
+}
+
+test "the handshake" {
+    assert status_of(upgrade_request()?) == 101
+    assert status_of(upgrade_request()?.with_header("Origin", "http://app.test")) == 101
+    assert status_of(upgrade_request()?.with_header("Origin", "http://evil.test")) == 403
+    assert status_of(upgrade_request()?.with_header("Sec-WebSocket-Version", "8")) == 426
+    assert status_of(upgrade_request()?.with_header("Sec-WebSocket-Key", "short")) == 400
+    assert status_of(artery.http.HttpRequest.get("/ws")?) == 426
+    assert status_of(artery.http.HttpRequest.post("/ws")?) == 405
+}
+
+test "the JSON protocol" {
+    let got = parse("{\"op\":\"subscribe\",\"topic\":\"a\",\"after\":4}")
+    assert got == Option.Some(ClientMessage { op: "subscribe", topic: "a", after: .Some(4) })
+    assert parse("{}").is_none()
+    assert parse("nonsense").is_none()
+    assert event_json(artery.broadcast.Event { topic: "a", name: "n", data: "d", id: 2 }) == "{\"op\":\"event\",\"topic\":\"a\",\"event\":\"n\",\"data\":\"d\",\"id\":2}"
+    assert error_json("denied", "a") == "{\"op\":\"error\",\"code\":\"denied\",\"topic\":\"a\"}"
+    assert requested(Socket.open().listen("a").as_principal("ana").response()) == Option.Some(Socket { topics: ["a"], principal: "ana" })
+    assert requested(artery.http.HttpResponse.new()).is_none()
+    assert requested(Socket.open().resume(9).response()) == Option.Some(Socket { after: .Some(9) })
+    assert resume_after(artery.http.HttpRequest.get("/ws?after=12")?) == Option.Some(12)
+    assert resume_after(artery.http.HttpRequest.get("/ws?after=x")?) == Option.Some(std.u64.MAX)
+    assert resume_after(artery.http.HttpRequest.get("/ws")?).is_none()
+    assert gap_json("a", 3) == "{\"op\":\"gap\",\"topic\":\"a\",\"id\":3}"
+}

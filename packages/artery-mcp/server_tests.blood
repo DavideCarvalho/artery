@@ -1,0 +1,244 @@
+namespace artery.mcp
+
+priv fn notes() -> Toolset {
+    let props: Map<str, Schema> = Map.new()
+    props.insert("q", Schema.string().with_length(1, 500))
+    Toolset {
+        lib: "notes",
+        title: "Notes",
+        tools: [
+            ToolDef.read("find", "Find notes", Schema.closed_object(props, ["q"])),
+            ToolDef.read("admin", "Admin only", Schema.object()).with_roles(["admin"]),
+            ToolDef.read("off", "Disabled", Schema.object()).with_enabled(false),
+            ToolDef.action("delete", "Delete a note", Schema.object()),
+            ToolDef.read("guarded", "Needs a person", Schema.object()).with_confirm(true),
+        ],
+    }
+}
+
+priv fn server() -> McpServer fails { ToolError } {
+    McpServer.new(McpServerInfo { name: "test", version: "1" }, [notes()])?
+}
+
+priv fn exec(request: ToolRequest) -> Result<str, ToolFailure> {
+    if request.name == "notes_find" {
+        .Ok(request.arguments.clone())
+    } else {
+        .Err(ToolFailure.new("secret failure detail"))
+    }
+}
+
+priv fn anyone() -> Caller {
+    Caller { id: "ana" }
+}
+
+priv fn admin() -> Caller {
+    Caller { id: "root", roles: ["admin"] }
+}
+
+priv fn send(s: McpServer, body: str, caller: Caller) -> str needs { artery.diagnostics.Events } {
+    s.handle(body, caller, exec) ?? ""
+}
+
+priv fn rpc(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn call(name: str, arguments: str) -> str {
+    rpc("tools/call", "{\"name\":\"$name\",\"arguments\":$arguments}")
+}
+
+priv fn reply(result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$result}"
+}
+
+priv fn code_of(text: str) -> i64 {
+    let value = parse_json_opt(text) ?? std.json.Value.Null
+    let .Some(error) = value.get_view("error") else { return 0 }
+    let .Some(code) = error.get_view("code") else { return 0 }
+    code.as_i64() ?? 0
+}
+
+test "initialize echoes a supported version and offers the latest otherwise" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?
+        for version in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+            let out = send(s, rpc("initialize", "{\"protocolVersion\":\"$version\",\"capabilities\":{}}"), anyone())
+            assert out == reply("{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"test\",\"version\":\"1\"}}")
+        }
+        let newer = send(s, rpc("initialize", "{\"protocolVersion\":\"2099-01-01\"}"), anyone())
+        assert newer.contains("\"protocolVersion\":\"2025-11-25\"")
+        assert is_supported_protocol_version("2025-06-18")
+        assert is_supported_protocol_version("2026-07-28")
+        assert !is_handshake_version("2026-07-28")
+        assert !is_supported_protocol_version("1900-01-01")
+        let modern_name = send(s, rpc("initialize", "{\"protocolVersion\":\"2026-07-28\"}"), anyone())
+        assert modern_name.contains("\"protocolVersion\":\"2025-11-25\"")
+        assert code_of(send(s, rpc("initialize", "{}"), anyone())) == -32602
+    }
+}
+
+test "initialize carries the title and instructions when set" {
+    provide { artery.diagnostics.Events.Silent } {
+        let info = McpServerInfo { name: "n", version: "2", title: "Title", instructions: "Read first" }
+        let s = McpServer.new(info, [])?
+        let out = send(s, rpc("initialize", "{\"protocolVersion\":\"2025-11-25\"}"), anyone())
+        assert out.contains("\"title\":\"Title\"")
+        assert out.contains("\"instructions\":\"Read first\"")
+    }
+}
+
+test "ping answers, notifications are silent" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?
+        assert send(s, "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"}", anyone()) == "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}"
+        assert s.handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", anyone(), exec) is .None
+        // A tool call sent as a notification is not run.
+        assert s.handle("{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"notes_find\"}}", anyone(), exec) is .None
+    }
+}
+
+test "tools/list shows only what the caller may use, with annotations" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?
+        let mine = send(s, rpc("tools/list", "{}"), anyone())
+        assert mine == reply("{\"tools\":[{\"name\":\"notes_find\",\"description\":\"Find notes\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":500}},\"required\":[\"q\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false}}]}")
+        let root = send(s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", admin())
+        assert root.contains("notes_admin")
+        assert !root.contains("notes_off")
+        assert !root.contains("notes_delete")
+        assert !root.contains("notes_guarded")
+    }
+}
+
+test "actions are served only when allowed" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?
+        assert code_of(send(s, call("notes_delete", "{}"), anyone())) == -32602
+        let open = server()?.with_config(McpConfig { allow_actions: true })
+        let list = send(open, rpc("tools/list", "{}"), anyone())
+        assert list.contains("{\"readOnlyHint\":false,\"destructiveHint\":true}")
+        assert list.contains("notes_guarded")
+        assert send(open, call("notes_delete", "{}"), anyone()).contains("\"isError\":true")
+    }
+}
+
+test "tools/list pages with a cursor" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?.with_config(McpConfig { page_size: 1 })
+        let first = send(s, rpc("tools/list", "{}"), admin())
+        assert first.contains("notes_find")
+        assert !first.contains("notes_admin")
+        assert first.contains("\"nextCursor\":\"at-1\"")
+        let second = send(s, rpc("tools/list", "{\"cursor\":\"at-1\"}"), admin())
+        assert second.contains("notes_admin")
+        assert !second.contains("nextCursor")
+        for cursor in ["\"at-2\"", "\"at-0\"", "\"nope\"", "\"at-99999999999999999999\"", "7"] {
+            assert code_of(send(s, rpc("tools/list", "{\"cursor\":$cursor}"), admin())) == -32602
+        }
+    }
+}
+
+test "tools/call returns text content and isError" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?
+        assert send(s, call("notes_find", "{\"q\":\"hi\"}"), anyone()) == reply("{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"q\\\":\\\"hi\\\"}\"}],\"isError\":false}")
+        assert send(s, call("notes_admin", "{}"), admin()) == reply("{\"content\":[{\"type\":\"text\",\"text\":\"secret failure detail\"}],\"isError\":true}")
+    }
+}
+
+test "tools/call validates arguments before running the tool" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?
+        let ran: u64 = 0
+        let out = s.handle(call("notes_find", "{\"q\":7}"), anyone(), { _ => { ran += 1; .Ok("x") } }) ?? ""
+        assert ran == 0
+        assert out.contains("Invalid input for tool")
+        assert out.contains("\"isError\":true")
+        // No arguments at all means an empty object.
+        let bare = send(s, rpc("tools/call", "{\"name\":\"notes_find\"}"), anyone())
+        assert bare.contains("missing required property")
+        assert code_of(send(s, call("notes_find", "[1]"), anyone())) == -32602
+        assert code_of(send(s, rpc("tools/call", "{}"), anyone())) == -32602
+    }
+}
+
+test "a forbidden or disabled tool answers like an unknown one" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?
+        let unknown = send(s, call("notes_nope", "{}"), anyone())
+        assert unknown == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"Unknown tool: notes_nope\"},\"id\":1}"
+        for name in ["notes_admin", "notes_off", "notes_delete", "notes_guarded"] {
+            assert send(s, call(name, "{}"), anyone()) == unknown.replace("notes_nope", name)
+        }
+    }
+}
+
+test "JSON-RPC errors carry the standard codes" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?
+        assert code_of(send(s, "{nope", anyone())) == -32700
+        assert code_of(send(s, "42", anyone())) == -32600
+        assert code_of(send(s, "[]", anyone())) == -32600
+        assert code_of(send(s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", anyone())) == -32600
+        assert code_of(send(s, "{\"id\":1,\"method\":\"ping\"}", anyone())) == -32600
+        assert code_of(send(s, rpc("server/discover", "{}"), anyone())) == -32602
+        assert code_of(send(s, rpc("nope", "{}"), anyone())) == -32601
+        assert code_of(send(s, rpc("tools/list", "[]"), anyone())) == -32602
+    }
+}
+
+test "a batch answers its requests and skips its notifications" {
+    provide { artery.diagnostics.Events.Silent } {
+        let s = server()?
+        let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let ping = rpc("ping", "{}")
+        assert send(s, "[$ping,$note,$ping]", anyone()) == "[${reply("{}")},${reply("{}")}]"
+        assert s.handle("[$note]", anyone(), exec) is .None
+        let short = server()?.with_config(McpConfig { max_batch_len: 1 })
+        assert code_of(send(short, "[$ping,$ping]", anyone())) == -32600
+    }
+}
+
+test "body and output limits are enforced" {
+    provide { artery.diagnostics.Events.Silent } {
+        let small = server()?.with_config(McpConfig { max_body_bytes: 10 })
+        assert code_of(send(small, rpc("ping", "{}"), anyone())) == -32600
+        let tight = server()?.with_config(McpConfig { max_output_bytes: 8 })
+        let out = send(tight, call("notes_find", "{\"q\":\"a long query\"}"), anyone())
+        assert out.contains("over the 8 byte limit")
+        assert out.contains("\"isError\":true")
+        assert !out.contains("a long query")
+        // A validation message longer than the limit is not sent either.
+        let invalid = send(tight, call("notes_find", "{\"a long property\":1,\"q\":\"x\"}"), anyone())
+        assert !invalid.contains("a long property")
+    }
+}
+
+test "McpServer.new refuses duplicate and invalid names and non-object inputs" {
+    let info = McpServerInfo { name: "t", version: "1" }
+    let twice = try { McpServer.new(info, [notes(), notes()])?; "ok" } catch { ToolError.DuplicateTool => "duplicate", _ => ? }
+    assert twice == "duplicate"
+    let spaced = Toolset { lib: "a b", title: "", tools: [ToolDef.read("x", "", Schema.object())] }
+    let named = try { McpServer.new(info, [spaced])?; "ok" } catch { ToolError.InvalidName => "name", _ => ? }
+    assert named == "name"
+    let text = Toolset { lib: "a", title: "", tools: [ToolDef.read("x", "", Schema.string())] }
+    let shaped = try { McpServer.new(info, [text])?; "ok" } catch { ToolError.InvalidSchema => "schema", _ => ? }
+    assert shaped == "schema"
+}
+
+test "Toolset gives wire names" {
+    let set = notes()
+    assert set.definitions()[0].name == "notes_find"
+    assert set.has("notes_find")
+    assert !set.has("find")
+    assert !set.has("notes_findx")
+}
+
+test "to_json_schema writes standard keywords" {
+    assert Schema.any().to_json_schema() == "{}"
+    assert Schema.array(Schema.any()).to_json_schema() == "{\"type\":\"array\",\"items\":{}}"
+    let s = Schema.integer().with_bounds(1.0, 5.0).with_description("n")
+    assert s.to_json_schema() == "{\"type\":\"integer\",\"description\":\"n\",\"minimum\":1.0,\"maximum\":5.0}"
+    assert Schema.string().with_enum(["a"]).to_json_schema() == "{\"type\":\"string\",\"enum\":[\"a\"]}"
+}

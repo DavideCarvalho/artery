@@ -1,0 +1,152 @@
+/// A chat room over server-sent events and WebSocket on the same topic. See
+/// README.md for how to run it.
+namespace artery.examples.live
+
+const ROOM: str = "chat/lobby"
+
+@derive(Copy, std.Json)
+struct Published {
+    id: u64
+}
+
+/// Who `name` is, for this example: whatever the query says. A real app would read
+/// its session here, in the request that opens the stream.
+fn visitor(request: artery.http.HttpRequest) -> str {
+    request.input_or("name", "")
+}
+
+fn events(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+    let topic = request.input_or("topic", ROOM)
+    artery.sse.Stream.of([topic]).as_principal(visitor(request)).retry(1_000).response()
+}
+
+fn socket(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+    let who = visitor(request)
+    if who.is_empty() {
+        return artery.http.HttpResponse.new().unauthorized("say who you are with ?name=")
+    }
+    let asked = artery.websocket.Socket.open().listen(ROOM).as_principal(who)
+    let resume = artery.websocket.resume_after(request)
+    let resumed = match resume {
+        .Some(after) => asked.resume(after)
+        .None => asked
+    }
+    resumed.response()
+}
+
+/// `POST /publish?topic=..&event=..` with the body as data.
+fn publish(request: artery.http.HttpRequest, token: str) -> artery.http.HttpResponse
+    needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    if !std.crypto.ct_eq(request.header_or("authorization", ""), "Bearer $token") {
+        return artery.http.HttpResponse.new().unauthorized("send the token as a bearer token")
+    }
+    let id = artery.broadcast.publish(request.input_or("topic", ROOM), request.input_or("event", ""), request.raw() ?? "")
+    if id == 0 {
+        return artery.http.HttpResponse.new().unprocessable_entity("bad topic or event, or too much data")
+    }
+    artery.http.HttpResponse.new().json(Published { id })
+}
+
+/// How many connections listen to `?topic=`, for the operator.
+fn listeners(request: artery.http.HttpRequest, token: str) -> artery.http.HttpResponse needs { artery.broadcast.Broadcast } {
+    if !std.crypto.ct_eq(request.header_or("authorization", ""), "Bearer $token") {
+        return artery.http.HttpResponse.new().unauthorized("send the token as a bearer token")
+    }
+    artery.http.HttpResponse.new().ok("${artery.broadcast.Broadcast.listeners(request.input_or("topic", ROOM))}")
+}
+
+layer ChatSite(page: str, token: str): artery.server.Site
+    needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let path = request.pathname()
+        if path == "/" {
+            artery.http.HttpResponse.new().html(page)
+        } else if path == "/events" {
+            events(request)
+        } else if path == "/ws" {
+            socket(request)
+        } else if path == "/publish" && request.method() == "POST" {
+            publish(request, token)
+        } else if path == "/listeners" {
+            listeners(request, token)
+        } else {
+            artery.http.HttpResponse.new().not_found("")
+        }
+    }
+}
+
+/// A `message` from a socket is said in the room, under the sender's name.
+layer ChatSockets: artery.server.Sockets needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    fn allow(_principal: str, _action: artery.broadcast.Action, _topic: str, _pattern: str, _params: Map<str, str>) -> bool { false }
+
+    fn message(peer: artery.server.Peer, data: str) -> Option<str> {
+        if artery.broadcast.publish(ROOM, "said", "${peer.principal}: $data") == 0 {
+            return .Some("too long")
+        }
+        .None
+    }
+}
+
+/// Writes `dropped` and `denied` events to standard error.
+layer Log: artery.diagnostics.Events needs { std.sys.Stdio } {
+    fn listening(_lib: str) -> bool { true }
+    fn publish(event: artery.diagnostics.DiagnosticEvent) {
+        if event.event == "dropped" || event.event == "denied" {
+            std.sys.Stdio.eprintln("live: ${event.lib}:${event.event} ${std.json.encode(event.payload)}")
+        }
+    }
+}
+
+fn rules() -> artery.broadcast.Rules {
+    artery.broadcast.Rules.new()
+        .subscribe("chat/:room", .Public)
+        .subscribe("users/:name", .Owner { param: "name" })
+}
+
+fn settings() -> artery.server.Realtime {
+    let live = artery.server.Realtime.new(rules())
+    live.socket = artery.websocket.Limits { max_frame: 4_096, max_message: 4_096 }
+    live
+}
+
+fn run(port: u16, page: str, token: str) -> Option<str> needs { std.sys.Host } {
+    provide {
+        Log,
+        artery.broadcast.Broadcast.Memory(artery.broadcast.Config { start_id: artery.server.start_id() }),
+        ChatSite(page, token),
+        ChatSockets,
+    } {
+        try {
+            artery.server.serve_live(port, artery.server.Options {}, settings(), { bound =>
+                std.sys.Stdio.eprintln("live: http://127.0.0.1:$bound")
+            })?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some("could not serve on port $port: $kind")
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let token = std.sys.Env.var("LIVE_TOKEN") ?? ""
+    if token.len() < 16 {
+        std.sys.Stdio.eprintln("live: set LIVE_TOKEN to at least 16 characters: it is needed to publish")
+        return 2
+    }
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "3333") ?? 65_536
+    if port > 65_535 {
+        std.sys.Stdio.eprintln("live: PORT is not a port number")
+        return 2
+    }
+    let path = std.sys.Env.var("LIVE_PAGE") ?? "examples/live/live.html"
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(page) = move read else {
+        std.sys.Stdio.eprintln("live: cannot read $path: set LIVE_PAGE")
+        return 2
+    }
+    if run(port.to_u16(), page, token) is .Some(message) {
+        std.sys.Stdio.eprintln("live: $message")
+        return 1
+    }
+    0
+}

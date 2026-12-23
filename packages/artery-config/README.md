@@ -112,6 +112,7 @@ pub fn MemoryStore.delete(mut store: MemoryStore, scope: ConfigScope, key: str, 
 pub fn MemoryStore.rollback(mut store: MemoryStore, scope: ConfigScope, to_version: u64, context: WriteContext) -> WriteResult fails { ConfigError }
 pub fn MemoryStore.record_reveal(mut store: MemoryStore, scope: ConfigScope, key: str, version: u64, actor: str, now: str)
 pub fn MemoryStore.list_audit(store: MemoryStore, scope: ConfigScope) -> Vec<ConfigAuditRecord>
+pub fn MemoryStore.restore(mut store: MemoryStore, scope: ConfigScope, move versions: Vec<ConfigDocument>, audit: Vec<ConfigAuditRecord>)
 pub fn MemoryStore.resolve(store: MemoryStore, scope: ConfigScope, can_read_secrets: bool) -> Option<ResolvedConfig>
 pub fn ResolvedConfig.get(config: ResolvedConfig, key: str) -> Option<ConfigValue>
 pub fn ResolvedConfig.nested(config: ResolvedConfig) -> ConfigValue fails { ConfigError }
@@ -123,6 +124,37 @@ pub fn is_valid_env_name(name: str) -> bool
 pub fn shell_quote(value: str) -> str
 pub fn dotenv_value(value: str) -> str fails { ConfigError }
 ```
+
+## MCP tools
+
+`tools.blood` offers this store's read side to [`artery.mcp`](../artery-mcp/README.md), ported
+from `adonis-config/packages/adonis/src/dev_tools.ts`. It is the package's only use of `artery.mcp`.
+
+```blood
+config_tools() -> artery.mcp.Toolset
+call_config_tool(store: MemoryStore, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+requested_scope(request: artery.mcp.ToolRequest) -> Option<ConfigScope>
+```
+
+| Tool | Arguments besides `app`, `environment`, `label` |
+| --- | --- |
+| `config_list_scopes` | none, and no `app` |
+| `config_list_entries` | `search`, `secret`, `reloadable`, `browser`, `page`, `limit` |
+| `config_get_entry` | `key` |
+| `config_list_versions` | `page`, `limit` |
+| `config_diff_versions` | `from`, `to` |
+| `config_list_audit` | `key`, `action`, `page`, `limit` |
+
+- All six are read-only and need the role `config:read`.
+- Secret and vault values are always masked; no argument reveals one. In diffs and the audit a
+  key that was *ever* secret or a vault reference stays masked in old versions too, which is
+  stricter than the TypeScript. A masked value that changed does not appear as a change.
+- A role covers every application. To restrict a caller to some, check `request.input`'s `app`
+  before calling, and filter `config_list_scopes`.
+- Nothing is revealed, so no event is published.
+- Not ported: `config_get_version`, the `updatedBy` filter, sorting, and the write tools
+  (`set_entry`, `unset_entry`, `rollback`). The tools read a `MemoryStore`; for the SQL store, pass them
+  `SqlStore.snapshot(request)` of `artery.config.sql`, which copies in what one request reads.
 
 ## Other stores
 
@@ -192,7 +224,7 @@ envelope `ts` is unset because the store takes no millisecond clock. `read` and
 - Lucid/SQL persistence, audit pagination/seek, and database-backed stores.
 - Config file `upsert_config_block` / Sail block and `ensure_gitignore`;
   only the safe quoting/value subset of `env_file` is ported.
-- FFI and cross-package dependencies other than `artery.diagnostics`: this package is self-contained in
+- FFI and cross-package dependencies other than `artery.diagnostics` and `artery.mcp`: the rest is
   Blood stdlib.
 
 ## Tests

@@ -1,0 +1,255 @@
+namespace artery.crypto
+
+// Read-only MCP tools over a `MemoryStore`, ported from the dev tools of @adonis-agora/crypto.
+// Only key ids, versions, states and policy leave: no public or secret key material, no
+// ciphertext and no audit context. E-mail addresses used as actors are masked. Reads go to the
+// store, so they add nothing to the audit trail.
+
+pub const CRYPTO_READ: str = "crypto:read"
+
+priv const DAY_MS: u64 = 86_400_000
+
+/// The tools under their `crypto_` names. Each needs the `crypto:read` role, which reads every
+/// app (partition) of the store.
+pub fn crypto_tools() -> artery.mcp.Toolset {
+    artery.mcp.Toolset {
+        lib: "crypto",
+        title: "Crypto keys",
+        tools: [
+            crypto_tool(
+                "list_keys",
+                "The keys of one app: type, latest version, decryption floor, policy and whether deleted.",
+                artery.mcp.closed_input([
+                    ("app", app_schema()),
+                    ("search", artery.mcp.Schema.string().with_description("Only names or descriptions containing this text.")),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], ["app"]),
+            ),
+            crypto_tool(
+                "get_key",
+                "One key and every version's kid and status (latest, decryptable, retired). Use it to check a rotation.",
+                artery.mcp.closed_input([("app", app_schema()), ("key", key_name_schema())], ["app", "key"]),
+            ),
+            crypto_tool(
+                "list_audit",
+                "Who did what with one app's keys, newest first: operation, key, version, outcome and error.",
+                artery.mcp.closed_input([
+                    ("app", app_schema()),
+                    ("key", key_name_schema()),
+                    ("operation", artery.mcp.Schema.string().with_description("e.g. encrypt, decrypt, rotate, export.")),
+                    ("result", artery.mcp.Schema.string().with_enum(["ok", "denied", "error"])),
+                    ("actor", artery.mcp.Schema.string().with_description("Exact actor.")),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], ["app"]),
+            ),
+            crypto_tool(
+                "overview",
+                "One app at a glance: keys, versions, and the operations, denials and failures of the last 24 hours.",
+                artery.mcp.closed_input([("app", app_schema())], ["app"]),
+            ),
+        ],
+    }
+}
+
+/// Answer one of `crypto_tools`, as JSON. `now_ms` dates the overview. It publishes no events
+/// and does not check `Caller` roles: the server or agent that routes the request does.
+pub fn call_crypto_tool(
+    store: MemoryStore,
+    now_ms: u64,
+    request: artery.mcp.ToolRequest,
+) -> Result<str, artery.mcp.ToolFailure> {
+    let input = request.input.clone()
+    let app = artery.mcp.text_argument(input, "app") ?? ""
+    let known = request.name == "crypto_list_keys" || request.name == "crypto_get_key"
+        || request.name == "crypto_list_audit" || request.name == "crypto_overview"
+    if !known {
+        return artery.mcp.tool_failure("unknown crypto tool \"${request.name}\"")
+    }
+    if app.is_empty() {
+        return artery.mcp.tool_failure("app is required")
+    }
+    match request.name {
+        "crypto_list_keys" => .Ok(tool_keys_json(store, app, input))
+        "crypto_get_key" => tool_key_json(store, app, input)
+        "crypto_list_audit" => .Ok(tool_audit_json(store, app, input))
+        _ => .Ok(tool_overview_json(store, app, now_ms))
+    }
+}
+
+priv fn crypto_tool(name: str, description: str, schema: artery.mcp.Schema) -> artery.mcp.ToolDef {
+    artery.mcp.read_tool(name, description, schema, CRYPTO_READ)
+}
+
+priv fn app_schema() -> artery.mcp.Schema {
+    artery.mcp.Schema.string().with_description("Application (key partition).")
+}
+
+priv fn key_name_schema() -> artery.mcp.Schema {
+    artery.mcp.Schema.string().with_description("Key name.")
+}
+
+/// The store lists by name prefix, so keep only the keys of exactly this partition.
+priv fn app_keys(store: MemoryStore, app: str) -> Vec<KeyView> {
+    let keys: Vec<KeyView> = []
+    for view in store.list_keys(app) {
+        if view.partition == app {
+            keys.push(view.clone())
+        }
+    }
+    keys
+}
+
+priv fn write_key_fields(mut w: std.json.Writer, view: KeyView) {
+    w.field_str("name", view.name)
+    w.field_str("type", view.key_type)
+    w.field_u64("latestVersion", view.latest_version)
+    w.field_u64("minDecryptionVersion", view.min_decryption_version)
+    w.field_bool("deletionAllowed", view.deletion_allowed)
+    w.field_bool("exportable", view.exportable)
+    w.field_u64("createdAt", view.created_at_ms)
+    w.field_str("createdBy", artery.mcp.mask_emails(view.created_by))
+    w.field("updatedAt", view.updated_at_ms)
+    w.field("deletedAt", view.deleted_at_ms)
+    if view.description is .Some(text) {
+        w.field_str("description", artery.mcp.mask_emails(text))
+    }
+}
+
+priv fn tool_keys_json(store: MemoryStore, app: str, input: std.json.Value) -> str {
+    let search = std.text.lower(artery.mcp.text_argument(input, "search") ?? "")
+    let keys: Vec<KeyView> = []
+    for view in app_keys(store, app) {
+        // What is searched is what is shown.
+        let description = artery.mcp.mask_emails(view.description ?? "")
+        if search.is_empty() || std.text.lower(view.name).contains(search) || std.text.lower(description).contains(search) {
+            keys.push(view.clone())
+        }
+    }
+    let page = artery.mcp.page_of(input, keys.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for i in page.start..page.end {
+                w.object({ w =>
+                    write_key_fields(mut w, keys[i])
+                    w.field_u64("versions", keys[i].versions.len())
+                })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, keys.len())
+    })
+    w.finish()
+}
+
+priv fn tool_key_json(store: MemoryStore, app: str, input: std.json.Value) -> Result<str, artery.mcp.ToolFailure> {
+    let name = artery.mcp.text_argument(input, "key") ?? ""
+    let .Some(view) = store.get_key(app, name) else { return artery.mcp.tool_failure("no key \"$name\" in $app") }
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        write_key_fields(mut w, view)
+        w.key("versions")
+        w.array({ w =>
+            for version in view.versions {
+                w.object({ w =>
+                    w.field_u64("version", version.version)
+                    w.field_str("status", version.status)
+                    w.field_opt("kid", version.kid.clone())
+                    w.field_u64("createdAt", version.created_at_ms)
+                })
+            }
+        })
+    })
+    .Ok(w.finish())
+}
+
+priv fn tool_audit_json(store: MemoryStore, app: str, input: std.json.Value) -> str {
+    let key = artery.mcp.text_argument(input, "key")
+    let operation = artery.mcp.text_argument(input, "operation")
+    let outcome = artery.mcp.text_argument(input, "result")
+    let actor = artery.mcp.text_argument(input, "actor")
+    let all = store.audit_log()
+    let rows: Vec<AuditRecord> = []
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let row = all[i]
+        let skip = row.partition != app
+            || (key is .Some(wanted) && row.key != wanted)
+            || (operation is .Some(wanted) && row.operation != wanted)
+            || (outcome is .Some(wanted) && row.outcome != wanted)
+            || (actor is .Some(wanted) && row.actor != wanted)
+        if !skip {
+            rows.push(row.clone())
+        }
+    }
+    let page = artery.mcp.page_of(input, rows.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for at in page.start..page.end {
+                w.object({ w =>
+                    w.field_str("operation", rows[at].operation)
+                    w.field_str("key", rows[at].key)
+                    w.field("version", rows[at].version)
+                    w.field_u64("at", rows[at].at_ms)
+                    w.field_str("actor", artery.mcp.mask_emails(rows[at].actor))
+                    w.field_str("result", rows[at].outcome)
+                    w.field_opt("error", rows[at].error.clone())
+                })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, rows.len())
+    })
+    w.finish()
+}
+
+priv fn tool_overview_json(store: MemoryStore, app: str, now_ms: u64) -> str {
+    let keys = app_keys(store, app)
+    let versions: u64 = 0
+    let deleted: u64 = 0
+    for view in keys {
+        versions += view.versions.len()
+        if view.deleted_at_ms.is_some() {
+            deleted += 1
+        }
+    }
+    let since = if now_ms > DAY_MS { now_ms - DAY_MS } else { 0 }
+    let operations: u64 = 0
+    let denied: u64 = 0
+    let failed: u64 = 0
+    let last: Option<u64> = .None
+    for row in store.audit_log() {
+        if row.partition != app {
+            continue
+        }
+        last = match last {
+            .Some(at) if at >= row.at_ms => .Some(at)
+            _ => .Some(row.at_ms)
+        }
+        if row.at_ms < since {
+            continue
+        }
+        operations += 1
+        if row.outcome == "denied" {
+            denied += 1
+        }
+        if row.outcome == "error" {
+            failed += 1
+        }
+    }
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_u64("keys", keys.len())
+        w.field_u64("deletedKeys", deleted)
+        w.field_u64("versions", versions)
+        w.field_u64("operations24h", operations)
+        w.field_u64("denied24h", denied)
+        w.field_u64("failed24h", failed)
+        w.field("lastOperationAt", last)
+    })
+    w.finish()
+}

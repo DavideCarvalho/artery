@@ -45,6 +45,16 @@ curl -H "$ada" -X POST localhost:3333/posts/hello-blood/restore
 curl -si localhost:3333/posts | grep -i -e x-cache -e x-trace-id
 ```
 
+The same posts answer to GraphQL. The schema comes from the types and operations in
+`graph.blood`:
+
+```sh
+curl -d '{"query":"{ posts(tag: \"blood\") { total data { title author { name } comments { body } } } }"}' localhost:3333/graphql
+```
+
+Open http://localhost:3333/graphql in a browser for a playground. To write, put
+`{"Authorization": "Bearer pat_..."}` in its headers.
+
 Every answer has an `x-trace-id`. `/traces/<id>` lists what the modules did for
 that request. For a `POST /posts`:
 
@@ -68,6 +78,8 @@ curl -H "$ada" localhost:3333/traces/<id>
 | `DELETE /posts/:slug` | author | Soft delete |
 | `POST /posts/:slug/restore` | author | Brings it back |
 | `POST /posts/:slug/comments` | yes | `{body}`, three a minute for each user |
+| `GET /graphql` | no | A playground for it |
+| `POST /graphql` | to write, and for drafts | The posts as a GraphQL API |
 | `GET /traces/:id` | yes | What one request did |
 
 Errors are `{"error": "..."}`: 400 unreadable input, 401 no or wrong token, 403
@@ -81,6 +93,7 @@ with the cause on stderr only.
 | --- | --- |
 | `models.blood` | Models, hooks, relations, migrations, seeder and factory |
 | `handlers.blood` | Queries, pagination, eager loading, the `Atomic` block |
+| `graph.blood` | The GraphQL types, operations and field resolvers |
 | `main.blood` | Settings, routes, cache, rate limit, errors and the server |
 
 ## Modules
@@ -88,6 +101,7 @@ with the cause on stderr only.
 - `artery.orm`: models with `before_save` hooks, soft delete, timestamps,
   `has_many`, `belongs_to` and `many_to_many`, pagination, schema helpers, a
   seeder and a factory. The list takes six queries whatever the page holds.
+- `artery.graphql`: the GraphQL API, with one query for each relation of a whole list.
 - `artery.authkit`: personal access tokens.
 - `artery.cache`: the list of posts, dropped by tag on every write.
 - `artery.limiter`: comments.

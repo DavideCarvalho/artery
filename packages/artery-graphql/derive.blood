@@ -1,0 +1,223 @@
+namespace artery.graphql
+
+/// Marks an operation that starts a query. Keys: `name`, `deprecated`, `authorized`, `roles`.
+pub trait query {}
+
+/// Marks an operation that changes something. Same keys as `query`.
+pub trait mutation {}
+
+/// Marks an operation that answers a field of a type, for many parents at once: its first
+/// parameter is a `Vec` of them and it returns a `Vec` with one answer for each, in order.
+/// `post_author` answers `author` of `Post`; `name` says otherwise. Same keys as `query`.
+pub trait field {}
+
+/// Derived on a service: its operations become a GraphQL API.
+///
+/// Writes `<Service>.graphql() -> Api` and `<Service>.resolve(op, input)`, which `Api.execute`
+/// calls. An operation may fail only with `Failure`.
+@deriver(
+    derive_service,
+    outputs: ["fn {T}.graphql", "fn {T}.resolve"],
+    uses: [
+        query, mutation, field, Api, Failure, std.json.Value, std.Vec,
+        DerivedOperation, derived_new_api, derived_add_operation, derived_add_argument, derived_finish,
+        derived_argument, derived_answer, derived_no_operation,
+    ],
+)
+pub trait Service {}
+
+priv fn refuse_derive(at: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: at.clone(), reason: reason.clone() }
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_type(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_type(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}
+
+priv fn plan_type(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let struct_ref = std.meta.declared_use(s, "artery.graphql.derived_struct_ref")?
+    let enum_ref = std.meta.declared_use(s, "artery.graphql.derived_enum_ref")?
+    let property_of = std.meta.declared_use(s, "artery.graphql.DerivedProperty")?
+    let value_of_enum = std.meta.declared_use(s, "artery.graphql.DerivedValue")?
+    let begin = std.meta.declared_use(s, "artery.graphql.derived_begin_type")?
+    let property = std.meta.declared_use(s, "artery.graphql.derived_add_property")?
+    let enum_value = std.meta.declared_use(s, "artery.graphql.derived_add_enum_value")?
+    let b = std.meta.builder(s)
+    let named_as = std.meta.attr_str(std.meta.def_attrs(s, s.target), "name", "")?
+    let type_name = if named_as.is_empty() { info.name.clone() } else { named_as }
+    let doc = info.doc
+    let as_input = std.meta.param(mut b, 0)
+    let api = std.meta.param(mut b, 0)
+    let input = std.meta.param(mut b, 1)
+    let steps: Vec<std.meta.Expr> = []
+    let is_enum = false
+    match info.shape {
+        .Struct { fields, .. } => {
+            for f in fields {
+                if std.meta.attr_bool(f.attrs, "hide")? { continue }
+                let ty = f.ty
+                let key = f.name
+                let given = std.meta.attr_str(f.attrs, "name", "")?
+                let why = std.meta.attr_str(f.attrs, "deprecated", "")?
+                let id = std.meta.attr_bool(f.attrs, "id")?
+                let about = f.doc
+                steps.push(quote { $(property)::<$(ty)>(mut $api, $(property_of) { owner: $type_name, key: $key, given: $given, description: $about, deprecated: $why, id: $id }, $input) })
+            }
+            if steps.is_empty() { fail refuse_derive("", "a GraphQL type needs a field that is not hidden") }
+        }
+        .Enum { variants, .. } => {
+            is_enum = true
+            for v in variants {
+                if !v.fields.is_empty() { fail refuse_derive(v.name, "a GraphQL enum has no variants with fields") }
+                let variant = v.name
+                let about = v.doc
+                steps.push(quote { $(enum_value)(mut $api, $(value_of_enum) { owner: $type_name, variant: $variant, owner_description: $doc, description: $about }) })
+            }
+        }
+        _ => fail refuse_derive("", "derive artery.graphql.Type on a struct or an enum")
+    }
+    let reference = if is_enum { quote { $(enum_ref)($type_name, $as_input) } } else { quote { $(struct_ref)($type_name, $as_input) } }
+    let all = std.meta.block_stmts(mut b, steps)
+    let describe = if is_enum { all } else { quote { if $(begin)(mut $api, $type_name, $doc, $input) { $all } } }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "type_ref", overflow: .Default, body: reference },
+        std.meta.ImplFn { name: "describe", overflow: .Default, body: describe },
+    ])
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_service(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_service(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}
+
+priv fn read_param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
+}
+
+/// The element type of a `Vec<T>` or `[T]`.
+priv fn element_of(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    match std.meta.ty_node(s, ty) {
+        .Named { def, args } => if std.meta.def_info(s, def).path == "std.Vec" && args.len() == 1 { .Some(args[0]) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn plan_service(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else {
+        fail refuse_derive("", "derive artery.graphql.Service on a service")
+    }
+    let is_query = std.meta.declared_use(s, "artery.graphql.query")?
+    let is_mutation = std.meta.declared_use(s, "artery.graphql.mutation")?
+    let is_field = std.meta.declared_use(s, "artery.graphql.field")?
+    let api_def = std.meta.declared_use(s, "artery.graphql.Api")?
+    let failure = std.meta.declared_use(s, "artery.graphql.Failure")?
+    let value_def = std.meta.declared_use(s, "std.json.Value")?
+    let new_api = std.meta.declared_use(s, "artery.graphql.derived_new_api")?
+    let operation = std.meta.declared_use(s, "artery.graphql.derived_add_operation")?
+    let operation_of = std.meta.declared_use(s, "artery.graphql.DerivedOperation")?
+    let add_argument = std.meta.declared_use(s, "artery.graphql.derived_add_argument")?
+    let finish = std.meta.declared_use(s, "artery.graphql.derived_finish")?
+    let read = std.meta.declared_use(s, "artery.graphql.derived_argument")?
+    let answer = std.meta.declared_use(s, "artery.graphql.derived_answer")?
+    let missing = std.meta.declared_use(s, "artery.graphql.derived_no_operation")?
+    let b = std.meta.builder(s)
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let api_ty = std.meta.push_ty(mut b, .Named { def: api_def, args: [] })
+    let value_ty = std.meta.push_ty(mut b, .Named { def: value_def, args: [] })
+    let service_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let service = s.target
+    let wanted = std.meta.param(mut b, 0)
+    let given_input = std.meta.param(mut b, 1)
+    let resolve = quote { $(missing)($wanted)? }
+    let api = std.meta.local(mut b, "api")
+    let steps: Vec<std.meta.Expr> = []
+
+    for op in ops {
+        let op_name = op.sig.name
+        let kind: Option<str> = .None
+        let args: Vec<std.meta.AttrArg> = []
+        for a in op.attrs {
+            let found: Option<str> = if a.by.id == is_query.id { .Some("Query") } else if a.by.id == is_mutation.id { .Some("Mutation") } else if a.by.id == is_field.id { .Some("") } else { .None }
+            if found.is_some() {
+                if kind.is_some() { fail refuse_derive(op_name, "an operation is a query, a mutation or a field, not two of them") }
+                kind = found
+                args = a.args.clone()
+            }
+        }
+        // An operation without a mark is an ordinary one of the service.
+        let .Some(root) = kind else { continue }
+        for arg in args {
+            if arg.key != "name" && arg.key != "deprecated" && arg.key != "authorized" && arg.key != "roles" {
+                fail refuse_derive(op_name, "unknown key `${arg.key}`: use name, deprecated, authorized or roles")
+            }
+        }
+        for failure_def in op.sig.fails {
+            if failure_def.id != failure.id {
+                fail refuse_derive(op_name, "an operation may fail only with artery.graphql.Failure, which says what the client may hear")
+            }
+        }
+        let ret = op.sig.return_type
+        let parent_ty = str_ty
+        let parents = ""
+        let first: u64 = 0
+        if root.is_empty() {
+            if op.sig.params.is_empty() { fail refuse_derive(op_name, "a field operation takes a Vec of parents first") }
+            let .Some(parent) = element_of(s, op.sig.params[0].ty) else {
+                fail refuse_derive(op_name, "a field operation takes a Vec of parents first")
+            }
+            let .Some(each) = element_of(s, ret) else {
+                fail refuse_derive(op_name, "a field operation returns a Vec, with one answer for each parent")
+            }
+            parent_ty = parent
+            parents = op.sig.params[0].name.clone()
+            first = 1
+        }
+        let answered = if root.is_empty() { element_of(s, ret) ?? ret } else { ret }
+        let name = std.meta.attr_str(args, "name", "")?
+        let why = std.meta.attr_str(args, "deprecated", "")?
+        let roles = std.meta.attr_str(args, "roles", "")?
+        let guarded = std.meta.attr_bool(args, "authorized")?
+        let doc = op.doc
+        steps.push(quote { $(operation)::<$(parent_ty), $(answered)>(mut $api, $(operation_of) { kind: $root, op: $op_name, parents: $parents, given: $name, description: $doc, deprecated: $why, roles: $roles, guarded: $guarded }) })
+        let call_args: Vec<std.meta.CallArg> = []
+        for i in 0..op.sig.params.len() {
+            let p = op.sig.params[i].clone()
+            if !std.meta.is_read(p.convention) { fail refuse_derive(op_name, "`${p.name}` cannot be mut or move") }
+            let ty = p.ty
+            let param = p.name
+            if i >= first { steps.push(quote { $(add_argument)::<$(ty)>(mut $api, $op_name, $param) }) }
+            call_args.push(std.meta.read_arg(quote { $(read)::<$(ty)>($given_input, $param)? }))
+        }
+        let call = if op.sig.fails.is_empty() {
+            quote { $service.$(op_name)(..$call_args) }
+        } else {
+            quote { $service.$(op_name)(..$call_args)? }
+        }
+        resolve = quote { if $wanted == $op_name { $(answer)::<$(ret)>($call)? } else { $resolve } }
+    }
+    if steps.is_empty() { fail refuse_derive("", "mark at least one operation with @artery.graphql.query") }
+    let described = std.meta.block_stmts(mut b, steps)
+    let start = quote { $(new_api)() }
+    let done = quote {
+        $described;
+        $(finish)(move $api)
+    }
+    let build = std.meta.let_expr(mut b, "api", api_ty, start, done)
+    let api_fn: std.meta.Item = .Fn { name: "${info.name}.graphql", params: [], return_type: api_ty, needs: [], overflow: .Default, body: build }
+    let resolve_fn: std.meta.Item = .Fn {
+        name: "${info.name}.resolve"
+        params: [read_param("op", str_ty), read_param("input", value_ty)]
+        return_type: value_ty
+        needs: [service_ty]
+        overflow: .Default
+        body: resolve
+    }
+    std.meta.items(b, [api_fn, resolve_fn])
+}

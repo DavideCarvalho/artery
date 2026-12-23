@@ -1,0 +1,292 @@
+namespace artery.broadcast
+
+/// Something published to a topic. Ids increase over the whole hub, so one number
+/// says where a listener of several topics stopped.
+@derive(Eq, Show)
+pub struct Event {
+    pub topic: str
+    pub name: str
+    pub data: str
+    pub id: u64
+}
+
+/// The limits of the in-memory broadcast.
+@derive(Copy)
+pub struct Config {
+    /// Events kept per topic for listeners that come back.
+    pub replay: u64 = 100
+    /// Bytes of data kept per topic for replay.
+    pub replay_bytes: u64 = 262_144
+    /// Topics with a replay buffer. The oldest one is forgotten past this.
+    pub replay_topics: u64 = 1_000
+    /// The largest `data` of one event.
+    pub max_data: u64 = 65_536
+    /// Topics one member may listen to.
+    pub topics_per_member: u64 = 64
+    /// Events waiting for one member before it counts as too slow.
+    pub max_pending: u64 = 1_000
+    /// The id before the first event. A server that restarts should start higher than
+    /// it ever got, such as from the wall clock, so old ids are reported as a gap.
+    pub start_id: u64 = 0
+}
+
+/// One event on its way to one member.
+@derive(Eq, Show)
+pub struct Delivery {
+    pub member: u64
+    pub event: Event
+}
+
+/// What `take` hands the server.
+pub struct Batch {
+    pub deliveries: Vec<Delivery>
+    /// Members whose queue overflowed. They have missed events and should be dropped.
+    pub lagged: Vec<u64>
+}
+
+/// The events a returning listener missed.
+pub struct Replay {
+    pub events: Vec<Event>
+    /// False when some events after the asked id are gone for good.
+    pub complete: bool
+}
+
+struct Ring {
+    events: Vec<Event>
+    bytes: u64
+    /// The highest id no longer in `events`.
+    floor: u64
+}
+
+struct Member {
+    topics: Vec<str>
+    pending: u64
+    lagged: bool
+}
+
+struct Hub {
+    config: Config
+    last: u64
+    /// The floor of every topic that has no buffer.
+    floor: u64
+    rings: Map<str, Ring>
+    listeners: Map<str, Vec<u64>>
+    members: Map<u64, Member>
+    queue: Vec<Delivery>
+    /// Members to report as too slow at the next `take`.
+    lagged: Vec<u64>
+}
+
+fn Hub.new(config: Config) -> Hub {
+    Hub {
+        config
+        last: config.start_id
+        floor: config.start_id
+        rings: Map.new()
+        listeners: Map.new()
+        members: Map.new()
+        queue: []
+        lagged: []
+    }
+}
+
+fn valid_name(name: str) -> bool {
+    if name.len() > MAX_TOPIC {
+        return false
+    }
+    for i in 0..name.len() {
+        if name.byte(i) < 32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Publish and answer the event's id, or 0 when the topic, name or data is refused.
+fn Hub.publish(mut h: Hub, topic: str, name: str, data: str) -> u64 {
+    if !valid_topic(topic) || !valid_name(name) || data.len() > h.config.max_data {
+        return 0
+    }
+    h.last += 1
+    let event = Event { topic: topic.clone(), name: name.clone(), data: data.clone(), id: h.last }
+    let max_pending = h.config.max_pending
+    let members: Vec<u64> = h.listeners.get_cloned(topic) ?? []
+    for member in members {
+        let state = h.members.remove(member)
+        let .Some(m) = move state else {
+            continue
+        }
+        if !m.lagged && m.pending < max_pending {
+            m.pending += 1
+            h.queue.push(Delivery { member, event: event.clone() })
+        } else if !m.lagged {
+            m.lagged = true
+            h.lagged.push(member)
+        }
+        h.members.insert(member, move m)
+    }
+    h.remember(move event)
+    h.last
+}
+
+fn Hub.remember(mut h: Hub, move event: Event) {
+    let topic = event.topic.clone()
+    let found = h.rings.remove(topic)
+    let ring: Ring = match move found {
+        .Some(r) => r
+        .None => Ring { events: [], bytes: 0, floor: h.floor }
+    }
+    ring.bytes += event.data.len()
+    ring.events.push(move event)
+    let drop = loop (n: u64 = 0, bytes: u64 = ring.bytes) {
+        let left = ring.events.len() - n
+        if left == 0 || (left <= h.config.replay && bytes <= h.config.replay_bytes) {
+            ring.bytes = bytes
+            break n
+        }
+        continue(n + 1, bytes - ring.events[n].data.len())
+    }
+    if drop > 0 {
+        ring.floor = ring.events[drop - 1].id
+        let kept: Vec<Event> = []
+        for i in drop..ring.events.len() {
+            kept.push(ring.events[i].clone())
+        }
+        ring.events = move kept
+    }
+    h.rings.insert(topic, move ring)
+    if h.rings.len() > h.config.replay_topics {
+        h.forget_oldest()
+    }
+}
+
+fn newest(ring: Ring) -> u64 {
+    if ring.events.len() > 0 { ring.events[ring.events.len() - 1].id } else { ring.floor }
+}
+
+/// Drop the buffer of the topic that has been quiet for longest.
+fn Hub.forget_oldest(mut h: Hub) {
+    let oldest: str = ""
+    let at = std.u64.MAX
+    for key in h.rings.keys_view() {
+        if h.rings.get_view(key) is .Some(ring) && newest(ring) < at {
+            at = newest(ring)
+            oldest = key.clone()
+        }
+    }
+    let gone = h.rings.remove(oldest)
+    if gone is .Some(ring) && newest(ring) > h.floor {
+        h.floor = newest(ring)
+    }
+}
+
+fn Hub.listener_count(h: Hub, topic: str) -> u64 {
+    match h.listeners.get_view(topic) {
+        .Some(list) => list.len()
+        .None => 0
+    }
+}
+
+/// Add `member` to `topic`. False when the topic is invalid or the member is full.
+fn Hub.join(mut h: Hub, topic: str, member: u64) -> bool {
+    if !valid_topic(topic) {
+        return false
+    }
+    let found = h.members.remove(member)
+    let m: Member = match move found {
+        .Some(m) => m
+        .None => Member { topics: [], pending: 0, lagged: false }
+    }
+    let joined = m.topics.contains(topic)
+    let room = m.topics.len() < h.config.topics_per_member
+    if !joined && room {
+        m.topics.push(topic.clone())
+        let list: Vec<u64> = h.listeners.remove(topic) ?? []
+        list.push(member)
+        h.listeners.insert(topic.clone(), move list)
+    }
+    h.members.insert(member, move m)
+    joined || room
+}
+
+fn Hub.unlisten(mut h: Hub, topic: str, member: u64) {
+    let found = h.listeners.remove(topic)
+    let .Some(list) = move found else {
+        return
+    }
+    list.retain({ other => other != member })
+    if list.len() > 0 {
+        h.listeners.insert(topic.clone(), move list)
+    }
+}
+
+/// Remove `member` from `topic`, dropping what was queued from it. True if it listened.
+fn Hub.leave(mut h: Hub, topic: str, member: u64) -> bool {
+    let found = h.members.remove(member)
+    let .Some(m) = move found else {
+        return false
+    }
+    let joined = m.topics.contains(topic)
+    m.topics.retain({ other => other != topic })
+    h.members.insert(member, move m)
+    if joined {
+        h.unlisten(topic, member)
+        h.queue.retain({ d => d.member != member || d.event.topic != topic })
+    }
+    joined
+}
+
+/// Forget `member` and answer the topics it listened to.
+fn Hub.leave_all(mut h: Hub, member: u64) -> Vec<str> {
+    let found = h.members.remove(member)
+    let .Some(m) = move found else {
+        return []
+    }
+    for topic in m.topics {
+        h.unlisten(topic, member)
+    }
+    h.queue.retain({ d => d.member != member })
+    m.topics.clone()
+}
+
+/// The events of `topics` after id `after`, oldest first.
+fn Hub.replay(h: Hub, topics: Vec<str>, after: u64) -> Replay {
+    let complete = after <= h.last
+    let events: Vec<Event> = []
+    let seen: Set<str> = Set.new()
+    for topic in topics {
+        if !seen.insert(topic.clone()) {
+            continue
+        }
+        match h.rings.get_view(topic) {
+            .Some(ring) => {
+                if after < ring.floor {
+                    complete = false
+                }
+                for event in ring.events {
+                    if event.id > after {
+                        events.push(event.clone())
+                    }
+                }
+            }
+            .None => {
+                if after < h.floor {
+                    complete = false
+                }
+            }
+        }
+    }
+    events.sort_by({ a, b => a.id.cmp(b.id) })
+    Replay { events, complete }
+}
+
+fn Hub.take(mut h: Hub) -> Batch {
+    for d in h.queue {
+        let found = h.members.remove(d.member)
+        if move found is .Some(m) {
+            m.pending = 0
+            h.members.insert(d.member, move m)
+        }
+    }
+    Batch { deliveries: std.mem.take(mut h.queue), lagged: std.mem.take(mut h.lagged) }
+}

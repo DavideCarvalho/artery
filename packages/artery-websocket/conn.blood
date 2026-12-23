@@ -1,0 +1,285 @@
+namespace artery.websocket
+
+/// The limits of one socket.
+@derive(Copy)
+pub struct Limits {
+    /// The largest payload of one frame.
+    pub max_frame: u64 = 65_536
+    /// The largest message, all its fragments together.
+    pub max_message: u64 = 65_536
+    /// The most fragments of one message.
+    pub max_fragments: u64 = 1_024
+    /// Bytes waiting to be written before the peer counts as too slow.
+    pub max_queue: u64 = 1_048_576
+    /// Quiet time before the server pings.
+    pub ping_ms: u64 = 20_000
+    /// Time a ping has to be answered.
+    pub pong_ms: u64 = 10_000
+    /// Time a closing handshake has to finish.
+    pub close_ms: u64 = 2_000
+    /// Time a write may make no progress.
+    pub write_ms: u64 = 10_000
+}
+
+/// Something the peer did that the server has to act on.
+@derive(Eq, Show)
+pub enum Input {
+    /// A whole text message.
+    Message { text: str }
+    /// The socket is closing with this code, by the peer's choice or ours.
+    Closing { code: u16 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Open
+    /// We sent a close and wait for the peer's.
+    CloseSent
+    /// Nothing more to read. Close once `tx` is written.
+    Done
+}
+
+/// The protocol state of one server-side socket. It does no I/O: feed it what
+/// arrived with `receive` and write what `pending` holds.
+pub struct Conn {
+    pub limits: Limits
+    pub state: State
+    rx: std.bytes.Bytes
+    message: std.bytes.Bytes
+    /// The opcode of the message being assembled, or 0.
+    partial: u8
+    fragments: u64
+    pub tx: std.bytes.Bytes
+    pub sent: u64
+    heard_ms: u64
+    pinged_ms: Option<u64>
+    /// Since when the current wait (close or stalled write) has been running.
+    deadline: Option<u64>
+}
+
+pub fn Conn.new(limits: Limits, now_ms: u64) -> Conn {
+    Conn {
+        limits
+        state: .Open
+        rx: std.bytes.Bytes.new()
+        message: std.bytes.Bytes.new()
+        partial: 0
+        fragments: 0
+        tx: std.bytes.Bytes.new()
+        sent: 0
+        heard_ms: now_ms
+        pinged_ms: .None
+        deadline: .None
+    }
+}
+
+/// Bytes queued and not yet written.
+pub fn Conn.queued(c: Conn) -> u64 {
+    c.tx.len() - c.sent
+}
+
+/// Tell the connection that `n` queued bytes reached the socket.
+pub fn Conn.wrote(mut c: Conn, n: u64, now_ms: u64) {
+    c.sent += n
+    if c.sent >= c.tx.len() {
+        c.tx.clear()
+        c.sent = 0
+        if c.state == State.Open {
+            c.deadline = .None
+        }
+    } else {
+        if c.sent > 65_536 {
+            c.tx.consume(c.sent)
+            c.sent = 0
+        }
+        if n > 0 && c.state == State.Open {
+            c.deadline = .Some(now_ms + c.limits.write_ms)
+        }
+    }
+}
+
+/// Note that a write made no progress, which starts the write deadline.
+pub fn Conn.stalled(mut c: Conn, now_ms: u64) {
+    if c.deadline.is_none() {
+        c.deadline = .Some(now_ms + c.limits.write_ms)
+    }
+}
+
+/// Queue a text message. False, with nothing queued, when the socket is closing or
+/// the queue is over its limit: such a peer should be dropped.
+pub fn Conn.send(mut c: Conn, text: str) -> bool {
+    if c.state != State.Open || c.queued() + text.len() > c.limits.max_queue {
+        return false
+    }
+    let payload = std.bytes.Bytes.with_capacity(text.len())
+    payload.push_str(text)
+    encode(mut c.tx, TEXT, payload.view_of())
+    true
+}
+
+fn Conn.queue_close(mut c: Conn, code: u16) {
+    let payload = std.bytes.Bytes.new()
+    if code != 1005 {
+        payload.push_byte((code >> 8).to_u8())
+        payload.push_byte((code & 255).to_u8())
+    }
+    encode(mut c.tx, CLOSE, payload.view_of())
+}
+
+/// Start the closing handshake with `code`.
+pub fn Conn.close(mut c: Conn, code: u16, now_ms: u64) {
+    if c.state != State.Open {
+        return
+    }
+    c.queue_close(code)
+    c.state = .CloseSent
+    c.deadline = .Some(now_ms + c.limits.close_ms)
+}
+
+/// End because of what the peer sent: send the code and read no more.
+fn Conn.fault(mut c: Conn, code: u16, now_ms: u64, mut out: Vec<Input>) {
+    c.close(code, now_ms)
+    c.state = .Done
+    c.rx.clear()
+    c.message.clear()
+    out.push(Input.Closing { code })
+}
+
+fn close_code(payload: [u8]) -> u16 {
+    if payload.len == 0 {
+        return 1005
+    }
+    if payload.len == 1 {
+        return 1002
+    }
+    let code: u16 = payload[0].to_u16() * 256 + payload[1].to_u16()
+    let known = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+    if !known {
+        return 1002
+    }
+    if !std.bytes.is_valid_utf8(payload[2..payload.len]) {
+        return 1007
+    }
+    code
+}
+
+fn Conn.frame(mut c: Conn, fin: bool, opcode: u8, payload: std.bytes.Bytes, now_ms: u64, mut out: Vec<Input>) {
+    if opcode == PING {
+        if c.state == State.Open {
+            if c.queued() + payload.len() > c.limits.max_queue {
+                c.fault(1008, now_ms, mut out)
+            } else {
+                encode(mut c.tx, PONG, payload.view_of())
+            }
+        }
+        return
+    }
+    if opcode == PONG {
+        c.pinged_ms = .None
+        return
+    }
+    if opcode == CLOSE {
+        let code = close_code(payload.view_of())
+        if c.state == State.Open {
+            c.queue_close(code)
+            c.deadline = .Some(now_ms + c.limits.close_ms)
+            out.push(Input.Closing { code })
+        }
+        c.state = .Done
+        c.rx.clear()
+        return
+    }
+    // Data after our close is read and thrown away.
+    if c.state != State.Open {
+        return
+    }
+    if (opcode == CONTINUATION) == (c.partial == 0) {
+        c.fault(1002, now_ms, mut out)
+        return
+    }
+    if opcode != CONTINUATION {
+        c.partial = opcode
+    }
+    if c.partial == BINARY {
+        c.fault(1003, now_ms, mut out)
+        return
+    }
+    c.fragments += 1
+    if c.message.len() + payload.len() > c.limits.max_message || c.fragments > c.limits.max_fragments {
+        c.fault(1009, now_ms, mut out)
+        return
+    }
+    c.message.push_bytes(payload.view_of())
+    if !fin {
+        return
+    }
+    c.partial = 0
+    c.fragments = 0
+    if !std.bytes.is_valid_utf8(c.message.view_of()) {
+        c.fault(1007, now_ms, mut out)
+        return
+    }
+    out.push(Input.Message { text: std.bytes.to_str(c.message.view_of()) ?? "" })
+    c.message.clear()
+}
+
+/// Take bytes from the peer and answer what they completed. Pings are answered
+/// here.
+pub fn Conn.receive(mut c: Conn, bytes: [u8], now_ms: u64) -> Vec<Input> {
+    let out: Vec<Input> = []
+    if c.state == State.Done {
+        return out
+    }
+    c.heard_ms = now_ms
+    c.pinged_ms = .None
+    c.rx.push_bytes(bytes)
+    let at: u64 = 0
+    while c.state != State.Done && at < c.rx.len() {
+        let room = c.limits.max_message - c.message.len()
+        let max = if room < c.limits.max_frame { room } else { c.limits.max_frame }
+        let next = decode(c.rx.view_of()[at..c.rx.len()], max)
+        match move next {
+            .Incomplete => {
+                break
+            }
+            .Fail { code } => {
+                c.fault(code, now_ms, mut out)
+                at = 0
+            }
+            .Frame { fin, opcode, payload, used } => {
+                at += used
+                c.frame(fin, opcode, payload, now_ms, mut out)
+            }
+        }
+    }
+    if c.state == State.Done {
+        c.rx.clear()
+    } else if at > 0 {
+        c.rx.consume(at)
+    }
+    out
+}
+
+/// Run the timers. False means the peer is gone or too slow: drop it.
+pub fn Conn.tick(mut c: Conn, now_ms: u64) -> bool {
+    if c.deadline is .Some(due) && now_ms >= due {
+        return false
+    }
+    if c.state != State.Open {
+        return true
+    }
+    if c.pinged_ms is .Some(at) {
+        return now_ms < at + c.limits.pong_ms
+    }
+    if now_ms >= c.heard_ms + c.limits.ping_ms {
+        c.pinged_ms = .Some(now_ms)
+        let payload = std.bytes.Bytes.new()
+        encode(mut c.tx, PING, payload.view_of())
+    }
+    true
+}
+
+/// Whether the socket can be closed: the handshake is over and nothing is queued.
+pub fn Conn.finished(c: Conn) -> bool {
+    c.state == State.Done && c.queued() == 0
+}

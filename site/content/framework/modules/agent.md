@@ -1,71 +1,52 @@
+## Where things live
+
+The agent is the loop and what governs it. Messages and models are in
+[`artery.ai`](../artery-ai/README.md); tools and schemas are in
+[`artery.mcp`](../artery-mcp/README.md). This package depends on both and on `artery.diagnostics`.
+
+| File | Contents |
+| --- | --- |
+| `types.blood` | `AgentError`, `RunStatus`, `RunMetrics`, `find_opt` |
+| `tool_calls.blood` | `call_result`, `invoke_tool` |
+| `governance.blood` | budgets/policy, confirmation subjects/tokens, proposal book, outcomes |
+| `runner.blood` | `LoopConfig`, `run_agent` |
+| `guardrails.blood` | injection/tool-poisoning/PII/secret/keyword detectors, vault, redaction, rule scan |
+
+## Moved in 0.4.0
+
+A breaking change: there are no aliases under the old names.
+
+| Was in `artery.agent` | Now |
+| --- | --- |
+| `Schema`, `ValidationIssue`, `validate_schema`, `validate_args`, `issues_summary` | `artery.mcp` |
+| `ToolKind`, `ToolDef`, `ToolRequest`, `ToolRegistry`, `normalize_tool_output`, `parse_json_opt` | `artery.mcp` |
+| `AgentError.DuplicateTool` | `artery.mcp.ToolError.DuplicateTool`, what `register` now fails with |
+| `ToolRegistry.call_result(call, exec)` | `artery.agent.call_result(registry, call, exec)` |
+| `ToolRegistry.invoke(name, args, exec)` | `artery.agent.invoke_tool(registry, name, args, exec)` |
+| `Role`, `Message`, `MessageUsage`, `ToolCall`, `ToolResult`, `Conversation` | `artery.ai` |
+| `ModelRequest`, `ModelTurn`, `ModelProvider`, `ScriptedModel` | `artery.ai` |
+| `HistoryWindow` and the rest of `history.blood` | `artery.ai` |
+| `extract_json`, `repair_instruction`, `DEFAULT_STRUCTURED_OUTPUT_INSTRUCTION`, `StructuredOutputFailure` | `artery.ai` |
+| `ModelProvider.complete ... fails { AgentError }` | `fails { artery.ai.AiError }`; the loop still raises `AgentError.Model` |
+| `AgentError.Disabled`, `AgentError.InvalidInput` | removed, nothing raised them |
+| `tool_called` event on module `agent` | on module `mcp` |
+
 ## Public API
 
-### Messages and tools (`types.blood`, `registry.blood`, `schema.blood`)
+### Errors, runs and tool calls (`types.blood`, `tool_calls.blood`)
 
 ```blood
-AgentError: NotFound | DuplicateTool | Disabled | Forbidden | InvalidInput | InvalidArgs |
-            MaxStepsExceeded | BudgetExceeded | ProposalNotApproved | ProposalState |
-            ProposalExpired | InvalidToken | StructuredOutput | Model | EmptySecret
+AgentError: NotFound | Forbidden | InvalidArgs | MaxStepsExceeded | BudgetExceeded |
+            ProposalNotApproved | ProposalState | ProposalExpired | InvalidToken |
+            StructuredOutput | Model | EmptySecret
 error_message(AgentError) -> str
 
-Role: System | User | Assistant | Tool
-MessageUsage.new(input_tokens: u64, output_tokens: u64) -> MessageUsage
-ToolCall.new(id: str, name: str, arguments: str) -> ToolCall
-ToolResult.ok(tool_call_id: str, name: str, output: str) -> ToolResult
-ToolResult.failed(tool_call_id: str, name: str, error: str) -> ToolResult
-Message.system/user/assistant(content: str) -> Message
-Message.assistant_with_calls(content: str, calls: Vec<ToolCall>) -> Message
-Message.tool_result(tool_call_id: str, name: str, output: str) -> Message
-Conversation.new() -> Conversation
-Conversation.push/user/assistant/system/tool_result(...)
-Conversation.len/is_empty/last(...)
 RunStatus: Completed | AwaitingConfirmation
 RunMetrics { steps, model_calls, tool_calls, tool_errors, denied_calls,
              confirmations_requested, input_tokens, output_tokens, elapsed_ms }
 
-Schema.any() / object() / string() / number() / integer() / boolean() / null()
-Schema.array(item: Schema) -> Schema
-Schema.with_properties(s, properties: Map<str, Schema>, required: Vec<str>) -> Schema
-Schema.closed_object(properties: Map<str, Schema>, required: Vec<str>) -> Schema
-Schema.with_enum(s, values: Vec<str>) -> Schema
-Schema.with_description(s, description: str) -> Schema
-Schema.with_bounds(s, minimum: f64, maximum: f64) -> Schema
-Schema.with_length(s, min_length: u64, max_length: u64) -> Schema
-validate_schema(schema: Schema, value: std.json.Value) -> Vec<ValidationIssue>
-validate_args(schema: Schema, args: str) -> Result<std.json.Value, Vec<ValidationIssue>>
-issues_summary(issues: Vec<ValidationIssue>) -> str
-
-ToolKind: Read | Action
-ToolDef.read(name: str, description: str, input: Schema) -> ToolDef
-ToolDef.action(name: str, description: str, input: Schema) -> ToolDef
-ToolDef.with_roles(t, roles: Vec<str>) / with_enabled(t, enabled: bool)
-ToolDef.with_confirm(t, confirm: bool) -> ToolDef
-ToolRegistry.new() -> ToolRegistry
-ToolRegistry.register(mut r, def: ToolDef) -> () fails { AgentError }
-ToolRegistry.unregister(mut r, name: str) -> bool
-ToolRegistry.has/get/len/all/definitions(...)
-ToolRegistry.call(this, name: str, args: str, exec: (ToolRequest) -> Result<str, str>) -> Result<str, str>
-ToolRegistry.call_result(this, call: ToolCall, exec) -> ToolResult
-ToolRegistry.invoke(this, name: str, args: str, exec) -> ToolResult
-normalize_tool_output(output: str) -> str
-```
-
-### History and structured output (`history.blood`, `structured.blood`)
-
-```blood
-estimate_message_tokens(message: Message) -> u64
-HistoryWindow { max_messages: u64 = 40, max_tokens: u64 = 0, keep_system: bool = true }
-HistoryWindow.select(w: HistoryWindow, messages: Vec<Message>) -> HistorySelection
-ToolCallStatus: Executed | AutoExecuted | Failed | Rejected | Expired
-ToolCallOutcome.new(call_id: str, status: ToolCallStatus) -> ToolCallOutcome
-dangling_tool_call_ids(messages: Vec<Message>) -> Vec<str>
-settle_dangling_tool_calls(messages: Vec<Message>, outcomes: Vec<ToolCallOutcome>) -> Vec<Message>
-UNFINISHED_TOOL_CALL / DECLINED_TOOL_CALL / EXPIRED_TOOL_CALL : str
-
-DEFAULT_STRUCTURED_OUTPUT_INSTRUCTION : str
-StructuredOutputFailure { issues, text, attempts }
-extract_json(text: str) -> Option<std.json.Value>
-repair_instruction(instruction: str, issues: Vec<ValidationIssue>) -> str
+call_result(registry, call: artery.ai.ToolCall, exec) -> artery.ai.ToolResult
+invoke_tool(registry, name: str, args: str, exec) -> artery.ai.ToolResult
 ```
 
 ### Governance (`governance.blood`)
@@ -112,32 +93,18 @@ ProposalBook.execute(mut this, id: str, registry: ToolRegistry,
 ### Agent loop (`runner.blood`)
 
 ```blood
-ModelRequest { system, messages, tools, purpose, output_schema, ... }
-ModelRequest.chat(system: str, messages: Vec<Message>, tools: Vec<ToolDef>) -> ModelRequest
-ModelRequest.structured(system: str, messages: Vec<Message>, schema: Schema) -> ModelRequest
-ModelTurn.new(text: str) -> ModelTurn
-ModelTurn.with_usage(t, input_tokens: u64, output_tokens: u64) -> ModelTurn
-ModelTurn.with_calls(t, calls: Vec<ToolCall>) -> ModelTurn
-ModelTurn.with_structured(t, value: std.json.Value) -> ModelTurn
-
-pub trait ModelProvider {
-    fn complete(mut model: Self, request: ModelRequest) -> ModelTurn fails { AgentError }
-}
-ScriptedModel.new(turns: Vec<ModelTurn>) -> ScriptedModel
-ScriptedModel.push / requests / remaining(...)
-
 LoopConfig { system, structured_output, structured_repairs = 1, started_at_ms,
              actor_id, tenant_ref, run_id, confirm_ttl_ms, actor_roles,
              from_transcript, transcript }
 LoopConfig.new() / with_system / with_structured_output / with_structured_repairs
 AgentRunResult { status, text, messages, metrics, structured, proposal_id, receipts }
-restatement_messages(messages: Vec<Message>, answer: str, from_transcript: bool) -> Vec<Message>
+restatement_messages(messages, answer: str, from_transcript: bool) -> Vec<artery.ai.Message>
 SKIPPED_FOR_CONFIRMATION : str
 
-run_agent<M: ModelProvider>(
+run_agent<M: artery.ai.ModelProvider>(
     mut model: M,
-    registry: ToolRegistry,
-    exec: (ToolRequest) -> Result<str, str>,
+    registry: artery.mcp.ToolRegistry,
+    exec: (artery.mcp.ToolRequest) -> Result<str, str>,
     mut proposals: ProposalBook,
     user_text: str,
     config: LoopConfig,
@@ -223,18 +190,6 @@ scan_with(rules: Vec<GuardrailRule>, ctx: ScanContext, segments: Vec<Segment>, m
   the canonical JSON of the subject (sorted keys via `canonical_json`). An empty
   secret fails `EmptySecret`; malformed tokens never verify. `ConfirmTokenStore`
   tracks one-time claim hashes, release and expiry purge.
-- **History**: `max_messages` and `max_tokens` both apply; whichever drops more
-  wins; the newest message always rides; leading system messages stay pinned
-  outside the budget. A kept tail never starts on a tool message (its assistant
-  call is pulled back in). `settle_dangling_tool_calls` fills missing results
-  from known outcomes, using the exported `UNFINISHED_TOOL_CALL` /
-  `DECLINED_TOOL_CALL` / `EXPIRED_TOOL_CALL` notes.
-- **Structured output**: after the final answer, the model is asked to restate
-  it as JSON matching the schema (preferring provider-reported `structured`
-  data, otherwise `extract_json` from text including fenced code blocks).
-  Failed validation adds a repair instruction with the issues; total attempts
-  are `1 + structured_repairs` before `StructuredOutput` is raised. The
-  synthetic call id is `structured-<run_id>`.
 - **Guardrails**: `score_injection` combines weighted phrase/pattern signals
   (English, Portuguese, Spanish instruction overrides, prompt-leak requests,
   jailbreak personas, role tokens, exfiltration markdown, HTML-comment
@@ -251,15 +206,10 @@ scan_with(rules: Vec<GuardrailRule>, ctx: ScanContext, segments: Vec<Segment>, m
   evaluation, `Block`/`Approve` are decisive, `Redact` rewrites segments, and
   history-only (`fresh = false`) content downgrades `Block`/`Approve` to one-way
   redaction.
-- **Schemas**: the JSON-Schema subset supports primitive types, open objects,
-  closed objects (`additionalProperties: false`), arrays, string enums, numeric
-  bounds and string length bounds; unknown keywords are ignored. Validation
-  issues carry a `$.path` and a human message; arguments must parse as JSON
-  before validation.
-
 ## Events
 
-Published through `artery.diagnostics.Events` under the module name `agent`. Functions that emit
+Published through `artery.diagnostics.Events` under the module name `agent`, except `tool_called`,
+which the tool registry publishes under `mcp`. Functions that emit
 declare `needs { artery.diagnostics.Events }`; `Events.Silent` drops everything.
 
 | Event | When it fires | Fields |
@@ -278,15 +228,13 @@ unknown or disabled tools and calls with invalid arguments publish nothing.
 
 ## Deliberately left out
 
-**Ported**: message/tool types and JSON round-tripping, schema validation, tool
-registry and invocation helpers, deterministic agent loop with pluggable and
-scripted models, history window and dangling tool-call repair, structured output
-with extraction/repair, budgets and role/allow/deny policy, confirmation
+**Ported** (with `artery.ai` and `artery.mcp`): deterministic agent loop with pluggable and
+scripted models, structured output, budgets and role/allow/deny policy, confirmation
 proposals/tokens/approval/rejection/execution/outcomes/receipts, and the
 guardrails engine (injection, tool poisoning, PII, secrets, keywords, vault,
 redaction, overlap resolution, rule scanning).
 
-**Omitted** (out of scope for this pure core): real LLM provider clients, MCP,
+**Omitted** (out of scope for this pure core): real LLM provider clients,
 async/streaming/SSE transports, durable checkpointing, authz middleware
 integration, dashboard/React UI, AdonisJS IoC provider, Telescope,
 Lucid/Redis storage drivers, custom/async detector registries, FFI
@@ -299,9 +247,10 @@ blood test packages/artery-agent
 blood test --engine vm packages/artery-agent
 ```
 
-The suite has 77 tests on the native engine. The 4 in `events_tests.blood` record events, which
-the VM engine refuses; the other 73 pass on both engines.
+The suite has 52 tests. The 4 in `events_tests.blood` record events, which the VM engine
+refuses; the other 48 pass on both engines. The rest of what was 77 tests moved with the code:
+11 to `artery.mcp` (schema 6, registry 5) and 14 to `artery.ai` (history 7, structured 3, types 4).
 
 ## Module layout
 
-Package `artery-agent` (implementation in `governance.blood`, `guardrails.blood`, `history.blood`, `registry.blood`, `runner.blood`, `schema.blood`, `structured.blood`, `types.blood`; tests in `events_tests.blood`, `governance_tests.blood`, `guardrails_tests.blood`, `history_tests.blood`, `registry_tests.blood`, `runner_tests.blood`, `schema_tests.blood`, `structured_tests.blood`, `types_tests.blood`).
+Package `artery-agent` (implementation in `governance.blood`, `guardrails.blood`, `runner.blood`, `tool_calls.blood`, `types.blood`; tests in `events_tests.blood`, `governance_tests.blood`, `guardrails_tests.blood`, `runner_tests.blood`, `tool_calls_tests.blood`, `types_tests.blood`).

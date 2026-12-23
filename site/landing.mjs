@@ -1,19 +1,22 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.3.0 --name artery.lock --path packages/artery-lock'
+const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.4.0 --name artery.lock --path packages/artery-lock'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 // What an app needs, and the modules that are the answer.
 const NEEDS = [
   ['A database', ['orm', 'config-sql']],
   ['A server', ['server', 'http', 'inertia']],
+  ['An API', ['graphql', 'filter']],
   ['Login', ['authkit', 'session', 'hash']],
   ['Permissions', ['authz']],
   ['Payments', ['payments']],
   ['Speed', ['cache', 'limiter', 'lock']],
   ['Long-running work', ['durable', 'resilience']],
-  ['Files and content', ['media', 'cms', 'collaboration']],
+  ['Real time', ['websocket', 'sse', 'broadcast', 'collaboration']],
+  ['Files and content', ['media', 'cms']],
   ['Safe releases', ['flags', 'config']],
+  ['AI', ['agent', 'mcp', 'ai']],
   ['Answers at 3 a.m.', ['telescope', 'events']],
 ]
 
@@ -61,7 +64,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="hero-copy">
       <h1 class="hero-h1" id="hero-title"><span class="hero-title"><span class="hero-title-text" data-text="ARTERY">Artery</span></span>
       <span class="hero-tagline">the <em>framework</em> for Blood. <span class="uline">Batteries included</span>.</span></h1>
-      <p class="hero-lead">An ORM, an HTTP server, auth, payments, cache, durable workflows and the rest of ${modules.length} modules. Written together, tested together, and they already know how to work with each other.</p>
+      <p class="hero-lead">An ORM, GraphQL, a server with WebSocket, auth, payments, cache, durable workflows and the rest of ${modules.length} modules. Written together, tested together, and they already know how to work with each other.</p>
       <div class="hero-cta">
         <a class="btn btn-red" href="docs/start/">Get started</a>
         <a class="btn btn-ghost" href="#modules">See the modules</a>

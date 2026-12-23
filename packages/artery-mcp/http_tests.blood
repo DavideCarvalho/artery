@@ -1,0 +1,196 @@
+namespace artery.mcp
+
+priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+priv fn web_server() -> McpServer fails { ToolError } {
+    let tools = Toolset { lib: "web", title: "Web", tools: [ToolDef.read("echo", "Echo", Schema.object())] }
+    McpServer.new(McpServerInfo { name: "test", version: "1" }, [tools])?
+}
+
+priv fn echo(request: ToolRequest) -> Result<str, ToolFailure> {
+    .Ok(request.name.clone())
+}
+
+priv fn message(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn post(body: str) -> McpHttpRequest {
+    McpHttpRequest {
+        method: "POST",
+        body: body.clone(),
+        accept: .Some("application/json, text/event-stream"),
+        content_type: .Some("application/json"),
+    }
+}
+
+/// A 2026-07-28 request with the headers its body asks for.
+priv fn modern(method: str, fields: str, name: Option<str>) -> McpHttpRequest {
+    McpHttpRequest {
+        protocol_version: .Some("2026-07-28"),
+        mcp_method: .Some(method.clone()),
+        mcp_name: name.clone(),
+        ..post(message(method, "{$fields$META}"))
+    }
+}
+
+priv fn echo_call() -> McpHttpRequest {
+    modern("tools/call", "\"name\":\"web_echo\",", .Some("web_echo"))
+}
+
+priv fn ask(request: McpHttpRequest) -> McpHttpReply needs { artery.diagnostics.Events } fails { ToolError } {
+    web_server()?.handle_http(request, ["https://app.example.com"], Caller { id: "ana" }, echo)
+}
+
+priv fn error_code(reply: McpHttpReply) -> i64 {
+    let value = parse_json_opt(reply.body) ?? std.json.Value.Null
+    let .Some(error) = value.get_view("error") else { return 0 }
+    let .Some(code) = error.get_view("code") else { return 0 }
+    code.as_i64() ?? 0
+}
+
+priv fn result_field(reply: McpHttpReply, key: str) -> str {
+    let value = parse_json_opt(reply.body) ?? std.json.Value.Null
+    let .Some(result) = value.get_view("result") else { return "" }
+    let .Some(field) = result.get_view(key) else { return "" }
+    field.encode()
+}
+
+test "server/discover lists every revision and carries the per-request fields" {
+    provide { artery.diagnostics.Events.Silent } {
+        let reply = ask(modern("server/discover", "", .None))?
+        assert reply.status == 200
+        assert reply.content_type == "application/json"
+        assert result_field(reply, "resultType") == "\"complete\""
+        assert result_field(reply, "supportedVersions") == "[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"]"
+        assert result_field(reply, "capabilities") == "{\"tools\":{}}"
+        assert result_field(reply, "cacheScope") == "\"private\""
+        assert result_field(reply, "ttlMs") == "0"
+        assert result_field(reply, "_meta").contains("io.modelcontextprotocol/serverInfo")
+    }
+}
+
+test "tools are listed and called without initialize" {
+    provide { artery.diagnostics.Events.Silent } {
+        let listed = ask(modern("tools/list", "", .None))?
+        assert listed.status == 200
+        assert result_field(listed, "tools").contains("web_echo")
+        assert result_field(listed, "ttlMs") == "0"
+        let called = ask(echo_call())?
+        assert called.status == 200
+        assert result_field(called, "resultType") == "\"complete\""
+        assert result_field(called, "isError") == "false"
+    }
+}
+
+test "an unknown tool is a 200 error and an unserved method a 404" {
+    provide { artery.diagnostics.Events.Silent } {
+        let unknown = ask(modern("tools/call", "\"name\":\"web_nope\",", .Some("web_nope")))?
+        assert unknown.status == 200
+        assert error_code(unknown) == -32602
+        for method in ["initialize", "ping", "subscriptions/listen", "resources/list"] {
+            let reply = ask(modern(method, "", .None))?
+            assert reply.status == 404
+            assert error_code(reply) == -32601
+        }
+    }
+}
+
+test "headers must say what the body says" {
+    provide { artery.diagnostics.Events.Silent } {
+        let wrong: Vec<McpHttpRequest> = [
+            McpHttpRequest { protocol_version: .None, ..echo_call() },
+            McpHttpRequest { protocol_version: .Some("2025-11-25"), ..echo_call() },
+            McpHttpRequest { mcp_method: .None, ..echo_call() },
+            McpHttpRequest { mcp_method: .Some("tools/list"), ..echo_call() },
+            McpHttpRequest { mcp_name: .None, ..echo_call() },
+            McpHttpRequest { mcp_name: .Some("web_other"), ..echo_call() },
+            McpHttpRequest { mcp_name: .Some("=?base64?!!!?="), ..echo_call() },
+        ]
+        for request in wrong {
+            let reply = ask(request)?
+            assert reply.status == 400
+            assert error_code(reply) == -32020
+        }
+        // "web_echo" in base64.
+        let encoded = ask(McpHttpRequest { mcp_name: .Some("=?base64?d2ViX2VjaG8=?="), ..echo_call() })?
+        assert encoded.status == 200
+    }
+}
+
+test "an unknown revision is refused with the ones served" {
+    provide { artery.diagnostics.Events.Silent } {
+        let body = message("tools/list", "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1900-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}")
+        let request = McpHttpRequest { protocol_version: .Some("1900-01-01"), mcp_method: .Some("tools/list"), ..post(body) }
+        let reply = ask(request)?
+        assert reply.status == 400
+        assert error_code(reply) == -32022
+        assert reply.body.contains("\"requested\":\"1900-01-01\"")
+        assert reply.body.contains("\"supported\":[\"2026-07-28\"")
+    }
+}
+
+test "a per-request message with missing metadata is invalid params and a 400" {
+    provide { artery.diagnostics.Events.Silent } {
+        let no_capabilities = message("tools/list", "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}")
+        let bare = message("tools/list", "{}")
+        for body in [no_capabilities, bare] {
+            let reply = ask(McpHttpRequest { protocol_version: .Some("2026-07-28"), mcp_method: .Some("tools/list"), ..post(body) })?
+            assert reply.status == 400
+            assert error_code(reply) == -32602
+        }
+        let discover = ask(post(message("server/discover", "{}")))?
+        assert discover.status == 400
+        assert error_code(discover) == -32602
+    }
+}
+
+test "handshake revisions keep their own answers" {
+    provide { artery.diagnostics.Events.Silent } {
+        let opened = ask(post(message("initialize", "{\"protocolVersion\":\"2025-11-25\"}")))?
+        assert opened.status == 200
+        assert result_field(opened, "protocolVersion") == "\"2025-11-25\""
+        assert result_field(opened, "resultType") == ""
+        let listed = ask(McpHttpRequest { protocol_version: .Some("2025-06-18"), ..post(message("tools/list", "{}")) })?
+        assert listed.status == 200
+        assert result_field(listed, "resultType") == ""
+        assert result_field(listed, "ttlMs") == ""
+        let unknown = ask(post(message("nope", "{}")))?
+        assert unknown.status == 200
+        assert error_code(unknown) == -32601
+        let done = ask(post("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))?
+        assert done == McpHttpReply { status: 202 }
+    }
+}
+
+test "origin, method, media types and size are checked before the message" {
+    provide { artery.diagnostics.Events.Silent } {
+        let ping = post(message("ping", "{}"))
+        assert ask(McpHttpRequest { origin: .Some("https://app.example.com"), ..ping.clone() })?.status == 200
+        assert ask(McpHttpRequest { origin: .Some("https://evil.example"), ..ping.clone() })?.status == 403
+        assert ask(McpHttpRequest { origin: .Some("null"), ..ping.clone() })?.status == 403
+        for method in ["GET", "DELETE", "PUT"] {
+            let reply = ask(McpHttpRequest { method: method.clone(), ..ping.clone() })?
+            assert reply == McpHttpReply { status: 405, allow: "POST" }
+        }
+        assert ask(McpHttpRequest { content_type: .Some("text/plain"), ..ping.clone() })?.status == 415
+        assert ask(McpHttpRequest { content_type: .None, ..ping.clone() })?.status == 415
+        assert ask(McpHttpRequest { content_type: .Some("Application/JSON; charset=utf-8"), ..ping.clone() })?.status == 200
+        assert ask(McpHttpRequest { accept: .Some("text/event-stream"), ..ping.clone() })?.status == 406
+        assert ask(McpHttpRequest { accept: .None, ..ping.clone() })?.status == 200
+        let small = web_server()?.with_config(McpConfig { max_body_bytes: 10 })
+        assert small.handle_http(ping.clone(), [], Caller { id: "ana" }, echo).status == 413
+        assert ask(post("{not json"))?.status == 400
+    }
+}
+
+test "a per-request message cannot hide in a batch" {
+    provide { artery.diagnostics.Events.Silent } {
+        let body = "[${message("tools/list", "{$META}")}]"
+        let reply = ask(post(body))?
+        assert reply.body.contains("-32600")
+        assert !reply.body.contains("web_echo")
+        let announced = ask(McpHttpRequest { protocol_version: .Some("2026-07-28"), ..post(body) })?
+        assert announced.status == 400
+    }
+}
