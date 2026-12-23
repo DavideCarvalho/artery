@@ -1,0 +1,333 @@
+/// `Schema.validate`: the type system rules of spec section 3.
+namespace artery.graphql
+
+priv fn problem(mut out: Vec<SchemaProblem>, path: str, message: str) {
+    out.push(SchemaProblem { path: path.clone(), message: message.clone() })
+}
+
+priv fn check_name(mut out: Vec<SchemaProblem>, path: str, name: str) {
+    if !is_name(name) {
+        problem(mut out, path, "\"$name\" is not a legal name.")
+    } else if name.starts_with("__") {
+        problem(mut out, path, "Name \"$name\" must not begin with \"__\", which introspection reserves.")
+    }
+}
+
+priv fn check_unique(mut out: Vec<SchemaProblem>, path: str, name: str, mut seen: Set<str>) {
+    if !seen.insert(name.clone()) {
+        problem(mut out, path, "\"$name\" is defined more than once.")
+    }
+}
+
+priv fn is_meta_name(name: str) -> bool {
+    name == "__Schema" || name == "__Type" || name == "__Field" || name == "__InputValue"
+        || name == "__EnumValue" || name == "__Directive" || name == "__TypeKind"
+        || name == "__DirectiveLocation"
+}
+
+/// A wrapper chain must not stack `!` on `!`.
+priv fn well_formed(t: TypeRef) -> bool {
+    match t {
+        .Named(_) => true,
+        .List(inner) => well_formed(inner.view()),
+        .NonNull(inner) => !(inner.view() is .NonNull(_)) && well_formed(inner.view()),
+    }
+}
+
+priv fn check_inputs(mut out: Vec<SchemaProblem>, s: Schema, owner: str, values: Vec<InputValue>, argument: bool, meta: bool) {
+    let seen: Set<str> = Set.new()
+    for v in values {
+        let path: str = if argument { "$owner(${v.name}:)" } else { "$owner.${v.name}" }
+        if !meta { check_name(mut out, path, v.name) }
+        check_unique(mut out, path, v.name, mut seen)
+        let type_name = v.type_ref.name()
+        if !well_formed(v.type_ref) {
+            problem(mut out, path, "A non-null type cannot wrap a non-null type.")
+        }
+        if !s.has_type(type_name) {
+            problem(mut out, path, "Unknown type \"$type_name\".")
+        } else if !s.is_input_type(type_name) {
+            problem(mut out, path, "\"$type_name\" is not an input type.")
+        } else if v.default_value is .Some(d) {
+            let variables: Vec<GqlField> = []
+            try {
+                let _ = coerce_literal(s, v.type_ref, d, variables)?
+            } catch {
+                CoercionError { message } => problem(mut out, path, "Invalid default value: $message"),
+            }
+        }
+    }
+}
+
+priv fn check_fields(mut out: Vec<SchemaProblem>, s: Schema, owner: str, fields: Vec<FieldDef>, meta: bool) {
+    if fields.is_empty() {
+        problem(mut out, owner, "A type needs at least one field.")
+    }
+    let seen: Set<str> = Set.new()
+    for f in fields {
+        let path: str = "$owner.${f.name}"
+        if !meta { check_name(mut out, path, f.name) }
+        check_unique(mut out, path, f.name, mut seen)
+        let type_name = f.type_ref.name()
+        if !well_formed(f.type_ref) {
+            problem(mut out, path, "A non-null type cannot wrap a non-null type.")
+        }
+        if !s.has_type(type_name) {
+            problem(mut out, path, "Unknown type \"$type_name\".")
+        } else if !s.is_output_type(type_name) {
+            problem(mut out, path, "\"$type_name\" is not an output type.")
+        }
+        check_inputs(mut out, s, path, f.args, true, meta)
+    }
+}
+
+/// Whether a value of `sub` may stand where `sup` is declared (covariant field types).
+priv fn is_subtype(s: Schema, sub: TypeRef, sup: TypeRef) -> bool {
+    match sup {
+        .NonNull(want) => match sub {
+            .NonNull(have) => is_subtype(s, have.view(), want.view()),
+            .Named(_) | .List(_) => false,
+        },
+        .List(want) => match sub {
+            .NonNull(have) => is_subtype(s, have.view(), sup),
+            .List(have) => is_subtype(s, have.view(), want.view()),
+            .Named(_) => false,
+        },
+        .Named(want) => match sub {
+            .NonNull(have) => is_subtype(s, have.view(), sup),
+            .List(_) => false,
+            .Named(have) => have == want || implements(s, have, want),
+        },
+    }
+}
+
+/// Whether `name` declares `interface_name`, or is a member of the union of that name.
+priv fn implements(s: Schema, name: str, interface_name: str) -> bool {
+    let .Some(t) = s.types.get_view(name) else { return false }
+    match t {
+        .Object(o) => {
+            if o.interfaces.contains(interface_name) { return true }
+            if s.types.get_view(interface_name) is .Some(other) {
+                if other is .Union(u) { return u.members.contains(name) }
+            }
+            false
+        },
+        .Interface(i) => i.interfaces.contains(interface_name),
+        .Union(_) | .Enum(_) | .Input(_) | .Scalar(_) => false,
+    }
+}
+
+priv fn check_interfaces(mut out: Vec<SchemaProblem>, s: Schema, owner: str, fields: Vec<FieldDef>, interfaces: Vec<str>) {
+    let seen: Set<str> = Set.new()
+    for interface_name in interfaces {
+        check_unique(mut out, owner, interface_name, mut seen)
+        if interface_name == owner {
+            problem(mut out, owner, "A type cannot implement itself.")
+            continue
+        }
+        let .Some(t) = s.types.get_view(interface_name) else {
+            problem(mut out, owner, "Unknown interface \"$interface_name\".")
+            continue
+        }
+        if t is .Interface(i) {
+            for parent in i.interfaces {
+                if !interfaces.contains(parent) {
+                    problem(mut out, owner, "Must also implement \"$parent\", which \"$interface_name\" implements.")
+                }
+            }
+            check_implementation(mut out, s, owner, fields, interface_name, i.fields)
+        } else {
+            problem(mut out, owner, "\"$interface_name\" is not an interface.")
+        }
+    }
+}
+
+priv fn check_implementation(mut out: Vec<SchemaProblem>, s: Schema, owner: str, fields: Vec<FieldDef>, interface_name: str, wanted: Vec<FieldDef>) {
+    for want in wanted {
+        let path: str = "$owner.${want.name}"
+        let .Some(have) = find_field(fields, want.name) else {
+            problem(mut out, path, "Missing field required by interface \"$interface_name\".")
+            continue
+        }
+        if !is_subtype(s, have.type_ref, want.type_ref) {
+            problem(mut out, path, "Type ${have.type_ref.to_str()} does not satisfy ${want.type_ref.to_str()} of interface \"$interface_name\".")
+        }
+        for arg in want.args {
+            let found: bool = false
+            for mine in have.args {
+                if mine.name == arg.name {
+                    found = true
+                    if mine.type_ref != arg.type_ref {
+                        problem(mut out, path, "Argument \"${arg.name}\" must have type ${arg.type_ref.to_str()}, as in \"$interface_name\".")
+                    }
+                }
+            }
+            if !found {
+                problem(mut out, path, "Missing argument \"${arg.name}\" required by interface \"$interface_name\".")
+            }
+        }
+        for mine in have.args {
+            let declared: bool = false
+            for arg in want.args {
+                if arg.name == mine.name { declared = true }
+            }
+            if !declared && mine.type_ref.is_non_null() && mine.default_value.is_none() {
+                problem(mut out, path, "Argument \"${mine.name}\" is required, but interface \"$interface_name\" does not have it.")
+            }
+        }
+    }
+}
+
+/// Refuses input objects that can only be written as an infinite value: a cycle of fields that
+/// are all non-null and not lists. Iterative, so a long chain of types cannot overflow.
+priv fn check_input_cycles(mut out: Vec<SchemaProblem>, s: Schema) {
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    for key in s.types.keys_view() {
+        if s.types.get_view(key) is .Some(t) {
+            if t is .Input(_) {
+                index.insert(key.clone(), names.len())
+                names.push(key.clone())
+            }
+        }
+    }
+    let edges: Vec<Vec<u64>> = []
+    for name in names {
+        let targets: Vec<u64> = []
+        if s.types.get_view(name) is .Some(t) {
+            if t is .Input(input) {
+                for f in input.fields {
+                    if f.type_ref is .NonNull(inner) {
+                        if inner.view() is .Named(target) {
+                            if index.lookup(target) is .Some(at) { targets.push(at) }
+                        }
+                    }
+                }
+            }
+        }
+        edges.push(targets)
+    }
+    for cycle in find_cycles(edges) {
+        let name = names[cycle].clone()
+        problem(mut out, name, "Input object \"$name\" references itself through non-null fields.")
+    }
+}
+
+/// Every node that closes a cycle, from a depth-first walk kept on an explicit stack.
+priv fn find_cycles(edges: Vec<Vec<u64>>) -> Vec<u64> {
+    let state: Vec<u8> = [0 for _ in 0..edges.len()]
+    let next: Vec<u64> = [0 for _ in 0..edges.len()]
+    let found: Vec<u64> = []
+    for root in 0..edges.len() {
+        if state[root] != 0 { continue }
+        let stack: Vec<u64> = [root]
+        state[root] = 1
+        while !stack.is_empty() {
+            let node = stack[stack.len() - 1]
+            if next[node] < edges[node].len() {
+                let target = edges[node][next[node]]
+                next[node] += 1
+                if state[target] == 0 {
+                    state[target] = 1
+                    stack.push(target)
+                } else if state[target] == 1 && !found.contains(target) {
+                    found.push(target)
+                }
+            } else {
+                state[node] = 2
+                let _ = stack.pop() ?? 0
+            }
+        }
+    }
+    found
+}
+
+priv fn check_type(mut out: Vec<SchemaProblem>, s: Schema, name: str, t: TypeDef) {
+    let meta = is_meta_name(name)
+    if !meta && !is_builtin_scalar(name) { check_name(mut out, name, name) }
+    if t.name() != name {
+        problem(mut out, name, "The type is stored under a name that is not its own.")
+    }
+    match t {
+        .Object(o) => {
+            check_fields(mut out, s, name, o.fields, meta)
+            check_interfaces(mut out, s, name, o.fields, o.interfaces)
+        },
+        .Interface(i) => {
+            check_fields(mut out, s, name, i.fields, meta)
+            check_interfaces(mut out, s, name, i.fields, i.interfaces)
+        },
+        .Union(u) => {
+            if u.members.is_empty() { problem(mut out, name, "A union needs at least one member.") }
+            let seen: Set<str> = Set.new()
+            for m in u.members {
+                check_unique(mut out, name, m, mut seen)
+                let object: bool = if s.types.get_view(m) is .Some(member) { member is .Object(_) } else { false }
+                if !object { problem(mut out, name, "Union member \"$m\" is not an object type.") }
+            }
+        },
+        .Enum(e) => {
+            if e.values.is_empty() { problem(mut out, name, "An enum needs at least one value.") }
+            let seen: Set<str> = Set.new()
+            for v in e.values {
+                let path: str = "$name.${v.name}"
+                if !meta { check_name(mut out, path, v.name) }
+                if v.name == "true" || v.name == "false" || v.name == "null" {
+                    problem(mut out, path, "An enum value cannot be named true, false or null.")
+                }
+                check_unique(mut out, path, v.name, mut seen)
+            }
+        },
+        .Input(i) => {
+            if i.fields.is_empty() { problem(mut out, name, "An input object needs at least one field.") }
+            check_inputs(mut out, s, name, i.fields, false, meta)
+        },
+        .Scalar(_) => {},
+    }
+}
+
+priv fn check_root(mut out: Vec<SchemaProblem>, s: Schema, operation: str, name: str) {
+    let .Some(t) = s.types.get_view(name) else {
+        problem(mut out, name, "The $operation root type \"$name\" does not exist.")
+        return
+    }
+    if !(t is .Object(_)) {
+        problem(mut out, name, "The $operation root type \"$name\" must be an object type.")
+    }
+}
+
+/// Every problem, in a stable order; empty means the schema can be served.
+pub fn Schema.validate(s: Schema) -> Vec<SchemaProblem> {
+    let out: Vec<SchemaProblem> = []
+    for name in s.duplicates {
+        problem(mut out, name, "Type \"$name\" is defined more than once.")
+    }
+    check_root(mut out, s, "query", s.query)
+    if s.mutation is .Some(m) {
+        check_root(mut out, s, "mutation", m)
+        if m == s.query { problem(mut out, m, "Root operation types must be different.") }
+    }
+    if s.subscription is .Some(sub) {
+        check_root(mut out, s, "subscription", sub)
+        if sub == s.query { problem(mut out, sub, "Root operation types must be different.") }
+        if s.mutation is .Some(m) && m == sub { problem(mut out, sub, "Root operation types must be different.") }
+    }
+    for name in s.types.keys_view() {
+        if s.types.get_view(name) is .Some(t) {
+            check_type(mut out, s, name, t)
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for d in s.directives {
+        let path: str = "@${d.name}"
+        check_name(mut out, path, d.name)
+        check_unique(mut out, path, d.name, mut seen)
+        if d.locations.is_empty() { problem(mut out, path, "A directive needs at least one location.") }
+        for l in d.locations {
+            if !directive_locations().contains(l) { problem(mut out, path, "Unknown directive location \"$l\".") }
+        }
+        check_inputs(mut out, s, path, d.args, true, false)
+    }
+    check_input_cycles(mut out, s)
+    out
+}

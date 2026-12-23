@@ -1,0 +1,830 @@
+/// `validate`: the rules of spec section 5 that apply to executable documents, plus depth and
+/// complexity limits. Nothing expands a fragment more than once, so hostile documents cost
+/// time in proportion to their size, or hit a work budget.
+namespace artery.graphql
+
+pub struct ValidateOptions {
+    /// Nesting of fields, fragments expanded. Never more than 128.
+    pub max_depth: u64 = 20,
+    /// Each field costs 1; a field given `first` or `limit` multiplies its own cost and its
+    /// selections' by it.
+    pub max_complexity: u64 = 10_000,
+    /// The request's JSON variables, read only to size `first: $$n` for complexity.
+    pub variables: std.json.Value = .Null,
+    /// The multiplier for a `first`/`limit` variable whose value is unknown here.
+    pub default_list_size: u64 = 100,
+    /// Operations plus fragments.
+    pub max_definitions: u64 = 200,
+    /// Field visits the overlapping-fields rule may spend.
+    pub max_merge_work: u64 = 200_000,
+    pub max_errors: u64 = 100,
+}
+
+const HARD_MAX_VALIDATE_DEPTH: u64 = 128
+
+const MAX_DOCUMENT_NESTING: u64 = 256
+
+priv struct Report {
+    priv errors: Vec<GraphqlError>,
+    priv limit: u64,
+}
+
+priv fn report(mut r: Report, message: str, location: Location) {
+    if r.errors.len() < r.limit {
+        r.errors.push(GraphqlError.at(message, location))
+    }
+}
+
+priv enum Size {
+    Known(u64)
+    FromVariable(str)
+}
+
+priv struct FieldNode {
+    /// The type the field is selected on; empty when unknown.
+    priv parent: str,
+    priv key: str,
+    priv name: str,
+    /// The arguments in a canonical form, for comparing two fields.
+    priv args: str,
+    priv type_ref: Option<TypeRef>,
+    priv child: Option<u64>,
+    priv sizes: Vec<Size>,
+    priv location: Location,
+}
+
+priv struct SpreadRef {
+    priv name: str,
+    priv parent: str,
+    priv location: Location,
+}
+
+priv enum Item {
+    Field(u64)
+    Spread(str)
+    Nested(u64)
+}
+
+priv struct SetNode {
+    priv items: Vec<Item>,
+}
+
+priv struct Arena {
+    priv fields: Vec<FieldNode>,
+    priv sets: Vec<SetNode>,
+    /// Fragment name to its index in `roots`.
+    priv fragments: Map<str, u64>,
+    /// Each fragment's root set.
+    priv roots: Vec<u64>,
+    /// `Schema.possible_types`, remembered.
+    priv possible: Map<str, Vec<str>>,
+}
+
+priv struct Usage {
+    priv name: str,
+    priv expected: Option<TypeRef>,
+    priv location_default: bool,
+    priv location: Location,
+}
+
+/// What one operation or fragment definition refers to, without following spreads.
+priv struct Uses {
+    priv variables: Vec<Usage>,
+    priv spreads: Vec<SpreadRef>,
+}
+
+priv fn no_uses() -> Uses {
+    Uses { variables: [], spreads: [] }
+}
+
+/// Every error found, or an empty list when the document may be executed.
+pub fn validate(schema: Schema, document: Document, options: ValidateOptions) -> Vec<GraphqlError> {
+    let out = Report { errors: [], limit: std.num.max<u64>(options.max_errors, 1) }
+    if document.operations.len() + document.fragments.len() > options.max_definitions {
+        return [GraphqlError.new("Document has too many definitions.")]
+    }
+    if document.operations.is_empty() {
+        return [GraphqlError.new("Document has no operation.")]
+    }
+
+    let arena = Arena { fields: [], sets: [], fragments: Map.new(), roots: [], possible: Map.new() }
+    for i in 0..document.fragments.len() {
+        let name = document.fragments[i].name.clone()
+        if arena.fragments.contains(name) {
+            report(mut out, "There can be only one fragment named \"$name\".", document.fragments[i].location)
+        } else {
+            arena.fragments.insert(name, i)
+        }
+    }
+
+    let fragment_uses: Vec<Uses> = []
+    for f in document.fragments {
+        let uses = no_uses()
+        check_directives(schema, f.directives, "FRAGMENT_DEFINITION", mut uses, mut out)
+        let parent = condition_type(schema, f.type_condition, f.location, mut out)
+        let root = walk_set(schema, f.selections, parent, 1, mut arena, mut uses, mut out)
+        arena.roots.push(root)
+        fragment_uses.push(uses)
+    }
+
+    let operation_uses: Vec<Uses> = []
+    let operation_roots: Vec<u64> = []
+    let names: Set<str> = Set.new()
+    for op in document.operations {
+        if op.name is .Some(name) {
+            if !names.insert(name.clone()) {
+                report(mut out, "There can be only one operation named \"$name\".", op.location)
+            }
+        } else if document.operations.len() > 1 {
+            report(mut out, "This anonymous operation must be the only defined operation.", op.location)
+        }
+        let root: str = schema.root_name(op.kind) ?? ""
+        if root.is_empty() {
+            report(mut out, "Schema is not configured to execute ${operation_word(op.kind)} operations.", op.location)
+        }
+        let uses = no_uses()
+        check_directives(schema, op.directives, operation_location(op.kind), mut uses, mut out)
+        check_variable_definitions(schema, op, mut uses, mut out)
+        let set = walk_set(schema, op.selections, root, 1, mut arena, mut uses, mut out)
+        operation_uses.push(uses)
+        operation_roots.push(set)
+    }
+
+    for uses in fragment_uses {
+        check_spreads(schema, document, mut arena, uses, mut out)
+    }
+    for uses in operation_uses {
+        check_spreads(schema, document, mut arena, uses, mut out)
+    }
+
+    let edges: Vec<Vec<u64>> = []
+    for uses in fragment_uses {
+        let targets: Vec<u64> = []
+        for s in uses.spreads {
+            if arena.fragments.lookup(s.name) is .Some(at) { targets.push(at) }
+        }
+        edges.push(targets)
+    }
+    let cycles = find_cycles(edges)
+    for i in cycles {
+        let f = document.fragments[i].name.clone()
+        report(mut out, "Cannot spread fragment \"$f\" within itself.", document.fragments[i].location)
+    }
+
+    let used_fragments: Set<u64> = Set.new()
+    for i in 0..document.operations.len() {
+        let reached = reachable(operation_uses[i], edges, arena)
+        for at in reached { used_fragments.insert(at) }
+        check_variable_usages(document.operations[i], operation_uses[i], fragment_uses, reached, mut out)
+        if document.operations[i].kind == .Subscription {
+            check_single_root(arena, operation_roots[i], document.operations[i].location, mut out)
+        }
+    }
+    for i in 0..document.fragments.len() {
+        if !used_fragments.contains(i) {
+            let f = document.fragments[i].name.clone()
+            report(mut out, "Fragment \"$f\" is never used.", document.fragments[i].location)
+        }
+    }
+
+    if cycles.is_empty() {
+        let within = check_limits(document, arena, edges, operation_roots, options, mut out)
+        if within {
+            check_overlaps(schema, arena, operation_roots, options.max_merge_work, mut out)
+        }
+    }
+    out.errors.clone()
+}
+
+priv fn operation_word(kind: OperationKind) -> str {
+    match kind {
+        .Query => "query",
+        .Mutation => "mutation",
+        .Subscription => "subscription",
+    }
+}
+
+priv fn operation_location(kind: OperationKind) -> str {
+    match kind {
+        .Query => "QUERY",
+        .Mutation => "MUTATION",
+        .Subscription => "SUBSCRIPTION",
+    }
+}
+
+/// The type a fragment applies to, or empty when it cannot be used.
+priv fn condition_type(schema: Schema, name: str, location: Location, mut out: Report) -> str {
+    if !schema.has_type(name) {
+        report(mut out, "Unknown type \"$name\".", location)
+        return ""
+    }
+    if !schema.is_composite(name) {
+        report(mut out, "Fragment cannot condition on non composite type \"$name\".", location)
+        return ""
+    }
+    name.clone()
+}
+
+priv fn possible_of(schema: Schema, name: str, mut cache: Map<str, Vec<str>>) -> Vec<str> {
+    if !cache.contains(name) {
+        cache.insert(name.clone(), schema.possible_types(name))
+    }
+    cache.get_cloned(name) ?? []
+}
+
+/// Whether some object type is both a `parent` and a `condition`.
+priv fn overlapping_types(schema: Schema, parent: str, condition: str, mut cache: Map<str, Vec<str>>) -> bool {
+    if parent == condition { return true }
+    let a = possible_of(schema, parent, mut cache)
+    let b: Set<str> = Set.new()
+    for name in possible_of(schema, condition, mut cache) { b.insert(name.clone()) }
+    for name in a {
+        if b.contains(name) { return true }
+    }
+    false
+}
+
+priv fn check_spreads(schema: Schema, document: Document, mut arena: Arena, uses: Uses, mut out: Report) {
+    for s in uses.spreads {
+        let .Some(at) = arena.fragments.lookup(s.name) else {
+            report(mut out, "Unknown fragment \"${s.name}\".", s.location)
+            continue
+        }
+        let condition = document.fragments[at].type_condition.clone()
+        if !s.parent.is_empty() && schema.is_composite(condition) {
+            if !overlapping_types(schema, s.parent, condition, mut arena.possible) {
+                report(mut out, "Fragment \"${s.name}\" cannot be spread here as objects of type \"${s.parent}\" can never be of type \"$condition\".", s.location)
+            }
+        }
+    }
+}
+
+priv fn walk_set(schema: Schema, selections: Vec<Selection>, parent: str, level: u64, mut arena: Arena, mut uses: Uses, mut out: Report) -> u64 {
+    let items: Vec<Item> = []
+    for i in 0..selections.len() {
+        match selections[i] {
+            .Field(f) => items.push(.Field(walk_field(schema, f, parent, level, mut arena, mut uses, mut out))),
+            .Spread(s) => {
+                check_directives(schema, s.directives, "FRAGMENT_SPREAD", mut uses, mut out)
+                uses.spreads.push(SpreadRef { name: s.name.clone(), parent: parent.clone(), location: s.location })
+                items.push(.Spread(s.name.clone()))
+            },
+            .Inline(f) => {
+                check_directives(schema, f.directives, "INLINE_FRAGMENT", mut uses, mut out)
+                let inner: str = parent.clone()
+                if f.type_condition is .Some(condition) {
+                    inner = condition_type(schema, condition, f.location, mut out)
+                    if !inner.is_empty() && !parent.is_empty() {
+                        if !overlapping_types(schema, parent, inner, mut arena.possible) {
+                            report(mut out, "Fragment cannot be spread here as objects of type \"$parent\" can never be of type \"$inner\".", f.location)
+                        }
+                    }
+                }
+                if level >= MAX_DOCUMENT_NESTING {
+                    report(mut out, "Document is nested too deeply.", f.location)
+                } else {
+                    items.push(.Nested(walk_set(schema, f.selections, inner, level + 1, mut arena, mut uses, mut out)))
+                }
+            },
+        }
+    }
+    arena.sets.push(SetNode { items })
+    arena.sets.len() - 1
+}
+
+priv fn walk_field(schema: Schema, f: Field, parent: str, level: u64, mut arena: Arena, mut uses: Uses, mut out: Report) -> u64 {
+    check_directives(schema, f.directives, "FIELD", mut uses, mut out)
+    let def: Option<FieldDef> = if parent.is_empty() { .None } else { schema.field(parent, f.name) }
+    let type_ref: Option<TypeRef> = .None
+    let child_type: str = ""
+    let sizes: Vec<Size> = []
+    if def is .Some(d) {
+        check_arguments(schema, d.args, f.arguments, "Field \"$parent.${f.name}\"", f.location, mut uses, mut out)
+        collect_sizes(d.args, f.arguments, mut sizes)
+        type_ref = .Some(d.type_ref.clone())
+        let named = d.type_ref.name()
+        if schema.is_leaf(named) && !f.selections.is_empty() {
+            report(mut out, "Field \"${f.name}\" must not have a selection since type \"${d.type_ref.to_str()}\" has no subfields.", f.location)
+        }
+        if schema.is_composite(named) {
+            child_type = named
+            if f.selections.is_empty() {
+                report(mut out, "Field \"${f.name}\" of type \"${d.type_ref.to_str()}\" must have a selection of subfields.", f.location)
+            }
+        }
+    } else {
+        if !parent.is_empty() {
+            if !schema.introspection && parent == schema.query && (f.name == "__schema" || f.name == "__type") {
+                report(mut out, "Introspection is disabled.", f.location)
+            } else {
+                report(mut out, "Cannot query field \"${f.name}\" on type \"$parent\".", f.location)
+            }
+        }
+        for a in f.arguments {
+            check_value(schema, .None, false, a.value, a.location, 0, mut uses, mut out)
+        }
+    }
+    let child: Option<u64> = .None
+    if !f.selections.is_empty() {
+        if level >= MAX_DOCUMENT_NESTING {
+            report(mut out, "Document is nested too deeply.", f.location)
+        } else {
+            child = .Some(walk_set(schema, f.selections, child_type, level + 1, mut arena, mut uses, mut out))
+        }
+    }
+    arena.fields.push(FieldNode {
+        parent: parent.clone(),
+        key: f.response_key(),
+        name: f.name.clone(),
+        args: canonical_arguments(f.arguments),
+        type_ref,
+        child,
+        sizes,
+        location: f.location,
+    })
+    arena.fields.len() - 1
+}
+
+priv fn canonical_arguments(args: Vec<Argument>) -> str {
+    let parts: Vec<str> = []
+    for a in args {
+        let value = canonical_literal(a.value)
+        parts.push("${a.name}:$value")
+    }
+    parts.sort()
+    std.text.join(parts, ",")
+}
+
+priv fn literal_size(value: Literal) -> Option<Size> {
+    match value {
+        .Int(text) => {
+            let n: u64 = try { std.num.parse_u64(text)? } catch {
+                std.Malformed { .. } => 1,
+                std.Overflow { .. } => std.u64.MAX,
+            }
+            .Some(.Known(n))
+        },
+        .Variable(name) => .Some(.FromVariable(name.clone())),
+        .Float(_) | .Str(_) | .Boolean(_) | .Null | .Enum(_) | .List(_) | .Object(_) => .None,
+    }
+}
+
+/// The `first` and `limit` of a field, given in the document or defaulted by the schema.
+priv fn collect_sizes(defs: Vec<InputValue>, given: Vec<Argument>, mut sizes: Vec<Size>) {
+    for def in defs {
+        if def.name != "first" && def.name != "limit" { continue }
+        let found: bool = false
+        for a in given {
+            if a.name == def.name {
+                found = true
+                if literal_size(a.value) is .Some(s) { sizes.push(s) }
+            }
+        }
+        if !found && def.default_value is .Some(d) {
+            if literal_size(d) is .Some(s) { sizes.push(s) }
+        }
+    }
+}
+
+priv fn check_directives(schema: Schema, directives: Vec<Directive>, place: str, mut uses: Uses, mut out: Report) {
+    let seen: Set<str> = Set.new()
+    for d in directives {
+        let found: Option<u64> = .None
+        for i in 0..schema.directives.len() {
+            if schema.directives[i].name == d.name { found = .Some(i) }
+        }
+        let .Some(i) = found else {
+            report(mut out, "Unknown directive \"@${d.name}\".", d.location)
+            for a in d.arguments {
+                check_value(schema, .None, false, a.value, a.location, 0, mut uses, mut out)
+            }
+            continue
+        }
+        if !schema.directives[i].locations.contains(place) {
+            report(mut out, "Directive \"@${d.name}\" may not be used on $place.", d.location)
+        }
+        if !schema.directives[i].repeatable && !seen.insert(d.name.clone()) {
+            report(mut out, "The directive \"@${d.name}\" can only be used once at this location.", d.location)
+        }
+        check_arguments(schema, schema.directives[i].args, d.arguments, "Directive \"@${d.name}\"", d.location, mut uses, mut out)
+    }
+}
+
+priv fn check_arguments(schema: Schema, defs: Vec<InputValue>, given: Vec<Argument>, owner: str, location: Location, mut uses: Uses, mut out: Report) {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..defs.len() { index.insert(defs[i].name.clone(), i) }
+    let seen: Set<str> = Set.new()
+    for a in given {
+        if !seen.insert(a.name.clone()) {
+            report(mut out, "There can be only one argument named \"${a.name}\".", a.location)
+        }
+        if index.lookup(a.name) is .Some(i) {
+            let has_default = defs[i].default_value.is_some()
+            check_value(schema, .Some(defs[i].type_ref.clone()), has_default, a.value, a.location, 0, mut uses, mut out)
+        } else {
+            report(mut out, "Unknown argument \"${a.name}\" on $owner.", a.location)
+            check_value(schema, .None, false, a.value, a.location, 0, mut uses, mut out)
+        }
+    }
+    for def in defs {
+        if def.type_ref.is_non_null() && def.default_value.is_none() && !seen.contains(def.name) {
+            report(mut out, "$owner argument \"${def.name}\" of type \"${def.type_ref.to_str()}\" is required, but it was not provided.", location)
+        }
+    }
+}
+
+priv fn invalid_value(mut out: Report, expected: TypeRef, location: Location) {
+    report(mut out, "Invalid value for type \"${expected.to_str()}\".", location)
+}
+
+/// One literal against the type expected where it stands (`.None` when that is unknown, so only
+/// its variables are recorded).
+priv fn check_value(schema: Schema, expected: Option<TypeRef>, location_default: bool, value: Literal, location: Location, depth: u64, mut uses: Uses, mut out: Report) {
+    if depth > MAX_DOCUMENT_NESTING {
+        report(mut out, "Value is nested too deeply.", location)
+        return
+    }
+    if value is .Variable(name) {
+        uses.variables.push(Usage { name: name.clone(), expected: expected.clone(), location_default, location })
+        return
+    }
+    let .Some(t) = expected else {
+        walk_unknown(schema, value, location, depth, mut uses, mut out)
+        return
+    }
+    match t {
+        .NonNull(inner) => {
+            if value is .Null {
+                invalid_value(mut out, t, location)
+            } else {
+                check_value(schema, .Some(inner.view().to_owned()), false, value, location, depth, mut uses, mut out)
+            }
+        },
+        .List(inner) => {
+            if value is .Null { return }
+            if value is .List(items) {
+                for i in 0..items.len() {
+                    check_value(schema, .Some(inner.view().to_owned()), false, items[i], location, depth + 1, mut uses, mut out)
+                }
+            } else {
+                check_value(schema, .Some(inner.view().to_owned()), false, value, location, depth + 1, mut uses, mut out)
+            }
+        },
+        .Named(name) => {
+            if value is .Null { return }
+            check_named(schema, name, value, location, depth, mut uses, mut out)
+        },
+    }
+}
+
+priv fn walk_unknown(schema: Schema, value: Literal, location: Location, depth: u64, mut uses: Uses, mut out: Report) {
+    if value is .List(items) {
+        for i in 0..items.len() {
+            check_value(schema, .None, false, items[i], location, depth + 1, mut uses, mut out)
+        }
+    }
+    if value is .Object(fields) {
+        let seen: Set<str> = Set.new()
+        for i in 0..fields.len() {
+            if !seen.insert(fields[i].name.clone()) {
+                report(mut out, "There can be only one input field named \"${fields[i].name}\".", location)
+            }
+            check_value(schema, .None, false, fields[i].value, location, depth + 1, mut uses, mut out)
+        }
+    }
+}
+
+priv fn check_named(schema: Schema, name: str, value: Literal, location: Location, depth: u64, mut uses: Uses, mut out: Report) {
+    let .Some(t) = schema.types.get_view(name) else { return }
+    match t {
+        .Input(input) => {
+            let .Object(fields) = value else {
+                invalid_value(mut out, .Named(name.clone()), location)
+                walk_unknown(schema, value, location, depth, mut uses, mut out)
+                return
+            }
+            let index: Map<str, u64> = Map.new()
+            for i in 0..input.fields.len() { index.insert(input.fields[i].name.clone(), i) }
+            let seen: Set<str> = Set.new()
+            for i in 0..fields.len() {
+                let field_name = fields[i].name.clone()
+                if !seen.insert(field_name.clone()) {
+                    report(mut out, "There can be only one input field named \"$field_name\".", location)
+                }
+                if index.lookup(field_name) is .Some(at) {
+                    let has_default = input.fields[at].default_value.is_some()
+                    check_value(schema, .Some(input.fields[at].type_ref.clone()), has_default, fields[i].value, location, depth + 1, mut uses, mut out)
+                } else {
+                    report(mut out, "Field \"$field_name\" is not defined by type \"$name\".", location)
+                    check_value(schema, .None, false, fields[i].value, location, depth + 1, mut uses, mut out)
+                }
+            }
+            for f in input.fields {
+                if f.type_ref.is_non_null() && f.default_value.is_none() && !seen.contains(f.name) {
+                    report(mut out, "Field \"$name.${f.name}\" of required type \"${f.type_ref.to_str()}\" was not provided.", location)
+                }
+            }
+        },
+        .Scalar(_) => {
+            if is_builtin_scalar(name) {
+                let none: Vec<GqlField> = []
+                try {
+                    let _ = coerce_literal(schema, .Named(name.clone()), value, none)?
+                } catch {
+                    CoercionError { message } => {
+                        report(mut out, message, location)
+                        walk_unknown(schema, value, location, depth, mut uses, mut out)
+                    },
+                }
+            } else {
+                walk_unknown(schema, value, location, depth, mut uses, mut out)
+            }
+        },
+        .Enum(e) => {
+            let known: bool = false
+            if value is .Enum(chosen) {
+                for v in e.values {
+                    if v.name == chosen { known = true }
+                }
+            }
+            if !known {
+                invalid_value(mut out, .Named(name.clone()), location)
+                walk_unknown(schema, value, location, depth, mut uses, mut out)
+            }
+        },
+        .Object(_) | .Interface(_) | .Union(_) => walk_unknown(schema, value, location, depth, mut uses, mut out),
+    }
+}
+
+priv fn check_variable_definitions(schema: Schema, op: Operation, mut uses: Uses, mut out: Report) {
+    let seen: Set<str> = Set.new()
+    for v in op.variables {
+        if !seen.insert(v.name.clone()) {
+            report(mut out, "There can be only one variable named \"$$${v.name}\".", v.location)
+        }
+        check_directives(schema, v.directives, "VARIABLE_DEFINITION", mut uses, mut out)
+        let named = v.type_ref.name()
+        if !schema.has_type(named) {
+            report(mut out, "Unknown type \"$named\".", v.location)
+            continue
+        }
+        if !schema.is_input_type(named) {
+            report(mut out, "Variable \"$$${v.name}\" cannot be non-input type \"${v.type_ref.to_str()}\".", v.location)
+            continue
+        }
+        if v.default_value is .Some(d) {
+            check_value(schema, .Some(v.type_ref.clone()), false, d, v.location, 0, mut uses, mut out)
+        }
+    }
+}
+
+/// The fragments a definition reaches, through other fragments, each once.
+priv fn reachable(uses: Uses, edges: Vec<Vec<u64>>, arena: Arena) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for s in uses.spreads {
+        if arena.fragments.lookup(s.name) is .Some(at) {
+            if seen.insert(at) { found.push(at) }
+        }
+    }
+    let next: u64 = 0
+    while next < found.len() {
+        let at = found[next]
+        for target in edges[at] {
+            if seen.insert(target) { found.push(target) }
+        }
+        next += 1
+    }
+    found
+}
+
+/// Whether a variable of type `have` may stand where `want` is expected.
+priv fn compatible(have: TypeRef, want: TypeRef) -> bool {
+    match want {
+        .NonNull(w) => match have {
+            .NonNull(h) => compatible(h.view(), w.view()),
+            .Named(_) | .List(_) => false,
+        },
+        .List(w) => match have {
+            .NonNull(h) => compatible(h.view(), want),
+            .List(h) => compatible(h.view(), w.view()),
+            .Named(_) => false,
+        },
+        .Named(w) => match have {
+            .NonNull(h) => compatible(h.view(), want),
+            .List(_) => false,
+            .Named(h) => h == w,
+        },
+    }
+}
+
+priv fn allowed(v: VariableDef, u: Usage) -> bool {
+    let .Some(want) = u.expected else { return true }
+    if want is .NonNull(inner) && !v.type_ref.is_non_null() {
+        let variable_default: bool = if v.default_value is .Some(d) { !(d is .Null) } else { false }
+        if !variable_default && !u.location_default { return false }
+        return compatible(v.type_ref, inner.view())
+    }
+    compatible(v.type_ref, want)
+}
+
+priv fn check_usage(op: Operation, index: Map<str, u64>, u: Usage, mut used: Set<str>, mut out: Report) {
+    used.insert(u.name.clone())
+    let .Some(i) = index.lookup(u.name) else {
+        report(mut out, "Variable \"$$${u.name}\" is not defined.", u.location)
+        return
+    }
+    if !allowed(op.variables[i], u) {
+        let have = op.variables[i].type_ref.to_str()
+        let want: str = if u.expected is .Some(t) { t.to_str() } else { "" }
+        report(mut out, "Variable \"$$${u.name}\" of type \"$have\" used in position expecting type \"$want\".", u.location)
+    }
+}
+
+priv fn check_variable_usages(op: Operation, own: Uses, fragments: Vec<Uses>, reached: Vec<u64>, mut out: Report) {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..op.variables.len() { index.insert(op.variables[i].name.clone(), i) }
+    let used: Set<str> = Set.new()
+    for u in own.variables {
+        check_usage(op, index, u, mut used, mut out)
+    }
+    for at in reached {
+        for u in fragments[at].variables {
+            check_usage(op, index, u, mut used, mut out)
+        }
+    }
+    for v in op.variables {
+        if !used.contains(v.name) {
+            report(mut out, "Variable \"$$${v.name}\" is never used.", v.location)
+        }
+    }
+}
+
+/// The fields of some selection sets with every fragment followed once. Adds one unit of
+/// `work` per item visited.
+priv fn collect(arena: Arena, sets: Vec<u64>, mut work: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let pending: Vec<u64> = []
+    for i in 0..sets.len() { pending.push(sets[sets.len() - 1 - i]) }
+    let followed: Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let set = pending.pop() ?? 0
+        for i in 0..arena.sets[set].items.len() {
+            work += 1
+            match arena.sets[set].items[i] {
+                .Field(f) => found.push(f),
+                .Nested(inner) => pending.push(inner),
+                .Spread(name) => {
+                    if arena.fragments.lookup(name) is .Some(at) {
+                        if followed.insert(at) { pending.push(arena.roots[at]) }
+                    }
+                },
+            }
+        }
+    }
+    found
+}
+
+priv fn check_single_root(arena: Arena, root: u64, location: Location, mut out: Report) {
+    let work: u64 = 0
+    let keys: Set<str> = Set.new()
+    for f in collect(arena, [root], mut work) {
+        keys.insert(arena.fields[f].key.clone())
+        if arena.fields[f].name.starts_with("__") {
+            report(mut out, "A subscription must not select an introspection field.", arena.fields[f].location)
+        }
+    }
+    if keys.len() > 1 {
+        report(mut out, "A subscription must select only one top level field.", location)
+    }
+}
+
+priv fn add_capped(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn mul_capped(a: u64, b: u64) -> u64 {
+    if a != 0 && b > std.u64.MAX / a { std.u64.MAX } else { a * b }
+}
+
+/// Fragments ordered so that each comes after those it spreads. The graph has no cycle.
+priv fn dependency_order(edges: Vec<Vec<u64>>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let visited: Vec<bool> = [false for _ in 0..edges.len()]
+    let next: Vec<u64> = [0 for _ in 0..edges.len()]
+    for root in 0..edges.len() {
+        if visited[root] { continue }
+        visited[root] = true
+        let stack: Vec<u64> = [root]
+        while !stack.is_empty() {
+            let node = stack[stack.len() - 1]
+            if next[node] < edges[node].len() {
+                let target = edges[node][next[node]]
+                next[node] += 1
+                if !visited[target] {
+                    visited[target] = true
+                    stack.push(target)
+                }
+            } else {
+                order.push(node)
+                let _ = stack.pop() ?? 0
+            }
+        }
+    }
+    order
+}
+
+priv fn set_depth(arena: Arena, set: u64, fragments: Vec<u64>) -> u64 {
+    let deepest: u64 = 0
+    for i in 0..arena.sets[set].items.len() {
+        let here: u64 = match arena.sets[set].items[i] {
+            .Field(f) => if arena.fields[f].child is .Some(c) { add_capped(set_depth(arena, c, fragments), 1) } else { 1 },
+            .Nested(inner) => set_depth(arena, inner, fragments),
+            .Spread(name) => if arena.fragments.lookup(name) is .Some(at) { fragments[at] } else { 0 },
+        }
+        deepest = std.num.max<u64>(deepest, here)
+    }
+    deepest
+}
+
+/// The list size each variable of `op` stands for: the request's value, else the declared
+/// default. A name not listed here is sized by `default_list_size`.
+priv fn variable_sizes(op: Operation, given: Map<str, Option<u64>>) -> Map<str, u64> {
+    let sizes: Map<str, u64> = Map.new()
+    for v in op.variables {
+        if given.lookup(v.name) is .Some(sent) {
+            if sent is .Some(n) { sizes.insert(v.name.clone(), n) }
+        } else if v.default_value is .Some(d) {
+            if literal_size(d) is .Some(s) && s is .Known(n) { sizes.insert(v.name.clone(), n) }
+        }
+    }
+    sizes
+}
+
+/// The request's variables by name; `.None` for a value that is not a size.
+priv fn given_sizes(variables: std.json.Value) -> Map<str, Option<u64>> {
+    let out: Map<str, Option<u64>> = Map.new()
+    if variables is .Object { keys, values } {
+        for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+            out.insert(keys.get(i).clone(), values.get(i).as_u64())
+        }
+    }
+    out
+}
+
+priv fn multiplier(sizes: Vec<Size>, known: Map<str, u64>, assumed: u64) -> u64 {
+    let factor: u64 = 1
+    for size in sizes {
+        let n: u64 = match size {
+            .Known(n) => n,
+            .FromVariable(name) => known.lookup(name) ?? assumed,
+        }
+        factor = std.num.max<u64>(factor, n)
+    }
+    factor
+}
+
+priv fn set_cost(arena: Arena, set: u64, fragments: Vec<u64>, known: Map<str, u64>, assumed: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..arena.sets[set].items.len() {
+        let here: u64 = match arena.sets[set].items[i] {
+            .Field(f) => {
+                let below: u64 = if arena.fields[f].child is .Some(c) { set_cost(arena, c, fragments, known, assumed) } else { 0 }
+                mul_capped(multiplier(arena.fields[f].sizes, known, assumed), add_capped(below, 1))
+            },
+            .Nested(inner) => set_cost(arena, inner, fragments, known, assumed),
+            .Spread(name) => if arena.fragments.lookup(name) is .Some(at) { fragments[at] } else { 0 },
+        }
+        total = add_capped(total, here)
+    }
+    total
+}
+
+/// Depth and complexity of every operation. Answers whether all depths are within the limit.
+priv fn check_limits(document: Document, arena: Arena, edges: Vec<Vec<u64>>, roots: Vec<u64>, options: ValidateOptions, mut out: Report) -> bool {
+    let limit: u64 = std.num.min<u64>(options.max_depth, HARD_MAX_VALIDATE_DEPTH)
+    let order = dependency_order(edges)
+    let depths: Vec<u64> = [0 for _ in 0..edges.len()]
+    for at in order {
+        depths[at] = set_depth(arena, arena.roots[at], depths)
+    }
+    let given = given_sizes(options.variables)
+    let assumed = options.default_list_size
+    let within: bool = true
+    for i in 0..document.operations.len() {
+        if set_depth(arena, roots[i], depths) > limit {
+            within = false
+            report(mut out, "Operation exceeds the maximum depth of $limit.", document.operations[i].location)
+            continue
+        }
+        let known = variable_sizes(document.operations[i], given)
+        let costs: Vec<u64> = [0 for _ in 0..edges.len()]
+        for at in order {
+            costs[at] = set_cost(arena, arena.roots[at], costs, known, assumed)
+        }
+        if set_cost(arena, roots[i], costs, known, assumed) > options.max_complexity {
+            report(mut out, "Operation exceeds the maximum complexity of ${options.max_complexity}.", document.operations[i].location)
+        }
+    }
+    within
+}

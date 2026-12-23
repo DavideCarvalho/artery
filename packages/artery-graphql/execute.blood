@@ -1,0 +1,571 @@
+namespace artery.graphql
+
+/// Who is asking. Operations marked `authorized` need an `id`; those with `roles` need one of them.
+@derive(Eq, Show)
+pub struct Viewer {
+    pub id: Option<str> = .None
+    pub roles: Vec<str> = []
+}
+
+pub struct ExecuteOptions {
+    pub viewer: Viewer = Viewer {}
+    /// How deep and how costly a query may be.
+    pub limits: ValidateOptions = ValidateOptions {}
+    /// How many list items one response may hold, all lists together. A list that goes over is
+    /// answered with an error, because the size of a list is only known once it is there.
+    pub max_items: u64 = 100_000
+}
+
+/// What a client sends.
+pub struct Request {
+    pub query: str
+    pub operation_name: Option<str> = .None
+    pub variables: std.json.Value = std.json.Value.Null
+}
+
+/// Reads the JSON body of a GraphQL request.
+pub fn Request.from_json(body: str) -> Request fails { GraphqlError } {
+    let bad = GraphqlError.new("The body must be a JSON object with a \"query\".")
+    let all: std.json.Value = try { std.json.decode<std.json.Value>(body)? } catch {
+        std.json.Bad { .. } => fail bad
+    }
+    let query: Option<std.json.Value> = try all.get("query")
+    let .Some(.Str { value: text }) = query else { fail bad }
+    let named: Option<std.json.Value> = try all.get("operationName")
+    let operation_name: Option<str> = match named {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+    let variables: Option<std.json.Value> = try all.get("variables")
+    Request { query: text.clone(), operation_name, variables: variables ?? .Null }
+}
+
+/// One place in the response being filled: the raw value and where it goes.
+priv struct Cell {
+    raw: std.json.Value
+    path: Vec<PathSegment>
+    /// An error was already reported for it.
+    reported: bool = false
+}
+
+/// A finished value. `lost` means a non-null field had none, so whatever holds it goes too.
+priv struct Done {
+    value: std.json.Value
+    lost: bool = false
+    reported: bool = false
+}
+
+/// A field to answer, with every selection that asked for it under the same response key.
+priv struct Wanted {
+    key: str
+    field: Field
+    selections: Vec<Selection>
+}
+
+/// How many errors one response lists at most.
+priv const MAX_ERRORS: u64 = 100
+
+priv struct Run {
+    variables: Vec<GqlField>
+    fragments: Map<str, Fragment>
+    viewer: Viewer
+    errors: Vec<GraphqlError>
+    items_left: u64
+}
+
+priv fn Run.report(mut run: Run, move error: GraphqlError) {
+    if run.errors.len() < MAX_ERRORS { run.errors.push(error) }
+}
+
+/// Answers a request: `{"data": ..}`, with `"errors"` when something went wrong.
+///
+/// ```blood
+/// Blog.graphql().execute(request, options) { op, input => try Blog.resolve(op, input) }
+/// ```
+///
+/// Every operation runs once for each field of a level, whatever the number of rows, so a
+/// list of posts with their authors is two calls. Build the `Api` once and keep it. Emits
+/// `graphql.executed`, or `graphql.refused` for a request that does not reach an operation.
+pub fn Api.execute(
+    api: Api,
+    request: Request,
+    options: ExecuteOptions,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> std.json.Value needs { artery.diagnostics.Events } {
+    let prepared: Result<Prepared, Vec<GraphqlError>> = prepare_request(api, request, options.limits)
+    match prepared {
+        .Err(errors) => {
+            artery.diagnostics.emit("graphql", "refused", .None) { => [artery.diagnostics.uint("errors", errors.len())] }
+            error_response(errors)
+        }
+        .Ok(ready) => {
+            let run = Run { variables: ready.variables.clone(), fragments: ready.fragments.clone(), viewer: options.viewer.clone(), errors: [], items_left: options.max_items }
+            let root = Cell { raw: std.json.ObjectBuilder.finish(std.json.object()), path: [] }
+            let rows = objects(api, mut run, ready.root, [root], ready.selections, resolve)
+            let kind = if ready.is_mutation { "mutation" } else { "query" }
+            artery.diagnostics.emit("graphql", "executed", .None) { => [
+                artery.diagnostics.text("kind", kind),
+                artery.diagnostics.uint("errors", run.errors.len()),
+            ] }
+            let out = std.json.object()
+            if !run.errors.is_empty() {
+                let list: Vec<std.json.Value> = []
+                for error in run.errors { list.push(error.to_json()) }
+                out.push("errors", json_list(list))
+            }
+            out.push("data", if rows[0].lost { .Null } else { rows[0].value.clone() })
+            std.json.ObjectBuilder.finish(move out)
+        }
+    }
+}
+
+priv struct Prepared {
+    root: str
+    is_mutation: bool
+    selections: Vec<Selection>
+    variables: Vec<GqlField>
+    fragments: Map<str, Fragment>
+}
+
+/// Everything that can refuse a request before an operation runs.
+priv fn prepare_request(api: Api, request: Request, limits: ValidateOptions) -> Result<Prepared, Vec<GraphqlError>> {
+    let document = try { parse(request.query)? } catch {
+        error => return .Err([error.to_graphql_error()])
+    }
+    let problems = validate(api.schema, document, ValidateOptions { variables: request.variables.clone(), ..limits.clone() })
+    if !problems.is_empty() { return .Err(problems) }
+    let found: Option<u64> = .None
+    for i in 0..document.operations.len() {
+        match request.operation_name {
+            .Some(wanted) => { if document.operations[i].name == Option.Some(wanted.clone()) { found = .Some(i) } }
+            .None => { found = if document.operations.len() == 1 { .Some(i) } else { .None } }
+        }
+    }
+    let .Some(at) = found else {
+        return .Err([GraphqlError.new(if request.operation_name.is_some() { "Unknown operation." } else { "Say which operation to run with \"operationName\"." })])
+    }
+    let operation: Operation = document.operations[at].clone()
+    if operation.kind == .Subscription {
+        return .Err([GraphqlError.new("Subscriptions are not supported.")])
+    }
+    let .Some(root) = api.schema.root_name(operation.kind) else {
+        return .Err([GraphqlError.at("This API has no mutations.", operation.location)])
+    }
+    let variables = try { coerce_variables(api.schema, operation, request.variables)? } catch {
+        VariableErrors { errors } => return .Err(errors)
+    }
+    let fragments: Map<str, Fragment> = Map.new()
+    for fragment in document.fragments { fragments.insert(fragment.name.clone(), fragment.clone()) }
+    .Ok(Prepared { root, is_mutation: operation.kind == .Mutation, selections: operation.selections.clone(), variables, fragments })
+}
+
+/// The selected fields of one object type, in order, with fragments opened.
+priv fn collect_fields(api: Api, run: Run, type_name: str, selections: Vec<Selection>, mut into: Vec<Wanted>) {
+    for selection in selections {
+        match selection {
+            .Field(field) => {
+                if !included(run, field.directives) { continue }
+                let key = field.response_key()
+                let merged = false
+                for wanted in mut into {
+                    if wanted.key == key {
+                        for more in field.selections { wanted.selections.push(more.clone()) }
+                        merged = true
+                    }
+                }
+                if !merged {
+                    into.push(Wanted { key, field: field.clone(), selections: field.selections.clone() })
+                }
+            }
+            .Spread(spread) => {
+                if !included(run, spread.directives) { continue }
+                if run.fragments.get_view(spread.name) is .Some(fragment) {
+                    if applies(api, fragment.type_condition, type_name) {
+                        collect_fields(api, run, type_name, fragment.selections, mut into)
+                    }
+                }
+            }
+            .Inline(inline) => {
+                if !included(run, inline.directives) { continue }
+                let fits = match inline.type_condition { .Some(name) => applies(api, name, type_name), .None => true }
+                if fits { collect_fields(api, run, type_name, inline.selections, mut into) }
+            }
+        }
+    }
+}
+
+priv fn applies(api: Api, condition: str, type_name: str) -> bool {
+    condition == type_name || api.schema.possible_types(condition).contains(type_name)
+}
+
+/// `@skip` and `@include`.
+priv fn included(run: Run, directives: Vec<Directive>) -> bool {
+    for directive in directives {
+        if directive.name != "skip" && directive.name != "include" { continue }
+        let on = false
+        for argument in directive.arguments {
+            if argument.name != "if" { continue }
+            match argument.value {
+                .Boolean(b) => { on = b }
+                .Variable(name) => { if find_value(run.variables, name) is .Some(v) { on = v is .Boolean(b) && b } }
+                _ => {}
+            }
+        }
+        if directive.name == "skip" && on || directive.name == "include" && !on { return false }
+    }
+    true
+}
+
+/// Fills one object for each parent, a field at a time across all of them.
+priv fn objects(
+    api: Api,
+    mut run: Run,
+    type_name: str,
+    parents: Vec<Cell>,
+    selections: Vec<Selection>,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> Vec<Done> {
+    let wanted: Vec<Wanted> = []
+    collect_fields(api, run, type_name, selections, mut wanted)
+    let columns: Vec<Vec<Done>> = []
+    for want in wanted {
+        columns.push(column(api, mut run, type_name, parents, want, resolve))
+    }
+    let out: Vec<Done> = []
+    for row in 0..parents.len() {
+        let object = std.json.object()
+        let lost = false
+        for i in 0..wanted.len() {
+            if columns[i][row].lost { lost = true }
+            object.push(wanted[i].key, columns[i][row].value.clone())
+        }
+        let value = std.json.ObjectBuilder.finish(move object)
+        out.push(if lost { Done { value: .Null, reported: true } } else { Done { value } })
+    }
+    out
+}
+
+/// One field for every parent.
+priv fn column(
+    api: Api,
+    mut run: Run,
+    type_name: str,
+    parents: Vec<Cell>,
+    want: Wanted,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> Vec<Done> {
+    let name = want.field.name
+    if name == "__typename" {
+        let same: Vec<Done> = []
+        for _p in parents { same.push(Done { value: json_str(type_name) }) }
+        return same
+    }
+    let cells: Vec<Cell> = []
+    for parent in parents {
+        let path = parent.path.clone()
+        path.push(.Key(want.key.clone()))
+        cells.push(Cell { raw: .Null, path })
+    }
+    let .Some(def) = api.schema.field(type_name, name) else {
+        let error = GraphqlError.at("Cannot query field \"$name\" on type \"$type_name\".", want.field.location)
+        run.report(error)
+        let nothing: Vec<Done> = []
+        for _p in parents { nothing.push(Done { value: .Null, reported: true }) }
+        return nothing
+    }
+    let binding: Option<Binding> = api.bindings.get_cloned(member(type_name, name))
+    match binding {
+        .Some(bound) if !bound.op.is_empty() => {
+            let answered: Result<Vec<std.json.Value>, Failure> = call(api, run, type_name, parents, want.field, def.args, bound, resolve)
+            match answered {
+                .Ok(values) => { for i in 0..cells.len() { cells[i].raw = values[i].clone() } }
+                .Err(failure) => {
+                    for cell in mut cells {
+                        run.report(failure_error(failure, cell.path, want.field.location))
+                        cell.reported = true
+                    }
+                }
+            }
+        }
+        _ => {
+            let key = match binding { .Some(bound) => bound.key.clone(), .None => name.clone() }
+            for i in 0..cells.len() {
+                cells[i].raw = if type_name.starts_with("__") || name.starts_with("__") {
+                    meta_value(api, run, type_name, parents[i].raw, want.field)
+                } else {
+                    child(parents[i].raw, key)
+                }
+            }
+        }
+    }
+    complete(api, mut run, def.type_ref, cells, want, "$type_name.$name", resolve)
+}
+
+priv fn failure_error(failure: Failure, path: Vec<PathSegment>, location: Location) -> GraphqlError {
+    let extensions: Option<std.json.Value> = if failure.code.is_empty() {
+        .None
+    } else {
+        let object = std.json.object()
+        object.push("code", json_str(failure.code))
+        .Some(std.json.ObjectBuilder.finish(move object))
+    }
+    GraphqlError { message: failure.message.clone(), locations: [location], path: path.clone(), extensions }
+}
+
+/// Calls the operation behind a field and gives one raw value for each parent.
+priv fn call(
+    api: Api,
+    run: Run,
+    type_name: str,
+    parents: Vec<Cell>,
+    field: Field,
+    defs: Vec<InputValue>,
+    bound: Binding,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> Result<Vec<std.json.Value>, Failure> {
+    if bound.guarded {
+        if run.viewer.id.is_none() {
+            return .Err(Failure { message: "You need to sign in.", code: "UNAUTHENTICATED" })
+        }
+        let allowed = bound.roles.is_empty()
+        for role in bound.roles { if run.viewer.roles.contains(role) { allowed = true } }
+        if !allowed { return .Err(Failure { message: "You are not allowed to do this.", code: "FORBIDDEN" }) }
+    }
+    let arguments = try { coerce_arguments(api.schema, defs, field.arguments, run.variables)? } catch {
+        CoercionError { message } => return .Err(Failure { message, code: "BAD_USER_INPUT" })
+    }
+    let input = std.json.object()
+    for def in defs {
+        if find_value(arguments, def.name) is .Some(value) {
+            input.push(bound.params.get_cloned(def.name) ?? def.name.clone(), to_blood(api, def.type_ref.name(), value, bound.numeric_params.contains(def.name)))
+        }
+    }
+    let on_type = !bound.parents.is_empty()
+    if on_type {
+        let rows: Vec<std.json.Value> = []
+        for parent in parents { rows.push(parent.raw.clone()) }
+        input.push(bound.parents, json_list(rows))
+    }
+    let answered: Result<std.json.Value, Failure> = resolve(bound.op, std.json.ObjectBuilder.finish(move input))
+    match answered {
+        .Err(failure) => .Err(failure)
+        .Ok(value) => {
+            if !on_type { return .Ok([value.clone()]) }
+            let out: Vec<std.json.Value> = []
+            if value is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+            // The operation broke its promise of one answer for each parent.
+            if out.len() != parents.len() {
+                return .Err(Failure { message: "Internal server error.", code: "INTERNAL_SERVER_ERROR" })
+            }
+            .Ok(out)
+        }
+    }
+}
+
+/// An argument as the operation's types read it: property keys and variant names of Blood.
+priv fn to_blood(api: Api, type_name: str, value: GqlValue, numeric: bool) -> std.json.Value {
+    match value {
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for item in items { out.push(to_blood(api, type_name, item, numeric)) }
+            json_list(out)
+        }
+        .Object(fields) => {
+            let out = std.json.object()
+            for field in fields {
+                let at = member(type_name, field.name)
+                let inner = type_name.clone()
+                let key = field.name.clone()
+                let numeric_id = false
+                if api.bindings.get_view(at) is .Some(bound) {
+                    key = bound.key.clone()
+                    numeric_id = bound.numeric_id
+                }
+                if api.inputs.get_view(type_name) is .Some(pending) {
+                    for def in pending.fields { if def.name == field.name { inner = def.type_ref.name() } }
+                }
+                out.push(key, to_blood(api, inner, field.value, numeric_id))
+            }
+            std.json.ObjectBuilder.finish(move out)
+        }
+        .Str(text) if numeric => {
+            // Text that is no number stays text, and the operation's own type refuses it.
+            let whole: Option<i64> = try std.num.parse_i64(text)
+            match whole { .Some(n) => std.json.Value.from_i64(n), .None => json_str(text) }
+        }
+        .Enum(name) => json_str(api.enum_names.get_cloned(member(type_name, name)) ?? name.clone())
+        _ => gql_to_json(value, 0) catch { CoercionError { .. } => .Null }
+    }
+}
+
+/// Turns raw values into what the type promises. Each level handles all the cells together.
+priv fn complete(
+    api: Api,
+    mut run: Run,
+    type_ref: TypeRef,
+    cells: Vec<Cell>,
+    want: Wanted,
+    owner: str,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> Vec<Done> {
+    match type_ref {
+        .NonNull(inner) => {
+            let done = complete(api, mut run, inner.view(), cells, want, owner, resolve)
+            for i in 0..done.len() {
+                if !done[i].value.is_null() { continue }
+                if !done[i].reported {
+                    run.report(GraphqlError { message: "Cannot return null for non-nullable field $owner.", locations: [want.field.location], path: cells[i].path.clone() })
+                }
+                done[i] = Done { value: .Null, lost: true, reported: true }
+            }
+            done
+        }
+        .List(inner) => {
+            let items: Vec<Cell> = []
+            let sizes: Vec<Option<u64>> = []
+            let too_large: Vec<bool> = []
+            for cell in cells {
+                if cell.raw is .List { items: raws } {
+                    if raws.len() > run.items_left {
+                        run.items_left = 0
+                        run.report(GraphqlError { message: "The response is too large. Ask for less.", locations: [want.field.location], path: cell.path.clone() })
+                        sizes.push(.None)
+                        too_large.push(true)
+                        continue
+                    }
+                    run.items_left -= raws.len()
+                    for i in 0..raws.len() {
+                        let path = cell.path.clone()
+                        path.push(.Index(i))
+                        items.push(Cell { raw: raws[i].clone(), path })
+                    }
+                    sizes.push(.Some(raws.len()))
+                } else {
+                    sizes.push(.None)
+                }
+                too_large.push(false)
+            }
+            let done = complete(api, mut run, inner.view(), items, want, owner, resolve)
+            let out: Vec<Done> = []
+            let at: u64 = 0
+            for i in 0..cells.len() {
+                match sizes[i] {
+                    .None => out.push(Done { value: .Null, reported: cells[i].reported || too_large[i] })
+                    .Some(size) => {
+                        let list: Vec<std.json.Value> = []
+                        let lost = false
+                        for j in at..at + size {
+                            if done[j].lost { lost = true }
+                            list.push(done[j].value.clone())
+                        }
+                        at += size
+                        out.push(if lost { Done { value: .Null, reported: true } } else { Done { value: json_list(list) } })
+                    }
+                }
+            }
+            out
+        }
+        .Named(name) => {
+            if api.schema.is_composite(name) {
+                let present: Vec<Cell> = []
+                for cell in cells { if !cell.raw.is_null() { present.push(cell.clone()) } }
+                let filled = if present.is_empty() { [] } else { objects(api, mut run, name, present, want.selections, resolve) }
+                let out: Vec<Done> = []
+                let at: u64 = 0
+                for cell in cells {
+                    if cell.raw.is_null() {
+                        out.push(Done { value: .Null, reported: cell.reported })
+                    } else {
+                        out.push(filled[at].clone())
+                        at += 1
+                    }
+                }
+                return out
+            }
+            let out: Vec<Done> = []
+            for cell in cells {
+                if cell.raw.is_null() {
+                    out.push(Done { value: .Null, reported: cell.reported })
+                    continue
+                }
+                let leaf: Result<std.json.Value, CoercionError> = try leaf_value(api, name, cell.raw)
+                match leaf {
+                    .Ok(value) => out.push(Done { value })
+                    .Err(CoercionError { message }) => {
+                        run.report(GraphqlError { message, locations: [want.field.location], path: cell.path.clone() })
+                        out.push(Done { value: .Null, reported: true })
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn leaf_value(api: Api, type_name: str, raw: std.json.Value) -> std.json.Value fails { CoercionError } {
+    if type_name.starts_with("__") { return raw.clone() }
+    if raw is .Str { value } {
+        if api.enum_names.get_view("$type_name:$value") is .Some(shown) { return .Str { value: shown.to_owned() } }
+    }
+    coerce_output(api.schema, type_name, json_to_gql(raw, 0)?)?
+}
+
+/// Introspection: the whole answer exists as JSON and selections read from it. A type met
+/// inside another carries its kind, name and `ofType` only, as the standard query needs: following
+/// it further would let a small query ask for an answer that grows without end.
+priv fn meta_value(api: Api, run: Run, type_name: str, parent: std.json.Value, field: Field) -> std.json.Value {
+    if field.name == "__schema" { return child(introspect(api.schema), "__schema") }
+    if field.name == "__type" {
+        let wanted = ""
+        for argument in field.arguments {
+            match argument.value {
+                .Str(name) => { wanted = name.clone() }
+                .Variable(name) => { if find_value(run.variables, name) is .Some(.Str(value)) { wanted = value.clone() } }
+                _ => {}
+            }
+        }
+        return named_type(child(introspect(api.schema), "__schema"), wanted)
+    }
+    let value = child(parent, field.name)
+    if type_name == "__Schema" && (field.name == "queryType" || field.name == "mutationType") {
+        if child(value, "name") is .Str { value: root } { return named_type(parent, root) }
+    }
+    let lists_deprecated = field.name == "fields" || field.name == "enumValues"
+    if lists_deprecated && !argument_is_true(run, field, "includeDeprecated") {
+        if value is .List { items } {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let old = child(items[i], "isDeprecated") is .Bool { value: true }
+                if !old { kept.push(items[i].clone()) }
+            }
+            return json_list(kept)
+        }
+    }
+    value
+}
+
+priv fn child(value: std.json.Value, key: str) -> std.json.Value {
+    let found: Option<std.json.Value> = try value.get(key)
+    found ?? std.json.Value.Null
+}
+
+priv fn named_type(schema: std.json.Value, name: str) -> std.json.Value {
+    if child(schema, "types") is .List { items } {
+        for i in 0..items.len() {
+            if child(items[i], "name") is .Str { value } && value == name { return items[i].clone() }
+        }
+    }
+    .Null
+}
+
+priv fn argument_is_true(run: Run, field: Field, name: str) -> bool {
+    for argument in field.arguments {
+        if argument.name != name { continue }
+        return match argument.value {
+            .Boolean(b) => b
+            .Variable(variable) => find_value(run.variables, variable) is .Some(.Boolean(b)) && b
+            _ => false
+        }
+    }
+    false
+}

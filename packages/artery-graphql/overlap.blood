@@ -1,0 +1,169 @@
+/// Spec 5.3.2, "field selection merging", by grouping instead of comparing every pair: within
+/// one response name all fields must share a shape, and those that can apply to the same object
+/// must also be the same field with the same arguments. Each distinct group is checked once.
+namespace artery.graphql
+
+priv struct Merge {
+    priv checked: Set<str>,
+    priv work: u64,
+    priv budget: u64,
+    priv reported: Set<str>,
+}
+
+priv fn check_overlaps(schema: Schema, arena: Arena, roots: Vec<u64>, budget: u64, mut out: Report) {
+    let merge = Merge { checked: Set.new(), work: 0, budget, reported: Set.new() }
+    for root in roots {
+        let fields = collect(arena, [root], mut merge.work)
+        same_shape(schema, arena, fields, 0, mut merge, mut out)
+        same_field(schema, arena, fields, 0, mut merge, mut out)
+    }
+    if merge.work > merge.budget {
+        if out.errors.len() < out.limit {
+            out.errors.push(GraphqlError.new("Document is too complex to validate."))
+        }
+    }
+}
+
+priv struct Group {
+    priv ids: Vec<u64>,
+}
+
+priv fn by_response_key(arena: Arena, fields: Vec<u64>) -> Vec<Group> {
+    let index: Map<str, u64> = Map.new()
+    let groups: Vec<Group> = []
+    for f in fields {
+        let key = arena.fields[f].key.clone()
+        if index.lookup(key) is .Some(at) {
+            groups[at].ids.push(f)
+        } else {
+            index.insert(key, groups.len())
+            groups.push(Group { ids: [f] })
+        }
+    }
+    groups
+}
+
+/// Whether this group is new under `rule`. A lone leaf has nothing to compare.
+priv fn first_visit(arena: Arena, ids: Vec<u64>, rule: str, mut merge: Merge) -> bool {
+    if ids.len() == 1 && arena.fields[ids[0]].child.is_none() { return false }
+    let sorted: Vec<u64> = ids.clone()
+    sorted.sort()
+    let key = std.bytes.Bytes.new()
+    key.push_str(rule)
+    for id in sorted {
+        key.push_byte(' ')
+        key.push_u64(id)
+    }
+    merge.work += ids.len()
+    merge.checked.insert(key.to_str() ?? "")
+}
+
+priv fn child_sets(arena: Arena, ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids {
+        if arena.fields[id].child is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+priv fn conflict(arena: Arena, a: u64, b: u64, reason: str, mut merge: Merge, mut out: Report) {
+    let key = arena.fields[a].key.clone()
+    let message: str = "Fields \"$key\" conflict because $reason. Use different aliases on the fields."
+    let first = arena.fields[a].location
+    let second = arena.fields[b].location
+    let seen: str = "${first.line}:${first.column} ${second.line}:${second.column} $key"
+    if merge.reported.insert(seen) && out.errors.len() < out.limit {
+        out.errors.push(GraphqlError { message, locations: [first, second] })
+    }
+}
+
+/// Whether two field types could be merged in one response.
+priv fn compatible_shapes(schema: Schema, a: TypeRef, b: TypeRef) -> bool {
+    match a {
+        .NonNull(x) => if b is .NonNull(y) { compatible_shapes(schema, x.view(), y.view()) } else { false },
+        .List(x) => if b is .List(y) { compatible_shapes(schema, x.view(), y.view()) } else { false },
+        .Named(x) => if b is .Named(y) {
+            x == y || (schema.is_composite(x) && schema.is_composite(y))
+        } else {
+            false
+        },
+    }
+}
+
+/// Recursion goes one field level down each time, and `check_limits` bounded those.
+priv fn same_shape(schema: Schema, arena: Arena, fields: Vec<u64>, level: u64, mut merge: Merge, mut out: Report) {
+    if level > HARD_MAX_VALIDATE_DEPTH { return }
+    for group in by_response_key(arena, fields) {
+        if merge.work > merge.budget { return }
+        if !first_visit(arena, group.ids, "S", mut merge) { continue }
+        let typed: Option<u64> = .None
+        for id in group.ids {
+            if arena.fields[id].type_ref.is_none() { continue }
+            if typed is .Some(first) {
+                if arena.fields[first].type_ref is .Some(a) && arena.fields[id].type_ref is .Some(b) {
+                    if !compatible_shapes(schema, a, b) {
+                        conflict(arena, first, id, "they return conflicting types \"${a.to_str()}\" and \"${b.to_str()}\"", mut merge, mut out)
+                        break
+                    }
+                }
+            } else {
+                typed = .Some(id)
+            }
+        }
+        let below = collect(arena, child_sets(arena, group.ids), mut merge.work)
+        same_shape(schema, arena, below, level + 1, mut merge, mut out)
+    }
+}
+
+priv fn is_object_type(schema: Schema, name: str) -> bool {
+    if schema.types.get_view(name) is .Some(t) { return t is .Object(_) }
+    false
+}
+
+/// Splits a group by concrete parent: fields on different object types never both apply, while
+/// a field on an interface or union applies beside any of them.
+priv fn by_parent(schema: Schema, arena: Arena, ids: Vec<u64>, mut work: u64) -> Vec<Group> {
+    let shared: Vec<u64> = []
+    let index: Map<str, u64> = Map.new()
+    let groups: Vec<Group> = []
+    for id in ids {
+        let parent = arena.fields[id].parent.clone()
+        if !is_object_type(schema, parent) {
+            shared.push(id)
+        } else if index.lookup(parent) is .Some(at) {
+            groups[at].ids.push(id)
+        } else {
+            index.insert(parent, groups.len())
+            groups.push(Group { ids: [id] })
+        }
+    }
+    if groups.is_empty() { return [Group { ids: shared }] }
+    for at in 0..groups.len() {
+        work += shared.len()
+        for id in shared { groups[at].ids.push(id) }
+    }
+    groups
+}
+
+priv fn same_field(schema: Schema, arena: Arena, fields: Vec<u64>, level: u64, mut merge: Merge, mut out: Report) {
+    if level > HARD_MAX_VALIDATE_DEPTH { return }
+    for group in by_response_key(arena, fields) {
+        for part in by_parent(schema, arena, group.ids, mut merge.work) {
+            if merge.work > merge.budget { return }
+            if !first_visit(arena, part.ids, "F", mut merge) { continue }
+            let first = part.ids[0]
+            for id in part.ids {
+                if arena.fields[id].name != arena.fields[first].name {
+                    conflict(arena, first, id, "\"${arena.fields[first].name}\" and \"${arena.fields[id].name}\" are different fields", mut merge, mut out)
+                    break
+                }
+                if arena.fields[id].args != arena.fields[first].args {
+                    conflict(arena, first, id, "they have differing arguments", mut merge, mut out)
+                    break
+                }
+            }
+            let below = collect(arena, child_sets(arena, part.ids), mut merge.work)
+            same_field(schema, arena, below, level + 1, mut merge, mut out)
+        }
+    }
+}

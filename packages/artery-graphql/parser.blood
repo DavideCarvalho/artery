@@ -1,0 +1,349 @@
+/// Recursive descent over the executable grammar of spec section 2. Every recursive production
+/// checks the nesting depth first.
+namespace artery.graphql
+
+/// Limits against abusive documents.
+@derive(Copy)
+pub struct ParseOptions {
+    pub max_source_bytes: u64 = 200_000,
+    pub max_tokens: u64 = 15_000,
+    /// Nesting of selection sets, list and object values and list types. Never more than 256.
+    pub max_depth: u64 = 64,
+}
+
+const HARD_MAX_DEPTH: u64 = 256
+
+pub fn parse(source: str) -> Document fails { SyntaxError } {
+    parse_with(source, ParseOptions {})?
+}
+
+pub fn parse_with(source: str, options: ParseOptions) -> Document fails { SyntaxError } {
+    if source.len() > options.max_source_bytes {
+        fail SyntaxError { message: "Document is too large.", line: 1, column: 1 }
+    }
+    let p = Parser {
+        tokens: lex(source, options.max_tokens)?,
+        at: 0,
+        depth: 0,
+        max_depth: std.num.min<u64>(options.max_depth, HARD_MAX_DEPTH),
+    }
+    let document = Document { operations: [], fragments: [] }
+    while p.kind() != .Eof {
+        definition(mut p, mut document)?
+    }
+    if document.operations.is_empty() && document.fragments.is_empty() {
+        fail unexpected(p)
+    }
+    document
+}
+
+priv struct Parser {
+    priv tokens: Vec<Token>,
+    priv at: u64,
+    priv depth: u64,
+    priv max_depth: u64,
+}
+
+priv fn Parser.kind(p: Parser) -> TokenKind { p.tokens[p.at].kind }
+
+priv fn Parser.location(p: Parser) -> Location { p.tokens[p.at].location }
+
+/// The current token's text.
+priv fn Parser.text(p: Parser) -> str { p.tokens[p.at].text.clone() }
+
+/// Moves past the current token; the final `Eof` stays.
+priv fn Parser.advance(mut p: Parser) {
+    if p.at + 1 < p.tokens.len() { p.at += 1 }
+}
+
+priv fn Parser.eat(mut p: Parser, kind: TokenKind) -> bool {
+    if p.kind() != kind { return false }
+    p.advance()
+    true
+}
+
+priv fn Parser.is_name(p: Parser, name: str) -> bool {
+    p.kind() == .Name && p.tokens[p.at].text == name
+}
+
+priv fn fail_at(message: str, at: Location) -> SyntaxError {
+    SyntaxError { message: message.clone(), line: at.line, column: at.column }
+}
+
+priv fn unexpected(p: Parser) -> SyntaxError {
+    let what: str = match p.kind() {
+        .Eof => "end of document",
+        .Name => "name \"${p.text()}\"",
+        .Int | .Float => "number",
+        .Str | .BlockStr => "string",
+        k => "\"${punctuator_text(k)}\"",
+    }
+    fail_at("Unexpected $what.", p.location())
+}
+
+priv fn punctuator_text(k: TokenKind) -> str {
+    match k {
+        .Bang => "!",
+        .Dollar => "$$",
+        .Amp => "&",
+        .ParenL => "(",
+        .ParenR => ")",
+        .Spread => "...",
+        .Colon => ":",
+        .Equals => "=",
+        .At => "@",
+        .BracketL => "[",
+        .BracketR => "]",
+        .BraceL => "{",
+        .Pipe => "|",
+        .BraceR => "}",
+        .Name | .Int | .Float | .Str | .BlockStr | .Eof => "",
+    }
+}
+
+priv fn expect(mut p: Parser, kind: TokenKind) fails { SyntaxError } {
+    if p.kind() != kind {
+        fail fail_at("Expected \"${punctuator_text(kind)}\".", p.location())
+    }
+    p.advance()
+}
+
+priv fn name(mut p: Parser) -> str fails { SyntaxError } {
+    if p.kind() != .Name {
+        fail fail_at("Expected a name.", p.location())
+    }
+    let out = p.text()
+    p.advance()
+    out
+}
+
+priv fn enter(mut p: Parser) fails { SyntaxError } {
+    if p.depth >= p.max_depth {
+        fail fail_at("Document is nested too deeply.", p.location())
+    }
+    p.depth += 1
+}
+
+priv fn definition(mut p: Parser, mut document: Document) fails { SyntaxError } {
+    let location = p.location()
+    if p.kind() == .BraceL {
+        let selections = selection_set(mut p)?
+        document.operations.push(Operation {
+            kind: .Query, name: .None, variables: [], directives: [], selections, location,
+        })
+        return
+    }
+    if p.is_name("fragment") {
+        p.advance()
+        if p.is_name("on") { fail unexpected(p) }
+        let fragment_name = name(mut p)?
+        if !p.is_name("on") { fail fail_at("Expected \"on\".", p.location()) }
+        p.advance()
+        let type_condition = name(mut p)?
+        let tags = directives(mut p, false)?
+        let selections = selection_set(mut p)?
+        document.fragments.push(Fragment {
+            name: fragment_name, type_condition, directives: tags, selections, location,
+        })
+        return
+    }
+    let kind: OperationKind = if p.is_name("query") { .Query }
+        else if p.is_name("mutation") { .Mutation }
+        else if p.is_name("subscription") { .Subscription }
+        else { fail unexpected(p) }
+    p.advance()
+    let operation_name: Option<str> = if p.kind() == .Name { .Some(name(mut p)?) } else { .None }
+    let variables: Vec<VariableDef> = []
+    if p.eat(.ParenL) {
+        variables.push(variable_def(mut p)?)
+        while !p.eat(.ParenR) {
+            variables.push(variable_def(mut p)?)
+        }
+    }
+    let tags = directives(mut p, false)?
+    let selections = selection_set(mut p)?
+    document.operations.push(Operation {
+        kind, name: operation_name, variables, directives: tags, selections, location,
+    })
+}
+
+priv fn variable_def(mut p: Parser) -> VariableDef fails { SyntaxError } {
+    let location = p.location()
+    expect(mut p, .Dollar)?
+    let variable = name(mut p)?
+    expect(mut p, .Colon)?
+    let type_ref = type_reference(mut p)?
+    let default_value: Option<Literal> = if p.eat(.Equals) { .Some(literal(mut p, true)?) } else { .None }
+    let tags = directives(mut p, true)?
+    VariableDef { name: variable, type_ref, default_value, directives: tags, location }
+}
+
+priv fn type_reference(mut p: Parser) -> TypeRef fails { SyntaxError } {
+    let inner: TypeRef = if p.kind() == .BracketL {
+        enter(mut p)?
+        p.advance()
+        let item = type_reference(mut p)?
+        expect(mut p, .BracketR)?
+        p.depth -= 1
+        TypeRef.list(item)
+    } else {
+        .Named(name(mut p)?)
+    }
+    if p.eat(.Bang) { TypeRef.non_null(inner) } else { inner }
+}
+
+priv fn selection_set(mut p: Parser) -> Vec<Selection> fails { SyntaxError } {
+    enter(mut p)?
+    expect(mut p, .BraceL)?
+    let out: Vec<Selection> = []
+    out.push(selection(mut p)?)
+    while !p.eat(.BraceR) {
+        out.push(selection(mut p)?)
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn selection(mut p: Parser) -> Selection fails { SyntaxError } {
+    let location = p.location()
+    if p.eat(.Spread) {
+        if p.kind() == .Name && !p.is_name("on") {
+            let fragment_name = name(mut p)?
+            let tags = directives(mut p, false)?
+            return .Spread(FragmentSpread { name: fragment_name, directives: tags, location })
+        }
+        let type_condition: Option<str> = if p.is_name("on") {
+            p.advance()
+            .Some(name(mut p)?)
+        } else {
+            .None
+        }
+        let tags = directives(mut p, false)?
+        let selections = selection_set(mut p)?
+        return .Inline(InlineFragment { type_condition, directives: tags, selections, location })
+    }
+    let first = name(mut p)?
+    let alias: Option<str> = .None
+    let field_name: str = first
+    if p.eat(.Colon) {
+        alias = .Some(field_name.clone())
+        field_name = name(mut p)?
+    }
+    let args = arguments(mut p, false)?
+    let tags = directives(mut p, false)?
+    let selections: Vec<Selection> = []
+    if p.kind() == .BraceL {
+        selections = selection_set(mut p)?
+    }
+    .Field(Field { alias, name: field_name, arguments: args, directives: tags, selections, location })
+}
+
+priv fn arguments(mut p: Parser, constant: bool) -> Vec<Argument> fails { SyntaxError } {
+    let out: Vec<Argument> = []
+    if !p.eat(.ParenL) { return out }
+    out.push(argument(mut p, constant)?)
+    while !p.eat(.ParenR) {
+        out.push(argument(mut p, constant)?)
+    }
+    out
+}
+
+priv fn argument(mut p: Parser, constant: bool) -> Argument fails { SyntaxError } {
+    let location = p.location()
+    let argument_name = name(mut p)?
+    expect(mut p, .Colon)?
+    let value = literal(mut p, constant)?
+    Argument { name: argument_name, value, location }
+}
+
+priv fn directives(mut p: Parser, constant: bool) -> Vec<Directive> fails { SyntaxError } {
+    let out: Vec<Directive> = []
+    while p.kind() == .At {
+        let location = p.location()
+        p.advance()
+        let directive_name = name(mut p)?
+        let args = arguments(mut p, constant)?
+        out.push(Directive { name: directive_name, arguments: args, location })
+    }
+    out
+}
+
+/// One value. A constant value (a default) holds no variable.
+priv fn literal(mut p: Parser, constant: bool) -> Literal fails { SyntaxError } {
+    let kind = p.kind()
+    if kind == .Int {
+        let t = p.text()
+        p.advance()
+        return .Int(t)
+    }
+    if kind == .Float {
+        let t = p.text()
+        p.advance()
+        return .Float(t)
+    }
+    if kind == .Str || kind == .BlockStr {
+        let t = p.text()
+        p.advance()
+        return .Str(t)
+    }
+    if kind == .Name {
+        let t = name(mut p)?
+        if t == "true" { return .Boolean(true) }
+        if t == "false" { return .Boolean(false) }
+        if t == "null" { return .Null }
+        return .Enum(t)
+    }
+    if kind == .Dollar && !constant {
+        p.advance()
+        return .Variable(name(mut p)?)
+    }
+    if kind == .BracketL {
+        enter(mut p)?
+        p.advance()
+        let items: Vec<Literal> = []
+        while !p.eat(.BracketR) {
+            items.push(literal(mut p, constant)?)
+        }
+        p.depth -= 1
+        return .List(items)
+    }
+    if kind == .BraceL {
+        enter(mut p)?
+        p.advance()
+        let fields: Vec<ObjectField> = []
+        while !p.eat(.BraceR) {
+            let field_name = name(mut p)?
+            expect(mut p, .Colon)?
+            let value = literal(mut p, constant)?
+            fields.push(ObjectField { name: field_name, value })
+        }
+        p.depth -= 1
+        return .Object(fields)
+    }
+    fail unexpected(p)
+}
+
+/// The index in `operations` of the one a request names; without a name the document must
+/// hold exactly one.
+pub fn Document.operation_index(d: Document, name: Option<str>) -> u64 fails { GraphqlError } {
+    let .Some(wanted) = name else {
+        if d.operations.len() == 1 { return 0 }
+        fail GraphqlError.new("Must provide an operation name if the document has several operations.")
+    }
+    for i in 0..d.operations.len() {
+        if d.operations[i].name is .Some(have) && have == wanted { return i }
+    }
+    fail GraphqlError.new("Unknown operation name.")
+}
+
+/// One constant value on its own, for schema defaults written as text.
+pub fn parse_value(source: str) -> Literal fails { SyntaxError } {
+    let options = ParseOptions {}
+    if source.len() > options.max_source_bytes {
+        fail SyntaxError { message: "Document is too large.", line: 1, column: 1 }
+    }
+    let p = Parser { tokens: lex(source, options.max_tokens)?, at: 0, depth: 0, max_depth: options.max_depth }
+    let value = literal(mut p, true)?
+    if p.kind() != .Eof { fail unexpected(p) }
+    value
+}
