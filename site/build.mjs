@@ -647,7 +647,8 @@ ${fonts.map((f) => `<link rel="preload" href="${prefix}assets/fonts/${f}.woff2" 
 </head>`
 }
 
-function topbar(prefix, active = '') {
+// `sheet` is for pages without a docs sidebar: the menu button opens these links instead.
+function topbar(prefix, active = '', sheet = false) {
   const link = (href, label, key) => `<a class="nav-link${active === key ? ' is-active' : ''}" href="${href}">${label}</a>`
   return `<header class="topbar">
   <a class="brand" href="${prefix}" aria-label="Artery home">
@@ -670,11 +671,23 @@ function topbar(prefix, active = '') {
     <a class="topbar-icon" href="${SITE.discord}" target="_blank" rel="noopener" aria-label="Blood Discord" title="Discord">
       <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path fill="currentColor" d="M20.32 4.57A19.8 19.8 0 0015.36 3c-.21.38-.46.9-.63 1.31a18.3 18.3 0 00-5.46 0C9.1 3.9 8.85 3.38 8.63 3a19.7 19.7 0 00-4.96 1.57C1.6 8.48.86 12.3 1.23 16.06A19.9 19.9 0 007.3 19.2c.47-.64.89-1.32 1.25-2.03-.69-.26-1.35-.58-1.97-.96l.49-.38a14.2 14.2 0 0012.26 0l.49.38c-.62.38-1.28.7-1.98.96.36.71.78 1.39 1.25 2.03a19.8 19.8 0 006.08-3.14c.43-4.36-.73-8.15-3.05-11.49zM8.3 13.72c-1.18 0-2.15-1.08-2.15-2.41s.95-2.42 2.15-2.42c1.21 0 2.17 1.09 2.15 2.42 0 1.33-.95 2.41-2.15 2.41zm7.4 0c-1.18 0-2.15-1.08-2.15-2.41s.95-2.42 2.15-2.42c1.21 0 2.17 1.09 2.15 2.42 0 1.33-.94 2.41-2.15 2.41z"/></svg>
     </a>
-    <button class="menu-btn" type="button" data-menu-toggle aria-label="Open documentation menu" aria-expanded="false">
+    <button class="menu-btn" type="button" data-menu-toggle aria-label="Menu" aria-controls="${sheet ? 'site-menu' : 'sidebar'}" aria-expanded="false">
       <span></span><span></span><span></span>
     </button>
   </div>
-</header>`
+</header>${sheet ? menuSheet(prefix) : ''}`
+}
+
+function menuSheet(prefix) {
+  return `
+<nav class="menu-sheet" id="site-menu" aria-label="Menu">
+  <a href="${prefix}docs/start/">Getting started</a>
+  <a href="${prefix}docs/framework/">What is Artery?</a>
+  <a href="${prefix}docs/events/">Events</a>
+  <a href="${prefix}docs/modules/">Modules</a>
+  <a href="${SITE.repo}" target="_blank" rel="noopener">GitHub</a>
+  <a href="${SITE.discord}" target="_blank" rel="noopener">Blood Discord</a>
+</nav>`
 }
 
 function sidebar(prefix, currentSlug) {
@@ -870,7 +883,7 @@ function landingHtml() {
     },
   ]
 
-  const body = `${topbar(prefix, '')}
+  const body = `${topbar(prefix, '', true)}
 
 <main id="main">
 <section class="hero" aria-labelledby="hero-title">
@@ -1097,7 +1110,7 @@ writeFileSync(join(OUT, 'index.html'), landingHtml())
 writeFileSync(
   join(OUT, '404.html'),
   `${head({ title: 'Page not found | Artery', description: 'This page does not exist.', prefix: BASE_PATH, path: null })}<body class="docs" data-root="${BASE_PATH}">
-${topbar(BASE_PATH, '')}
+${topbar(BASE_PATH, '', true)}
 <main class="notfound">
   <div class="nf-code">404</div>
   <h1>Dead end in the bloodstream.</h1>

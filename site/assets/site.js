@@ -264,9 +264,14 @@
       body.classList.toggle('menu-open', open)
       btn.setAttribute('aria-expanded', open ? 'true' : 'false')
     }
+    $$('.menu-sheet a').forEach((a) => a.addEventListener('click', () => setOpen(false)))
     btn.addEventListener('click', () => setOpen(!body.classList.contains('menu-open')))
     $$('[data-menu-close]').forEach((el) => el.addEventListener('click', () => setOpen(false)))
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setOpen(false) })
+    document.addEventListener('keydown', (e) => { 
+      if (e.key !== 'Escape' || !body.classList.contains('menu-open')) return
+      setOpen(false)
+      btn.focus()
+    })
   }
 
   /* ------------------------------------------------------- docs: search */
