@@ -1,0 +1,398 @@
+namespace artery.authz.sql
+
+/// Entries the cache holds before it starts over.
+priv const CACHE_LIMIT: u64 = 10_000
+
+priv struct Cached {
+    /// The monotonic clock before the rows were read, so an entry never outlives its TTL.
+    at: u64
+    rows: Vec<SliceRow>
+}
+
+/// The slices to decide with, and which of them the cache answered.
+priv struct Loaded {
+    slices: Vec<Vec<SliceRow>>
+    cached: Vec<bool>
+}
+
+/// `artery.authz.AuthzService` over a SQL database. Create the tables with
+/// `sql.migrate(migrations(first, dialect))`.
+///
+/// A check reads what the database holds about one subject in one statement, puts it in an
+/// `artery.authz.MemoryStore` and lets the library's `AuthzService` decide and publish. When the
+/// database fails the check fails with its `sql.Error`: there is no answer to fall back on.
+///
+/// The cache is off unless the options say `cache: true` AND a `cache_ttl_ms` above 0. With it,
+/// a permission revoked by another process or another `SqlAuthz` can still be allowed here for up
+/// to `cache_ttl_ms` after the revoke committed. Writes through this value empty its cache.
+/// Do not use a cached value inside a transaction of your own: it would keep what that
+/// transaction had not committed. Use one value per task.
+pub struct SqlAuthz<P: artery.authz.DecisionProvider = artery.authz.NoDecisionProvider> {
+    /// The rules. Its store holds only the slice of the call being answered.
+    engine: artery.authz.AuthzService<artery.authz.MemoryStore, P>
+    ttl_ms: u64
+    cache: Map<str, Cached>
+    hits: u64
+    misses: u64
+    invalidations: u64
+}
+
+pub fn SqlAuthz.new() -> SqlAuthz {
+    SqlAuthz.with_options(artery.authz.AuthzOptions {})
+}
+
+pub fn SqlAuthz.with_options(options: artery.authz.AuthzOptions) -> SqlAuthz {
+    SqlAuthz.with_provider(options, artery.authz.NoDecisionProvider {})
+}
+
+/// With an external `DecisionProvider`, asked on every check as in `AuthzService`.
+pub fn SqlAuthz.with_provider<P: artery.authz.DecisionProvider>(
+    options: artery.authz.AuthzOptions,
+    move provider: P,
+) -> SqlAuthz<P> {
+    let rules = artery.authz.AuthzOptions {
+        super_admin_roles: options.super_admin_roles.clone(),
+        role_grants: options.role_grants.clone(),
+    }
+    SqlAuthz {
+        engine: artery.authz.AuthzService.with_provider_options(artery.authz.MemoryStore.new(), rules, provider),
+        ttl_ms: if options.cache { options.cache_ttl_ms } else { 0 },
+        cache: Map.new(),
+        hits: 0,
+        misses: 0,
+        invalidations: 0,
+    }
+}
+
+pub fn SqlAuthz.provider_name<P: artery.authz.DecisionProvider>(s: SqlAuthz<P>) -> str {
+    s.engine.provider_name()
+}
+
+pub fn SqlAuthz.set_super_admin_roles<P: artery.authz.DecisionProvider>(mut s: SqlAuthz<P>, roles: [str]) {
+    s.engine.set_super_admin_roles(roles)
+}
+
+pub fn SqlAuthz.set_role_grant<P: artery.authz.DecisionProvider>(mut s: SqlAuthz<P>, role: str, permissions: [str]) {
+    s.engine.set_role_grant(role, permissions)
+}
+
+pub fn SqlAuthz.is_super_admin<P: artery.authz.DecisionProvider>(s: SqlAuthz<P>, claims: [str]) -> bool {
+    s.engine.is_super_admin(claims)
+}
+
+// --- cache ---
+
+/// Drop every cached subject.
+pub fn SqlAuthz.clear_cache<P: artery.authz.DecisionProvider>(mut s: SqlAuthz<P>) -> () needs { artery.diagnostics.Events } {
+    let dropped = s.cache.len()
+    s.cache.clear()
+    s.invalidations += 1
+    if dropped > 0 {
+        artery.diagnostics.emit("authz", "cache_invalidated", .None) { => [
+            artery.diagnostics.text("scope", "all"),
+            artery.diagnostics.uint("entries", dropped),
+        ] }
+    }
+}
+
+pub fn SqlAuthz.cache_enabled<P: artery.authz.DecisionProvider>(s: SqlAuthz<P>) -> bool {
+    s.ttl_ms > 0
+}
+
+/// `role_entries` counts the cached subjects.
+pub fn SqlAuthz.cache_stats<P: artery.authz.DecisionProvider>(s: SqlAuthz<P>) -> artery.authz.CacheStats {
+    artery.authz.CacheStats {
+        hits: s.hits,
+        misses: s.misses,
+        invalidations: s.invalidations,
+        role_entries: s.cache.len(),
+        permission_entries: 0,
+        direct_entries: 0,
+        role_permission_entries: 0,
+        version: s.invalidations,
+    }
+}
+
+/// The slices of `users`, from the cache while young and from the database otherwise. An
+/// expired entry is never used, even when the database fails.
+priv fn SqlAuthz.slices<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    users: [artery.authz.SubjectRef],
+    tenant: str,
+) -> Loaded needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if s.ttl_ms == 0 {
+        let cached: Vec<bool> = []
+        for _ in users {
+            cached.push(false)
+        }
+        return Loaded { slices: load_slices(users, tenant)?, cached }
+    }
+    let now = std.sys.Clock.now()
+    // In nanoseconds. A TTL too long to count so is as long as the clock goes.
+    let limit: u64 = if s.ttl_ms > std.u64.MAX / 1_000_000 { std.u64.MAX } else { s.ttl_ms * 1_000_000 }
+    let found: Vec<Option<Vec<SliceRow>>> = []
+    let wanted: Vec<artery.authz.SubjectRef> = []
+    let cached: Vec<bool> = []
+    for user in users {
+        let key = artery.authz.cache_key(user, tenant)
+        let young: Option<Vec<SliceRow>> = match s.cache.get_view(key) {
+            .Some(entry) => if now - entry.at < limit {
+                let rows: Vec<SliceRow> = []
+                for row in entry.rows {
+                    rows.push(row.copied())
+                }
+                .Some(move rows)
+            } else {
+                .None
+            }
+            .None => .None
+        }
+        cached.push(young is .Some(_))
+        if young is .None {
+            let _ = s.cache.remove(key)
+            wanted.push(artery.authz.SubjectRef.new(user.kind, user.id))
+            s.misses += 1
+        } else {
+            s.hits += 1
+        }
+        found.push(move young)
+    }
+    let loaded = load_slices(wanted, tenant)?
+    let out: Vec<Vec<SliceRow>> = []
+    let next: u64 = 0
+    for i in 0..users.len() {
+        match found.get_cloned(i) ?? .None {
+            .Some(rows) => out.push(move rows)
+            .None => {
+                let kept: Vec<SliceRow> = []
+                let given: Vec<SliceRow> = []
+                for row in loaded[next] {
+                    kept.push(row.copied())
+                    given.push(row.copied())
+                }
+                if s.cache.len() >= CACHE_LIMIT {
+                    s.cache.clear()
+                }
+                s.cache.insert(artery.authz.cache_key(users[i], tenant), Cached { at: now, rows: move kept })
+                out.push(move given)
+                next += 1
+            }
+        }
+    }
+    Loaded { slices: move out, cached }
+}
+
+/// Give the engine the slice of one call: empty for an anonymous caller or, when
+/// `skip_super` is true, a super admin, whom the library answers without reading.
+/// Answers whether the cache served it.
+priv fn SqlAuthz.prepare<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    options: artery.authz.CheckOptions,
+) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    s.engine.store = artery.authz.MemoryStore.new()
+    let .Some(subject) = user else { return false }
+    if s.engine.is_super_admin(options.claims) {
+        return false
+    }
+    let asked: Vec<artery.authz.SubjectRef> = [artery.authz.SubjectRef.new(subject.kind, subject.id)]
+    let loaded = s.slices(asked, options.tenant)?
+    s.engine.store = store_of(subject, loaded.slices[0])
+    loaded.cached[0]
+}
+
+priv fn publish_cache_hit(options: artery.authz.CheckOptions, asked: artery.diagnostics.Field) -> ()
+    needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("authz", "cache_hit", .Some(options.now_ms)) { => [
+        asked.clone(),
+        artery.diagnostics.text("tenant", options.tenant),
+        artery.diagnostics.uint("reads", 1),
+    ] }
+}
+
+// --- checks: one query each, none for an anonymous caller or a super admin ---
+
+pub fn SqlAuthz.check<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    permission: str,
+    options: artery.authz.CheckOptions,
+) -> artery.authz.Decision needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    if s.prepare(user, options)? {
+        publish_cache_hit(options, artery.diagnostics.text("permission", permission))
+    }
+    s.engine.check(user, permission, options)
+}
+
+pub fn SqlAuthz.can<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    permission: str,
+    options: artery.authz.CheckOptions,
+) -> bool needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    s.check(user, permission, options)?.allowed
+}
+
+pub fn SqlAuthz.cannot<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    permission: str,
+    options: artery.authz.CheckOptions,
+) -> bool needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    !s.can(user, permission, options)?
+}
+
+pub fn SqlAuthz.authorize<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    permission: str,
+    options: artery.authz.CheckOptions,
+) -> artery.authz.Decision
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, artery.authz.Forbidden } {
+    if s.prepare(user, options)? {
+        publish_cache_hit(options, artery.diagnostics.text("permission", permission))
+    }
+    s.engine.authorize(user, permission, options)?
+}
+
+/// `check` of many permissions for one subject, with one read for all of them. The answers
+/// follow the order of `permissions`, and each one is published.
+pub fn SqlAuthz.check_many<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    permissions: [str],
+    options: artery.authz.CheckOptions,
+) -> Vec<artery.authz.Decision> needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let out: Vec<artery.authz.Decision> = []
+    if permissions.len() == 0 {
+        return out
+    }
+    let cached = s.prepare(user, options)?
+    for permission in permissions {
+        if cached {
+            publish_cache_hit(options, artery.diagnostics.text("permission", permission))
+        }
+        out.push(s.engine.check(user, permission, options))
+    }
+    out
+}
+
+/// `check` of one permission for many subjects, with one query per 500 of them. The answers
+/// follow the order of `users`. `options.claims` count for every one of them.
+pub fn SqlAuthz.check_subjects<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    users: [artery.authz.SubjectRef],
+    permission: str,
+    options: artery.authz.CheckOptions,
+) -> Vec<artery.authz.Decision> needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    s.engine.store = artery.authz.MemoryStore.new()
+    let out: Vec<artery.authz.Decision> = []
+    if s.engine.is_super_admin(options.claims) {
+        for user in users {
+            out.push(s.engine.check(.Some(artery.authz.SubjectRef.new(user.kind, user.id)), permission, options))
+        }
+        return out
+    }
+    let loaded = s.slices(users, options.tenant)?
+    for i in 0..users.len() {
+        s.engine.store = store_of(users[i], loaded.slices[i])
+        if loaded.cached[i] {
+            publish_cache_hit(options, artery.diagnostics.text("permission", permission))
+        }
+        out.push(s.engine.check(.Some(artery.authz.SubjectRef.new(users[i].kind, users[i].id)), permission, options))
+    }
+    out
+}
+
+/// What `check` would decide now: reads the database, not the cache, and publishes nothing.
+pub fn SqlAuthz.explain_check<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    permission: str,
+    options: artery.authz.CheckOptions,
+) -> artery.authz.Decision needs { sql.Db } fails { sql.Error } {
+    s.load_fresh(user, options.tenant)?
+    s.engine.explain_check(user, permission, options)
+}
+
+/// `effective_roles` and `effective_permissions`, read from the database and not the cache.
+pub fn SqlAuthz.explain_grants<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: artery.authz.SubjectRef,
+    options: artery.authz.CheckOptions,
+) -> (Vec<str>, Vec<str>) needs { sql.Db } fails { sql.Error } {
+    s.load_fresh(.Some(artery.authz.SubjectRef.new(user.kind, user.id)), options.tenant)?
+    s.engine.explain_grants(user, options)
+}
+
+fn SqlAuthz.load_fresh<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    tenant: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    s.engine.store = artery.authz.MemoryStore.new()
+    let .Some(subject) = user else { return }
+    let asked: Vec<artery.authz.SubjectRef> = [artery.authz.SubjectRef.new(subject.kind, subject.id)]
+    let slices = load_slices(asked, tenant)?
+    s.engine.store = store_of(subject, slices[0])
+}
+
+pub fn SqlAuthz.effective_roles<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: artery.authz.SubjectRef,
+    options: artery.authz.CheckOptions,
+) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // A super admin's claims bypass checks, not this listing.
+    let asked: Vec<artery.authz.SubjectRef> = [artery.authz.SubjectRef.new(user.kind, user.id)]
+    let loaded = s.slices(asked, options.tenant)?
+    s.engine.store = store_of(user, loaded.slices[0])
+    s.engine.effective_roles(user, options)
+}
+
+pub fn SqlAuthz.effective_permissions<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: artery.authz.SubjectRef,
+    options: artery.authz.CheckOptions,
+) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let asked: Vec<artery.authz.SubjectRef> = [artery.authz.SubjectRef.new(user.kind, user.id)]
+    let loaded = s.slices(asked, options.tenant)?
+    s.engine.store = store_of(user, loaded.slices[0])
+    s.engine.effective_permissions(user, options)
+}
+
+pub fn SqlAuthz.has_role<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    role: str,
+    options: artery.authz.CheckOptions,
+) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = s.prepare(user, options)?
+    s.engine.has_role(user, role, options)
+}
+
+pub fn SqlAuthz.has_any_role<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    roles: [str],
+    options: artery.authz.CheckOptions,
+) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = s.prepare(user, options)?
+    s.engine.has_any_role(user, roles, options)
+}
+
+pub fn SqlAuthz.authorize_roles<P: artery.authz.DecisionProvider>(
+    mut s: SqlAuthz<P>,
+    user: Option<artery.authz.SubjectRef>,
+    roles: [str],
+    options: artery.authz.CheckOptions,
+) -> artery.authz.RoleGate needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    if s.prepare(user, options)? {
+        let names: Vec<str> = []
+        for role in roles {
+            names.push(role.clone())
+        }
+        publish_cache_hit(options, artery.diagnostics.text("roles", std.text.join(names, ",")))
+    }
+    s.engine.authorize_roles(user, roles, options)
+}

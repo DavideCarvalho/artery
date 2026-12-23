@@ -16,6 +16,12 @@ Source files ported:
 - `authorize.ts` (`authorizeByRoles` role gate) and `tenancy.ts` semantics
   (global `""` sentinel, global rows visible in every tenant)
 
+## In a SQL database
+
+[`artery.authz.sql`](../artery-authz-sql/README.md) keeps roles, permissions and assignments in
+SQLite or PostgreSQL, with the checks and management operations of `AuthzService`. The rules stay
+here: a check reads one subject's rows into a `MemoryStore`, and this package decides.
+
 ## Ported API
 
 ### Types (`types.blood`)
@@ -99,6 +105,10 @@ pub trait PermissionStore {
 
 pub struct MemoryStore
 pub fn MemoryStore.new() -> MemoryStore
+// fill a copy from rows already known to be unique, in linear time
+pub fn MemoryStore.restore_role(mut s, role: str, permissions: [str])
+pub fn MemoryStore.restore_assignment(mut s, user: SubjectRef, role: str, tenant: str, source: str)
+pub fn MemoryStore.restore_direct(mut s, user: SubjectRef, permission: str)
 impl PermissionStore for MemoryStore
 ```
 
@@ -256,6 +266,9 @@ read-only and needs the role `authz:read`; list tools take `page` and `limit` (d
 ```blood
 authz_tools() -> artery.mcp.Toolset
 call_authz_tool(mut service: AuthzService<St, P>, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+// for a store that pages the roles itself
+roles_page_json(page: artery.mcp.Page, total: u64, rows: [RoleSummary]) -> str
+requested_subject(request: artery.mcp.ToolRequest) -> Option<SubjectRef>
 ```
 
 | Tool | Arguments |
@@ -331,14 +344,15 @@ and the `effective_*` readers are queries and publish nothing.
 - `SubjectRef.type` is named `kind` because `type` is a Blood keyword.
 - Multi-tenancy is always explicit on `CheckOptions`, store calls, and cache
   keys; no ambient context/AsyncLocalStorage slot.
-- The store is a trait; `MemoryStore` is the only implementation shipped.
+- The store is a trait; `MemoryStore` is the only implementation of it. A trait cannot reach a
+  database, so `artery.authz.sql` wraps the service instead.
 - Timestamps are explicit (`now_ms`), never read from a hidden clock.
 
 ## Omitted (documented on purpose)
 
 - HTTP middleware / guards / `requireRole` routes, `allTenants` / login-redirect
   integration, AdonisJS IoC provider (`defineConfig`, mixins, `request_scope`).
-- Lucid/SQL store, Redis store, store factory; only `MemoryStore` is ported.
+- Lucid store, Redis store, store factory. For SQL see `artery.authz.sql`.
 - `Bouncer` abilities/policies and Lucid query scopes / `scope()` AST /
   `accessibleBy` / `planScope`.
 - Cerbos adapter and remote PDP transport (only the allow/deny/abstain provider

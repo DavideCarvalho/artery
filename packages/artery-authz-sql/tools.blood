@@ -1,0 +1,99 @@
+namespace artery.authz.sql
+
+/// Answer one of `artery.authz.authz_tools` from the database, with this value's super admin
+/// roles, configured grants and provider. Like `call_authz_tool` it checks no caller role,
+/// publishes no decision and leaves the cache alone.
+///
+/// `authz_explain_check` and `authz_list_effective_permissions` read one subject (1 query).
+/// `authz_list_roles` reads one page of roles (5 queries), whatever the tables hold.
+pub fn SqlAuthz.call_tool<P: artery.authz.DecisionProvider>(mut s: SqlAuthz<P>, request: artery.mcp.ToolRequest)
+    -> Result<str, artery.mcp.ToolFailure> needs { sql.Db } fails { sql.Error } {
+    if request.name == "authz_list_roles" {
+        return .Ok(s.roles_page(request.input)?)
+    }
+    let tenant = artery.mcp.text_argument(request.input, "tenant") ?? artery.authz.GLOBAL_TENANT.clone()
+    s.load_fresh(artery.authz.requested_subject(request), tenant)?
+    artery.authz.call_authz_tool(mut s.engine, request)
+}
+
+/// The same page and total as the library's tool: the names of the database and of the
+/// configured grants, merged and sorted, of which only the asked page is read.
+priv fn SqlAuthz.roles_page<P: artery.authz.DecisionProvider>(mut s: SqlAuthz<P>, input: std.json.Value) -> str
+    needs { sql.Db } fails { sql.Error } {
+    let tenant = artery.mcp.text_argument(input, "tenant") ?? artery.authz.GLOBAL_TENANT.clone()
+    let grants = s.configured_grants()
+    let configured: Vec<str> = []
+    for grant in grants {
+        configured.push(grant.role.clone())
+    }
+    configured.sort()
+    // Configured names with no row of their own are the ones that add to the total.
+    let only: Vec<str> = []
+    if !configured.is_empty() {
+        let stored: Set<str> = Set.new()
+        for row in sql"SELECT name FROM authz_roles WHERE name IN ${sql.list(configured)}".query_as<NameRow>()? {
+            let _ = stored.insert(row.name.clone())
+        }
+        for name in configured {
+            if !stored.contains(name) {
+                only.push(name.clone())
+            }
+        }
+    }
+    let total = sql"SELECT count(*) FROM authz_roles".scalar<u64>()? + only.len()
+    let page = artery.mcp.page_of(input, total)
+
+    // A stored name sits at its place among the stored ones plus the configured ones before it,
+    // so the page lies within the stored names from `start - only` on.
+    let offset = if page.start > only.len() { page.start - only.len() } else { 0 }
+    let limit = page.end - page.start + only.len()
+    let window = sql"SELECT name FROM authz_roles ORDER BY name LIMIT $limit OFFSET $offset".query_as<NameRow>()?
+    let names: Vec<str> = []
+    let next: u64 = 0
+    for i in 0..=window.len() {
+        while next < only.len() && (i == window.len() || std.text.cmp(only[next], window[i].name) == Ordering.Less) {
+            let position = offset + i + next
+            // With rows skipped and none left, every configured name lies before the page.
+            if position >= page.start && position < page.end && !(window.is_empty() && offset > 0) {
+                names.push(only[next].clone())
+            }
+            next += 1
+        }
+        if i < window.len() {
+            let position = offset + i + next
+            if position >= page.start && position < page.end {
+                names.push(window[i].name.clone())
+            }
+        }
+    }
+
+    let rows: Vec<artery.authz.RoleSummary> = []
+    if !names.is_empty() {
+        let permissions: Map<str, Vec<str>> = Map.new()
+        for row in sql"SELECT role AS a, permission AS b FROM authz_role_permissions WHERE role IN ${sql.list(names)} ORDER BY role, permission".query_as<PairRow>()? {
+            let list = permissions.get_cloned(row.a) ?? []
+            list.push(row.b.clone())
+            permissions.insert(row.a.clone(), move list)
+        }
+        let members: Map<str, u64> = Map.new()
+        for row in sql"SELECT role AS name, count(*) AS n FROM (SELECT DISTINCT role, subject_kind, subject_id FROM authz_subject_roles WHERE role IN ${sql.list(names)} AND tenant IN ('', $tenant)) held GROUP BY role".query_as<CountRow>()? {
+            members.insert(row.name.clone(), row.n)
+        }
+        for name in names {
+            s.engine.store = artery.authz.MemoryStore.new()
+            s.engine.store.restore_role(name, permissions.get_cloned(name) ?? [])
+            rows.push(artery.authz.RoleSummary {
+                role: name.clone(),
+                permissions: s.engine.all_role_permissions(name),
+                subjects: members.get_cloned(name) ?? 0,
+            })
+        }
+    }
+    artery.authz.roles_page_json(page, total, rows)
+}
+
+@derive(sql.Row)
+struct PairRow {
+    a: str
+    b: str
+}

@@ -1,0 +1,641 @@
+namespace artery.authz.sql
+
+fn ana() -> artery.authz.SubjectRef { artery.authz.SubjectRef.user("ana") }
+
+fn bob() -> artery.authz.SubjectRef { artery.authz.SubjectRef.user("bob") }
+
+fn placed(tenant: str, source: Option<str>) -> artery.authz.AssignmentScope {
+    artery.authz.AssignmentScope { tenant: tenant.clone(), source: source.clone() }
+}
+
+fn unscoped() -> artery.authz.AssignmentScope { placed("", .None) }
+
+fn in_tenant(tenant: str) -> artery.authz.CheckOptions { artery.authz.CheckOptions { tenant: tenant.clone() } }
+
+fn anywhere() -> artery.authz.CheckOptions { artery.authz.CheckOptions {} }
+
+fn options() -> artery.authz.AuthzOptions {
+    artery.authz.AuthzOptions {
+        super_admin_roles: ["root"],
+        role_grants: [("auditor", ["audit.read", "reports.*"]), ("editor", ["drafts.*"])],
+    }
+}
+
+fn set_up() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+}
+
+/// The provenance of an allow or deny: its source, and the rule that matched.
+fn shown(d: artery.authz.Decision) -> str {
+    let source: str = match d.source {
+        .SuperAdmin => "super-admin"
+        .DecisionProvider => "provider"
+        .Direct => "direct"
+        .Role => "role"
+        .Wildcard => "wildcard"
+        .RoleWildcard => "role-wildcard"
+        .Denied => "denied"
+    }
+    "${d.allowed} $source ${d.matched ?? ""} ${d.tenant}"
+}
+
+fn seed(mut authz: SqlAuthz) -> () needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, artery.authz.AuthzError } {
+    authz.sync_role_permissions("editor", ["posts.edit", "posts.view"])?
+    authz.sync_role_permissions("admin", ["posts.*", "users.*.view"])?
+    authz.assign_role(ana(), "editor", unscoped())?
+    authz.assign_role(ana(), "admin", placed("acme", .Some("sso")))?
+    authz.give_subject_permission(ana(), "billing.view")?
+    authz.assign_role(bob(), "editor", placed("acme", .None))?
+}
+
+test "checks decide by role, direct grant, wildcard, configured grant and tenant" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.with_options(options())
+        seed(mut authz)?
+
+        assert shown(authz.check(.Some(ana()), "posts.edit", anywhere())?) == "true role posts.edit "
+        assert shown(authz.check(.Some(ana()), "billing.view", anywhere())?) == "true direct billing.view "
+        assert shown(authz.check(.Some(ana()), "drafts.new", anywhere())?) == "true role-wildcard drafts.* "
+        assert !authz.can(.Some(ana()), "posts.delete", anywhere())?
+        assert authz.cannot(.Some(ana()), "posts.delete", in_tenant("other"))?
+        assert shown(authz.check(.Some(ana()), "posts.delete", in_tenant("acme"))?) == "true role-wildcard posts.* acme"
+        assert authz.can(.Some(ana()), "users.7.view", in_tenant("acme"))?
+        assert !authz.can(.Some(bob()), "posts.view", anywhere())?
+        assert authz.can(.Some(bob()), "posts.view", in_tenant("acme"))?
+        assert !authz.can(.Some(bob()), "billing.view", in_tenant("acme"))?
+        assert authz.can(.Some(bob()), "audit.read", artery.authz.CheckOptions { claims: ["auditor"] })?
+        assert authz.check(.None, "posts.view", anywhere())?.reason == artery.authz.DecisionReason.Anonymous
+        assert authz.check(.Some(bob()), "x.y", artery.authz.CheckOptions { claims: ["root"] })?.reason == artery.authz.DecisionReason.SuperAdmin
+
+        assert authz.has_role(.Some(ana()), "admin", in_tenant("acme"))?
+        assert !authz.has_role(.Some(ana()), "admin", anywhere())?
+        assert !authz.has_role(.None, "admin", anywhere())?
+        assert authz.has_any_role(.Some(bob()), ["admin", "editor"], in_tenant("acme"))?
+        assert authz.authorize_roles(.Some(bob()), ["admin"], anywhere())? == artery.authz.RoleGate.Denied { reason: artery.authz.RoleGateReason.Forbidden }
+        assert authz.effective_roles(ana(), in_tenant("acme"))? == ["admin", "editor"]
+        let permissions = authz.effective_permissions(ana(), anywhere())?
+        permissions.sort()
+        assert permissions == ["billing.view", "drafts.*", "posts.edit", "posts.view"]
+
+        let allowed = authz.authorize(.Some(ana()), "posts.edit", anywhere())?
+        assert allowed.allowed
+        let refused = try { authz.authorize(.Some(bob()), "posts.edit", anywhere())?; "allowed" } catch { artery.authz.Forbidden { reason, .. } => if reason == artery.authz.DecisionReason.NoGrant { "no grant" } else { "other" }, _ => ? }
+        assert refused == "no grant"
+    }
+}
+
+test "an external decision provider still decides" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let provider = artery.authz.RuleDecisionProvider.empty().deny("posts.edit").allow("public.*")
+        let authz = SqlAuthz.with_provider(options(), provider)
+        authz.give_subject_permission(ana(), "posts.edit")?
+        assert authz.provider_name() == "rules"
+        let denied = authz.check(.Some(ana()), "posts.edit", anywhere())?
+        assert !denied.allowed && denied.reason == artery.authz.DecisionReason.DecisionProvider
+        assert authz.can(.None, "public.page", anywhere())?
+        assert authz.can(.Some(bob()), "public.page", anywhere())?
+    }
+}
+
+/// The authz events recorded so far as JSON, emptying the log.
+fn events() -> Vec<str> needs { artery.diagnostics.EventLog } {
+    let out: Vec<str> = []
+    for ev in artery.diagnostics.EventLog.drain() {
+        if ev.lib == "authz" {
+            out.push(artery.diagnostics.encode_event(ev))
+        }
+    }
+    out
+}
+
+fn sorted(move items: Vec<str>) -> Vec<str> {
+    let out = items
+    out.sort()
+    out
+}
+
+fn refs(items: Vec<artery.authz.SubjectRef>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in items {
+        out.push("${r.kind}/${r.id}")
+    }
+    sorted(out)
+}
+
+fn assigned(items: Vec<artery.authz.SubjectRoleAssignment>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in items {
+        out.push("${r.subject_kind}/${r.subject_id} ${r.role} ${r.source} ${r.tenant ?? "-"}")
+    }
+    out
+}
+
+/// A deterministic mix of every write, applied to both stores.
+fn churn(mut authz: SqlAuthz, mut memory: artery.authz.AuthzService<artery.authz.MemoryStore>, steps: u64)
+    -> () needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, artery.authz.AuthzError } {
+    let subjects: Vec<str> = ["ana", "bob", "cy"]
+    let roles: Vec<str> = ["editor", "admin", "viewer"]
+    let permissions: Vec<str> = ["a.read", "a.write", "a.*", "b.read", "*.read"]
+    let tenants: Vec<str> = ["", "acme", "globex"]
+    let sources: Vec<str> = ["manual", "sso"]
+    let x: u64 = 7
+    for _ in 0..steps {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let kind = (x / 64) % 13
+        let user = artery.authz.SubjectRef.user(subjects[(x / 1024) % 3])
+        let role = roles[(x / 4096) % 3].clone()
+        let other = roles[(x / 32768) % 3].clone()
+        let permission = permissions[(x / 65536) % 5].clone()
+        let second = permissions[(x / 524288) % 5].clone()
+        let tenant = tenants[(x / 2097152) % 3].clone()
+        let source: Option<str> = if (x / 8388608) % 3 == 0 { .None } else { .Some(sources[(x / 16777216) % 2].clone()) }
+        let at = placed(tenant, source)
+        if kind == 0 {
+            authz.assign_role(user, role, at)?
+            memory.assign_role(user, role, placed(tenant, source))?
+        } else if kind == 1 {
+            authz.remove_role(user, role, at)?
+            memory.remove_role(user, role, placed(tenant, source))?
+        } else if kind == 2 {
+            authz.set_subject_roles(user, [role.clone(), other.clone(), role.clone()], at)?
+            memory.set_subject_roles(user, [role.clone(), other.clone(), role.clone()], placed(tenant, source))?
+        } else if kind == 3 {
+            authz.sync_role_permissions(role, [permission.clone(), second.clone(), permission.clone()])?
+            memory.sync_role_permissions(role, [permission.clone(), second.clone(), permission.clone()])
+        } else if kind == 4 {
+            authz.give_permission_to_role(role, permission)?
+            memory.give_permission_to_role(role, permission)
+        } else if kind == 5 {
+            authz.revoke_permission_from_role(role, permission)?
+            memory.revoke_permission_from_role(role, permission)
+        } else if kind == 6 {
+            authz.give_subject_permission(user, permission)?
+            memory.give_subject_permission(user, permission)
+        } else if kind == 7 {
+            authz.revoke_subject_permission(user, permission)?
+            memory.revoke_subject_permission(user, permission)
+        } else if kind == 8 {
+            assert authz.delete_role(role)? == memory.delete_role(role)
+        } else if kind == 9 {
+            authz.remove_subject(user)?
+            memory.remove_subject(user)
+        } else if kind == 10 {
+            let _ = authz.create_role(role)?
+            let _ = memory.create_role(role)
+        } else if kind == 11 {
+            let _ = authz.create_permission(permission)?
+            let _ = memory.create_permission(permission)
+        } else {
+            authz.set_subject_roles(user, [], at)?
+            memory.set_subject_roles(user, [], placed(tenant, source))?
+        }
+    }
+}
+
+/// Every reading of both, compared. Which of two matching patterns is named may differ, as
+/// the database has no creation order; everything else must agree.
+fn agree(mut authz: SqlAuthz, mut memory: artery.authz.AuthzService<artery.authz.MemoryStore>)
+    -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    assert authz.list_roles()? == sorted(memory.list_roles())
+    assert authz.list_permissions()? == sorted(memory.list_permissions())
+    assert authz.all_role_names()? == memory.all_role_names()
+    assert assigned(authz.list_role_assignments(artery.authz.RoleAssignmentFilter {})?) == assigned(memory.list_role_assignments(artery.authz.RoleAssignmentFilter {}))
+    let filtered = artery.authz.RoleAssignmentFilter { tenant: .Some("acme"), roles: .Some(["editor", "admin"]), source: .Some("sso") }
+    let same = artery.authz.RoleAssignmentFilter { tenant: .Some("acme"), roles: .Some(["editor", "admin"]), source: .Some("sso") }
+    assert assigned(authz.list_role_assignments(filtered)?) == assigned(memory.list_role_assignments(same))
+    for role in ["editor", "admin", "viewer", "auditor", "none"] {
+        assert authz.all_role_permissions(role)? == memory.all_role_permissions(role)
+        assert authz.get_role_permissions(role)? == sorted(memory.get_role_permissions(role))
+    }
+    for tenant in ["", "acme", "globex"] {
+        let counts = authz.count_subjects_by_role(tenant)?
+        let expected = memory.store.count_subjects_by_role(tenant)
+        assert counts.len() == expected.len()
+        for role in ["editor", "admin", "viewer"] {
+            assert counts.get_cloned(role) == expected.get_cloned(role)
+            assert refs(authz.subjects_with_role(role, tenant)?) == refs(memory.subjects_with_role(role, tenant))
+            assert authz.count_subjects_for_role(role, tenant)? == memory.count_subjects_for_role(role, tenant)
+        }
+        for id in ["ana", "bob", "cy", "nobody"] {
+            let user = artery.authz.SubjectRef.user(id)
+            assert authz.get_role_assignments(user, tenant)?.len() == memory.store.get_role_assignments(user, tenant).len()
+            assert sorted(authz.effective_permissions(user, in_tenant(tenant))?) == sorted(memory.effective_permissions(user, in_tenant(tenant)))
+            assert sorted(authz.effective_roles(user, in_tenant(tenant))?) == sorted(memory.effective_roles(user, in_tenant(tenant)))
+            for permission in ["a.read", "a.write", "a.other", "b.read", "c.read", "drafts.x", "audit.read"] {
+                let got = authz.check(.Some(artery.authz.SubjectRef.user(id)), permission, in_tenant(tenant))?
+                let want = memory.check(.Some(artery.authz.SubjectRef.user(id)), permission, in_tenant(tenant))
+                assert got.allowed == want.allowed
+                assert got.reason == want.reason
+                assert got.source == want.source
+            }
+        }
+    }
+}
+
+test "after any mix of writes the database answers as the memory store does" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.with_options(options())
+        let memory = artery.authz.AuthzService.with_options(artery.authz.MemoryStore.new(), options())
+        for _ in 0..4 {
+            churn(mut authz, mut memory, 40)?
+            agree(mut authz, mut memory)?
+        }
+    }
+}
+
+test "checks publish the events the memory service publishes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        set_up()?
+        let authz = SqlAuthz.with_options(options())
+        let memory = artery.authz.AuthzService.with_options(artery.authz.MemoryStore.new(), options())
+        seed(mut authz)?
+        memory.sync_role_permissions("editor", ["posts.edit", "posts.view"])
+        memory.assign_role(ana(), "editor", unscoped())?
+        let _ = events()
+
+        let _ = authz.check(.Some(ana()), "posts.edit", anywhere())?
+        let _ = authz.check(.None, "posts.edit", anywhere())?
+        let _ = authz.authorize_roles(.Some(ana()), ["nope"], anywhere())?
+        let _: u64 = try { authz.authorize(.Some(ana()), "posts.nope", anywhere())?; 0 } catch { artery.authz.Forbidden { .. } => 1, _ => ? }
+        let got = events()
+        let _ = memory.check(.Some(ana()), "posts.edit", anywhere())
+        let _ = memory.check(.None, "posts.edit", anywhere())
+        let _ = memory.authorize_roles(.Some(ana()), ["nope"], anywhere())
+        let _: u64 = try { memory.authorize(.Some(ana()), "posts.nope", anywhere())?; 0 } catch { artery.authz.Forbidden { .. } => 1 }
+        assert got == events()
+        assert got.len() == 6
+
+        let _ = authz.explain_check(.Some(ana()), "posts.edit", anywhere())?
+        let _ = authz.has_role(.Some(ana()), "editor", anywhere())?
+        assert events().is_empty()
+    }
+}
+
+test "a check for one subject is one query, and none for super admins and anonymous callers" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.with_options(options())
+        seed(mut authz)?
+        provide { sql.QueryBudget(1) } {
+            assert authz.can(.Some(ana()), "posts.edit", in_tenant("acme"))?
+        }
+        provide { sql.QueryBudget(0) } {
+            assert authz.can(.Some(ana()), "posts.edit", artery.authz.CheckOptions { claims: ["root"] })?
+            assert !authz.can(.None, "posts.edit", anywhere())?
+            assert authz.has_role(.Some(ana()), "x", artery.authz.CheckOptions { claims: ["root"] })?
+            assert authz.check_many(.Some(ana()), [], anywhere())?.is_empty()
+            assert authz.check_subjects([], "posts.edit", anywhere())?.is_empty()
+        }
+        provide { sql.QueryBudget(1) } {
+            let many = authz.check_many(.Some(ana()), ["posts.edit", "posts.delete", "billing.view", "nope"], anywhere())?
+            assert many.len() == 4
+            assert many[0].allowed && !many[1].allowed && many[2].allowed && !many[3].allowed
+        }
+    }
+}
+
+test "one permission for many subjects takes one query per 500" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.new()
+        authz.sync_role_permissions("editor", ["posts.edit"])?
+        let users: Vec<artery.authz.SubjectRef> = []
+        for i in 0..1100 {
+            let kind = if i % 2 == 0 { "user" } else { "bot" }
+            users.push(artery.authz.SubjectRef.new(kind, "s$i"))
+            if i % 3 == 0 {
+                authz.assign_role(artery.authz.SubjectRef.new(kind, "s$i"), "editor", unscoped())?
+            }
+        }
+        authz.give_subject_permission(artery.authz.SubjectRef.new("bot", "s1"), "posts.edit")?
+        provide { sql.QueryBudget(3) } {
+            let answers = authz.check_subjects(users, "posts.edit", anywhere())?
+            assert answers.len() == 1100
+            for i in 0..1100 {
+                assert answers[i].allowed == (i % 3 == 0 || i == 1)
+            }
+        }
+    }
+}
+
+test "writes take a constant number of statements" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.new()
+        let names: Vec<str> = []
+        for i in 0..100 {
+            names.push("n$i")
+        }
+        provide { sql.QueryBudget(7) } { authz.sync_role_permissions("r", names)? }
+        provide { sql.QueryBudget(5) } { authz.set_subject_roles(ana(), names, unscoped())? }
+        provide { sql.QueryBudget(4) } { authz.assign_role(bob(), "r", unscoped())? }
+        provide { sql.QueryBudget(6) } { authz.give_permission_to_role("s", "p")? }
+        provide { sql.QueryBudget(4) } { authz.give_subject_permission(bob(), "q")? }
+        provide { sql.QueryBudget(4) } { assert authz.delete_role("r")? }
+        provide { sql.QueryBudget(3) } { authz.remove_subject(bob())? }
+        provide { sql.QueryBudget(2) } { authz.remove_role(ana(), "n1", unscoped())? }
+        assert authz.list_permissions()?.len() == 102
+    }
+}
+
+test "a bad source stores nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.new()
+        let failed = try { authz.set_subject_roles(ana(), ["a"], placed("", .Some("")))?; false } catch { artery.authz.AuthzError.InvalidSource => true, _ => ? }
+        assert failed
+        assert authz.list_roles()?.is_empty()
+    }
+}
+
+test "when the database fails a check fails, it does not allow" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        set_up()?
+        let authz = SqlAuthz.with_options(artery.authz.AuthzOptions { role_grants: [("claimed", ["posts.edit"])] })
+        seed(mut authz)?
+        assert authz.can(.Some(ana()), "posts.edit", anywhere())?
+        let _ = events()
+        sql.exec_script("DROP TABLE authz_subject_permissions")?
+        let claims = artery.authz.CheckOptions { claims: ["claimed"] }
+        // Even what the claims alone would grant is not answered: the slice could not be read.
+        let outcome = try { if authz.can(.Some(ana()), "posts.edit", claims)? { "allowed" } else { "denied" } } catch { sql.Error.NotFound => "failed", sql.Error.Usage => "failed", _ => ? }
+        assert outcome == "failed"
+        let gate = try { let _ = authz.authorize_roles(.Some(ana()), ["editor"], anywhere())?; "answered" } catch { sql.Error.NotFound => "failed", sql.Error.Usage => "failed", _ => ? }
+        assert gate == "failed"
+        let many = try { let _ = authz.check_subjects([ana()], "posts.edit", anywhere())?; "answered" } catch { sql.Error.NotFound => "failed", sql.Error.Usage => "failed", _ => ? }
+        assert many == "failed"
+        assert events().is_empty()
+    }
+}
+
+test "a write that fails half way leaves nothing behind" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.new()
+        authz.sync_role_permissions("editor", ["posts.edit", "posts.view"])?
+        authz.set_subject_roles(ana(), ["editor"], unscoped())?
+        // Each budget is one statement short of the whole write: the process stops there.
+        for allowed in 0..6 {
+            let outcome = try {
+                provide { sql.QueryBudget(allowed) } { authz.sync_role_permissions("editor", ["a.b", "c.d"])? }
+                "done"
+            } catch { sql.Error.Usage => "stopped", _ => ? }
+            assert outcome == "stopped"
+            assert authz.get_role_permissions("editor")? == ["posts.edit", "posts.view"]
+            assert authz.list_permissions()? == ["posts.edit", "posts.view"]
+        }
+        for allowed in 0..5 {
+            let outcome = try {
+                provide { sql.QueryBudget(allowed) } { authz.set_subject_roles(ana(), ["x", "y"], unscoped())? }
+                "done"
+            } catch { sql.Error.Usage => "stopped", _ => ? }
+            assert outcome == "stopped"
+            assert authz.effective_roles(ana(), anywhere())? == ["editor"]
+            assert authz.list_roles()? == ["editor"]
+        }
+        for allowed in 0..4 {
+            let outcome = try {
+                provide { sql.QueryBudget(allowed) } { assert authz.delete_role("editor")? }
+                "done"
+            } catch { sql.Error.Usage => "stopped", _ => ? }
+            assert outcome == "stopped"
+            assert authz.can(.Some(ana()), "posts.edit", anywhere())?
+        }
+        // Run again after the stops, each one goes through.
+        authz.sync_role_permissions("editor", ["a.b", "c.d"])?
+        authz.set_subject_roles(ana(), ["x", "y"], unscoped())?
+        assert authz.delete_role("editor")?
+        assert authz.effective_roles(ana(), anywhere())? == ["x", "y"]
+    }
+}
+
+test "the other writes, stopped after each statement, change nothing and then go through" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.new()
+        for allowed in 0..6 {
+            let outcome = try {
+                provide { sql.QueryBudget(allowed) } { authz.give_permission_to_role("r", "p")? }
+                "done"
+            } catch { sql.Error.Usage => "stopped", _ => ? }
+            assert outcome == "stopped"
+            assert authz.list_roles()?.is_empty() && authz.list_permissions()?.is_empty()
+        }
+        for allowed in 0..4 {
+            let outcome = try {
+                provide { sql.QueryBudget(allowed) } { authz.assign_role(ana(), "r", unscoped())? }
+                "done"
+            } catch { sql.Error.Usage => "stopped", _ => ? }
+            assert outcome == "stopped"
+            assert authz.list_roles()?.is_empty()
+        }
+        for allowed in 0..4 {
+            let outcome = try {
+                provide { sql.QueryBudget(allowed) } { authz.give_subject_permission(ana(), "d")? }
+                "done"
+            } catch { sql.Error.Usage => "stopped", _ => ? }
+            assert outcome == "stopped"
+            assert authz.list_permissions()?.is_empty()
+        }
+        authz.give_permission_to_role("r", "p")?
+        authz.assign_role(ana(), "r", unscoped())?
+        authz.give_subject_permission(ana(), "d")?
+        for allowed in 0..3 {
+            let outcome = try {
+                provide { sql.QueryBudget(allowed) } { authz.remove_subject(ana())? }
+                "done"
+            } catch { sql.Error.Usage => "stopped", _ => ? }
+            assert outcome == "stopped"
+            assert sorted(authz.effective_permissions(ana(), anywhere())?) == ["d", "p"]
+        }
+        // Each one again, on what is already there.
+        authz.give_permission_to_role("r", "p")?
+        authz.assign_role(ana(), "r", unscoped())?
+        authz.give_subject_permission(ana(), "d")?
+        let info = authz.inspect()?
+        assert info.roles == 1 && info.permissions == 2 && info.assignments == 1 && info.direct_grants == 1
+        authz.remove_subject(ana())?
+        authz.remove_subject(ana())?
+        assert authz.effective_permissions(ana(), anywhere())?.is_empty()
+    }
+}
+
+test "the cache is off by default and a revoke is seen at once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let here = SqlAuthz.new()
+        let elsewhere = SqlAuthz.new()
+        here.give_subject_permission(ana(), "a.b")?
+        assert here.can(.Some(ana()), "a.b", anywhere())?
+        elsewhere.revoke_subject_permission(ana(), "a.b")?
+        assert !here.can(.Some(ana()), "a.b", anywhere())?
+        assert !here.inspect()?.cache_enabled
+        // A TTL without `cache: true`, or `cache: true` without a TTL, caches nothing.
+        for given in [artery.authz.AuthzOptions { cache_ttl_ms: 1000 }, artery.authz.AuthzOptions { cache: true }] {
+            let other = SqlAuthz.with_options(given)
+            assert !other.inspect()?.cache_enabled
+        }
+    }
+}
+
+test "a cached answer lives for the ttl and no longer" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        set_up()?
+        let here = SqlAuthz.with_options(artery.authz.AuthzOptions { cache: true, cache_ttl_ms: 1000 })
+        let elsewhere = SqlAuthz.new()
+        here.give_subject_permission(ana(), "a.b")?
+        assert here.can(.Some(ana()), "a.b", anywhere())?
+        elsewhere.revoke_subject_permission(ana(), "a.b")?
+        std.sys.Clock.Test.advance(std.time.millis(999))
+        let _ = events()
+        provide { sql.QueryBudget(0) } {
+            assert here.can(.Some(ana()), "a.b", anywhere())?
+        }
+        let served = events()
+        assert served.len() == 2 && served[0].contains("cache_hit")
+        // Explaining reads the database, not the cache.
+        assert !here.explain_check(.Some(ana()), "a.b", anywhere())?.allowed
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert !here.can(.Some(ana()), "a.b", anywhere())?
+
+        // Its own writes empty it.
+        here.give_subject_permission(ana(), "a.b")?
+        assert here.can(.Some(ana()), "a.b", anywhere())?
+        here.revoke_subject_permission(ana(), "a.b")?
+        assert !here.can(.Some(ana()), "a.b", anywhere())?
+        assert here.cache_stats().hits == 1
+    }
+}
+
+test "an expired entry is not served when the database fails" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.with_options(artery.authz.AuthzOptions { cache: true, cache_ttl_ms: 1000 })
+        authz.give_subject_permission(ana(), "a.b")?
+        assert authz.can(.Some(ana()), "a.b", anywhere())?
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let outcome = try {
+            provide { sql.QueryBudget(0) } { let _ = authz.can(.Some(ana()), "a.b", anywhere())? }
+            "answered"
+        } catch { sql.Error.Usage => "failed", _ => ? }
+        assert outcome == "failed"
+    }
+}
+
+test "the cache keeps subjects and tenants apart, also in a batch" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.with_options(artery.authz.AuthzOptions { cache: true, cache_ttl_ms: 1000 })
+        authz.assign_role(ana(), "r", placed("acme", .None))?
+        authz.give_permission_to_role("r", "a.b")?
+        assert authz.can(.Some(ana()), "a.b", in_tenant("acme"))?
+        assert !authz.can(.Some(ana()), "a.b", anywhere())?
+        let answers = authz.check_subjects([bob(), ana(), artery.authz.SubjectRef.new("bot", "ana")], "a.b", in_tenant("acme"))?
+        assert !answers[0].allowed && answers[1].allowed && !answers[2].allowed
+        assert authz.cache_stats().hits == 1
+        assert authz.cache_stats().role_entries == 4
+    }
+}
+
+test "hostile ids are only ids" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.new()
+        authz.give_subject_permission(ana(), "a.b")?
+        for id in ["ana' OR '1'='1", "Ana", "ana ", "an%", "ana\0x"] {
+            // A database may refuse a string it cannot hold; it must not take it for another.
+            let allowed = try { authz.can(.Some(artery.authz.SubjectRef.user(id)), "a.b", anywhere())? } catch { sql.Error.Decode => false, _ => ? }
+            assert !allowed
+        }
+    }
+}
+
+priv fn asking(name: str, arguments: str) -> artery.mcp.ToolRequest {
+    let input = artery.mcp.parse_json_opt(arguments) ?? std.json.Value.Null
+    artery.mcp.ToolRequest { name: name.clone(), arguments: arguments.clone(), input }
+}
+
+priv fn said(outcome: Result<str, artery.mcp.ToolFailure>) -> str {
+    match outcome {
+        .Ok(text) => text.clone()
+        .Err(failure) => "failed: ${failure.message}"
+    }
+}
+
+test "the tools answer as the memory service does, every page of the roles" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        // Configured roles before, between, after and among the stored ones.
+        let given = artery.authz.AuthzOptions {
+            super_admin_roles: ["root"],
+            role_grants: [("Aaa", ["x.y"]), ("m05x", ["x.*"]), ("m03", ["extra.one"]), ("zzz", ["z.z"]), ("zzy", ["z.y"]), ("A0", [])],
+        }
+        let authz = SqlAuthz.with_options(given)
+        let again = artery.authz.AuthzOptions {
+            super_admin_roles: ["root"],
+            role_grants: [("Aaa", ["x.y"]), ("m05x", ["x.*"]), ("m03", ["extra.one"]), ("zzz", ["z.z"]), ("zzy", ["z.y"]), ("A0", [])],
+        }
+        let memory = artery.authz.AuthzService.with_options(artery.authz.MemoryStore.new(), again)
+        for i in 0..11 {
+            let role = if i < 10 { "m0$i" } else { "m10" }
+            authz.sync_role_permissions(role, ["p.b", "p.a"])?
+            memory.sync_role_permissions(role, ["p.b", "p.a"])
+            for j in 0..i % 3 {
+                authz.assign_role(artery.authz.SubjectRef.user("u$j"), role, unscoped())?
+                memory.assign_role(artery.authz.SubjectRef.user("u$j"), role, unscoped())?
+                authz.assign_role(artery.authz.SubjectRef.user("u$j"), role, placed("acme", .Some("sso")))?
+                memory.assign_role(artery.authz.SubjectRef.user("u$j"), role, placed("acme", .Some("sso")))?
+            }
+        }
+        for limit in [1u64, 2, 3, 4, 5, 7, 100] {
+            for page in 1..=20 {
+                let request = asking("authz_list_roles", "{\"limit\":$limit,\"page\":$page}")
+                provide { sql.QueryBudget(5) } {
+                    assert said(authz.call_tool(request)?) == said(artery.authz.call_authz_tool(mut memory, request))
+                }
+            }
+        }
+        authz.give_subject_permission(ana(), "direct.one")?
+        memory.give_subject_permission(ana(), "direct.one")
+        authz.assign_role(ana(), "m03", placed("acme", .None))?
+        memory.assign_role(ana(), "m03", placed("acme", .None))?
+        for call in [
+            ("authz_list_roles", "{\"tenant\":\"acme\",\"limit\":100}"),
+            ("authz_explain_check", "{\"subject\":\"ana\",\"permission\":\"extra.one\",\"tenant\":\"acme\"}"),
+            ("authz_explain_check", "{\"subject\":\"ana\",\"permission\":\"direct.one\"}"),
+            ("authz_explain_check", "{\"permission\":\"direct.one\"}"),
+            ("authz_explain_check", "{\"subject\":\"ana\",\"permission\":\"q.q\",\"claims\":[\"root\"]}"),
+            ("authz_list_effective_permissions", "{\"subject\":\"ana\",\"tenant\":\"acme\",\"claims\":[\"Aaa\"]}"),
+            ("authz_list_effective_permissions", "{\"subject\":\"nobody\"}"),
+            ("authz_list_effective_permissions", "{}"),
+            ("authz_nope", "{}"),
+        ] {
+            let request = asking(call.0, call.1)
+            assert said(authz.call_tool(request)?) == said(artery.authz.call_authz_tool(mut memory, request))
+        }
+    }
+}
+
+test "listings and counts read what was written" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        set_up()?
+        let authz = SqlAuthz.with_options(options())
+        seed(mut authz)?
+        provide { sql.QueryBudget(1) } {
+            let info = authz.inspect()?
+            assert info.roles == 2 && info.permissions == 5 && info.assignments == 3 && info.direct_grants == 1
+            assert info.super_admin_roles == ["root"] && info.role_grants.len() == 2
+        }
+        assert refs(authz.subjects_with_role_from("editor", "acme", [bob(), artery.authz.SubjectRef.user("zed")])?) == ["user/ana", "user/bob", "user/zed"]
+        assert authz.list_role_assignments(artery.authz.RoleAssignmentFilter { roles: .Some([]) })?.is_empty()
+        let of_ana = authz.list_role_assignments(artery.authz.RoleAssignmentFilter { subject: .Some(ana()) })?
+        assert assigned(of_ana) == ["user/ana admin sso acme", "user/ana editor manual -"]
+        authz.clear_cache()
+        assert authz.is_super_admin(["root"])
+        let (roles, permissions) = authz.explain_grants(bob(), in_tenant("acme"))?
+        assert roles == ["editor"] && permissions.len() == 3
+    }
+}

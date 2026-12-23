@@ -1,0 +1,120 @@
+namespace artery.authz.sql
+
+/// How many subjects or names go into one statement.
+priv const CHUNK: u64 = 500
+
+/// One row of the slice a decision reads: `k` is `a` (assignment: role, tenant, source), `d`
+/// (direct grant: permission) or `p` (role permission: role, permission; no subject).
+@derive(sql.Row)
+struct SliceRow {
+    k: str
+    kind: str
+    id: str
+    a: str
+    b: str
+    c: str
+}
+
+fn SliceRow.copied(r: SliceRow) -> SliceRow {
+    SliceRow { k: r.k.clone(), kind: r.kind.clone(), id: r.id.clone(), a: r.a.clone(), b: r.b.clone(), c: r.c.clone() }
+}
+
+/// The condition "one of these subjects", grouped by kind.
+priv fn among(users: [artery.authz.SubjectRef]) -> sql.Query {
+    let kinds: Vec<str> = []
+    let ids: Map<str, Vec<str>> = Map.new()
+    for user in users {
+        let known = ids.get_cloned(user.kind)
+        if known.is_none() {
+            kinds.push(user.kind.clone())
+        }
+        let list = known ?? []
+        list.push(user.id.clone())
+        ids.insert(user.kind.clone(), move list)
+    }
+    let parts: Vec<sql.Query> = []
+    for kind in kinds {
+        let list = ids.get_cloned(kind) ?? []
+        parts.push(sql"subject_kind = $kind AND subject_id IN ${sql.list(list)}")
+    }
+    sql.or_all(parts)
+}
+
+/// Everything a decision about these subjects in `tenant` can depend on, in ONE statement, so
+/// it is one consistent state of the database even while others write.
+priv fn read_rows(users: [artery.authz.SubjectRef], tenant: str) -> Vec<SliceRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 'a' AS k, subject_kind AS kind, subject_id AS id, role AS a, tenant AS b, source AS c FROM authz_subject_roles WHERE tenant IN ('', $tenant) AND (${among(users)}) UNION ALL SELECT 'p' AS k, '' AS kind, '' AS id, role AS a, permission AS b, '' AS c FROM authz_role_permissions WHERE role IN (SELECT role FROM authz_subject_roles WHERE tenant IN ('', $tenant) AND (${among(users)})) UNION ALL SELECT 'd' AS k, subject_kind AS kind, subject_id AS id, permission AS a, '' AS b, '' AS c FROM authz_subject_permissions WHERE ${among(users)} ORDER BY k, kind, id, a, b, c".query_as<SliceRow>()?
+}
+
+/// The rows of each user, in the order of `users`: its assignments and direct grants, and the
+/// permissions of its roles. One query per 500 subjects.
+fn load_slices(users: [artery.authz.SubjectRef], tenant: str) -> Vec<Vec<SliceRow>> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Vec<SliceRow>> = []
+    let start: u64 = 0
+    while start < users.len() {
+        let end = if users.len() - start > CHUNK { start + CHUNK } else { users.len() }
+        let chunk: Vec<artery.authz.SubjectRef> = []
+        for i in start..end {
+            chunk.push(artery.authz.SubjectRef.new(users[i].kind, users[i].id))
+        }
+        let own: Map<str, Vec<SliceRow>> = Map.new()
+        let grants: Map<str, Vec<SliceRow>> = Map.new()
+        for row in read_rows(chunk, tenant)? {
+            if row.k == "p" {
+                let list = grants.get_cloned(row.a) ?? []
+                list.push(row.copied())
+                grants.insert(row.a.clone(), move list)
+            } else {
+                let key = artery.authz.cache_key(artery.authz.SubjectRef.new(row.kind, row.id), tenant)
+                let list = own.get_cloned(key) ?? []
+                list.push(row.copied())
+                own.insert(key, move list)
+            }
+        }
+        for user in chunk {
+            let rows = own.get_cloned(artery.authz.cache_key(user, tenant)) ?? []
+            let slice: Vec<SliceRow> = []
+            let roles: Vec<str> = []
+            for row in rows {
+                slice.push(row.copied())
+                if row.k == "a" && (roles.is_empty() || roles[roles.len() - 1] != row.a) {
+                    roles.push(row.a.clone())
+                }
+            }
+            for role in roles {
+                for row in grants.get_cloned(role) ?? [] {
+                    slice.push(row.copied())
+                }
+            }
+            out.push(move slice)
+        }
+        start = end
+    }
+    out
+}
+
+/// The library's own store holding one subject's slice.
+fn store_of(user: artery.authz.SubjectRef, rows: [SliceRow]) -> artery.authz.MemoryStore {
+    let store = artery.authz.MemoryStore.new()
+    let roles: Vec<str> = []
+    let grants: Map<str, Vec<str>> = Map.new()
+    for row in rows {
+        if row.k == "a" {
+            // Sorted by role, so a role held twice comes together.
+            if roles.is_empty() || roles[roles.len() - 1] != row.a {
+                roles.push(row.a.clone())
+            }
+            store.restore_assignment(user, row.a, row.b, row.c)
+        } else if row.k == "d" {
+            store.restore_direct(user, row.a)
+        } else {
+            let list = grants.get_cloned(row.a) ?? []
+            list.push(row.b.clone())
+            grants.insert(row.a.clone(), move list)
+        }
+    }
+    for role in roles {
+        store.restore_role(role, grants.get_cloned(role) ?? [])
+    }
+    store
+}
