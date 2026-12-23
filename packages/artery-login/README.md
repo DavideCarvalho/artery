@@ -142,9 +142,9 @@ Package {
         Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery" } }
         Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-diagnostics" } }
         Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-http" } }
-        Dep { name: "artery.login", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-login" }, caps: [.Random] }
+        Dep { name: "artery.login", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-login" }, caps: [.Clock, .Random] }
         Dep { name: "artery.login.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-login-sql" }, caps: [.Clock, .Random] }
-        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-mail" } }
+        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-mail" }, caps: [.Stdio] }
         Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

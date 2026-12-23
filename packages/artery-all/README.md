@@ -15,15 +15,15 @@ Package {
         Dep {
             name: "artery.all"
             source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-all" }
-            caps: [.Clock, .Random]
+            caps: [.Clock, .Random, .Stdio]
         }
     ]
     grants: [
         Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.login"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.login", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.login", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login"], caps: [.Clock, .Random] }
+        Grant { via: ["artery.all", "artery.mail"], caps: [.Stdio] }
+        Grant { via: ["artery.all", "artery.telescope.ui"], caps: [.Clock] }
         Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.web"], caps: [.Random] }

@@ -101,7 +101,15 @@ def grants_for(starter_manifest):
     for name in direct:
         walk([name])
     # Blood refuses a grant for a package the app lists itself: its `Dep` says what it may do.
-    return sorted((way, caps) for way, caps in found.items() if way[-1] not in direct)
+    # It also takes one grant for each package, however many ways lead to it: the shortest,
+    # with what any of them asks for.
+    single = {}
+    for way, caps in sorted(found.items(), key=lambda one: (len(one[0]), one[0])):
+        if way[-1] in direct:
+            continue
+        kept, asked = single.get(way[-1], (way, set()))
+        single[way[-1]] = (kept, asked | {cap.strip() for cap in caps.split(",")})
+    return sorted((way, ", ".join(sorted(caps))) for way, caps in single.values())
 
 
 def with_grants(manifest):

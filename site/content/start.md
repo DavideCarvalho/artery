@@ -60,7 +60,7 @@ Package {
         Dep {
             name: "artery.all"
             source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-all" }
-            caps: [.Clock, .Random]
+            caps: [.Clock, .Random, .Stdio]
         }
     ]
     grants: [
@@ -68,9 +68,9 @@ Package {
         Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.login"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.login", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.login", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login"], caps: [.Clock, .Random] }
+        Grant { via: ["artery.all", "artery.mail"], caps: [.Stdio] }
+        Grant { via: ["artery.all", "artery.telescope.ui"], caps: [.Clock] }
         Grant { via: ["artery.all", "artery.web"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.orm"], caps: [.Clock] }
         Grant { via: ["artery.all", "artery.orm", "sql"], caps: [.Clock] }
@@ -85,7 +85,8 @@ blood pkg lock
 ```
 
 Blood asks you to approve what a package may use. `Random` is for the modules
-that generate keys, salts and tokens, and `Clock` is for the timestamps of the ORM.
+that generate keys, salts and tokens, `Clock` is for timestamps, and
+`Stdio` is for printing e-mails while you develop.
 Artery asks for nothing else: no disk and no network.
 
 To add a single module instead, name it. This also brings what it depends on:
