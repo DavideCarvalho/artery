@@ -185,6 +185,12 @@ transaction: see the comment in `seeder.blood`.
 | `db.transaction(...)` | `provide { artery.orm.Atomic() } { ... }` |
 | `UserFactory.createMany(10)` | `create_rows(mut fake, 10) { ... }` |
 
+## A whole example
+
+[`examples/blog`](https://github.com/DavideCarvalho/artery/tree/main/examples/blog) is a blog
+API with posts, comments and tags on this ORM, together with tokens, a cache, a rate limit
+and traces.
+
 ## Deliberately left out
 
 Extra columns on pivot tables, `where_has` through `has_one` and `has_many_through`, grouped counts,

@@ -129,6 +129,7 @@ packages/             one Blood package per module
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
   ...                   30 modules in total
+examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies
 PORTING.md            Blood 0.0.19 rules and pitfalls used while building Artery

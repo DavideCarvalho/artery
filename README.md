@@ -76,6 +76,7 @@ packages/
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
   artery-agent/              artery.agent               tool registry, loop, governance
   artery-sail/               artery.sail                local envs, ports, compose
+examples/blog/               a blog API: ORM, tokens, cache, rate limit and traces
 examples/config-server/      a configuration service over HTTP and SQLite
 examples/tour/               the code shown on the landing page
 site/                        landing page + framework docs (zero dependencies)

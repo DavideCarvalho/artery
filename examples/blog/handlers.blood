@@ -1,0 +1,237 @@
+/// One function per route. Each answers or says why it refuses; `main.blood` turns
+/// refusals into status codes.
+namespace artery.examples.blog
+
+const PER_PAGE: u64 = 5
+const LIST_CACHE_MS: u64 = 60_000
+const LIST_TAG: str = "posts"
+
+/// Why a request is turned away.
+enum Refusal {
+    Malformed { reason: str }
+    Unauthenticated
+    Forbidden
+    Missing
+    TooMany { retry_after: u64 }
+}
+
+@derive(std.Json)
+struct PostInput {
+    title: str
+    body: str
+    tags: Vec<str> = []
+    published: bool = true
+}
+
+@derive(std.Json)
+struct CommentInput {
+    body: str
+}
+
+@derive(std.Json)
+struct PostSummary {
+    slug: str
+    title: str
+    author: str
+    tags: Vec<str>
+    comments: u64
+}
+
+@derive(std.Json)
+struct PostList {
+    data: Vec<PostSummary>
+    page: u64
+    last_page: u64
+    total: u64
+}
+
+@derive(std.Json)
+struct CommentView {
+    author: str
+    body: str
+}
+
+@derive(std.Json)
+struct PostDetail {
+    slug: str
+    title: str
+    body: str
+    published: bool
+    author: str
+    tags: Vec<str>
+    comments: Vec<CommentView>
+    created_at: i64
+    updated_at: i64
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+/// The user whose token the request carries.
+fn authenticate(request: artery.http.HttpRequest) -> User
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Refusal } {
+    let header = request.header_or("authorization", "")
+    if !header.starts_with("Bearer ") {
+        fail Refusal.Unauthenticated
+    }
+    let token: str = header["Bearer ".len()..header.len()].clone()
+    let hash = artery.authkit.hash_pat_token(token)
+    let .Some(stored) = artery.orm.find_by<ApiToken, str>("token_hash", hash)? else {
+        fail Refusal.Unauthenticated
+    }
+    if !artery.authkit.verify_pat_token(token, stored.token_hash, .None, now_ms()) {
+        fail Refusal.Unauthenticated
+    }
+    artery.orm.find<User, i64>(stored.user_id)?
+}
+
+/// The id of whoever is asking, when they say. A bad token is refused, not ignored.
+fn viewer_of(request: artery.http.HttpRequest) -> Option<i64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Refusal } {
+    if request.header("authorization").is_none() {
+        return .None
+    }
+    let user = authenticate(request)?
+    .Some(user.id)
+}
+
+fn body_of<T: std.Json>(request: artery.http.HttpRequest) -> T fails { Refusal } {
+    try {
+        std.json.decode<T>(request.raw() ?? "")?
+    } catch {
+        std.json.Bad { .. } => fail Refusal.Malformed { reason: "the body is not the JSON this route takes" }
+    }
+}
+
+/// The post with this slug, if `viewer` may see it. A draft is only its author's, and
+/// to everybody else it does not exist.
+fn visible(move posts: artery.orm.Select<Post>, slug: str, viewer: Option<i64>) -> Post
+    needs { sql.Db } fails { sql.Error, Refusal } {
+    let .Some(post) = posts.where(sql.eq(Post.c().slug, slug.clone())).first()? else {
+        fail Refusal.Missing
+    }
+    if !post.published && viewer != Option.Some(post.user_id) {
+        fail Refusal.Missing
+    }
+    post
+}
+
+fn own(post: Post, user: User) -> () fails { Refusal } {
+    if post.user_id != user.id {
+        fail Refusal.Forbidden
+    }
+}
+
+fn names_of(tags: Vec<Tag>) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in tags {
+        out.push(tag.name.clone())
+    }
+    out.sort()
+    out
+}
+
+/// A page of published posts, newest first. Six queries whatever the page holds: the
+/// count, the posts, their authors, two for their tags and one for their comments.
+fn list_posts(page: u64, tag: Option<str>) -> PostList needs { sql.Db } fails { sql.Error } {
+    let posts = artery.orm.query<Post>().where(sql.eq(Post.c().published, true))
+    if tag is .Some(name) {
+        let tagged = artery.orm.query<Tag>().where(sql.eq(Tag.c().name, name.clone()))
+        posts = posts.where(Post.tags().where_has(tagged))
+    }
+    let found = posts.order_by(sql.desc(Post.c().id)).paginate(page, PER_PAGE)?
+    let authors = Post.author().load(found.rows)?
+    let tags = Post.tags().load(found.rows)?
+    let comments = Post.comments().load_count(found.rows)?
+
+    let data: Vec<PostSummary> = []
+    for post in found.rows {
+        let author: Option<User> = authors.of(post)?
+        data.push(PostSummary {
+            slug: post.slug.clone(),
+            title: post.title.clone(),
+            author: match author { .Some(user) => user.name.clone(), .None => "" },
+            tags: names_of(tags.of(post)?),
+            comments: comments.of(post)?,
+        })
+    }
+    PostList { data, page: found.page, last_page: found.last_page, total: found.total }
+}
+
+fn detail_of(post: Post) -> PostDetail needs { sql.Db } fails { sql.Error } {
+    let posts: Vec<Post> = [post.clone()]
+    let authors = Post.author().load(posts)?
+    let tags = Post.tags().load(posts)?
+    let comments = Post.comments().query_for(post)?.order_by(sql.asc(Comment.c().id)).all()?
+    let commenters = Comment.author().load(comments)?
+
+    let shown: Vec<CommentView> = []
+    for comment in comments {
+        let by: Option<User> = commenters.of(comment)?
+        shown.push(CommentView {
+            author: match by { .Some(user) => user.name.clone(), .None => "" },
+            body: comment.body.clone(),
+        })
+    }
+    let author: Option<User> = authors.of(post)?
+    PostDetail {
+        slug: post.slug.clone(),
+        title: post.title.clone(),
+        body: post.body.clone(),
+        published: post.published,
+        author: match author { .Some(user) => user.name.clone(), .None => "" },
+        tags: names_of(tags.of(post)?),
+        comments: shown,
+        created_at: post.created_at,
+        updated_at: post.updated_at,
+    }
+}
+
+/// The ids of these tags, creating the ones that are new.
+fn tag_ids(names: Vec<str>) -> Vec<i64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.orm.Rejected } {
+    if names.len() > 10 {
+        fail artery.orm.Rejected { reason: "a post takes at most 10 tags" }
+    }
+    let wanted: Vec<Tag> = []
+    for name in names {
+        wanted.push(Tag { name: name.clone() })
+    }
+    let ids: Vec<i64> = []
+    for tag in artery.orm.fetch_or_create_many<Tag>("name", wanted)? {
+        ids.push(tag.id)
+    }
+    ids
+}
+
+/// The post and its tags are written together: a refused tag leaves no post behind.
+fn create_post(author: User, input: PostInput) -> Post
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.orm.Rejected } {
+    provide { artery.orm.Atomic() } {
+        let post = artery.orm.create(Post {
+            user_id: author.id,
+            title: input.title.clone(),
+            body: input.body.clone(),
+            published: input.published,
+        })?
+        let _ = Post.tags().sync(post, tag_ids(input.tags)?)?
+        post
+    }
+}
+
+/// Replaces what the author wrote, tags included.
+fn update_post(post: Post, input: PostInput) -> Post
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.orm.Rejected } {
+    provide { artery.orm.Atomic() } {
+        let next = Post {
+            title: input.title.clone(),
+            body: input.body.clone(),
+            published: input.published,
+            ..post.clone()
+        }
+        let saved = artery.orm.save_changes(post.clone(), next)?
+        let _ = Post.tags().sync(saved, tag_ids(input.tags)?)?
+        saved
+    }
+}
