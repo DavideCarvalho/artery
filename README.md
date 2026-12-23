@@ -26,12 +26,24 @@ sibling tests that run under `blood test`. Nothing depends on Node, Adonis IoC,
 Lucid/Redis drivers, React dashboards or vendor SDKs — those host-specific
 parts are listed as deliberately left out in each package's `README.md`.
 
+## Install
+
+For one module:
+
+```sh
+blood pkg add github:DavideCarvalho/artery@v0.1.0 --name artery.lock --path packages/artery-lock
+```
+
+For the whole framework, see
+[Getting started](https://davidecarvalho.github.io/artery/docs/start/#add-artery-to-a-project).
+
 ## Layout
 
 ```text
 workspace.blood              Workspace { members: ["packages/*"] }
 PORTING.md                   Playbook + Blood 0.0.19 rules and pitfalls
 packages/
+  artery/                    artery                     every module in one package
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits

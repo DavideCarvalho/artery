@@ -28,7 +28,68 @@ export PATH="$HOME/.blood/bin:$PATH"
 | Linux arm64 | glibc 2.27+, Clang 16+, an AWS Graviton2 or Raspberry Pi 5 CPU or newer |
 | Windows 10/11 x86-64 | Experimental — see the Windows bootstrap guide in the Blood repository |
 
-To install Artery, clone the workspace:
+## Add Artery to a project
+
+For the whole framework, put this in your `package.blood`:
+
+```blood
+Package {
+    name: "app"
+    deps: [
+        Dep {
+            name: "artery"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.1.0", path: "packages/artery" }
+            caps: [.Random]
+        }
+    ]
+    grants: [
+        Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
+        Grant { via: ["artery", "artery.hash"], caps: [.Random] }
+    ]
+}
+```
+
+Then download it:
+
+```sh
+blood pkg lock
+```
+
+The `Random` permission is for three modules that generate keys, salts and
+tokens. Blood asks you to approve what a package may use, and Artery asks for
+nothing else.
+
+To add a single module instead, name it. This also brings what it depends on:
+
+```sh
+blood pkg add github:DavideCarvalho/artery@v0.1.0 --name artery.lock --path packages/artery-lock
+```
+
+Check that it works with a test in `app.blood`:
+
+```blood
+namespace app
+
+test "a second worker cannot take the lock" {
+    provide { artery.diagnostics.Events.Silent } {
+        let locks = artery.lock.Manager.new()
+        assert locks.acquire("invoice:42", "worker-a", .None, 1_000).is_some()
+        assert locks.acquire("invoice:42", "worker-b", .None, 1_250).is_none()
+    }
+}
+```
+
+```sh
+blood test
+```
+
+> **What 0.1.0 is.** The logic of each module, running in memory. It has no
+> database, Redis or payment gateway drivers, no network server and no
+> dashboards yet. Each module page lists what is left out. Expect breaking
+> changes between versions.
+
+## Work on Artery itself
 
 ```sh
 git clone https://github.com/DavideCarvalho/artery.git
@@ -41,10 +102,11 @@ blood test
 ```text
 workspace.blood       Workspace { members: ["packages/*"] }
 packages/             one Blood package per module
+  artery/               artery (every module in one package)
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   26 packages in total
+  ...                   26 modules in total
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies
 PORTING.md            Blood 0.0.19 rules and pitfalls used while building Artery
