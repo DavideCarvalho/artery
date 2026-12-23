@@ -1,0 +1,203 @@
+/// A small configuration service: Artery's HTTP router, config store and Telescope,
+/// served over HTTP and kept in a SQLite file. See README.md for how to run it.
+namespace artery.examples.config_server
+
+/// What the environment says.
+struct Settings {
+    port: u16
+    database: str
+    token: str
+    encryption: artery.encryption.Encryption
+}
+
+/// Why the server did not start.
+struct Refused {
+    message: str
+}
+
+fn read_settings() -> Settings needs { std.sys.Env } fails { Refused } {
+    let token = std.sys.Env.var("ARTERY_TOKEN") ?? ""
+    if token.len() < 16 {
+        fail Refused { message: "set ARTERY_TOKEN to at least 16 characters: callers send it as a bearer token" }
+    }
+    let encryption = try {
+        artery.encryption.Encryption.aes_256_gcm("config", [std.sys.Env.var("ARTERY_KEY") ?? ""])?
+    } catch {
+        _ => fail Refused { message: "set ARTERY_KEY to at least 16 characters: it encrypts the secrets" }
+    }
+    let port = try { std.num.parse_u64(std.sys.Env.var("PORT") ?? "3333")? } catch {
+        _ => fail Refused { message: "PORT is not a number" }
+    }
+    if port > 65_535 {
+        fail Refused { message: "PORT is too large" }
+    }
+    Settings { port: port.to_u16(), database: std.sys.Env.var("DATABASE") ?? "config.db", token, encryption }
+}
+
+fn routes() -> artery.http.Router {
+    let router = artery.http.Router.new()
+    router.add(artery.http.Route.get("/health", artery.http.by_name).as("health"))
+    router.add(artery.http.Route.get("/config/:app/:environment", artery.http.by_name).as("config.show"))
+    router.add(artery.http.Route.put("/config/:app/:environment/:key", artery.http.by_name).as("config.put"))
+    router.add(artery.http.Route.get("/traces/:id", artery.http.by_name).as("traces.show"))
+    let committed = try router.commit()
+    assert committed.is_ok()
+    router
+}
+
+@derive(std.Json)
+struct Problem {
+    error: str
+}
+
+@derive(Copy, std.Json)
+struct Written {
+    version: u64
+}
+
+fn problem(status: u16, message: str) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(status).json(Problem { error: message.clone() })
+}
+
+fn allowed(request: artery.http.HttpRequest, token: str) -> bool {
+    std.crypto.ct_eq(request.header_or("authorization", ""), "Bearer $token")
+}
+
+fn scope_of(ctx: artery.http.HttpContext) -> artery.config.ConfigScope {
+    artery.config.ConfigScope { app: ctx.param_or("app", ""), environment: ctx.param_or("environment", ""), label: "main" }
+}
+
+fn show_config(store: artery.config.sql.SqlStore, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, artery.config.sql.StoreError } {
+    let .Some(config) = store.resolve(scope_of(ctx), false)? else {
+        return problem(404, "nothing is stored for this app and environment")
+    }
+    artery.http.HttpResponse.new()
+        .header("etag", config.etag)
+        .json_raw(artery.config.canonical_json(.Object(config.values.clone())))
+}
+
+fn put_config(store: artery.config.sql.SqlStore, ctx: artery.http.HttpContext, now: str) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Random, artery.diagnostics.Events }
+    fails { sql.Error, artery.config.sql.StoreError, artery.config.ConfigError } {
+    let value = artery.config.parse_config_value(ctx.request.raw() ?? "", false)
+    let flags = artery.config.PutFlags { secret: ctx.request.qs().get_str("secret") == .Some("true") }
+    let context = artery.config.WriteContext { actor: "api", now: now.clone() }
+    let written = store.put(scope_of(ctx), ctx.param_or("key", ""), value, flags, context)?
+    artery.http.HttpResponse.new().json(Written { version: written.document.version })
+}
+
+fn show_trace(id: str) -> artery.http.HttpResponse needs { artery.telescope.Recorder } {
+    let seen: Vec<str> = []
+    for entry in artery.telescope.Recorder.by_trace(id) {
+        seen.push(entry.family_hash.clone() ?? "")
+    }
+    artery.http.HttpResponse.new().json(seen)
+}
+
+/// Tell the operator what broke, and the caller only that something did.
+fn broken(cause: str) -> artery.http.HttpResponse needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("config-server: $cause")
+    problem(500, "the configuration could not be read or written")
+}
+
+fn handle(settings: Settings, store: artery.config.sql.SqlStore, ctx: artery.http.HttpContext, now: str) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Random, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
+    if ctx.route_name() == "health" {
+        return artery.http.HttpResponse.new().ok("ok")
+    }
+    if !allowed(ctx.request, settings.token) {
+        return problem(401, "send the token as a bearer token")
+    }
+    try {
+        match ctx.route_name() {
+            "config.show" => show_config(store, ctx)?
+            "config.put" => put_config(store, ctx, now)?
+            "traces.show" => show_trace(ctx.param_or("id", ""))
+            _ => problem(404, "no such route")
+        }
+    } catch {
+        artery.config.ConfigError.MissingKey
+            | artery.config.ConfigError.KeyTooLong
+            | artery.config.ConfigError.InvalidKey
+            | artery.config.ConfigError.ReservedSegment
+            | artery.config.ConfigError.InvalidScopeName => problem(422, "the app, environment or key is not a valid name")
+        artery.config.sql.StoreError.Conflict => problem(409, "somebody else is writing this configuration, try again")
+        artery.config.sql.StoreError.Undecryptable { key } => broken("ARTERY_KEY does not open the secret $key")
+        artery.config.sql.StoreError.KeyRequired { key } => broken("there is no key for the secret $key")
+        artery.config.sql.StoreError.Corrupt => broken("a stored document is damaged")
+        artery.config.sql.StoreError.NoRandomness => broken("the system gave no randomness")
+        artery.config.ConfigError.BrowserConflict
+            | artery.config.ConfigError.InvalidEntry
+            | artery.config.ConfigError.InvalidValue
+            | artery.config.ConfigError.InvalidVaultParts
+            | artery.config.ConfigError.InvalidVaultReference
+            | artery.config.ConfigError.KeyConflict => problem(422, "the value does not fit there")
+        sql.Error.Busy | sql.Error.Timeout => broken("the database is busy")
+        _ => broken("the database refused a statement")
+    }
+}
+
+fn open_store(settings: Settings) -> artery.config.sql.SqlStore {
+    artery.config.sql.SqlStore.new(settings.encryption)
+}
+
+layer ConfigSite(settings: Settings): artery.server.Site
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
+    let router: artery.http.Router = routes()
+    let store: artery.config.sql.SqlStore = open_store(settings)
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let now = std.time.format_rfc3339(std.sys.Clock.wall())
+        let context = artery.server.context_of(request, std.sys.Clock.now())
+        let trace_id = context.trace_id.clone()
+        let result = provide { artery.context.Scope.With(context) } {
+            router.dispatch_with(request) { ctx => handle(settings, store, ctx, now) }
+        }
+        result.response.header("x-trace-id", trace_id)
+    }
+}
+
+/// Serve until told to stop. Answers what went wrong, if anything did.
+fn serve(settings: Settings) -> Option<str> needs { sql.Db, std.sys.Host } {
+    provide {
+        artery.diagnostics.Events.Silent,
+        artery.app.App.Standalone(artery.app.AppConfig {}),
+        ConfigSite(settings),
+    } {
+        try {
+            artery.server.serve(settings.port, artery.server.Options {}, { port =>
+                std.sys.Stdio.eprintln("config-server: http://127.0.0.1:$port, stored in ${settings.database}")
+            })?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some("could not serve on port ${settings.port}: $kind")
+        }
+    }
+}
+
+fn run() -> () needs { std.sys.Host } fails { Refused, sql.Error } {
+    let settings = read_settings()?
+    provide { sql.sqlite.Open(settings.database, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(artery.config.sql.migrations())?
+        if serve(settings) is .Some(message) {
+            fail Refused { message: message.clone() }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        run()?
+        0
+    } catch {
+        Refused { message } => {
+            std.sys.Stdio.eprintln("config-server: $message")
+            2
+        }
+        _ => {
+            std.sys.Stdio.eprintln("config-server: the database could not be opened")
+            1
+        }
+    }
+}

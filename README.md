@@ -1,7 +1,7 @@
 # Artery
 
 **Artery is the framework for [Blood](https://blood-lang.org).** Built in, not
-bolted on: 27 modules — cache, locks, rate limits, sessions, HTTP, Inertia, feature
+bolted on: 29 modules — cache, locks, rate limits, sessions, HTTP, Inertia, feature
 flags, authorization, configuration, resilience, durable workflows, payments,
 media, CMS, collaboration, agents, Sail and the Telescope observability stack —
 all written natively in Blood and all sharing one event bus.
@@ -49,6 +49,8 @@ packages/
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits
   artery-session/            artery.session             session store, flash, cookies
+  artery-server/             artery.server              serves the router over HTTP
+  artery-config-sql/         artery.config.sql          config versions in a database
   artery-http/               artery.http                router, request/response, middleware
   artery-inertia/            artery.inertia             Inertia.js pages, partial reloads, deferred props
   artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
@@ -71,6 +73,7 @@ packages/
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
   artery-agent/              artery.agent               tool registry, loop, governance
   artery-sail/               artery.sail                local envs, ports, compose
+examples/config-server/      a configuration service over HTTP and SQLite
 examples/tour/               the code shown on the landing page
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
@@ -88,7 +91,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood check                                    # whole workspace
 blood test                                     # every module (native engine)
 blood test --engine vm                         # same suite on the VM engine
-blood lint                                     # linter across every module
+blood lint packages examples  # linter across every module
 blood test packages/artery-lock                # one module
 blood test --engine vm packages/artery-lock    # one module (no clang needed)
 ```
@@ -132,7 +135,9 @@ which includes every test that records events.
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Agent | `artery.agent` | 77 | 73, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| **Total** | **27 modules** | **1,209** | **999, 210 refused** | **0** | |
+| Server | `artery.server` | 7 | 1, 6 refused | 0 | TLS, HTTP/2, WebSockets, streaming, parallel requests |
+| Config in SQL | `artery.config.sql` | 8 | 0, 8 refused | 0 | MySQL, tenant keys, PostgreSQL untested |
+| **Total** | **29 modules** | **1,224** | **1000, 224 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
@@ -141,7 +146,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 27 built-in modules.
+is, the event bus, and a reference page for each of the 29 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md

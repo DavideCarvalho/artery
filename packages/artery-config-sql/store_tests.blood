@@ -1,0 +1,205 @@
+namespace artery.config.sql
+
+fn shop() -> artery.config.ConfigScope {
+    artery.config.ConfigScope { app: "shop", environment: "production", label: "main" }
+}
+
+fn by(now: str) -> artery.config.WriteContext {
+    artery.config.WriteContext { actor: "ana", now: now.clone(), message: .Some("why $now") }
+}
+
+fn key_named(fill: str) -> str {
+    let out = ""
+    for _ in 0..32 { out.push(fill) }
+    out
+}
+
+fn cipher(keys: Vec<str>) -> artery.encryption.Encryption fails { artery.encryption.EncryptionError } {
+    artery.encryption.Encryption.aes_256_gcm("config", keys)?
+}
+
+fn vault_store() -> SqlStore fails { artery.encryption.EncryptionError } {
+    SqlStore.new(cipher([key_named("a")])?)
+}
+
+fn secret() -> artery.config.PutFlags {
+    artery.config.PutFlags { secret: true }
+}
+
+fn value_of(doc: Option<artery.config.ConfigDocument>, key: str) -> str {
+    let .Some(d) = doc else { return "no document" }
+    let .Some(entry) = d.entries.get_view(key) else { return "no entry" }
+    artery.config.canonical_json(entry.value.clone() ?? artery.config.ConfigValue.Null)
+}
+
+test "writes make versions that read back" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations())?
+        let store = SqlStore.without_secrets()
+        assert store.latest_version(shop())? == 0
+        assert store.read(shop())?.is_none()
+        let first = store.put(shop(), "site.name", .Str("Shop"), artery.config.PutFlags {}, by("t1"))?
+        assert first.changed
+        assert first.document.version == 1
+        let second = store.put(shop(), "site.size", .Number(3.5), artery.config.PutFlags { reloadable: true }, by("t2"))?
+        assert second.document.version == 2
+        assert !store.put(shop(), "site.name", .Str("Shop"), artery.config.PutFlags {}, by("t3"))?.changed
+        assert store.latest_version(shop())? == 2
+
+        let doc = store.read(shop())?
+        assert value_of(doc, "site.name") == "\"Shop\""
+        assert value_of(doc, "site.size") == "3.5"
+        assert value_of(store.read_version(shop(), 1)?, "site.size") == "no entry"
+        if doc is .Some(d) {
+            assert d.fingerprint == second.document.fingerprint
+            assert d.created_by == "ana"
+            assert d.message == .Some("why t2")
+        } else { assert false }
+
+        let history = store.list_versions(shop())?
+        assert history.len() == 2
+        assert history[0].version == 2
+        assert history[0].entries == 2
+        assert store.list_scopes()? == [shop()]
+    }
+}
+
+test "the sql store and the memory store agree" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        let _ = sql.migrate(migrations())?
+        let store = vault_store()?
+        let memory = artery.config.MemoryStore.new()
+        let _ = store.put(shop(), "a", .Str("1"), artery.config.PutFlags {}, by("t1"))?
+        let _ = store.put(shop(), "b", .Str("x"), secret(), by("t2"))?
+        let _ = store.delete(shop(), "a", by("t3"))?
+        let back = store.rollback(shop(), 2, by("t4"))?
+        store.record_reveal(shop(), "b", 4, "bob", "t5")?
+        let from_sql = events()
+        let _ = memory.put(shop(), "a", .Str("1"), artery.config.PutFlags {}, by("t1"))?
+        let _ = memory.put(shop(), "b", .Str("x"), secret(), by("t2"))?
+        let _ = memory.delete(shop(), "a", by("t3"))?
+        let expected = memory.rollback(shop(), 2, by("t4"))?
+        memory.record_reveal(shop(), "b", 4, "bob", "t5")
+        assert from_sql == events()
+        assert back.document.version == expected.document.version
+        assert back.document.fingerprint == expected.document.fingerprint
+
+        let rows = store.list_audit(shop())?
+        let same = memory.list_audit(shop())
+        assert rows.len() == same.len()
+        for i in 0..rows.len() {
+            assert rows[i].id == same[i].id
+            assert rows[i].key == same[i].key
+            assert rows[i].version == same[i].version
+            assert rows[i].actor == same[i].actor
+            assert action_name(rows[i].action) == action_name(same[i].action)
+        }
+    }
+}
+
+/// The config events recorded so far as JSON, emptying the log. Encryption events are
+/// the only ones the two stores do not share.
+fn events() -> Vec<str> needs { artery.diagnostics.EventLog } {
+    let out: Vec<str> = []
+    for ev in artery.diagnostics.EventLog.drain() {
+        if ev.lib == "config" {
+            out.push(artery.diagnostics.encode_event(ev))
+        }
+    }
+    out
+}
+
+@derive(sql.Row)
+struct TextRow {
+    body: str
+}
+
+/// Everything the two tables hold, as text.
+fn dump() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for row in sql"SELECT entries || created_by AS body FROM config_versions".query_as<TextRow>()? { out.push(row.body) }
+    for row in sql"SELECT coalesce(before_entry, '') || coalesce(after_entry, '') || coalesce(message, '') AS body FROM config_audit".query_as<TextRow>()? { out.push(row.body) }
+    out
+}
+
+test "a secret value is nowhere in the database" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        let _ = sql.migrate(migrations())?
+        let store = vault_store()?
+        let _ = store.put(shop(), "db.password", .Str("hunter2"), secret(), by("t1"))?
+        let _ = store.put(shop(), "db.password", .Str("hunter3"), secret(), by("t2"))?
+        let _ = store.put(shop(), "site.name", .Str("Shop"), artery.config.PutFlags {}, by("t3"))?
+        let stored = dump()?
+        assert stored.contains("Shop")
+        assert !stored.contains("hunter")
+        assert value_of(store.read(shop())?, "db.password") == "\"hunter3\""
+        assert value_of(store.read_version(shop(), 1)?, "db.password") == "\"hunter2\""
+        if store.resolve(shop(), false)? is .Some(masked) {
+            assert masked.get("db.password").is_none()
+        } else { assert false }
+        for ev in artery.diagnostics.EventLog.drain() {
+            assert !artery.diagnostics.encode_event(ev).contains("hunter")
+        }
+    }
+}
+
+test "without a key a secret is refused and nothing is stored" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations())?
+        let store = SqlStore.without_secrets()
+        let refused = try { store.put(shop(), "db.password", .Str("x"), secret(), by("t1"))?; "stored" } catch { StoreError.KeyRequired { key } => key, _ => ? }
+        assert refused == "db.password"
+        assert store.latest_version(shop())? == 0
+        assert store.list_audit(shop())?.is_empty()
+    }
+}
+
+test "keys rotate, and a wrong key does not open" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations())?
+        let _ = vault_store()?.put(shop(), "k", .Str("v"), secret(), by("t1"))?
+        let rotated = SqlStore.new(cipher([key_named("b"), key_named("a")])?)
+        assert value_of(rotated.read(shop())?, "k") == "\"v\""
+        let wrong = SqlStore.new(cipher([key_named("c")])?)
+        let outcome = try { wrong.read(shop())?; "opened" } catch { StoreError.Undecryptable { key } => key, _ => ? }
+        assert outcome == "k"
+        let keyless = try { SqlStore.without_secrets().read(shop())?; "opened" } catch { StoreError.KeyRequired { key } => key, _ => ? }
+        assert keyless == "k"
+    }
+}
+
+test "a stored secret cannot be moved to another scope" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations())?
+        let store = vault_store()?
+        let _ = store.put(shop(), "k", .Str("v"), secret(), by("t1"))?
+        let _ = sql"UPDATE config_versions SET app = ${"other"}".exec()?
+        let other = artery.config.ConfigScope { app: "other", ..shop() }
+        let outcome = try { store.read(other)?; "opened" } catch { StoreError.Undecryptable { .. } => "refused", _ => ? }
+        assert outcome == "refused"
+    }
+}
+
+test "a taken version is not overwritten and leaves no audit row" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations())?
+        let store = SqlStore.without_secrets()
+        let stale = artery.config.plan_write(.None, shop(), [artery.config.ConfigEntryInput { key: "a", value: .Some(.Str("late")) }], by("t0"))?
+        let _ = store.put(shop(), "a", .Str("first"), artery.config.PutFlags {}, by("t1"))?
+        assert !store.commit(shop(), stale)?
+        assert value_of(store.read(shop())?, "a") == "\"first\""
+        assert store.list_audit(shop())?.len() == 1
+    }
+}
+
+test "refused changes and unknown versions store nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.migrate(migrations())?
+        let store = SqlStore.without_secrets()
+        let bad_key = try { store.put(shop(), "", .Null, artery.config.PutFlags {}, by("t1"))?; false } catch { artery.config.ConfigError.MissingKey => true, _ => ? }
+        assert bad_key
+        let no_version = try { store.rollback(shop(), 7, by("t1"))?; false } catch { artery.config.ConfigError.VersionNotFound => true, _ => ? }
+        assert no_version
+        assert store.latest_version(shop())? == 0
+    }
+}

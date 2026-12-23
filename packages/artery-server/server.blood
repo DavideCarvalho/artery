@@ -1,0 +1,152 @@
+namespace artery.server
+
+/// What answers the requests of a server. Implement it as a layer: it can hold a
+/// router and state, and declare the services it needs.
+///
+/// One request is answered at a time, so a slow answer holds up the others.
+pub service Site {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse
+}
+
+/// Settings of `serve`.
+@derive(Copy)
+pub struct Options {
+    /// Listen on every network interface instead of only this machine.
+    pub public: bool = false
+    /// The largest request body, in bytes. A larger one is answered 413.
+    pub max_body: u64 = 1_048_576
+    /// How long a request may take to arrive.
+    pub read_ms: u64 = 30_000
+    /// How long open requests may take to finish after a stop signal.
+    pub drain_ms: u64 = 5_000
+}
+
+fn text_of(bytes: [u8]) -> Option<str> {
+    try { std.bytes.to_str(bytes)? }
+}
+
+/// Read a request from the wire. `Err` is the answer to one that cannot be used.
+///
+/// Every header is kept, in order. A form body is parsed into `input`; any other
+/// text body is in `raw`. The client address is not known here, so `ip` is empty.
+fn read_request(req: http.Request) -> Result<artery.http.HttpRequest, u16> {
+    let head = req.head()
+    let raw = req.rx.view_of()
+    let start = head.target.off.to_u64()
+    let .Some(target) = text_of(raw[start..start + head.target.len.to_u64()]) else {
+        return .Err(400)
+    }
+    let made: Option<artery.http.HttpRequest> = try artery.http.HttpRequest.create(http.method_name(head.method), target)
+    let .Some(request) = made else {
+        return .Err(400)
+    }
+    request.ip_addr = ""
+
+    let from = head.headers.off.to_u64()
+    let .Some(lines) = text_of(raw[from..from + head.headers.len.to_u64()]) else {
+        return .Err(400)
+    }
+    for line in lines.split("\r\n") {
+        let at = line.find(":") ?? 0
+        if at > 0 {
+            request.headers.add(line[..at], line[at + 1..].trim())
+        }
+    }
+
+    let body = req.body_bytes()
+    if body.len > 0 {
+        let .Some(text) = text_of(body) else {
+            return .Err(415)
+        }
+        request.raw_body = .Some(text.clone())
+        let kind = (request.header("content-type") ?? "").split(";")
+        if kind.len() > 0 && kind[0].trim().eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+            request.body_data = artery.http.QueryParams.parse(text).root.clone()
+        }
+    }
+    .Ok(request)
+}
+
+/// Write a response for the wire. The server sets the length and the date itself.
+fn write_response(response: artery.http.HttpResponse) -> http.Response {
+    let status = response.get_status()
+    let body = response.body_text()
+    let out = if status == 204 || status == 304 || (body.is_empty() && response.get_header("content-type").is_none()) {
+        http.Response.empty(status)
+    } else {
+        http.Response.text(status, move body)
+    }
+    let headers = response.get_headers()
+    for name in headers.names() {
+        if name == "content-length" || name == "transfer-encoding" || name == "connection" || name == "date" {
+            continue
+        }
+        for value in headers.get_all(name) {
+            out = out.with_added_header(name, value)
+        }
+    }
+    out
+}
+
+/// Answers Blood's HTTP server with a `Site`. `serve` provides it; use it directly to
+/// run a site on a server of your own or in Blood's test kit.
+pub layer Bridge: http.App needs { Site } {
+    /// None: matching is up to the site, which gets every request.
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match read_request(req) {
+            .Ok(request) => write_response(Site.answer(request))
+            .Err(status) => http.Response.status(status)
+        }
+    }
+}
+
+/// Serve the provided `Site` over HTTP/1.1 until the process is asked to stop, with
+/// Ctrl+C or SIGTERM. Then it finishes the open requests and returns.
+///
+/// `ready` is called once with the port in use, which matters when `port` is 0. There
+/// is no TLS: put a proxy in front to serve the internet.
+pub fn serve(port: u16, options: Options, ready: u16 -> ()) -> ()
+    needs { Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let listener: std.os.Fd = http.listen_on(if options.public { http.ANY_ADDR } else { http.LOOPBACK }, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    ready(std.sys.Net.local_port(listener)?)
+    let settings = http.ServeOptions {
+        config: http.Config { max_body: options.max_body, idle_ms: options.read_ms }
+        drain_ms: options.drain_ms
+    }
+    let failed = provide { Bridge } { run(listener, signals, settings) }
+    if failed is .Some(e) {
+        fail e.clone()
+    }
+}
+
+/// Serve until told to stop. Answers what went wrong, so `serve` can close its handles first.
+fn run(listener: std.os.Fd, signals: std.sys.SignalWatcher, settings: http.ServeOptions) -> Option<std.sys.IoError>
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    try {
+        http.serve_on_signals(listener, signals, settings, { _ => http.TickAction.Continue })?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+        // `Bridge` registers no routes, so none can conflict.
+        http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some(std.sys.io(std.sys.IoKind.Invalid, "routes"))
+    }
+}
+
+/// The context of a request, for `artery.context.Scope.With`: it continues the trace of
+/// the caller's `traceparent` or starts one, and takes the `x-request-id`.
+///
+/// `seed` makes the new trace id. Pass something different for each request, such as
+/// the clock in nanoseconds.
+pub fn context_of(request: artery.http.HttpRequest, seed: u64) -> artery.context.Context {
+    artery.context.bind_request_context(request.header("traceparent"), request.header("x-request-id"), seed)
+}
