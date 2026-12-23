@@ -96,8 +96,25 @@ non-empty idempotency key by returning the existing run.
 
 ### Workflow authoring
 
-Implement the `Workflow` trait on a struct and pass it to `Engine.run` /
-`Engine.resume`:
+A workflow is an ordinary function, run with `Engine.run_with` / `Engine.resume_with`.
+Its steps use the services it declares in `needs`:
+
+```blood
+fn ship(mut ctx: WorkflowCtx, order: u64) -> str needs { std.sys.Clock } fails { WorkflowError } {
+    let packed_at = ctx.step<i64, WorkflowError>("pack", { => std.sys.Clock.wall().ns })?
+    let courier = ctx.wait_for_signal<str>("picked_up")?
+    "order $order, packed at $packed_at, with $courier"
+}
+
+let result = engine.run_with<u64, str>(id, now_ms, { mut ctx, order => try ship(mut ctx, order) })?
+```
+
+`ctx.attempt("charge", policy, { => try charge(order) })` makes a step of any function that
+fails in its own way: its failure is a failure of the step, retried as the policy says.
+
+Or implement the `Workflow` trait on a struct and pass it to `Engine.run` /
+`Engine.resume`. A trait's function cannot declare `needs` in Blood, so the steps of
+such a workflow work on its fields only and cannot use a service:
 
 ```blood
 struct MyWf { pub calls: u64 }
@@ -123,6 +140,7 @@ impl Workflow<u64, u64> for MyWf {
 ```blood
 WorkflowCtx.step<T: std.Json, E>(mut ctx, name, f: () -> T fails E) -> T fails { WorkflowError, E }
 WorkflowCtx.step_with<T: std.Json, E>(mut ctx, name, policy, f: () -> T fails E) -> T fails { WorkflowError, E }
+WorkflowCtx.attempt<T: std.Json, E>(mut ctx, name, policy, f: () -> Result<T, E>) -> T fails { WorkflowError }
 WorkflowCtx.sleep(mut ctx, duration_ms: i64) -> () fails { WorkflowError }
 WorkflowCtx.sleep_until(mut ctx, timestamp_ms: i64) -> () fails { WorkflowError }
 WorkflowCtx.wait_for_signal<T: std.Json>(mut ctx, name) -> T fails { WorkflowError }
@@ -243,6 +261,14 @@ control plane/run gateway/HTTP endpoints, dashboards and React UI, the Adonis
 IoC provider, OpenTelemetry/Telescope/diagnostics bridges, event triggers and
 fan-out subscribers, child workflows/entities/webhooks, the ESLint plugin and
 Python/JS SDKs.
+
+## Keeping runs in a database
+
+[`artery.durable.sql`](../artery-durable-sql/README.md) keeps runs, steps and signals in SQLite or
+PostgreSQL, with leases for several workers. It uses the parts of a turn that `Engine.run` is made
+of: `open_turn` and `close_turn` only change the engine's store, and `run_turn` only executes the
+workflow, stopping after a given number of new steps. `WorkflowCtx.step_key()` is a stable
+idempotency key for the next step.
 
 ## Tools for agents
 

@@ -388,6 +388,9 @@ pub struct MemoryRunStore {
     pub events: Vec<EngineEvent>
     pub next_run_id: u64
     pub next_signal_id: u64
+    /// Set by a store that loads only the page of runs a list tool asked for: how many
+    /// runs match in all. `None` when `runs` holds every run.
+    pub window_total: Option<u64>
 }
 
 pub fn MemoryRunStore.new() -> MemoryRunStore {
@@ -397,6 +400,7 @@ pub fn MemoryRunStore.new() -> MemoryRunStore {
         events: [],
         next_run_id: 1u64,
         next_signal_id: 1u64,
+        window_total: .None,
     }
 }
 
@@ -683,6 +687,45 @@ pub struct WorkflowCtx {
     pub last_failed_seq: Option<u64>
     pub last_failed_step: str
     pub events: Vec<EngineEvent>
+    /// How many more steps this turn may execute before it stops to be saved.
+    /// `None` is no limit, as in `Engine.run`.
+    pub new_steps_left: Option<u64>
+    /// A step was executed in this turn.
+    pub ran_step: bool
+    /// Something other than a step was recorded and is not saved yet.
+    pub unsaved: bool
+    /// A step failed in this turn. The turn is then no longer stopped to be saved:
+    /// a failed step runs again on replay.
+    pub step_failed: bool
+    /// The turn stopped to be saved. Every primitive fails from here on, and
+    /// whatever the workflow body answers is ignored.
+    pub yielded: bool
+}
+
+/// The key of the step the next primitive records, stable across replays and across
+/// re-executions after a crash. Give it to whatever the step calls so that doing it
+/// twice has one effect.
+pub fn WorkflowCtx.step_key(ctx: WorkflowCtx) -> str {
+    "${ctx.run_id}/${ctx.seq}"
+}
+
+/// Nothing runs after the turn stopped to be saved, even when the body swallowed
+/// the suspension.
+priv fn WorkflowCtx.check_stopped(ctx: WorkflowCtx) -> () fails { WorkflowError } {
+    if ctx.yielded { fail WorkflowError.Suspended { wake_at: .None } }
+}
+
+/// Take one step out of the turn's budget, stopping the turn when there is none left
+/// or when what the body saw so far has not been saved.
+priv fn WorkflowCtx.admit_step(mut ctx: WorkflowCtx) -> () fails { WorkflowError } {
+    if ctx.new_steps_left is .Some(left) && !ctx.step_failed {
+        if left == 0u64 || (ctx.unsaved && !ctx.ran_step) {
+            ctx.yielded = true
+            fail WorkflowError.Suspended { wake_at: .None }
+        }
+        ctx.new_steps_left = .Some(left - 1u64)
+    }
+    ctx.ran_step = true
 }
 
 /// A workflow definition. Implement this trait on a struct and pass it to
@@ -694,6 +737,8 @@ pub trait Workflow<In, Out> {
 }
 
 priv fn find_step_index(steps: Vec<StepRecord>, seq: u64) -> Option<u64> {
+    // A run's steps are recorded in order, so this is where one normally is.
+    if seq < steps.len() && steps[seq].seq == seq { return .Some(seq) }
     let i: u64 = 0u64
     while i < steps.len() {
         if steps[i].seq == seq { return .Some(i) }
@@ -757,9 +802,15 @@ pub fn WorkflowCtx.step_with<T: std.Json, E>(
     policy: StepPolicy,
     f: () -> T fails E,
 ) -> T fails { WorkflowError, E } {
+    ctx.check_stopped()?
     let seq = ctx.seq
     ctx.seq += 1u64
     let existing = find_step_index(ctx.steps, seq)
+    let replayed = match existing {
+        .Some(i) => ctx.steps[i].status == StepStatus.Completed
+        .None => false
+    }
+    if !replayed { ctx.admit_step()? }
     let idx: u64 = match existing {
         .Some(i) => {
             let kind = ctx.steps[i].kind
@@ -806,6 +857,7 @@ pub fn WorkflowCtx.step_with<T: std.Json, E>(
     let clk_ev = ctx.clock_ms
     ctx.events.push(ctx_event(rid_ev, clk_ev, EventKind.StepStarted, name, "attempt"))
     errdefer {
+        ctx.step_failed = true
         ctx.steps[idx].status = StepStatus.Failed
         ctx.steps[idx].finished_at = ctx.clock_ms
         ctx.steps[idx].error = "step failed"
@@ -822,6 +874,22 @@ pub fn WorkflowCtx.step_with<T: std.Json, E>(
     out
 }
 
+/// A step that calls something able to fail in its own way: `{ => try charge(order) }`.
+/// Any failure of it is `StepFailed`, retried as `policy` says.
+pub fn WorkflowCtx.attempt<T: std.Json, E>(
+    mut ctx: WorkflowCtx,
+    name: str,
+    policy: StepPolicy,
+    f: () -> Result<T, E>,
+) -> T fails { WorkflowError } {
+    ctx.step_with<T, WorkflowError>(name, policy, { =>
+        match f() {
+            .Ok(value) => value
+            .Err(_) => fail WorkflowError.StepFailed { step: name.clone(), message: "step failed" }
+        }
+    })?
+}
+
 /// Durably sleep for `duration_ms` from the current workflow clock (`clock_ms`).
 /// Suspends the run until `now_ms >= wake_at`.
 pub fn WorkflowCtx.sleep(mut ctx: WorkflowCtx, duration_ms: i64) -> () fails { WorkflowError } {
@@ -831,6 +899,7 @@ pub fn WorkflowCtx.sleep(mut ctx: WorkflowCtx, duration_ms: i64) -> () fails { W
 
 /// Durably sleep until the absolute timestamp `timestamp_ms` (epoch ms).
 pub fn WorkflowCtx.sleep_until(mut ctx: WorkflowCtx, timestamp_ms: i64) -> () fails { WorkflowError } {
+    ctx.check_stopped()?
     let seq = ctx.seq
     ctx.seq += 1u64
     let existing = find_step_index(ctx.steps, seq)
@@ -848,6 +917,7 @@ pub fn WorkflowCtx.sleep_until(mut ctx: WorkflowCtx, timestamp_ms: i64) -> () fa
         if ctx.clock_ms >= wake {
             ctx.steps[i].status = StepStatus.Completed
             ctx.steps[i].finished_at = ctx.clock_ms
+            ctx.unsaved = true
             return
         }
         ctx.suspended_kind = "sleep"
@@ -859,6 +929,7 @@ pub fn WorkflowCtx.sleep_until(mut ctx: WorkflowCtx, timestamp_ms: i64) -> () fa
         step.wake_at = .Some(timestamp_ms)
         step.finished_at = ctx.clock_ms
         ctx.steps.push(step)
+        ctx.unsaved = true
         return
     }
     let step = new_step_record(seq, "sleep", StepKind.Sleep, StepStatus.Waiting, ctx.clock_ms)
@@ -889,6 +960,7 @@ pub fn WorkflowCtx.wait_for_signal<T: std.Json>(
     mut ctx: WorkflowCtx,
     name: str,
 ) -> T fails { WorkflowError } {
+    ctx.check_stopped()?
     let seq = ctx.seq
     ctx.seq += 1u64
     let existing = find_step_index(ctx.steps, seq)
@@ -917,6 +989,7 @@ pub fn WorkflowCtx.wait_for_signal<T: std.Json>(
         step.output_json = payload_json.clone()
         step.finished_at = ctx.clock_ms
         ctx.steps.push(step)
+        ctx.unsaved = true
         let decoded = decode_json<T>(payload_json)
         let out: T = match decoded {
             .Some(v) => v
@@ -934,6 +1007,7 @@ pub fn WorkflowCtx.wait_for_signal<T: std.Json>(
 /// Deterministic workflow time, checkpointed at its positional `seq`. The first
 /// execution records `clock_ms`; replay returns the recorded timestamp.
 pub fn WorkflowCtx.now_ms(mut ctx: WorkflowCtx) -> i64 fails { WorkflowError } {
+    ctx.check_stopped()?
     let seq = ctx.seq
     ctx.seq += 1u64
     let existing = find_step_index(ctx.steps, seq)
@@ -954,6 +1028,7 @@ pub fn WorkflowCtx.now_ms(mut ctx: WorkflowCtx) -> i64 fails { WorkflowError } {
         ctx.steps[i].status = StepStatus.Completed
         ctx.steps[i].output_json = std.json.encode(t)
         ctx.steps[i].finished_at = t
+        ctx.unsaved = true
         return t
     }
     let t = ctx.clock_ms
@@ -961,6 +1036,7 @@ pub fn WorkflowCtx.now_ms(mut ctx: WorkflowCtx) -> i64 fails { WorkflowError } {
     step.output_json = std.json.encode(t)
     step.finished_at = ctx.clock_ms
     ctx.steps.push(step)
+    ctx.unsaved = true
     ctx.clock_ms
 }
 
@@ -1024,6 +1100,11 @@ priv fn run_fields(run_id: str, workflow: str) -> Vec<artery.diagnostics.Field> 
     [artery.diagnostics.text("run", run_id), artery.diagnostics.text("workflow", workflow)]
 }
 
+/// Publish `run_started` for a run a store has just created.
+pub fn emit_run_started(run: RunRecord, now_ms: i64) -> () needs { artery.diagnostics.Events } {
+    emit_started(run, false, now_ms)
+}
+
 priv fn emit_started(run: RunRecord, resumed: bool, now_ms: i64) -> () needs { artery.diagnostics.Events } {
     artery.diagnostics.emit("durable", "run_started", event_time(now_ms)) { =>
         let fields = run_fields(run.id, run.workflow)
@@ -1057,7 +1138,7 @@ priv fn error_kind(err: WorkflowError) -> str {
 }
 
 /// The step whose failure leaves the run waiting for another attempt.
-priv fn retry_target<Out>(ctx: WorkflowCtx, outcome: Result<Out, WorkflowError>) -> Option<u64> {
+priv fn retry_target(ctx: WorkflowCtx, outcome: Result<str, WorkflowError>) -> Option<u64> {
     let step_failed = match outcome {
         .Ok(_) => false
         .Err(err) => err is .StepFailed { .. }
@@ -1188,7 +1269,18 @@ pub fn Engine.run<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
     now_ms: i64,
     mut workflow: W,
 ) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
-    e.execute<In, Out, W>(run_id, now_ms, mut workflow, false)?
+    e.execute<In, Out>(run_id, now_ms, false, { mut ctx, input => try workflow.run(mut ctx, input) })?
+}
+
+/// `run` with the workflow as a closure, whose steps may use the services of the
+/// function around it: `{ mut ctx, input => try ship(mut ctx, input) }`.
+pub fn Engine.run_with<In: std.Json, Out: std.Json>(
+    mut e: Engine,
+    run_id: str,
+    now_ms: i64,
+    body: (mut WorkflowCtx, In) -> Result<Out, WorkflowError>,
+) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
+    e.execute<In, Out>(run_id, now_ms, false, body)?
 }
 
 /// Resume a waiting, failed (manual retry) or interrupted run.
@@ -1198,26 +1290,71 @@ pub fn Engine.resume<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out
     now_ms: i64,
     mut workflow: W,
 ) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
-    e.execute<In, Out, W>(run_id, now_ms, mut workflow, true)?
+    e.execute<In, Out>(run_id, now_ms, true, { mut ctx, input => try workflow.run(mut ctx, input) })?
 }
 
-priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
+/// `resume` with the workflow as a closure, as `run_with`.
+pub fn Engine.resume_with<In: std.Json, Out: std.Json>(
     mut e: Engine,
     run_id: str,
     now_ms: i64,
-    mut workflow: W,
-    is_resume: bool,
+    body: (mut WorkflowCtx, In) -> Result<Out, WorkflowError>,
 ) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
+    e.execute<In, Out>(run_id, now_ms, true, body)?
+}
+
+priv fn Engine.execute<In: std.Json, Out: std.Json>(
+    mut e: Engine,
+    run_id: str,
+    now_ms: i64,
+    is_resume: bool,
+    body: (mut WorkflowCtx, In) -> Result<Out, WorkflowError>,
+) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
+    match e.open_turn<In>(run_id, now_ms, is_resume)? {
+        .Closed(result) => result.clone()
+        .Open(running) => {
+            let turn = run_turn_with<In, Out>(running, e.store.signals_for_run(run_id), now_ms, .None, body)
+            e.close_turn(running, turn, now_ms)?
+        }
+    }
+}
+
+// A turn in three parts, for stores that keep runs elsewhere: `open_turn` and
+// `close_turn` only change the engine's store, and `run_turn` only runs the workflow,
+// so a database transaction can surround the first and the last and never the body.
+
+/// What `Engine.open_turn` decided.
+pub enum Opening {
+    /// There is nothing to execute, and this is the answer.
+    Closed(RunResult)
+    /// The run is saved as `running`: execute it with `run_turn`.
+    Open(RunRecord)
+}
+
+/// What one execution of the workflow body did.
+pub struct Turn {
+    pub ctx: WorkflowCtx
+    /// The workflow's output as JSON, or how it stopped.
+    pub outcome: Result<str, WorkflowError>
+}
+
+/// Start a turn: save the run as `running` and record that it started or resumed.
+pub fn Engine.open_turn<In: std.Json>(
+    mut e: Engine,
+    run_id: str,
+    now_ms: i64,
+    is_resume: bool,
+) -> Opening needs { artery.diagnostics.Events } fails { WorkflowError } {
     let run = e.store.load(run_id)?
     if run.status == RunStatus.Completed || run.status == RunStatus.Cancelled {
-        return RunResult.from_run(run)
+        return Opening.Closed(RunResult.from_run(run))
     }
     if run.status == RunStatus.Waiting {
         let due = match run.wake_at {
             .Some(at) => at <= now_ms
             .None => false
         }
-        if !due { return RunResult.from_run(run) }
+        if !due { return Opening.Closed(RunResult.from_run(run)) }
     }
     let decoded_input = decode_json<In>(run.input_json.clone())
     if decoded_input is .None {
@@ -1229,11 +1366,7 @@ priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, O
         let saved = e.store.save(failed, run.version)?
         e.store.push_event(event_for(saved.id, EventKind.RunFailed, "", saved.error, now_ms))
         emit_failed(saved.id, saved.workflow, "invalid_input", false, now_ms)
-        return RunResult.from_run(saved)
-    }
-    let input: In = match decoded_input {
-        .Some(v) => v
-        .None => fail WorkflowError.InvalidInput { message: "invalid input JSON" }
+        return Opening.Closed(RunResult.from_run(saved))
     }
     let running = run.clone()
     running.status = RunStatus.Running
@@ -1248,53 +1381,89 @@ priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, O
     if start_kind == EventKind.RunResumed {
         emit_started(running, true, now_ms)
     }
+    Opening.Open(running)
+}
+
+/// Run the workflow body over the checkpoints of `run`. Steps execute here; nothing
+/// is stored. With `new_steps`, the turn stops before the step after that many,
+/// with `Turn.ctx.yielded` set.
+pub fn run_turn<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
+    run: RunRecord,
+    signals: Vec<SignalRecord>,
+    now_ms: i64,
+    new_steps: Option<u64>,
+    mut workflow: W,
+) -> Turn {
+    run_turn_with<In, Out>(run, signals, now_ms, new_steps, { mut ctx, input => try workflow.run(mut ctx, input) })
+}
+
+/// `run_turn` with the workflow as a closure.
+pub fn run_turn_with<In: std.Json, Out: std.Json>(
+    run: RunRecord,
+    signals: Vec<SignalRecord>,
+    now_ms: i64,
+    new_steps: Option<u64>,
+    body: (mut WorkflowCtx, In) -> Result<Out, WorkflowError>,
+) -> Turn {
     let ctx = WorkflowCtx {
-        run_id: running.id.clone(),
-        workflow: running.workflow.clone(),
+        run_id: run.id.clone(),
+        workflow: run.workflow.clone(),
         clock_ms: now_ms,
         seq: 0u64,
-        steps: running.steps.clone(),
-        signals: e.store.signals_for_run(run_id),
+        steps: run.steps.clone(),
+        signals: signals.clone(),
         consumed_signal_ids: [],
         suspended_kind: "",
         suspended_name: "",
         last_failed_seq: .None,
         last_failed_step: "",
         events: [],
+        new_steps_left: new_steps,
+        ran_step: false,
+        unsaved: false,
+        step_failed: false,
+        yielded: false,
     }
-    let outcome: Result<Out, WorkflowError> = try {
-        Result<Out, WorkflowError>.Ok(workflow.run(mut ctx, input)?)
-    } catch {
-        WorkflowError.StepFailed { step, message } => Result<Out, WorkflowError>.Err(WorkflowError.StepFailed { step, message })
-        WorkflowError.Fatal { message } => Result<Out, WorkflowError>.Err(WorkflowError.Fatal { message })
-        WorkflowError.Suspended { wake_at } => Result<Out, WorkflowError>.Err(WorkflowError.Suspended { wake_at })
-        WorkflowError.NonDeterministic { seq, expected, actual } => Result<Out, WorkflowError>.Err(WorkflowError.NonDeterministic { seq, expected, actual })
-        WorkflowError.Cancelled => Result<Out, WorkflowError>.Err(WorkflowError.Cancelled)
-        WorkflowError.NotFound { what } => Result<Out, WorkflowError>.Err(WorkflowError.NotFound { what })
-        WorkflowError.Conflict { run_id: cid } => Result<Out, WorkflowError>.Err(WorkflowError.Conflict { run_id: cid })
-        WorkflowError.InvalidInput { message } => Result<Out, WorkflowError>.Err(WorkflowError.InvalidInput { message })
-        WorkflowError.InvalidDuration { value } => Result<Out, WorkflowError>.Err(WorkflowError.InvalidDuration { value })
+    let outcome: Result<str, WorkflowError> = match decode_json<In>(run.input_json.clone()) {
+        .None => .Err(WorkflowError.InvalidInput { message: "invalid input JSON" })
+        .Some(input) => match body(mut ctx, input) {
+            .Ok(out) => .Ok(std.json.encode(out))
+            .Err(err) => .Err(err)
+        }
     }
-    let consumed_count = ctx.consumed_signal_ids.len()
-    let ci: u64 = 0u64
-    while ci < consumed_count {
-        let _ = e.store.consume_signal(ctx.consumed_signal_ids[ci])
-        ci += 1u64
+    Turn { ctx: ctx, outcome: outcome }
+}
+
+/// Store what a turn did: consumed signals, events, checkpoints and how the run ended.
+/// A turn that only stopped to be saved leaves the run `running`, at the same version
+/// and with no run event.
+pub fn Engine.close_turn(
+    mut e: Engine,
+    opened: RunRecord,
+    turn: Turn,
+    now_ms: i64,
+) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
+    let running = opened.clone()
+    let ctx = turn.ctx
+    for id in ctx.consumed_signal_ids {
+        let _ = e.store.consume_signal(id)
     }
-    let ev_count = ctx.events.len()
-    let ei: u64 = 0u64
-    while ei < ev_count {
-        e.store.push_event(ctx.events[ei].clone())
-        ei += 1u64
+    for event in ctx.events {
+        e.store.push_event(event)
     }
     let steps_before = running.steps.clone()
     running.steps = ctx.steps.clone()
     running.updated_at = now_ms
-    emit_steps(running, steps_before, retry_target(ctx, outcome), now_ms)
-    match outcome {
+    if ctx.yielded {
+        emit_steps(running, steps_before, .None, now_ms)
+        e.store.replace(running)?
+        return RunResult.from_run(running)
+    }
+    emit_steps(running, steps_before, retry_target(ctx, turn.outcome), now_ms)
+    match turn.outcome {
         .Ok(out) => {
             running.status = RunStatus.Completed
-            running.output_json = std.json.encode(out)
+            running.output_json = out.clone()
             running.error = ""
             running.current_step = ""
             running.wake_at = .None
@@ -1304,14 +1473,26 @@ priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, O
             RunResult.from_run(saved)
         }
         .Err(err) => {
-            let result = e.handle_failure<Out>(mut running, ctx, now_ms, err)?
+            let result = e.handle_failure(mut running, ctx, now_ms, err)?
             emit_unfinished(running.workflow, result, ctx, err, now_ms)
             result
         }
     }
 }
 
-priv fn Engine.handle_failure<Out: std.Json>(
+/// Overwrite a run without moving its version on.
+priv fn MemoryRunStore.replace(mut s: MemoryRunStore, run: RunRecord) -> () fails { WorkflowError } {
+    let rid = run.id.clone()
+    let .Some(idx) = find_run_index(s.runs, rid) else {
+        fail WorkflowError.NotFound { what: "run '$rid'" }
+    }
+    if s.runs[idx].version != run.version {
+        fail WorkflowError.Conflict { run_id: rid.clone() }
+    }
+    s.runs[idx] = run.clone()
+}
+
+priv fn Engine.handle_failure(
     mut e: Engine,
     mut run: RunRecord,
     ctx: WorkflowCtx,
@@ -1401,34 +1582,34 @@ priv fn Engine.handle_failure<Out: std.Json>(
         }
         WorkflowError.Fatal { message } => {
             let _ = message
-            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+            e.finish_failure(mut run, ctx, now_ms, err_message.clone())?
         }
         WorkflowError.NonDeterministic { seq, expected, actual } => {
             let _ = seq
             let _ = expected
             let _ = actual
-            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+            e.finish_failure(mut run, ctx, now_ms, err_message.clone())?
         }
         WorkflowError.NotFound { what } => {
             let _ = what
-            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+            e.finish_failure(mut run, ctx, now_ms, err_message.clone())?
         }
         WorkflowError.Conflict { run_id } => {
             let _ = run_id
-            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+            e.finish_failure(mut run, ctx, now_ms, err_message.clone())?
         }
         WorkflowError.InvalidInput { message } => {
             let _ = message
-            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+            e.finish_failure(mut run, ctx, now_ms, err_message.clone())?
         }
         WorkflowError.InvalidDuration { value } => {
             let _ = value
-            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+            e.finish_failure(mut run, ctx, now_ms, err_message.clone())?
         }
     }
 }
 
-priv fn Engine.finish_failure<Out: std.Json>(
+priv fn Engine.finish_failure(
     mut e: Engine,
     mut run: RunRecord,
     ctx: WorkflowCtx,
@@ -1469,11 +1650,21 @@ pub fn Engine.signal<P: std.Json>(
     payload: P,
     now_ms: i64,
 ) -> SignalOutcome needs { artery.diagnostics.Events } fails { WorkflowError } {
+    e.signal_json(run_id, name, std.json.encode(payload), now_ms)?
+}
+
+/// `signal` with a payload that is already JSON.
+pub fn Engine.signal_json(
+    mut e: Engine,
+    run_id: str,
+    name: str,
+    payload_json: str,
+    now_ms: i64,
+) -> SignalOutcome needs { artery.diagnostics.Events } fails { WorkflowError } {
     let run = e.store.load(run_id)?
     if run.status == RunStatus.Completed || run.status == RunStatus.Failed || run.status == RunStatus.Cancelled {
         return SignalOutcome.Stale
     }
-    let payload_json = std.json.encode(payload)
     let idx_opt = find_waiting_signal_step(run.steps, name)
     if run.status == RunStatus.Waiting && idx_opt is .Some(idx) {
         let updated = run.clone()

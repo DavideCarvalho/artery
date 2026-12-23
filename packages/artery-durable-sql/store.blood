@@ -1,0 +1,259 @@
+namespace artery.durable.sql
+
+/// Failures of the store itself. Database failures come as `sql.Error` and refused
+/// operations as `artery.durable.WorkflowError`.
+@derive(Eq, Show)
+pub enum StoreError {
+    /// Another worker holds the run and its lease has not ended.
+    Busy { run_id: str }
+    /// The run was claimed by somebody else or cancelled: nothing more was written.
+    LeaseLost { run_id: str }
+    /// A stored row is not in the expected format.
+    Corrupt
+}
+
+/// How long a claim lasts when none is given, renewed each time progress is saved.
+pub const DEFAULT_LEASE_MS: i64 = 30_000
+
+/// Workflow runs in a SQL database. Create the tables with
+/// `sql.migrate(migrations(first, dialect))`.
+///
+/// A run is executed in slices: the workflow is replayed, at most `step_budget` new
+/// steps execute, what they did is committed, and it is replayed again. No
+/// transaction is open while the workflow runs.
+@derive(Copy)
+pub struct SqlStore {
+    pub step_budget: u64
+    pub lease_ms: i64
+}
+
+/// One step for each commit, and a 30 second lease.
+pub fn SqlStore.new() -> SqlStore {
+    SqlStore { step_budget: 1, lease_ms: DEFAULT_LEASE_MS }
+}
+
+/// Up to `steps` new steps for each commit (at least 1). Fewer replays, but a crash
+/// repeats every step since the last commit.
+pub fn SqlStore.with_step_budget(s: SqlStore, steps: u64) -> SqlStore {
+    SqlStore { step_budget: if steps == 0 { 1 } else { steps }, lease_ms: s.lease_ms }
+}
+
+/// The lease of `run` and `resume`. It must exceed the longest step.
+pub fn SqlStore.with_lease(s: SqlStore, lease_ms: i64) -> SqlStore {
+    SqlStore { step_budget: s.step_budget, lease_ms }
+}
+
+/// Epoch milliseconds, as the store reads them for leases.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+@derive(sql.Row)
+struct IdRow {
+    id: str
+}
+
+/// The run created with an idempotency key.
+fn run_with_key(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT id FROM durable_runs WHERE idempotency_key = $key".query_opt<IdRow>()? {
+        .Some(row) => .Some(row.id.clone())
+        .None => .None
+    }
+}
+
+/// Start a run in `pending` status; returns its id. Three queries.
+pub fn SqlStore.start<In: std.Json>(s: SqlStore, workflow: str, input: In, now_ms: i64) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    s.start_with_key<In>(workflow, input, now_ms, "")?
+}
+
+/// Start a run once per key: another start with the same key gives the run of the
+/// first, also when both happen at once. Four queries, one when the key is known.
+pub fn SqlStore.start_with_key<In: std.Json>(s: SqlStore, workflow: str, input: In, now_ms: i64, idempotency_key: str) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let input_json = std.json.encode(input)
+    try {
+        insert_run(workflow, input_json, now_ms, idempotency_key)?
+    } catch {
+        sql.Error.UniqueViolation => {
+            if idempotency_key.is_empty() { fail sql.Error.UniqueViolation }
+            let .Some(id) = run_with_key(idempotency_key)? else {
+                fail sql.Error.UniqueViolation
+            }
+            id
+        }
+        _ => ?
+    }
+}
+
+fn insert_run(workflow: str, input_json: str, now_ms: i64, key: str) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let known: Option<str> = if key.is_empty() { .None } else { run_with_key(key)? }
+        match known {
+            .Some(id) => id
+            .None => {
+                // The counter row is locked until the commit, so ids follow commit order.
+                let _ = sql"UPDATE durable_counters SET value = value + 1 WHERE name = 'run'".exec()?
+                let ordinal = sql"SELECT value FROM durable_counters WHERE name = 'run'".scalar<u64>()?
+                let engine = artery.durable.Engine.new()
+                engine.store.next_run_id = ordinal
+                // The input is already JSON, so the store creates the run directly.
+                let run = engine.store.create(workflow, input_json, now_ms, key)
+                artery.durable.emit_run_started(run, now_ms)
+                let status = status_name(run.status)
+                let stored_key: Option<str> = if key.is_empty() { .None } else { .Some(key.clone()) }
+                let due = due_at(run, .None)
+                let _ = sql"INSERT INTO durable_runs (id, ordinal, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, due_at, event_count, signal_count, pruning) VALUES (${run.id}, $ordinal, $workflow, $status, $input_json, '', '', '', $now_ms, $now_ms, NULL, 0, ${run.version}, $stored_key, 0, '', NULL, $due, 0, 0, 0)".exec()?
+                run.id.clone()
+            }
+        }
+    }
+}
+
+/// Deliver a signal, as `Engine.signal`: to a run waiting for it, or buffered for its
+/// next wait, also while a worker is executing it. Four queries and the writes.
+pub fn SqlStore.signal<P: std.Json>(s: SqlStore, run_id: str, name: str, payload: P, now_ms: i64) -> artery.durable.SignalOutcome
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let payload_json = std.json.encode(payload)
+    provide { artery.orm.Atomic() } {
+        if !lock_run(run_id)? {
+            fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" }
+        }
+        let loaded = load(run_id)?
+        let outcome = loaded.engine.signal_json(run_id, name, payload_json, now_ms)?
+        save(mut loaded, run_id, loaded.held.copy_of())?
+        outcome
+    }
+}
+
+/// Cancel a run, as `Engine.cancel`. A worker executing it writes nothing more; the
+/// step it is in still runs to its end, unrecorded. Four queries and the writes.
+pub fn SqlStore.cancel(s: SqlStore, run_id: str, now_ms: i64) -> artery.durable.RunResult
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    provide { artery.orm.Atomic() } {
+        if !lock_run(run_id)? {
+            fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" }
+        }
+        let loaded = load(run_id)?
+        let before = loaded.engine.store.load(run_id)?.status
+        let result = loaded.engine.cancel(run_id, now_ms)?
+        if result.status != before {
+            let held = Held { fence: loaded.held.fence + 1, lease_owner: "", lease_until: .None, event_count: loaded.held.event_count, signal_count: loaded.held.signal_count }
+            save(mut loaded, run_id, held)?
+        }
+        result
+    }
+}
+
+/// A run with its steps, read while no writer can change it. Three queries.
+pub fn SqlStore.get_run(s: SqlStore, run_id: str) -> Option<artery.durable.RunRecord>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    provide { artery.orm.Atomic() } {
+        if lock_run(run_id)? {
+            match run_row(run_id)? {
+                .Some(row) => .Some(record_of(row, steps_of(run_id)?)?)
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+/// The checkpoints of a run. Three queries.
+pub fn SqlStore.history(s: SqlStore, run_id: str) -> Vec<artery.durable.StepRecord>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let .Some(run) = s.get_run(run_id)? else {
+        fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" }
+    }
+    run.steps.clone()
+}
+
+/// The recorded history of a run, as `Engine.events`. One query.
+pub fn SqlStore.events(_s: SqlStore, run_id: str) -> Vec<artery.durable.EngineEvent>
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    let rows = sql"SELECT run_id, data FROM durable_events WHERE run_id = $run_id ORDER BY id".query_as<DataRow>()?
+    let out: Vec<artery.durable.EngineEvent> = []
+    for row in rows {
+        let .Some(event) = artery.durable.decode_json<artery.durable.EngineEvent>(row.data) else {
+            fail StoreError.Corrupt
+        }
+        out.push(event)
+    }
+    out
+}
+
+/// Every run matching `filter`, oldest first, with its steps. Two queries. It loads
+/// all that match: narrow the filter, or use `snapshot` for a page.
+pub fn SqlStore.list_runs(_s: SqlStore, filter: artery.durable.RunFilter) -> Vec<artery.durable.RunRecord>
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    let where_ = run_conditions(filter)
+    let rows = sql"SELECT id, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, event_count, signal_count FROM durable_runs $where_ ORDER BY ordinal".query_as<RunRow>()?
+    let steps = sql"SELECT run_id, data FROM durable_steps WHERE run_id IN (SELECT id FROM durable_runs $where_) ORDER BY run_id, seq".query_as<DataRow>()?
+    with_steps(rows, steps)?
+}
+
+fn run_conditions(filter: artery.durable.RunFilter) -> sql.Query {
+    let by_status = match filter.status {
+        .Some(status) => {
+            let name = status_name(status)
+            sql"AND status = $name"
+        }
+        .None => sql.frag("")
+    }
+    let by_workflow = match filter.workflow {
+        .Some(workflow) => sql"AND workflow = $workflow"
+        .None => sql.frag("")
+    }
+    sql"WHERE 1 = 1 $by_status $by_workflow"
+}
+
+/// The records of `rows`, in their order, each with its own steps.
+fn with_steps(rows: [RunRow], steps: [DataRow]) -> Vec<artery.durable.RunRecord> fails { StoreError } {
+    let by_run: Map<str, Vec<artery.durable.StepRecord>> = Map.new()
+    for row in steps {
+        let found: Vec<artery.durable.StepRecord> = by_run.remove(row.run_id) ?? []
+        found.push(step_of(row.data)?)
+        by_run.insert(row.run_id.clone(), move found)
+    }
+    let out: Vec<artery.durable.RunRecord> = []
+    for row in rows {
+        let found: Vec<artery.durable.StepRecord> = by_run.remove(row.id) ?? []
+        out.push(record_of(row, move found)?)
+    }
+    out
+}
+
+/// Delete a run with its steps, signals and events. Five queries.
+pub fn SqlStore.delete_run(_s: SqlStore, run_id: str) -> bool
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        if lock_run(run_id)? {
+            let _ = sql"DELETE FROM durable_steps WHERE run_id = $run_id".exec()?
+            let _ = sql"DELETE FROM durable_signals WHERE run_id = $run_id".exec()?
+            let _ = sql"DELETE FROM durable_events WHERE run_id = $run_id".exec()?
+            let _ = sql"DELETE FROM durable_runs WHERE id = $run_id".exec()?
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Delete finished runs last updated at or before `before_ms`, as `Engine.prune`.
+/// Five queries, however many runs there are.
+pub fn SqlStore.prune(_s: SqlStore, before_ms: i64) -> u64
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        // Marking locks the rows first, so a run cannot be resumed halfway through.
+        let marked = sql"UPDATE durable_runs SET pruning = 1 WHERE status IN ('completed', 'failed', 'cancelled') AND updated_at <= $before_ms".exec()?
+        if marked > 0 {
+            let _ = sql"DELETE FROM durable_steps WHERE run_id IN (SELECT id FROM durable_runs WHERE pruning = 1)".exec()?
+            let _ = sql"DELETE FROM durable_signals WHERE run_id IN (SELECT id FROM durable_runs WHERE pruning = 1)".exec()?
+            let _ = sql"DELETE FROM durable_events WHERE run_id IN (SELECT id FROM durable_runs WHERE pruning = 1)".exec()?
+            let _ = sql"DELETE FROM durable_runs WHERE pruning = 1".exec()?
+        }
+        marked.to_u64()
+    }
+}

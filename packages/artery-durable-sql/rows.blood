@@ -1,0 +1,246 @@
+namespace artery.durable.sql
+
+// How runs are read and written. Every writer first takes the row lock of the run
+// (`lock_run`), so writes to one run happen one at a time, on both databases.
+
+@derive(sql.Row)
+struct RunRow {
+    id: str
+    workflow: str
+    status: str
+    input: str
+    output: str
+    error: str
+    current_step: str
+    created_at: i64
+    updated_at: i64
+    wake_at: Option<i64>
+    attempts: u32
+    version: u64
+    idempotency_key: Option<str>
+    fence: u64
+    lease_owner: str
+    lease_until: Option<i64>
+    event_count: u64
+    signal_count: u64
+}
+
+@derive(sql.Row)
+struct DataRow {
+    run_id: str
+    data: str
+}
+
+@derive(sql.Row)
+struct SignalRow {
+    id: u64
+    name: str
+    payload: str
+    created_at: i64
+}
+
+/// Who holds a run, and how many events and signals it has ever had.
+struct Held {
+    fence: u64
+    lease_owner: str
+    lease_until: Option<i64>
+    event_count: u64
+    signal_count: u64
+}
+
+fn Held.copy_of(held: Held) -> Held {
+    Held {
+        fence: held.fence
+        lease_owner: held.lease_owner.clone()
+        lease_until: held.lease_until
+        event_count: held.event_count
+        signal_count: held.signal_count
+    }
+}
+
+/// A run in the library's own in-memory store, with what was read, to write back only
+/// what changed. `engine.store.events` holds new events only.
+struct Loaded {
+    engine: artery.durable.Engine
+    held: Held
+    steps: Vec<artery.durable.StepRecord>
+    signal_ids: Vec<u64>
+}
+
+fn status_name(status: artery.durable.RunStatus) -> str {
+    match status {
+        .Pending => "pending"
+        .Running => "running"
+        .Waiting => "waiting"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+    }
+}
+
+fn status_of(name: str) -> artery.durable.RunStatus fails { StoreError } {
+    match name {
+        "pending" => .Pending
+        "running" => .Running
+        "waiting" => .Waiting
+        "completed" => .Completed
+        "failed" => .Failed
+        "cancelled" => .Cancelled
+        _ => fail StoreError.Corrupt
+    }
+}
+
+fn record_of(row: RunRow, move steps: Vec<artery.durable.StepRecord>) -> artery.durable.RunRecord fails { StoreError } {
+    artery.durable.RunRecord {
+        id: row.id.clone()
+        workflow: row.workflow.clone()
+        status: status_of(row.status)?
+        input_json: row.input.clone()
+        output_json: row.output.clone()
+        error: row.error.clone()
+        current_step: row.current_step.clone()
+        steps
+        created_at: row.created_at
+        updated_at: row.updated_at
+        wake_at: row.wake_at
+        attempts: row.attempts
+        version: row.version
+        idempotency_key: match row.idempotency_key {
+            .Some(key) => key.clone()
+            .None => ""
+        }
+    }
+}
+
+fn step_of(data: str) -> artery.durable.StepRecord fails { StoreError } {
+    let .Some(step) = artery.durable.decode_json<artery.durable.StepRecord>(data) else {
+        fail StoreError.Corrupt
+    }
+    step
+}
+
+/// When a worker may claim the run: at once, when its lease ends, when its timer is
+/// due, or never.
+fn due_at(run: artery.durable.RunRecord, lease_until: Option<i64>) -> Option<i64> {
+    if run.status == .Completed || run.status == .Cancelled { return .None }
+    if lease_until is .Some(until) { return .Some(until) }
+    match run.status {
+        .Pending => .Some(run.updated_at)
+        .Running => .Some(run.updated_at)
+        .Waiting => run.wake_at
+        _ => .None
+    }
+}
+
+/// Take the row lock of a run for the rest of the transaction. False when there is
+/// no such run. One query.
+fn lock_run(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE durable_runs SET fence = fence WHERE id = $id".exec()? == 1
+}
+
+/// One query.
+fn run_row(id: str) -> Option<RunRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, event_count, signal_count FROM durable_runs WHERE id = $id".query_opt<RunRow>()?
+}
+
+/// One query.
+fn steps_of(id: str) -> Vec<artery.durable.StepRecord> needs { sql.Db } fails { sql.Error, StoreError } {
+    let rows = sql"SELECT run_id, data FROM durable_steps WHERE run_id = $id ORDER BY seq".query_as<DataRow>()?
+    let out: Vec<artery.durable.StepRecord> = []
+    for row in rows {
+        out.push(step_of(row.data)?)
+    }
+    out
+}
+
+/// One query.
+fn signals_of(id: str) -> Vec<artery.durable.SignalRecord> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, name, payload, created_at FROM durable_signals WHERE run_id = $id ORDER BY id".query_as<SignalRow>()?
+    let out: Vec<artery.durable.SignalRecord> = []
+    for row in rows {
+        out.push(artery.durable.SignalRecord {
+            id: row.id
+            run_id: id.clone()
+            name: row.name.clone()
+            payload_json: row.payload.clone()
+            created_at: row.created_at
+        })
+    }
+    out
+}
+
+/// A locked run with its steps and buffered signals. Three queries.
+fn load(id: str) -> Loaded
+    needs { sql.Db } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let .Some(row) = run_row(id)? else {
+        fail artery.durable.WorkflowError.NotFound { what: "run '$id'" }
+    }
+    let run = record_of(row, steps_of(id)?)?
+    let signals = signals_of(id)?
+    let signal_ids: Vec<u64> = []
+    for signal in signals {
+        signal_ids.push(signal.id)
+    }
+    let engine = artery.durable.Engine.new()
+    let steps = run.steps.clone()
+    let _ = engine.store.insert(run)?
+    engine.store.signals = signals
+    engine.store.next_signal_id = row.signal_count + 1
+    Loaded {
+        engine
+        held: Held {
+            fence: row.fence
+            lease_owner: row.lease_owner.clone()
+            lease_until: row.lease_until
+            event_count: row.event_count
+            signal_count: row.signal_count
+        }
+        steps
+        signal_ids
+    }
+}
+
+/// Write back what changed: one update of the run, one statement for each new or
+/// changed step, each consumed or buffered signal and each new event. `held` says who
+/// holds the run afterwards. Call inside the transaction that locked it.
+fn save(mut loaded: Loaded, id: str, held: Held)
+    needs { sql.Db } fails { sql.Error, artery.durable.WorkflowError } {
+    let run = loaded.engine.store.load(id)?
+    // Steps are in order and never removed, so each is compared with its own place.
+    for i in 0..run.steps.len() {
+        let step = run.steps[i]
+        let same = i < loaded.steps.len() && loaded.steps[i] == step
+        if !same {
+            let data = std.json.encode(step)
+            let _ = sql"INSERT INTO durable_steps (run_id, seq, data) VALUES ($id, ${step.seq}, $data) ON CONFLICT (run_id, seq) DO UPDATE SET data = excluded.data".exec()?
+        }
+    }
+    let kept: Vec<u64> = []
+    let signal_count = held.signal_count
+    for signal in loaded.engine.store.signals {
+        kept.push(signal.id)
+        if !loaded.signal_ids.contains(signal.id) {
+            let _ = sql"INSERT INTO durable_signals (run_id, id, name, payload, created_at) VALUES ($id, ${signal.id}, ${signal.name}, ${signal.payload_json}, ${signal.created_at})".exec()?
+            if signal.id > signal_count { signal_count = signal.id }
+        }
+    }
+    for old in loaded.signal_ids {
+        if !kept.contains(old) {
+            let _ = sql"DELETE FROM durable_signals WHERE run_id = $id AND id = $old".exec()?
+        }
+    }
+    let events = held.event_count
+    for event in loaded.engine.store.events {
+        events += 1
+        let data = std.json.encode(event)
+        let _ = sql"INSERT INTO durable_events (run_id, id, data) VALUES ($id, $events, $data)".exec()?
+    }
+    let status = status_name(run.status)
+    let due = due_at(run, held.lease_until)
+    let _ = sql"UPDATE durable_runs SET status = $status, output = ${run.output_json}, error = ${run.error}, current_step = ${run.current_step}, updated_at = ${run.updated_at}, wake_at = ${run.wake_at}, attempts = ${run.attempts}, version = ${run.version}, fence = ${held.fence}, lease_owner = ${held.lease_owner}, lease_until = ${held.lease_until}, due_at = $due, event_count = $events, signal_count = $signal_count WHERE id = $id".exec()?
+    // What was written is what was read, for a caller that saves again.
+    loaded.steps = run.steps.clone()
+    loaded.signal_ids = move kept
+    loaded.engine.store.events = []
+    loaded.held = Held { event_count: events, signal_count, ..held.copy_of() }
+}
