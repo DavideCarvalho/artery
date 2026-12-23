@@ -5,14 +5,14 @@ money arithmetic, billing domain records, an in-memory billing store, a provider
 contract with a deterministic fake gateway, managed subscription lifecycles, metered billing and
 Standard Webhooks signature verification.
 
-Package: `artery.payments` (`0.5.0`). Namespace: `artery.payments`. No external Blood dependencies
+Package: `artery.payments` (`0.6.0`). Namespace: `artery.payments`. No external Blood dependencies
 beyond `std` (time formatting, crypto HMAC-SHA256, hex/base64 encoding).
 
 ## Files
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | Package manifest (`name: "artery.payments"`, `version: "0.5.0"`). |
+| `package.blood` | Package manifest (`name: "artery.payments"`, `version: "0.6.0"`). |
 | `money.blood` | `Money`, `MoneyError`, ISO 4217 exponent table, decimal format/parse, arithmetic, comparisons, allocation. |
 | `domain.blood` | Errors, statuses, payment methods, domain records, inputs, `SubscriptionsConfig`, `BillingStore`. |
 | `period.blood` | `DAY_MS`, retry backoff table, UTC date formatting, cycle period arithmetic, cycle idempotency key. |
@@ -352,7 +352,9 @@ Notable adaptations:
 ## Omitted from the port
 
 - The 18 concrete gateway drivers from the TypeScript package; only the driver contract and
-  deterministic `MemoryDriver` fake are included.
+  deterministic `MemoryDriver` fake are included. **A driver for a real gateway cannot be
+  written yet**: `PaymentsDriver` is a trait, and the functions of a trait cannot declare
+  `needs` in Blood, so `charge` cannot reach the network. It will become a service.
 - HTTP routes/controllers and webhook ingestion/processing pipeline (webhook signature verification
   itself is included); application event hooks.
 - Dashboard/React UI, consoles and metrics views.

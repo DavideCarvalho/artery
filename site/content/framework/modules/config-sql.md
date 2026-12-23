@@ -20,7 +20,7 @@ provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } {
 
 | Function | What it does |
 | --- | --- |
-| `migrations()` | The tables, for `sql.migrate` |
+| `migrations()`, `migrations_from(first)` | The tables, for `sql.migrate`, alone or among others |
 | `SqlStore.new(encryption)` | A store that encrypts secret values |
 | `SqlStore.without_secrets()` | A store that refuses them |
 | `write`, `put`, `delete`, `rollback` | Store the next version and its audit rows together |
@@ -67,8 +67,7 @@ trust it with production secrets yet.
 
 ## Deliberately left out
 
-MySQL, tenant keys and importing from another store. The statements were written to
-work on PostgreSQL too, but only SQLite is tested.
+MySQL, tenant keys and importing from another store.
 
 ## Tests
 

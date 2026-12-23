@@ -1,0 +1,178 @@
+/// Orders that survive their process: a durable workflow, permissions and a feature flag,
+/// all in one SQLite file. See README.md for how to run it.
+namespace artery.examples.orders
+
+const FLAGS: str = "{\"schemaVersion\":1,\"version\":\"1\",\"flags\":{\"express\":{\"variants\":{\"on\":true,\"off\":false},\"offVariant\":\"off\",\"fallthrough\":{\"variant\":\"on\"},\"enabled\":false}}}"
+
+struct Refused {
+    message: str
+}
+
+fn shop() -> artery.flags.sql.Scope {
+    artery.flags.sql.Scope { app: "shop", environment: "production" }
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { artery.durable.sql.now_ms() }
+
+fn say(line: str) -> () needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))
+}
+
+fn name_of(status: artery.durable.RunStatus) -> str {
+    "$status".replace("RunStatus.", "")
+}
+
+/// The tables of the three libraries and of this program, in one list of versions.
+fn migrate() -> () needs { sql.Db } fails { sql.Error } {
+    let dialect = sql.Db.dialect()
+    let all = artery.durable.sql.migrations(1, dialect)
+    let next = 1 + artery.durable.sql.MIGRATION_COUNT
+    for one in artery.authz.sql.migrations(next, dialect) { all.push(one.clone()) }
+    next += artery.authz.sql.MIGRATION_COUNT
+    for one in artery.flags.sql.migrations(next, dialect) { all.push(one.clone()) }
+    next += artery.flags.sql.MIGRATION_COUNT
+    all.push(sql.Migration {
+        version: next
+        name: "orders"
+        up: "CREATE TABLE charges (id TEXT PRIMARY KEY, order_id BIGINT NOT NULL); CREATE TABLE work (order_id BIGINT NOT NULL, step TEXT NOT NULL)"
+    })
+    let _ = sql.migrate(all)?
+}
+
+fn setup() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, artery.flags.sql.StoreError, artery.authz.AuthzError } {
+    let authz = artery.authz.sql.SqlAuthz.new()
+    authz.sync_role_permissions("manager", ["orders.approve"])?
+    authz.assign_role(artery.authz.SubjectRef.user("ana"), "manager", artery.authz.AssignmentScope {})?
+    let flags = artery.flags.sql.SqlStore.new()
+    if flags.latest_version(shop())? == 0 {
+        let author = artery.flags.sql.Author { actor: "setup", reason: .None, now_ms: now_ms().to_u64() }
+        let _ = flags.import_json(shop(), FLAGS, 0, author)?
+    }
+}
+
+fn worked(order: u64, step: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO work (order_id, step) VALUES ($order, $step)".exec()?
+}
+
+/// Stands for a payment provider: a key it has seen changes nothing.
+fn charge(key: str, order: u64) -> str needs { sql.Db } fails { sql.Error } {
+    worked(order, "charge")?
+    let _ = sql"INSERT INTO charges (id, order_id) VALUES ($key, $order) ON CONFLICT (id) DO NOTHING".exec()?
+    key.clone()
+}
+
+fn pack(order: u64, ms: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    worked(order, "pack")?
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    true
+}
+
+fn choose_carrier(order: u64) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, artery.flags.sql.StoreError } {
+    worked(order, "ship")?
+    let .Some(stored) = artery.flags.sql.SqlStore.new().read(shop())? else { return "post" }
+    let who = artery.flags.EvaluationContext.new()
+    who.set_targeting_key("order-$order")
+    let express = artery.flags.evaluate_with(stored.ruleset, "express", artery.flags.Value.from_bool(false), who)
+    if express.variant == .Some("on") { "express" } else { "post" }
+}
+
+/// The life of an order. It is written as if nothing ever stopped it.
+fn fulfil(mut ctx: artery.durable.WorkflowCtx, order: u64, pack_ms: u64) -> str
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { artery.durable.WorkflowError } {
+    let policy = artery.durable.StepPolicy.retrying(3, 1000)
+    let key = ctx.step_key()
+    let _ = ctx.attempt<str, sql.Error>("charge", policy, { => try charge(key, order) })?
+    let approver = ctx.wait_for_signal<str>("approve")?
+    let _ = ctx.attempt<bool, sql.Error>("pack", policy, { => try pack(order, pack_ms) })?
+    let carrier = ctx.step<str, artery.durable.WorkflowError>("ship", { =>
+        try {
+            choose_carrier(order)?
+        } catch {
+            _ => fail artery.durable.WorkflowError.Fatal { message: "no carrier" }
+        }
+    })?
+    "approved by $approver, sent by $carrier"
+}
+
+/// Execute what is due until nothing is.
+fn work(pack_ms: u64) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events }
+    fails { sql.Error, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
+    let store = artery.durable.sql.SqlStore.new()
+    loop {
+        // The lease must be longer than the longest step.
+        let claims = store.claim_due("worker", 1, 2 * pack_ms.to_i64() + 1000)?
+        if claims.is_empty() { return }
+        for claim in claims {
+            let result = store.run_claimed_with<u64, str>(claim, { mut ctx, order => try fulfil(mut ctx, order, pack_ms) })?
+            say("${claim.run_id}: ${name_of(result.status)}")
+        }
+    }
+}
+
+fn run_of(order: u64) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let found: Option<str> = sql"SELECT id FROM durable_runs WHERE idempotency_key = ${"order-$order"}".scalar_opt<str>()?
+    found ?? fail Refused { message: "there is no order $order" }
+}
+
+fn approve(order: u64, who: str) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, Refused, artery.authz.Forbidden, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
+    let authz = artery.authz.sql.SqlAuthz.new()
+    let _ = authz.authorize(.Some(artery.authz.SubjectRef.user(who)), "orders.approve", artery.authz.CheckOptions {})?
+    let _ = artery.durable.sql.SqlStore.new().signal<str>(run_of(order)?, "approve", who, now_ms())?
+}
+
+fn show(order: u64) -> ()
+    needs { sql.Db, std.sys.Stdio, artery.diagnostics.Events } fails { sql.Error, Refused, artery.durable.sql.StoreError } {
+    let .Some(run) = artery.durable.sql.SqlStore.new().get_run(run_of(order)?)? else { return }
+    let charges = sql"SELECT COUNT(*) FROM charges WHERE order_id = $order".scalar<u64>()?
+    let packed = sql"SELECT COUNT(*) FROM work WHERE order_id = $order AND step = 'pack'".scalar<u64>()?
+    let charged = sql"SELECT COUNT(*) FROM work WHERE order_id = $order AND step = 'charge'".scalar<u64>()?
+    say("${name_of(run.status)} ${run.output_json} charges=$charges charge_ran=$charged pack_ran=$packed")
+}
+
+fn number(text: str, what: str) -> u64 fails { Refused } {
+    try { std.num.parse_u64(text)? } catch { _ => fail Refused { message: "$what is not a number" } }
+}
+
+fn command(args: [str], pack_ms: u64) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events }
+    fails { sql.Error, Refused, artery.authz.Forbidden, artery.flags.sql.StoreError, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
+    let name: str = if args.is_empty() { "" } else { args[0].clone() }
+    if name == "work" && args.len() == 1 { work(pack_ms)?; return }
+    if name == "express" && args.len() == 2 {
+        let flags = artery.flags.sql.SqlStore.new()
+        let author = artery.flags.sql.Author { actor: "you", reason: .None, now_ms: now_ms().to_u64() }
+        let _ = flags.set_enabled(shop(), "express", args[1] == "on", flags.latest_version(shop())?, author)?
+        return
+    }
+    if name == "place" && args.len() == 2 {
+        let order = number(args[1], "the order")?
+        say(artery.durable.sql.SqlStore.new().start_with_key<u64>("fulfil", order, now_ms(), "order-$order")?)
+        return
+    }
+    if name == "approve" && args.len() == 3 { approve(number(args[1], "the order")?, args[2])?; return }
+    if name == "show" && args.len() == 2 { show(number(args[1], "the order")?)?; return }
+    fail Refused { message: "usage: orders place N | work | approve N WHO | show N | express on|off" }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let args = std.os.args()
+        let pack_ms = number(std.sys.Env.var("PACK_MS") ?? "0", "PACK_MS")?
+        let database = std.sys.Env.var("DATABASE") ?? "orders.db"
+        provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+            migrate()?
+            setup()?
+            command(args, pack_ms)?
+        }
+        0
+    } catch {
+        Refused { message } => { std.sys.Stdio.eprintln("orders: $message"); 2 }
+        artery.authz.Forbidden { .. } => { std.sys.Stdio.eprintln("orders: not allowed"); 3 }
+        _ => { std.sys.Stdio.eprintln("orders: failed"); 1 }
+    }
+}

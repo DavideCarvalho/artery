@@ -328,7 +328,9 @@ Notable adaptations:
 ## Deliberately left out
 
 - The 18 concrete gateway drivers from the TypeScript package; only the driver contract and
-  deterministic `MemoryDriver` fake are included.
+  deterministic `MemoryDriver` fake are included. **A driver for a real gateway cannot be
+  written yet**: `PaymentsDriver` is a trait, and the functions of a trait cannot declare
+  `needs` in Blood, so `charge` cannot reach the network. It will become a service.
 - HTTP routes/controllers and webhook ingestion/processing pipeline (webhook signature verification
   itself is included); application event hooks.
 - Dashboard/React UI, consoles and metrics views.

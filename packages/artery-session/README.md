@@ -10,7 +10,7 @@ namespace artery.session
 
 ## Files
 
-- `package.blood` — package manifest (`name: "artery.session"`, `version: "0.5.0"`).
+- `package.blood` — package manifest (`name: "artery.session"`, `version: "0.6.0"`).
 - `session.blood` — implementation, all public types and helpers under `namespace artery.session`.
 - `session_tests.blood` — 47 end-to-end tests (`blood test packages/artery-session`).
 - `README.md` — this document.

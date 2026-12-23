@@ -1,6 +1,6 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.5.0 --name artery.lock --path packages/artery-lock'
+const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.6.0 --name artery.lock --path packages/artery-lock'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 // What an app needs, and the modules that are the answer.
@@ -9,13 +9,13 @@ const NEEDS = [
   ['A server', ['server', 'http', 'inertia']],
   ['An API', ['graphql', 'api', 'filter']],
   ['Login', ['authkit', 'session', 'hash']],
-  ['Permissions', ['authz']],
+  ['Permissions', ['authz', 'authz-sql']],
   ['Payments', ['payments']],
   ['Speed', ['cache', 'limiter', 'lock']],
-  ['Long-running work', ['durable', 'resilience']],
+  ['Long-running work', ['durable', 'durable-sql', 'resilience']],
   ['Real time', ['websocket', 'sse', 'broadcast', 'collaboration']],
   ['Files and content', ['media', 'cms']],
-  ['Safe releases', ['flags', 'config']],
+  ['Safe releases', ['flags', 'flags-sql', 'config']],
   ['AI', ['agent', 'mcp', 'ai']],
   ['Answers at 3 a.m.', ['telescope', 'events']],
 ]
