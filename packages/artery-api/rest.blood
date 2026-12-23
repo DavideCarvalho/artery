@@ -1,0 +1,189 @@
+namespace artery.api
+
+/// Answers `GET <prefix>/<library>/<tool>`, such as `/api/payments/list_payments?status=paid`,
+/// and `GET <prefix>/openapi.json`, which describes what this caller may call. `None` for any
+/// other path, so the rest of your routes go on as before.
+///
+/// Arguments come from the query string, read by the types the tool declares; a list is
+/// `a,b`. The answer is the tool's JSON. A caller without an id gets 401 for every tool, and
+/// one without the role 404, as for a tool that does not exist.
+pub fn answer_rest(
+    gate: artery.mcp.ToolGate,
+    toolsets: Vec<artery.mcp.Toolset>,
+    prefix: str,
+    request: artery.http.HttpRequest,
+    caller: artery.mcp.Caller,
+    exec: (artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>,
+) -> Option<artery.http.HttpResponse> needs { artery.diagnostics.Events } {
+    let path = request.pathname()
+    if !path.starts_with("$prefix/") {
+        return .None
+    }
+    let rest: str = path[prefix.len() + 1..path.len()].clone()
+    let parts = rest.split("/")
+    let describes = rest == "openapi.json"
+    let ours = describes || parts.len() == 2 && toolsets.find_index({ set => set.lib == parts[0] }) is .Some(_)
+    if !ours {
+        return .None
+    }
+    if request.method() != "GET" {
+        return .Some(refusal(405, "use GET").header("allow", "GET"))
+    }
+    if caller.id.is_empty() {
+        return .Some(refusal(401, "sign in first").header("www-authenticate", "Bearer"))
+    }
+    if describes {
+        return .Some(private_json(openapi(gate, toolsets, prefix, caller)))
+    }
+    let name = "${parts[0]}_${parts[1]}"
+    let input: artery.mcp.Schema = match gate.tools.find_index({ def => def.name == name }) {
+        .Some(at) => gate.tools[at].input.clone()
+        .None => artery.mcp.Schema.object()
+    }
+    .Some(match gate.call(name, "", query_arguments(request.qs(), input), caller, exec) {
+        .Unknown => refusal(404, "no such resource")
+        .BadInput { message } => refusal(400, message)
+        .Failed { message } => refusal(422, message)
+        .Ok { text, value } => private_json(if value.is_some() { text } else { artery.mcp.normalize_tool_output(text) })
+    })
+}
+
+/// What a tool answers depends on who asks, so no cache may keep it.
+priv fn private_json(body: str) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().header("cache-control", "no-store").json_raw(body)
+}
+
+priv fn refusal(status: u16, message: str) -> artery.http.HttpResponse {
+    let body = std.json.object()
+    body.push("error", std.json.Value.Str { value: message.clone() })
+    private_json(std.json.encode(std.json.ObjectBuilder.finish(move body))).status(status)
+}
+
+/// The query string as the arguments the tool declares. What cannot be read as its type stays
+/// text, and what is not declared goes along, so that the schema refuses both by name.
+priv fn query_arguments(query: artery.http.QueryParams, schema: artery.mcp.Schema) -> std.json.Value {
+    let out = std.json.object()
+    for key in query.keys() {
+        // The parser splits `a,b` and repeated keys into a list.
+        let texts = query.get_list(key)
+        let declared: artery.mcp.Schema = match schema.properties.get_view(key) {
+            .Some(found) => found.to_owned()
+            .None => artery.mcp.Schema.string()
+        }
+        out.push(key, if declared.ty == "array" && !declared.items.is_empty() {
+            let items = std.buf.new<std.json.Value>()
+            for part in texts {
+                if !part.is_empty() { items.push(query_value(part, declared.items[0].ty)) }
+            }
+            std.json.Value.List { items }
+        } else {
+            query_value(std.text.join(texts, ","), declared.ty)
+        })
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn query_value(text: str, ty: str) -> std.json.Value {
+    let plain: std.json.Value = .Str { value: text.clone() }
+    if ty == "boolean" && (text == "true" || text == "false") {
+        return .Bool { value: text == "true" }
+    }
+    if ty == "integer" {
+        let whole: Option<i64> = try std.num.parse_i64(text)
+        return match whole { .Some(n) => std.json.Value.from_i64(n), .None => plain }
+    }
+    if ty == "number" {
+        let read: Option<f64> = try std.num.parse_f64(text)
+        return match read { .Some(n) if std.f64.is_finite(n) => std.json.Value.from_f64(n), _ => plain }
+    }
+    plain
+}
+
+/// The OpenAPI 3.1 document of the tools `caller` may call.
+pub fn openapi(gate: artery.mcp.ToolGate, toolsets: Vec<artery.mcp.Toolset>, prefix: str, caller: artery.mcp.Caller) -> str {
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_str("openapi", "3.1.0")
+        w.key("info")
+        w.object({ w =>
+            w.field_str("title", "Artery libraries")
+            w.field_str("version", "1")
+        })
+        w.key("components")
+        w.object({ w =>
+            w.key("securitySchemes")
+            w.object({ w =>
+                w.key("bearer")
+                w.object({ w =>
+                    w.field_str("type", "http")
+                    w.field_str("scheme", "bearer")
+                })
+            })
+        })
+        w.key("paths")
+        w.object({ w =>
+            for set in toolsets {
+                for own in set.tools {
+                    let name = "${set.lib}_${own.name}"
+                    if gate.tools.find_index({ def => def.name == name && gate.serves(def, caller) }) is .None {
+                        continue
+                    }
+                    w.key("$prefix/${set.lib}/${own.name}")
+                    w.object({ w =>
+                        w.key("get")
+                        w.object({ w => write_operation(mut w, name, set.lib, own) })
+                    })
+                }
+            }
+        })
+    })
+    w.finish()
+}
+
+priv fn write_operation(mut w: std.json.Writer, name: str, lib: str, def: artery.mcp.ToolDef) {
+    w.field_str("operationId", name)
+    let tags: Vec<str> = [lib.clone()]
+    w.field("tags", tags)
+    w.field_str("description", def.description)
+    w.key("security")
+    w.array({ w => w.object({ w => w.field("bearer", def.roles.clone()) }) })
+    w.key("parameters")
+    w.array({ w =>
+        for key in def.input.properties.keys_view() {
+            if def.input.properties.get_view(key) is .Some(schema) {
+                w.object({ w =>
+                    w.field_str("name", key)
+                    w.field_str("in", "query")
+                    w.field_bool("required", def.input.required.contains(key))
+                    if schema.ty == "array" { w.field_bool("explode", false) }
+                    w.key("schema")
+                    raw_schema(mut w, schema)
+                })
+            }
+        }
+    })
+    w.key("responses")
+    w.object({ w =>
+        w.key("200")
+        w.object({ w =>
+            w.field_str("description", "The answer.")
+            w.key("content")
+            w.object({ w =>
+                w.key("application/json")
+                w.object({ w =>
+                    w.key("schema")
+                    raw_schema(mut w, def.output ?? artery.mcp.Schema.any())
+                })
+            })
+        })
+        for refused in [("400", "The arguments do not fit."), ("401", "Nobody is signed in."), ("404", "No such resource, or not for this caller."), ("422", "The library could not answer.")] {
+            w.key(refused.0)
+            w.object({ w => w.field_str("description", refused.1) })
+        }
+    })
+}
+
+priv fn raw_schema(mut w: std.json.Writer, schema: artery.mcp.Schema) {
+    // Written by `to_json_schema`, so it cannot be refused.
+    try { w.raw(schema.to_json_schema())? } catch { std.json.Bad { .. } => w.null() }
+}

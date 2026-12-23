@@ -1,0 +1,100 @@
+namespace artery.mcp
+
+/// What came of calling a tool.
+pub enum ToolAnswer {
+    /// There is no such tool, or this caller may not know that there is.
+    Unknown
+    /// The arguments do not fit the tool's input schema.
+    BadInput { message: str }
+    Failed { message: str }
+    /// `value` is set for a tool that declares its output, and fits that schema.
+    Ok { text: str, value: Option<std.json.Value> }
+}
+
+/// Every way in, whatever its protocol, goes through a gate: it decides who sees a tool,
+/// checks what goes in and comes out, and publishes the call.
+pub struct ToolGate {
+    /// Under their wire names, as `Toolset.definitions` gives them.
+    pub tools: Vec<ToolDef>
+    /// Serve `Action` and `confirm` tools too. Nobody is asked to confirm.
+    pub allow_actions: bool = false
+    pub max_output_bytes: u64 = 262_144
+}
+
+pub fn ToolGate.new(toolsets: Vec<Toolset>) -> ToolGate {
+    let tools: Vec<ToolDef> = []
+    for set in toolsets {
+        for def in set.definitions() {
+            tools.push(def.clone())
+        }
+    }
+    ToolGate { tools }
+}
+
+/// Whether this caller may see and call the tool.
+pub fn ToolGate.serves(gate: ToolGate, def: ToolDef, caller: Caller) -> bool {
+    if !def.enabled {
+        return false
+    }
+    if !gate.allow_actions && (def.kind == .Action || def.confirm) {
+        return false
+    }
+    if def.roles.is_empty() {
+        return true
+    }
+    for role in def.roles {
+        if caller.roles.contains(role) {
+            return true
+        }
+    }
+    false
+}
+
+/// Calls tool `name` for `caller`. `exec` runs it, with arguments that passed its schema.
+/// Emits `mcp.tool_called` when it ran.
+pub fn ToolGate.call(
+    gate: ToolGate,
+    name: str,
+    id: str,
+    input: std.json.Value,
+    caller: Caller,
+    exec: (ToolRequest) -> Result<str, ToolFailure>,
+) -> ToolAnswer needs { artery.diagnostics.Events } {
+    let .Some(index) = gate.tools.find_index({ def => def.name == name && gate.serves(def, caller) }) else {
+        return .Unknown
+    }
+    let issues = validate_schema(gate.tools[index].input, input)
+    if !issues.is_empty() {
+        // The summary repeats property names the caller sent, so it is held to the output limit.
+        let summary = "Invalid input for tool \"$name\": ${issues_summary(issues)}"
+        return .BadInput { message: if summary.len() <= gate.max_output_bytes { summary } else { "Invalid input." } }
+    }
+    let outcome = exec(ToolRequest { id: id.clone(), name: name.clone(), arguments: input.encode(), input: input.clone() })
+    let answer = gate.judge(name, gate.tools[index].output, outcome)
+    let ok = answer is .Ok { .. }
+    artery.diagnostics.emit("mcp", "tool_called", .None) { => [
+        artery.diagnostics.text("tool", name),
+        artery.diagnostics.flag("ok", ok),
+    ] }
+    answer
+}
+
+/// Holds an outcome to the output limit and to the declared output.
+priv fn ToolGate.judge(gate: ToolGate, name: str, output: Option<Schema>, outcome: Result<str, ToolFailure>) -> ToolAnswer {
+    let size = match outcome { .Ok(text) => text.len(), .Err(failure) => failure.message.len() }
+    if size > gate.max_output_bytes {
+        return .Failed { message: "The output of \"$name\" is over the ${gate.max_output_bytes} byte limit. Ask for less." }
+    }
+    match outcome {
+        .Err(failure) => .Failed { message: failure.message.clone() }
+        .Ok(text) => {
+            let .Some(schema) = output else { return .Ok { text: text.clone(), value: .None } }
+            let value = parse_json_opt(text) ?? std.json.Value.Null
+            // The library broke its own promise. Say so without showing what it was.
+            if !validate_schema(schema, value).is_empty() {
+                return .Failed { message: "\"$name\" answered something it does not declare." }
+            }
+            .Ok { text: text.clone(), value: .Some(value) }
+        }
+    }
+}

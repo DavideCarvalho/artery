@@ -1,0 +1,185 @@
+namespace artery.api
+
+priv const LIBRARY: str = "artery.library:"
+priv const TOOL: str = "artery.tool:"
+/// The input key a library's fields get their parent under. No tool argument is called so.
+priv const PARENTS: str = "_parents"
+
+/// Adds the tools of these libraries to a GraphQL API, next to what it has: `payments_list`
+/// becomes `{ payments { list { .. } } }`. Pass what `Api.graphql()` of your service gives,
+/// or `artery.graphql.Api.new()`.
+///
+/// Only read tools that declare their output are added. `Api.check` says whether the names
+/// fit with yours. Answer the added fields with `resolve`.
+pub fn add_to_graphql(mut api: artery.graphql.Api, toolsets: Vec<artery.mcp.Toolset>) {
+    let seen: Map<str, str> = Map.new()
+    for set in toolsets {
+        let owner = "${pascal(set.lib)}Query"
+        let added = false
+        for def in set.tools {
+            let .Some(output) = def.output else { continue }
+            if def.kind != .Read || def.confirm || !def.enabled {
+                continue
+            }
+            let args: Vec<artery.graphql.InputValue> = []
+            for name in def.input.properties.keys_view() {
+                if def.input.properties.get_view(name) is .Some(schema) {
+                    args.push(artery.graphql.InputValue {
+                        name: name.clone()
+                        type_ref: wrap(argument_type(mut api, schema), def.input.required.contains(name) && !schema.nullable)
+                        description: described(schema)
+                    })
+                }
+            }
+            let shape = output_type(mut api, mut seen, set.lib, "${pascal(def.name)}Answer", output)
+            api.add_resolved(owner, artery.graphql.FieldDef {
+                name: artery.graphql.camel_case(def.name)
+                type_ref: wrap(shape, !output.nullable)
+                args
+                description: def.description.clone()
+            }, artery.graphql.Resolver { op: "$TOOL${set.lib}_${def.name}", parents: PARENTS, authorized: true, roles: def.roles.clone() })
+            added = true
+        }
+        if added {
+            api.add_resolved("Query", artery.graphql.FieldDef {
+                name: artery.graphql.camel_case(set.lib)
+                type_ref: artery.graphql.TypeRef.required(owner)
+                description: set.title.clone()
+            }, artery.graphql.Resolver { op: "$LIBRARY${set.lib}" })
+        }
+    }
+}
+
+/// Answers an operation that `add_to_graphql` added, or `None` for one of your own:
+///
+/// ```blood
+/// api.execute(request, options) { op, input =>
+///     artery.api.resolve(gate, op, input, caller, { tool => library(tool) }) ?? (try Blog.resolve(op, input))
+/// }
+/// ```
+///
+/// The gate decides again who may call a tool, so `caller` must be who `options.viewer` is.
+pub fn resolve(
+    gate: artery.mcp.ToolGate,
+    op: str,
+    input: std.json.Value,
+    caller: artery.mcp.Caller,
+    exec: (artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>,
+) -> Option<Result<std.json.Value, artery.graphql.Failure>> needs { artery.diagnostics.Events } {
+    if op.starts_with(LIBRARY) {
+        return .Some(.Ok(std.json.ObjectBuilder.finish(std.json.object())))
+    }
+    if !op.starts_with(TOOL) {
+        return .None
+    }
+    let name: str = op[TOOL.len()..op.len()].clone()
+    let parents: u64 = 0
+    let arguments = std.json.object()
+    if input is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == PARENTS {
+                if values[i] is .List { items } { parents = items.len() }
+            } else if !values[i].is_null() {
+                // GraphQL allows null for any optional argument; a tool wants it left out.
+                arguments.push(keys[i], values[i])
+            }
+        }
+    }
+    let answer = gate.call(name, "", std.json.ObjectBuilder.finish(move arguments), caller, exec)
+    .Some(match answer {
+        .Unknown => .Err(artery.graphql.Failure { message: "You are not allowed to do this.", code: "FORBIDDEN" })
+        .BadInput { message } => .Err(artery.graphql.Failure { message, code: "BAD_USER_INPUT" })
+        .Failed { message } => .Err(artery.graphql.Failure { message, code: "TOOL_FAILED" })
+        .Ok { text: _, value } => {
+            let list = std.buf.new<std.json.Value>()
+            for _ in 0..parents { list.push((value ?? std.json.Value.Null).clone()) }
+            .Ok(std.json.Value.List { items: list })
+        }
+    })
+}
+
+priv fn described(schema: artery.mcp.Schema) -> str {
+    let text: str = schema.description.clone() ?? ""
+    if schema.enum_values.is_empty() { text } else { "$text One of: ${std.text.join(schema.enum_values, ", ")}.".trim().clone() }
+}
+
+priv fn wrap(move inner: artery.graphql.TypeRef, required: bool) -> artery.graphql.TypeRef {
+    if required { artery.graphql.TypeRef.non_null(inner) } else { inner }
+}
+
+/// `list_payments` becomes `ListPayments`.
+priv fn pascal(name: str) -> str {
+    let camel = artery.graphql.camel_case(name)
+    if camel.is_empty() { "" } else { "${std.text.ascii_upper_str(camel[0..1].clone())}${camel[1..camel.len()]}" }
+}
+
+priv fn need_scalar(mut api: artery.graphql.Api, name: str, description: str) -> artery.graphql.TypeRef {
+    if !artery.graphql.is_builtin_scalar(name) && !api.schema.has_type(name) {
+        api.add_type(.Scalar(artery.graphql.ScalarType { name: name.clone(), description: description.clone() }))
+    }
+    artery.graphql.TypeRef.named(name)
+}
+
+priv fn scalar_type(mut api: artery.graphql.Api, ty: str) -> artery.graphql.TypeRef {
+    match ty {
+        "string" => need_scalar(mut api, "String", "")
+        "boolean" => need_scalar(mut api, "Boolean", "")
+        "number" => need_scalar(mut api, "Float", "")
+        "integer" => need_scalar(mut api, "Int64", artery.graphql.INT64_DOC)
+        _ => need_scalar(mut api, "JSON", "Any JSON value.")
+    }
+}
+
+priv fn argument_type(mut api: artery.graphql.Api, schema: artery.mcp.Schema) -> artery.graphql.TypeRef {
+    if schema.ty == "array" && !schema.items.is_empty() {
+        return artery.graphql.TypeRef.list(wrap(argument_type(mut api, schema.items[0]), !schema.items[0].nullable))
+    }
+    scalar_type(mut api, schema.ty)
+}
+
+/// The GraphQL type of an answer, adding the object types it needs. An object that lists no
+/// properties, or whose keys are not GraphQL names, is plain `JSON`.
+priv fn output_type(
+    mut api: artery.graphql.Api,
+    mut seen: Map<str, str>,
+    lib: str,
+    fallback: str,
+    schema: artery.mcp.Schema,
+) -> artery.graphql.TypeRef {
+    if schema.ty == "array" && !schema.items.is_empty() {
+        let item = output_type(mut api, mut seen, lib, "${fallback}Item", schema.items[0])
+        return artery.graphql.TypeRef.list(wrap(item, !schema.items[0].nullable))
+    }
+    if schema.ty != "object" || !names_only(schema) {
+        return scalar_type(mut api, schema.ty)
+    }
+    let wanted = if schema.title.is_empty() { fallback.clone() } else { schema.title.clone() }
+    let prefix = pascal(lib)
+    let name = if wanted.starts_with(prefix) { wanted } else { "$prefix$wanted" }
+    let shape = schema.to_json_schema()
+    if seen.get_cloned(name) == Option.Some(shape.clone()) {
+        return artery.graphql.TypeRef.named(name)
+    }
+    let fields: Vec<artery.graphql.FieldDef> = []
+    for key in schema.properties.keys_view() {
+        if schema.properties.get_view(key) is .Some(child) {
+            let inner = output_type(mut api, mut seen, lib, "$name${pascal(key)}", child)
+            fields.push(artery.graphql.FieldDef {
+                name: key.clone()
+                type_ref: wrap(inner, schema.required.contains(key) && !child.nullable)
+                description: described(child)
+            })
+        }
+    }
+    seen.insert(name.clone(), shape)
+    // Two shapes under one name: the API keeps the first and its `check` reports the second.
+    api.add_type(.Object(artery.graphql.ObjectType { name: name.clone(), fields, description: schema.description.clone() ?? "" }))
+    artery.graphql.TypeRef.named(name)
+}
+
+priv fn names_only(schema: artery.mcp.Schema) -> bool {
+    for key in schema.properties.keys_view() {
+        if !artery.graphql.is_name(key) { return false }
+    }
+    schema.properties.len() > 0
+}

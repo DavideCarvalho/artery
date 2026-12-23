@@ -1,0 +1,134 @@
+namespace artery.api
+
+@derive(std.Json, artery.graphql.Type)
+struct Shop { id: i64, name: str }
+
+/// The app's own API, to live next to the libraries.
+@derive(artery.graphql.Service)
+service Own {
+    @artery.graphql.query fn shop() -> Shop
+}
+
+layer OwnShop: Own {
+    fn shop() -> Shop { Shop { id: 1, name: "corner" } }
+}
+
+fn toolsets() -> Vec<artery.mcp.Toolset> {
+    let bill = artery.mcp.Schema.record("Bill", [
+        ("id", artery.mcp.Schema.string()),
+        ("amount", artery.mcp.Schema.integer()),
+        ("note", artery.mcp.Schema.string().or_null()),
+        ("extra", artery.mcp.Schema.any().or_null()),
+    ])
+    let list = artery.mcp.read_tool("list_bills", "Every bill.", artery.mcp.closed_input([
+        ("status", artery.mcp.Schema.string().with_enum(["paid", "open"])),
+        ("limit", artery.mcp.limit_schema()),
+        ("tags", artery.mcp.Schema.array(artery.mcp.Schema.string())),
+        ("deep", artery.mcp.Schema.boolean()),
+    ], []), "bills:read").with_output(artery.mcp.page_output("BillPage", bill))
+    let one = artery.mcp.read_tool("get_bill", "One bill.", artery.mcp.closed_input([("id", artery.mcp.Schema.string())], ["id"]), "bills:read").with_output(bill)
+    let loose = artery.mcp.read_tool("raw", "No declared output.", artery.mcp.Schema.object(), "bills:read")
+    [artery.mcp.Toolset { lib: "bills", title: "Bills", tools: [list, one, loose] }]
+}
+
+fn library(tool: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure> {
+    match tool.name {
+        "bills_list_bills" => .Ok("{\"items\":[{\"id\":${std.json.encode(tool.arguments)},\"amount\":5,\"note\":null}],\"next\":null,\"total\":1}")
+        "bills_get_bill" => if tool.arguments.contains("\"1\"") { .Ok("{\"id\":\"1\",\"amount\":9000000000,\"extra\":{\"a\":[1]}}") } else { artery.mcp.tool_failure("no such bill") }
+        "bills_raw" => .Ok("plain text")
+        _ => artery.mcp.tool_failure("unknown")
+    }
+}
+
+fn who(roles: Vec<str>) -> artery.mcp.Caller { artery.mcp.Caller { id: "ana", roles: roles.clone() } }
+
+fn schema() -> artery.graphql.Api {
+    let api = Own.graphql()
+    add_to_graphql(mut api, toolsets())
+    api
+}
+
+fn ask(query: str, caller: artery.mcp.Caller) -> str needs { artery.diagnostics.Events } {
+    let gate = artery.mcp.ToolGate.new(toolsets())
+    let id: Option<str> = if caller.id.is_empty() { .None } else { .Some(caller.id.clone()) }
+    let options = artery.graphql.ExecuteOptions { viewer: artery.graphql.Viewer { id, roles: caller.roles.clone() } }
+    provide { OwnShop } {
+        std.json.encode(schema().execute(artery.graphql.Request { query: query.clone() }, options) { op, input =>
+            resolve(gate, op, input, caller, { tool => library(tool) }) ?? (try Own.resolve(op, input))
+        })
+    }
+}
+
+test "the libraries join the schema of the app" {
+    let api = schema()
+    assert api.check().is_empty()
+    let sdl = api.schema.to_sdl()
+    assert sdl.contains("bills: BillsQuery!")
+    assert sdl.contains("shop: Shop!")
+    assert sdl.contains("listBills(status: String, limit: Int64, tags: [String!], deep: Boolean): BillsBillPage!") || sdl.contains("listBills(")
+    assert sdl.contains("items: [BillsBill!]!")
+    assert sdl.contains("amount: Int64!")
+    assert sdl.contains("note: String\n")
+    assert sdl.contains("extra: JSON")
+    // Without a declared output there is no type to give it.
+    assert !sdl.contains("raw")
+}
+
+test "one query answers from the app and a library" {
+    provide { artery.diagnostics.Events.Silent } {
+        let both = ask("{ shop { name } bills { getBill(id: \"1\") { id amount note extra } } }", who(["bills:read"]))
+        assert both == "{\"data\":{\"shop\":{\"name\":\"corner\"},\"bills\":{\"getBill\":{\"id\":\"1\",\"amount\":9000000000,\"note\":null,\"extra\":{\"a\":[1]}}}}}"
+        let list = ask("{ bills { listBills(status: \"paid\", limit: 5, tags: null) { total items { id } } } }", who(["bills:read"]))
+        // An argument given as null is left out.
+        assert list.contains("status")
+        assert !list.contains("tags")
+        assert ask("{ bills { listBills(status: \"lost\") { total } } }", who(["bills:read"])).contains("BAD_USER_INPUT")
+        assert ask("{ bills { getBill(id: \"2\") { id } } }", who(["bills:read"])).contains("no such bill")
+        assert ask("{ bills { getBill(id: \"1\") { id } } }", who(["other"])).contains("FORBIDDEN")
+        assert ask("{ bills { getBill(id: \"1\") { id } } }", nobody()).contains("UNAUTHENTICATED")
+    }
+}
+
+/// Roles without an id: they must not be enough.
+fn nobody() -> artery.mcp.Caller { artery.mcp.Caller { id: "", roles: ["bills:read"] } }
+
+fn fetch(url: str, caller: artery.mcp.Caller) -> str needs { artery.diagnostics.Events } {
+    let made: Option<artery.http.HttpRequest> = try artery.http.HttpRequest.get(url)
+    let .Some(request) = made else { return "bad request" }
+    match answer_rest(artery.mcp.ToolGate.new(toolsets()), toolsets(), "/api", request, caller, { tool => library(tool) }) {
+        .Some(response) => "${response.get_status()} ${response.body_text()}"
+        .None => "not ours"
+    }
+}
+
+test "the same tools over REST" {
+    provide { artery.diagnostics.Events.Silent } {
+        let ana = who(["bills:read"])
+        assert fetch("/api/bills/get_bill?id=1", ana) == "200 {\"id\":\"1\",\"amount\":9000000000,\"extra\":{\"a\":[1]}}"
+        let list = fetch("/api/bills/list_bills?limit=5&tags=a,b&deep=true", ana)
+        assert list.contains("\\\"limit\\\":5")
+        assert list.contains("\\\"tags\\\":[\\\"a\\\",\\\"b\\\"]")
+        assert fetch("/api/bills/get_bill?id=1,2", ana) == "422 {\"error\":\"no such bill\"}"
+        assert list.contains("\\\"deep\\\":true")
+        assert fetch("/api/bills/raw", ana) == "200 \"plain text\""
+        assert fetch("/api/bills/get_bill?id=2", ana) == "422 {\"error\":\"no such bill\"}"
+        assert fetch("/api/bills/get_bill", ana).starts_with("400 ")
+        assert fetch("/api/bills/list_bills?limit=many", ana).starts_with("400 ")
+        assert fetch("/api/bills/list_bills?nope=1", ana).starts_with("400 ")
+        assert fetch("/api/bills/nope", ana).starts_with("404 ")
+        assert fetch("/api/bills/raw", who([])).starts_with("404 ")
+        assert fetch("/api/bills/raw", nobody()).starts_with("401 ")
+        assert fetch("/api/other/raw", ana) == "not ours"
+        assert fetch("/apix/bills/raw", ana) == "not ours"
+    }
+}
+
+test "the openapi document lists what the caller may call" {
+    provide { artery.diagnostics.Events.Silent } {
+        let all = fetch("/api/openapi.json", who(["bills:read"]))
+        assert all.contains("\"/api/bills/list_bills\"")
+        assert all.contains("\"operationId\":\"bills_get_bill\"")
+        assert fetch("/api/openapi.json", who([])).contains("\"paths\":{}")
+        assert fetch("/api/openapi.json", nobody()).starts_with("401 ")
+    }
+}

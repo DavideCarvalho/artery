@@ -324,21 +324,7 @@ fn McpServer.initialize(this: McpServer, params: std.json.Value) -> str fails { 
 }
 
 fn McpServer.serves(this: McpServer, def: ToolDef, caller: Caller) -> bool {
-    if !def.enabled {
-        return false
-    }
-    if !this.config.allow_actions && (def.kind == .Action || def.confirm) {
-        return false
-    }
-    if def.roles.is_empty() {
-        return true
-    }
-    for role in def.roles {
-        if caller.roles.contains(role) {
-            return true
-        }
-    }
-    false
+    this.gate().serves(def, caller)
 }
 
 fn McpServer.list_tools(this: McpServer, params: std.json.Value, caller: Caller, per_request: bool) -> str fails { jsonrpc.RpcError } {
@@ -395,6 +381,10 @@ priv fn write_tool(mut w: std.json.Writer, def: ToolDef) {
         w.key("inputSchema")
         // Written by `to_json_schema`, so it cannot be refused.
         try { w.raw(def.input.to_json_schema())? } catch { std.json.Bad { .. } => w.null() }
+        if def.output is .Some(output) {
+            w.key("outputSchema")
+            try { w.raw(output.to_json_schema())? } catch { std.json.Bad { .. } => w.null() }
+        }
         w.key("annotations")
         w.object({ w =>
             w.field_bool("readOnlyHint", def.kind == .Read)
@@ -421,42 +411,26 @@ fn McpServer.call_tool(
     if !input.is_object() {
         fail jsonrpc.RpcError.invalid_params("arguments must be an object")
     }
-    // A hidden tool and a missing one get the same answer.
-    let .Some(index) = this.tools.find_index({ def => def.name == name && this.serves(def, caller) }) else {
-        fail jsonrpc.RpcError.invalid_params("Unknown tool: $name")
-    }
-    let issues = validate_schema(this.tools[index].input, input)
-    if !issues.is_empty() {
-        // The summary repeats property names the caller sent, so it is held to the output limit.
-        let summary = "Invalid input for tool \"$name\": ${issues_summary(issues)}"
-        let fits = summary.len() <= this.config.max_output_bytes
-        return this.text_result(if fits { summary } else { "Invalid input." }, true, per_request)
-    }
     let request_id: str = match id {
         .Int { value } => "$value"
         .Str { value } => value.clone()
         .Null => ""
     }
-    let request = ToolRequest { id: request_id, name: name.clone(), arguments: input.encode(), input }
-    let outcome = exec(request)
-    let fits = match outcome {
-        .Ok(output) => output.len() <= this.config.max_output_bytes
-        .Err(failure) => failure.message.len() <= this.config.max_output_bytes
-    }
-    artery.diagnostics.emit("mcp", "tool_called", .None) { => [
-        artery.diagnostics.text("tool", name),
-        artery.diagnostics.flag("ok", fits && outcome.is_ok()),
-    ] }
-    if !fits {
-        return this.text_result("The output of \"$name\" is over the ${this.config.max_output_bytes} byte limit. Ask for less.", true, per_request)
-    }
-    match outcome {
-        .Ok(output) => this.text_result(output, false, per_request)
-        .Err(failure) => this.text_result(failure.message, true, per_request)
+    match this.gate().call(name, request_id, input, caller, exec) {
+        // A hidden tool and a missing one get the same answer.
+        .Unknown => fail jsonrpc.RpcError.invalid_params("Unknown tool: $name")
+        .BadInput { message } => this.result(message, true, .None, per_request)
+        .Failed { message } => this.result(message, true, .None, per_request)
+        .Ok { text, value } => this.result(text, false, value, per_request)
     }
 }
 
-priv fn McpServer.text_result(this: McpServer, text: str, is_error: bool, per_request: bool) -> str {
+priv fn McpServer.gate(this: McpServer) -> ToolGate {
+    ToolGate { tools: this.tools.clone(), allow_actions: this.config.allow_actions, max_output_bytes: this.config.max_output_bytes }
+}
+
+/// `data` goes along as `structuredContent`, for a tool that declares its output.
+priv fn McpServer.result(this: McpServer, text: str, is_error: bool, data: Option<std.json.Value>, per_request: bool) -> str {
     let w = std.json.Writer.new()
     w.object({ w =>
         if per_request {
@@ -469,6 +443,9 @@ priv fn McpServer.text_result(this: McpServer, text: str, is_error: bool, per_re
                 w.field_str("text", text)
             })
         })
+        if data is .Some(value) {
+            w.field("structuredContent", value)
+        }
         w.field_bool("isError", is_error)
     })
     w.finish()
