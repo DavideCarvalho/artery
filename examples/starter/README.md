@@ -17,6 +17,8 @@ blood test
 | `migrations.blood` | The tables, in order |
 | `database.blood` | Which database, and how it is opened |
 | `jobs/` | Work done after the answer has gone |
+| `seeders.blood`, `seeders/` | Rows to start with |
+| `db_commands.blood` | The `db:*` commands |
 | `routes.blood` | The list of controllers |
 | `settings.blood` | Port, database, address, proxies, who sees the dashboard |
 | `server.blood` | What the app uses, put together |
@@ -28,6 +30,15 @@ blood test
 see [DEPLOY.md](https://github.com/DavideCarvalho/artery/blob/main/packages/artery-cli/DEPLOY.md).
 
 `artery make:crud Post title:str body:str` adds a model, its table, a controller and a test.
+
+To change a table, add a migration, never edit one that ran:
+
+```sh
+artery make:migration add_slug_to_notes slug:str    # and add `slug: str = ""` to Note
+artery db:migrate                                   # also: db:status, db:rollback, db:seed, db:fresh
+```
+
+The app migrates when it starts. `MIGRATE=no` leaves that to `db:migrate`.
 
 To ask for a signed in person in a controller, add `ctx: artery.http.HttpContext` to the
 operation, `artery.login.Login` to the controller's `needs`, and:

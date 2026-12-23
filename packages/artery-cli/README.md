@@ -40,8 +40,10 @@ sees them.
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood` |
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
-
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
+| `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |
+| `artery make:seeder <name>` | `seeders/<name>.blood` and its call in `seeders.blood` |
+| `artery db:status`, `db:migrate`, `db:rollback [n]`, `db:fresh`, `db:seed` | Builds the app and runs the command in it |
 | `artery help`, `artery version` | |
 
 Field types are `str`, `i64`, `bool`, `f64`, and `Option` of these. A `str` is trimmed and
@@ -118,6 +120,31 @@ the one of `compose.yaml`. Each test works in temporary tables.
 Every new app has a `Dockerfile`. [DEPLOY.md](DEPLOY.md) covers systemd, Docker, HTTPS with
 Caddy, settings, backups and updating.
 
+## Changing a table
+
+```sh
+artery make:migration add_slug_to_posts slug:str     # then add `slug: str = ""` to the model
+artery db:migrate
+artery db:rollback                                   # undoes it
+```
+
+| Name | What it writes |
+| --- | --- |
+| `create_<table>` | `new_table` with `id`, the fields and `created_at` |
+| `add_<what>_to_<table>` | `change_table` adding the fields. A required one gets `""`, `0` or `false` |
+| `drop_<column>_from_<table>` | `change_table` dropping the column, or the fields listed. It cannot be rolled back |
+
+A migration does not edit the model. `make:model` also writes `models/<name>_tests.blood`,
+which fails when table and model differ and says what to write.
+
+## Database commands
+
+The migrations are the app's code, so `artery db:*` builds the app and runs `blood run
+<app>.main -- db:status`; the exit status is the app's. The same works on a built program:
+`./shop db:migrate`. They use the variables the app reads (`DATABASE`, ...). The app migrates
+when it starts; `MIGRATE=no` turns that off. `db:fresh` refuses when `APP_ENV=production`,
+`PUBLIC=yes` or `ORIGIN` is not `http://localhost...`.
+
 ## Where new code goes
 
 Run `make:*` in the app's folder. They insert above these comments, wherever the files are:
@@ -127,11 +154,13 @@ Run `make:*` in the app's folder. They insert above these comments, wherever the
 | `// artery:endpoints` | `Posts.endpoints(),` |
 | `// artery:layers` | `PostsController,` |
 | `// artery:handlers` | `?? Posts.handle(ctx)` |
-| `// artery:migrations` | `artery.orm.create_table<Post>(4, "create_posts", .Sqlite),` |
 | `// artery:jobs` | `claim.on({ job => try send_welcome(job) })` |
+| `// artery:migrations` | `artery.orm.new_table(4, "posts") { mut t => ... },` |
+| `// artery:seeders` | `if seed_posts()? { ran.push("seeded posts") }` |
 
-A migration gets one more than the highest number in the file with the marker. It is
-`.Postgres` when that file already says so.
+A migration gets one more than the highest number in the file with the marker. In an app
+made before 0.12 the list holds `sql.Migration`s, and `make:*` says how to change it first:
+see [artery.orm](../artery-orm/README.md#an-app-made-before-012).
 
 ## When it refuses
 

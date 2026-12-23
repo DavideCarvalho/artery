@@ -175,26 +175,112 @@ dropped if there is none.
 A closure uses the database of the place where it was written, so call `provide` around
 the code itself, not around a closure that comes from outside.
 
-## Migrations, factories and seeders
+## Migrations
+
+A migration says what changes, and stays as written:
 
 ```blood
-let _ = sql.migrate([
-    artery.orm.create_table<User>(1, "users", .Sqlite),
-    artery.orm.add_unique_index(2, "users_email", "users", ["email"])?,
-    artery.orm.seeders_migration(3),
-])?
+fn migrations(dialect: sql.Dialect) -> Vec<artery.orm.Migration> {
+    artery.orm.with_library(artery.login.sql.migrations(1, dialect), [
+        artery.orm.new_table(2, "posts") { mut t =>
+            t.id()
+            t.text("title")
+            t.boolean("published", default: .Some(false))
+            t.belongs_to("user_id", "artery_users")
+            t.created_at()
+        },
+        artery.orm.change_table(3, "posts") { mut t =>
+            t.text("slug", default: .Some(""))
+            t.index(["slug"])
+        },
+        artery.orm.raw(4, "title_index", up: "CREATE INDEX posts_lower ON posts (lower(title))", down: "DROP INDEX posts_lower"),
+    ])
+}
+```
 
+`migrations.blood` names no database: the SQL is written for the one in use when it runs.
+The list ends as `sql.Migration`s and runs through `sql.migrate`, so a migration that ran is
+checked against its checksum and must not be edited.
+
+| In the block | Column or change |
+| --- | --- |
+| `t.id()` | The primary key, a number the database gives |
+| `t.text`, `t.integer`, `t.boolean`, `t.float`, `t.bytes` | A column. Options: `optional: true`, `default: .Some(..)`, `unique: true` (not for booleans; bytes have no default) |
+| `t.belongs_to("user_id", "users")` | A key of another table, with its index. Deleting that row deletes this one; with `optional: true` it empties the column. `key: "id"` names the other column |
+| `t.created_at()`, `t.timestamps()`, `t.soft_deletes()` | `created_at`; with `updated_at`; `deleted_at`, all milliseconds |
+| `t.index([..])`, `t.unique([..])` | Indexes, named `<table>_<columns>_index` or `_unique` |
+| `t.rename(old, new)`, `t.drop(column)` | In `change_table` |
+| `t.drop_index([..])`, `t.drop_unique([..])` | In `change_table`. Do this before dropping a column that has an index |
+
+A column added by `change_table` needs `default:` or `optional: true`, for the rows that are
+there. A new `belongs_to` must be optional.
+
+| Function | What it does |
+| --- | --- |
+| `migrate(list)` | Runs what has not run. A changed or out of order migration is refused by name |
+| `status(list)` | `Applied`, `Pending`, `Changed`, `Missing` (ran, not in the list) or `Late` (older than one that ran) |
+| `rollback(list, steps)` | Undoes the newest ones, each with its record in one transaction |
+| `fresh(list, production)` | Drops every table and view and migrates again. Refuses when `production` is true |
+| `to_sql(list, dialect)` | The `sql.Migration`s, without running them |
+| `database_command(words, list, production)` | `db:status`, `db:migrate`, `db:rollback [n]`, `db:fresh`, as lines to print |
+
+They fail `sql.Error`, or `MigrationRefused { message }` when the list or the database does
+not allow it.
+
+**What can be rolled back.** `new_table` drops the table. `change_table` undoes its changes in
+reverse, unless it drops a column: what was in it is gone. `raw` needs a `down`. Those of a
+library, given to `with_library`, have none. `rollback` checks all the steps first, so a
+refusal undoes nothing.
+
+**Limits.** Run migrations from one process at a time, as `sql.migrate` asks: two apps that
+start together on an empty database may make one of them fail to start. SQLite cannot change
+the type of a column or add a constraint to one; write that with `raw` (make a new table, copy,
+rename). `fresh` leaves what `raw` made that is not a table or a view, such as a PostgreSQL type.
+
+### Does the model fit its table?
+
+```blood
+test "the table posts has what Post needs" {
+    provide { sql.sqlite.Memory } {
+        let _ = artery.orm.migrate(migrations(.Sqlite))?
+        assert artery.orm.check_model<Post>()? == ""
+    }
+}
+```
+
+It fails with what to do, such as `posts.slug: the model has it, the table does not. Write a
+migration: artery make:migration add_slug_to_posts slug:str`. It compares names, kinds of
+type and whether a column may be empty, not defaults, indexes or keys.
+
+### An app made before 0.12
+
+`create_table<T>` follows the struct, so adding a field to the model changes a migration that
+ran and the app stops with `MigrationMismatch`. Before changing the model, write the table out:
+
+1. Make `migrations` take a `dialect` and return `Vec<artery.orm.Migration>` with
+   `with_library`, as above.
+2. Replace `create_table<Note>(2, "create_notes", .Sqlite)` with `new_table(2, "notes")`,
+   listing the columns **in the order of the struct** (`Option` is `optional: true`,
+   `created_at` is `t.created_at()`). The SQL is the same text, so nothing runs again. If a
+   column was spelled another way (`@sql.Table(unique: true)`, a default, your own type),
+   `db:status` shows it as `CHANGED`: then keep it as a `sql.Migration` holding the old text,
+   given to `with_library` when it is older than the written ones.
+3. To get `db:*`, copy `db_commands.blood`, `seeders.blood` and the two lines in `main` from
+   `examples/starter`.
+
+## Factories and seeders
+
+```blood
 let fake = artery.orm.Fake.new(1)
 let users = artery.orm.create_rows(mut fake, 10) { _n, fake => User { email: fake.email() } }?
 ```
 
-`create_table` follows the struct. Once it ran somewhere, freeze its text in a
-`sql.Migration` before you change the model, or `sql.migrate` fails with
-`MigrationMismatch`. Create PostgreSQL tables with it too: `create_table_sql` alone does
-not number integer keys there.
-
 `seed_once("users") { t => ... }` runs a seeder a single time. Its block receives the
-transaction: see the comment in `seeder.blood`.
+transaction: see the comment in `seeder.blood`. Its table comes from `seeders_migration`, or
+from `prepare_seeders()`, which makes it when it is missing.
+
+`create_table<T>`, `add_index` and the others that return a `sql.Migration` still work.
+`create_table` suits a test or a throwaway database.
 
 ## Behaviour
 
@@ -230,7 +316,7 @@ and traces.
 ## Deliberately left out
 
 Extra columns on pivot tables, `where_has` through `has_one` and `has_many_through`, grouped counts,
-`increment`, row locks, after-commit hooks, down migrations and a table builder. Blood's SQLite engine
+`increment`, row locks, after-commit hooks and changing the type of a column. Blood's SQLite engine
 refuses some valid subqueries that refer to the outer query. `where_has` avoids them; one
 written by hand may not.
 
@@ -240,4 +326,6 @@ written by hand may not.
 blood test packages/artery-orm
 ```
 
-They use a database, so they need the native engine.
+They use a database, so they need the native engine. With
+`PG_URL=postgres://user:password@host/scratch` the migrations also run on PostgreSQL, which
+**drops every table** of that database.
