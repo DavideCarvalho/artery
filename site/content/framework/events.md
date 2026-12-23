@@ -20,6 +20,8 @@ and you decide what happens to the events by providing a layer:
 | `Events.Silent` | Drops everything. The default for a `main` that names the service. |
 | `Events.Recorded()` | Keeps events in memory. Read them with `EventLog.all` or `EventLog.drain`. |
 | `Events.Traced(trace_id)` | Stamps a trace id on every event, then passes it on. |
+| `artery.context.Scope.With(context)` | Stamps the trace, request, tenant and user of the [context](/docs/modules/context/), then passes it on. |
+| `artery.telescope.Recorder.Memory(..)` | Records every event in [Telescope](/docs/modules/telescope/), then passes it on. |
 | Your own | Any layer that implements `listening` and `publish`. |
 
 ```blood
@@ -46,6 +48,36 @@ Payloads never carry passwords, tokens, session ids, key material, plaintext or
 secret config values. Cache keys, limiter keys and lock names are published as
 you wrote them, so do not build them from secrets.
 
+## Putting modules together
+
+> **After 0.1.0.** The two layers in this section are on `main` and will be in the
+> next version.
+
+Layers are how Artery modules compose. Each one adds something and hands the
+event on, and none of them knows about the others:
+
+```blood
+provide {
+    artery.diagnostics.Events.Silent,
+    artery.telescope.Recorder.Memory(
+        artery.telescope.Telescope.new(),
+        artery.telescope.DiagnosticsWatcher.new(),
+    ),
+} {
+    let request = artery.context.Context { trace_id: "t1", tenant_id: .Some("acme") }
+    provide { artery.context.Scope.With(request) } {
+        // Locks, payments, cache: everything this calls is recorded
+        // under trace t1 and tenant acme.
+        place_order()?
+    }
+    let story = artery.telescope.Recorder.by_trace("t1")
+}
+```
+
+`story` holds what every module did for that request, in order. Leave out a layer
+and the rest keeps working. Within one `provide`, layers that take arguments stack
+left to right, so put readers first and the context last.
+
 ## The shape of an event
 
 Every event is a `DiagnosticEvent`:
@@ -61,6 +93,10 @@ pub struct DiagnosticEvent {
     pub duration_ms: Option<u64>
     pub span_id: Option<str>
     pub phase: Option<Phase>    // Start, End, AsyncStart, AsyncEnd, Error
+    pub request_id: Option<str> // who the work was for, filled by the context
+    pub tenant_id: Option<str>
+    pub user_type: Option<str>
+    pub user_id: Option<str>
 }
 ```
 
