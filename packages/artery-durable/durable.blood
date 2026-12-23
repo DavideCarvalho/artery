@@ -1013,8 +1013,117 @@ priv fn retry_seed(run_id: str, seq: u64) -> u64 {
     h
 }
 
+/// A workflow clock as an event timestamp; times before the epoch have none.
+priv fn event_time(now_ms: i64) -> Option<u64> {
+    if now_ms >= 0 { .Some(now_ms.to_u64()) } else { .None }
+}
+
+/// The fields that identify a run. Inputs, outputs and error messages hold
+/// application data, so they are never published.
+priv fn run_fields(run_id: str, workflow: str) -> Vec<artery.diagnostics.Field> {
+    [artery.diagnostics.text("run", run_id), artery.diagnostics.text("workflow", workflow)]
+}
+
+priv fn emit_started(run: RunRecord, resumed: bool, now_ms: i64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("durable", "run_started", event_time(now_ms)) { =>
+        let fields = run_fields(run.id, run.workflow)
+        fields.push(artery.diagnostics.flag("resumed", resumed))
+        fields
+    }
+}
+
+priv fn emit_failed(run_id: str, workflow: str, reason: str, cancelled: bool, now_ms: i64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("durable", "run_failed", event_time(now_ms)) { =>
+        let fields = run_fields(run_id, workflow)
+        fields.push(artery.diagnostics.text("reason", reason))
+        fields.push(artery.diagnostics.flag("cancelled", cancelled))
+        fields
+    }
+}
+
+/// The variant of a workflow error, without its message.
+priv fn error_kind(err: WorkflowError) -> str {
+    match err {
+        WorkflowError.StepFailed { .. } => "step_failed"
+        WorkflowError.Fatal { .. } => "fatal"
+        WorkflowError.Suspended { .. } => "suspended"
+        WorkflowError.NonDeterministic { .. } => "non_deterministic"
+        WorkflowError.Cancelled => "cancelled"
+        WorkflowError.NotFound { .. } => "not_found"
+        WorkflowError.Conflict { .. } => "conflict"
+        WorkflowError.InvalidInput { .. } => "invalid_input"
+        WorkflowError.InvalidDuration { .. } => "invalid_duration"
+    }
+}
+
+/// The step whose failure leaves the run waiting for another attempt.
+priv fn retry_target<Out>(ctx: WorkflowCtx, outcome: Result<Out, WorkflowError>) -> Option<u64> {
+    let step_failed = match outcome {
+        .Ok(_) => false
+        .Err(err) => err is .StepFailed { .. }
+    }
+    if !step_failed { return .None }
+    let .Some(seq) = ctx.last_failed_seq else {
+        return .None
+    }
+    match find_step_index(ctx.steps, seq) {
+        .Some(i) => if attempts_left(ctx.steps[i]) { .Some(seq) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn attempts_left(step: StepRecord) -> bool {
+    step.retryable && step.attempt < step.max_attempts
+}
+
+/// Publish the steps that ran in this turn: those whose attempt moved past the
+/// one in `before`. `retry_seq` is the failed step the run will retry, if any.
+priv fn emit_steps(run: RunRecord, before: Vec<StepRecord>, retry_seq: Option<u64>, now_ms: i64) -> () needs { artery.diagnostics.Events } {
+    for step in run.steps {
+        if step.kind != StepKind.Step { continue }
+        let previous: u32 = match find_step_index(before, step.seq) {
+            .Some(i) => before[i].attempt
+            .None => 0u32
+        }
+        if step.attempt == previous { continue }
+        let failed = step.status == StepStatus.Failed
+        if !failed && step.status != StepStatus.Completed { continue }
+        artery.diagnostics.emit("durable", if failed { "step_failed" } else { "step_completed" }, event_time(now_ms)) { =>
+            let fields = run_fields(run.id, run.workflow)
+            fields.push(artery.diagnostics.text("step", step.name))
+            fields.push(artery.diagnostics.uint("attempt", step.attempt.to_u64()))
+            if failed {
+                let will_retry = match retry_seq {
+                    .Some(seq) => seq == step.seq
+                    .None => false
+                }
+                fields.push(artery.diagnostics.flag("will_retry", will_retry))
+            }
+            fields
+        }
+    }
+}
+
+/// Publish how an unfinished turn ended, from the run it saved.
+priv fn emit_unfinished(workflow: str, result: RunResult, ctx: WorkflowCtx, err: WorkflowError, now_ms: i64) -> () needs { artery.diagnostics.Events } {
+    if result.status != RunStatus.Waiting {
+        emit_failed(result.run_id, workflow, error_kind(err), result.status == RunStatus.Cancelled, now_ms)
+        return
+    }
+    artery.diagnostics.emit("durable", "run_waiting", event_time(now_ms)) { =>
+        let fields = run_fields(result.run_id, workflow)
+        let reason = if err is .StepFailed { .. } { "retry" } else if ctx.suspended_kind == "signal" { "signal" } else { "timer" }
+        fields.push(artery.diagnostics.text("reason", reason))
+        fields.push(artery.diagnostics.text("step", result.current_step))
+        if result.wake_at is .Some(at) {
+            fields.push(artery.diagnostics.Field { key: "wake_at", value: artery.diagnostics.Payload.Int(at) })
+        }
+        fields
+    }
+}
+
 /// Start a new workflow run in `pending` status; returns its generated run id.
-pub fn Engine.start<In: std.Json>(mut e: Engine, workflow: str, input: In, now_ms: i64) -> str {
+pub fn Engine.start<In: std.Json>(mut e: Engine, workflow: str, input: In, now_ms: i64) -> str needs { artery.diagnostics.Events } {
     e.start_with_key<In>(workflow, input, now_ms, "")
 }
 
@@ -1026,9 +1135,13 @@ pub fn Engine.start_with_key<In: std.Json>(
     input: In,
     now_ms: i64,
     idempotency_key: str,
-) -> str {
+) -> str needs { artery.diagnostics.Events } {
     let input_json = std.json.encode(input)
+    let known = e.store.runs.len()
     let run = e.store.create(workflow, input_json, now_ms, idempotency_key)
+    if e.store.runs.len() > known {
+        emit_started(run, false, now_ms)
+    }
     run.id
 }
 
@@ -1074,7 +1187,7 @@ pub fn Engine.run<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
     run_id: str,
     now_ms: i64,
     mut workflow: W,
-) -> RunResult fails { WorkflowError } {
+) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
     e.execute<In, Out, W>(run_id, now_ms, mut workflow, false)?
 }
 
@@ -1084,7 +1197,7 @@ pub fn Engine.resume<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out
     run_id: str,
     now_ms: i64,
     mut workflow: W,
-) -> RunResult fails { WorkflowError } {
+) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
     e.execute<In, Out, W>(run_id, now_ms, mut workflow, true)?
 }
 
@@ -1094,7 +1207,7 @@ priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, O
     now_ms: i64,
     mut workflow: W,
     is_resume: bool,
-) -> RunResult fails { WorkflowError } {
+) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
     let run = e.store.load(run_id)?
     if run.status == RunStatus.Completed || run.status == RunStatus.Cancelled {
         return RunResult.from_run(run)
@@ -1115,6 +1228,7 @@ priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, O
         failed.wake_at = .None
         let saved = e.store.save(failed, run.version)?
         e.store.push_event(event_for(saved.id, EventKind.RunFailed, "", saved.error, now_ms))
+        emit_failed(saved.id, saved.workflow, "invalid_input", false, now_ms)
         return RunResult.from_run(saved)
     }
     let input: In = match decoded_input {
@@ -1131,6 +1245,9 @@ priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, O
     running = e.store.save(running, run.version)?
     let start_kind = if is_resume || run.attempts > 0u32 { EventKind.RunResumed } else { EventKind.RunStarted }
     e.store.push_event(event_for(running.id, start_kind, "", "execution turn", now_ms))
+    if start_kind == EventKind.RunResumed {
+        emit_started(running, true, now_ms)
+    }
     let ctx = WorkflowCtx {
         run_id: running.id.clone(),
         workflow: running.workflow.clone(),
@@ -1170,8 +1287,10 @@ priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, O
         e.store.push_event(ctx.events[ei].clone())
         ei += 1u64
     }
+    let steps_before = running.steps.clone()
     running.steps = ctx.steps.clone()
     running.updated_at = now_ms
+    emit_steps(running, steps_before, retry_target(ctx, outcome), now_ms)
     match outcome {
         .Ok(out) => {
             running.status = RunStatus.Completed
@@ -1181,9 +1300,14 @@ priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, O
             running.wake_at = .None
             let saved = e.store.save(running, running.version)?
             e.store.push_event(event_for(saved.id, EventKind.RunCompleted, "", "completed", now_ms))
+            artery.diagnostics.emit("durable", "run_completed", event_time(now_ms)) { => run_fields(saved.id, saved.workflow) }
             RunResult.from_run(saved)
         }
-        .Err(err) => e.handle_failure<Out>(mut running, ctx, now_ms, err)?
+        .Err(err) => {
+            let result = e.handle_failure<Out>(mut running, ctx, now_ms, err)?
+            emit_unfinished(running.workflow, result, ctx, err, now_ms)
+            result
+        }
     }
 }
 
@@ -1230,7 +1354,7 @@ priv fn Engine.handle_failure<Out: std.Json>(
                 let max_attempts = run.steps[i].max_attempts
                 let retryable = run.steps[i].retryable
                 let step_name = run.steps[i].name.clone()
-                if retryable && attempt < max_attempts {
+                if attempts_left(run.steps[i]) {
                     let policy = StepPolicy {
                         max_attempts,
                         backoff_ms: run.steps[i].backoff_ms,
@@ -1344,7 +1468,7 @@ pub fn Engine.signal<P: std.Json>(
     name: str,
     payload: P,
     now_ms: i64,
-) -> SignalOutcome fails { WorkflowError } {
+) -> SignalOutcome needs { artery.diagnostics.Events } fails { WorkflowError } {
     let run = e.store.load(run_id)?
     if run.status == RunStatus.Completed || run.status == RunStatus.Failed || run.status == RunStatus.Cancelled {
         return SignalOutcome.Stale
@@ -1362,6 +1486,11 @@ pub fn Engine.signal<P: std.Json>(
         let saved = e.store.save(updated, run.version)?
         e.store.push_event(event_for(saved.id, EventKind.SignalDelivered, name, "signal delivered", now_ms))
         e.store.push_event(event_for(saved.id, EventKind.RunResumed, name, "signal delivered", now_ms))
+        artery.diagnostics.emit("durable", "signal_received", event_time(now_ms)) { =>
+            let fields = run_fields(saved.id, saved.workflow)
+            fields.push(artery.diagnostics.text("signal", name))
+            fields
+        }
         return SignalOutcome.Delivered
     }
     if e.store.has_buffered_signal(run_id, name) {
@@ -1388,7 +1517,7 @@ priv fn find_waiting_signal_step(steps: Vec<StepRecord>, name: str) -> Option<u6
 }
 
 /// Cancel a non-terminal run (idempotent for already cancelled/completed runs).
-pub fn Engine.cancel(mut e: Engine, run_id: str, now_ms: i64) -> RunResult fails { WorkflowError } {
+pub fn Engine.cancel(mut e: Engine, run_id: str, now_ms: i64) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
     let run = e.store.load(run_id)?
     if run.status == RunStatus.Completed || run.status == RunStatus.Cancelled {
         return RunResult.from_run(run)
@@ -1409,6 +1538,7 @@ pub fn Engine.cancel(mut e: Engine, run_id: str, now_ms: i64) -> RunResult fails
     }
     let saved = e.store.save(cancelled, run.version)?
     e.store.push_event(event_for(saved.id, EventKind.RunCancelled, "", "cancelled", now_ms))
+    emit_failed(saved.id, saved.workflow, "cancelled", true, now_ms)
     RunResult.from_run(saved)
 }
 

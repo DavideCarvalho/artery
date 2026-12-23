@@ -17,7 +17,7 @@ are reproducible.
 
 - `package.blood` — package manifest.
 - `context.blood` — implementation (`namespace artery.context`).
-- `context_tests.blood` — sibling tests (35 tests).
+- `context_tests.blood` — sibling tests (39 tests).
 - `README.md` — this mapping and omissions.
 
 ## TypeScript → Blood API
@@ -208,9 +208,9 @@ pub service Scope {
     fn diagnostics_fields() -> Option<DiagnosticsFields>;
 }
 
-pub layer Scope.With(move context: Context): Scope
-pub layer Scope.Empty: Scope
-pub fn run_with<T, E>(context: Context, f: Context -> T fails E) -> T fails E
+pub layer Scope.With(move context: Context): Scope needs { artery.diagnostics.Events }
+pub layer Scope.Empty: Scope needs { artery.diagnostics.Events }
+pub fn run_with<T, E>(context: Context, f: Context -> T fails E) -> T needs { artery.diagnostics.Events } fails E
 ```
 
 Blood has no ambient `AsyncLocalStorage`; scoping is lexical and deterministic.
@@ -219,6 +219,21 @@ Provide `Scope.With(cx)` around code that should read/mutate a context, or
 Nested `Scope.With` blocks shadow outer scopes. `run_with` is the explicit
 callback-scoped counterpart of `Context.run`; failures from the callback are
 forwarded through `fails E`.
+
+## Events
+
+Published through `artery.diagnostics.Events` (channel `artery:context:<event>`). Functions that
+publish declare `needs { artery.diagnostics.Events }`; provide `Events.Silent` to ignore them.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `bound` | `run_with` starts, or a `provide { Scope.With(cx) }` block is entered | `trace_id`, `request_id` if set |
+| `released` | the callback returned or failed, or the block was left | `trace_id`, `request_id` as they were on entry |
+| `missing` | any read through `Scope.Empty` | `read` (the operation, for example `tenant_id`) |
+
+Setters in `Scope.Empty` publish nothing. `bind_request_context` only builds a value, so it
+publishes nothing either. Tenant and user are not in the payload. Both layers need `Events`,
+so provide it outside them.
 
 ## Intentionally omitted / adapted
 
@@ -256,7 +271,7 @@ blood check
 blood lint packages/artery-context
 ```
 
-`context_tests.blood` has 35 tests covering traceparent parsing/rejection,
+`context_tests.blood` has 39 tests covering events, traceparent parsing/rejection,
 deterministic IDs, upstream-preserving formatting, percent encoding/decoding,
 baggage round-trips and tolerance, user-ref tokens, baggage key maps, context
 builders/setters/clearers, carrier JSON (including aliases, malformed input and

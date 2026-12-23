@@ -63,6 +63,34 @@ pub struct Encryption {
     keys: Vec<KeyMaterial>
 }
 
+// Event payloads carry the algorithm, the encrypter id, the purpose and sizes.
+// They never carry plaintext, wire payloads, nonces, tags or keys.
+
+/// Fields shared by every event of one encrypter.
+priv fn event_fields(e: Encryption, purpose: Option<str>, bytes: u64) -> Vec<artery.diagnostics.Field> {
+    let out: Vec<artery.diagnostics.Field> = [
+        artery.diagnostics.text("algorithm", Algorithm.name(e.algorithm)),
+        artery.diagnostics.text("id", e.id),
+        artery.diagnostics.uint("bytes", bytes),
+    ]
+    if purpose is .Some(p) {
+        out.push(artery.diagnostics.text("purpose", p))
+    }
+    out
+}
+
+/// The error `decrypt` returns, as a stable event value.
+priv fn rejection_reason(err: EncryptionError) -> str {
+    match err {
+        .InvalidPayload => "invalid_payload"
+        .InvalidPurpose => "invalid_purpose"
+        .Tampered => "tampered"
+        .NoDefaultEncrypter => "no_default_encrypter"
+        .EncrypterNotFound => "encrypter_not_found"
+        _ => "failed"
+    }
+}
+
 /// Copy a borrowed byte slice into an owned `Vec<u8>`.
 priv fn copy_bytes(bytes: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
@@ -272,7 +300,7 @@ priv fn decode_envelope(bytes: [u8]) -> PlainEnvelope fails { EncryptionError } 
 }
 
 /// Encrypt `plaintext` with a random 12-byte nonce from `std.sys.Random`.
-pub fn Encryption.encrypt(e: Encryption, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno } {
+pub fn Encryption.encrypt(e: Encryption, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { EncryptionError, std.os.Errno } {
     let raw_nonce: Vec<u8> = std.sys.Random.bytes(12)?
     if raw_nonce.len() != 12 { fail EncryptionError.CryptoFailure }
     let nonce: [u8; 12] = [0u8; 12]
@@ -284,7 +312,7 @@ pub fn Encryption.encrypt(e: Encryption, plaintext: str, purpose: Option<str>) -
 
 /// Deterministically encrypt `plaintext` with the supplied 12-byte nonce.
 /// Never reuse a nonce with the same key outside tests/vectors.
-pub fn Encryption.encrypt_with_nonce(e: Encryption, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str fails { EncryptionError } {
+pub fn Encryption.encrypt_with_nonce(e: Encryption, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str needs { artery.diagnostics.Events } fails { EncryptionError } {
     let envelope: Vec<u8> = encode_envelope(plaintext, purpose)?
     let key: KeyMaterial = e.keys[0]
     let sealed_buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -312,6 +340,7 @@ pub fn Encryption.encrypt_with_nonce(e: Encryption, plaintext: str, purpose: Opt
     let cipher_b64: str = std.enc.base64_str(ciphertext, .UrlNoPad)
     let iv_b64: str = std.enc.base64_str(nonce, .UrlNoPad)
     let tag_b64: str = std.enc.base64_str(tag, .UrlNoPad)
+    artery.diagnostics.emit("encryption", "encrypted", .None) { => event_fields(e, purpose, plaintext.len()) }
     "${e.id}.v1:$cipher_b64.$iv_b64.$tag_b64"
 }
 
@@ -427,7 +456,24 @@ priv fn try_open_chacha(key: [u8; 32], nonce: [u8; 12], sealed: [u8]) -> Option<
 /// Structural problems fail `InvalidPayload`, a valid AEAD open whose bound
 /// purpose differs fails `InvalidPurpose`, and a payload that fails to open
 /// under every key fails `Tampered`.
-pub fn Encryption.decrypt(e: Encryption, payload: str, purpose: Option<str>) -> str fails { EncryptionError } {
+pub fn Encryption.decrypt(e: Encryption, payload: str, purpose: Option<str>) -> str needs { artery.diagnostics.Events } fails { EncryptionError } {
+    let message: str = try {
+        Encryption.open_payload(e, payload, purpose)?
+    } catch {
+        err => {
+            artery.diagnostics.emit("encryption", "rejected", .None) { =>
+                let fields = event_fields(e, purpose, payload.len())
+                fields.push(artery.diagnostics.text("reason", rejection_reason(err)))
+                fields
+            }
+            fail err
+        }
+    }
+    artery.diagnostics.emit("encryption", "decrypted", .None) { => event_fields(e, purpose, message.len()) }
+    message
+}
+
+priv fn Encryption.open_payload(e: Encryption, payload: str, purpose: Option<str>) -> str fails { EncryptionError } {
     let frame: ParsedFrame = parse_frame(e, payload)?
     let expected_purpose: str = match purpose {
         .Some(p) => p,
@@ -461,13 +507,13 @@ pub fn Encryption.decrypt(e: Encryption, payload: str, purpose: Option<str>) -> 
 }
 
 /// Encrypt a `@derive(std.Json)` value (serialized with `std.json.encode`).
-pub fn Encryption.encrypt_json<T: std.Json>(e: Encryption, value: T, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno } {
+pub fn Encryption.encrypt_json<T: std.Json>(e: Encryption, value: T, purpose: Option<str>) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { EncryptionError, std.os.Errno } {
     let text: str = std.json.encode<T>(value)
     Encryption.encrypt(e, text, purpose)?
 }
 
 /// Decrypt a payload and decode it as a `@derive(std.Json)` value.
-pub fn Encryption.decrypt_json<T: std.Json>(e: Encryption, payload: str, purpose: Option<str>) -> T fails { EncryptionError, std.json.Bad } {
+pub fn Encryption.decrypt_json<T: std.Json>(e: Encryption, payload: str, purpose: Option<str>) -> T needs { artery.diagnostics.Events } fails { EncryptionError, std.json.Bad } {
     let text: str = Encryption.decrypt(e, payload, purpose)?
     std.json.decode<T>(text)?
 }
@@ -558,32 +604,47 @@ pub fn EncryptionManager.use(m: EncryptionManager, name: Option<str>) -> Encrypt
     }
 }
 
+/// Resolve the default encrypter for a decrypt. A failed lookup rejects the payload.
+priv fn EncryptionManager.use_to_decrypt(m: EncryptionManager, payload: str) -> Encryption needs { artery.diagnostics.Events } fails { EncryptionError } {
+    try {
+        EncryptionManager.use(m, .None)?
+    } catch {
+        err => {
+            artery.diagnostics.emit("encryption", "rejected", .None) { => [
+                artery.diagnostics.uint("bytes", payload.len()),
+                artery.diagnostics.text("reason", rejection_reason(err)),
+            ] }
+            fail err
+        }
+    }
+}
+
 /// Encrypt using the default encrypter.
-pub fn EncryptionManager.encrypt(m: EncryptionManager, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno } {
+pub fn EncryptionManager.encrypt(m: EncryptionManager, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { EncryptionError, std.os.Errno } {
     let e: Encryption = EncryptionManager.use(m, .None)?
     Encryption.encrypt(e, plaintext, purpose)?
 }
 
 /// Deterministically encrypt using the default encrypter and a caller nonce.
-pub fn EncryptionManager.encrypt_with_nonce(m: EncryptionManager, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str fails { EncryptionError } {
+pub fn EncryptionManager.encrypt_with_nonce(m: EncryptionManager, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str needs { artery.diagnostics.Events } fails { EncryptionError } {
     let e: Encryption = EncryptionManager.use(m, .None)?
     Encryption.encrypt_with_nonce(e, plaintext, purpose, nonce)?
 }
 
 /// Decrypt using the default encrypter.
-pub fn EncryptionManager.decrypt(m: EncryptionManager, payload: str, purpose: Option<str>) -> str fails { EncryptionError } {
-    let e: Encryption = EncryptionManager.use(m, .None)?
+pub fn EncryptionManager.decrypt(m: EncryptionManager, payload: str, purpose: Option<str>) -> str needs { artery.diagnostics.Events } fails { EncryptionError } {
+    let e: Encryption = EncryptionManager.use_to_decrypt(m, payload)?
     Encryption.decrypt(e, payload, purpose)?
 }
 
 /// Encrypt a JSON value using the default encrypter.
-pub fn EncryptionManager.encrypt_json<T: std.Json>(m: EncryptionManager, value: T, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno } {
+pub fn EncryptionManager.encrypt_json<T: std.Json>(m: EncryptionManager, value: T, purpose: Option<str>) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { EncryptionError, std.os.Errno } {
     let e: Encryption = EncryptionManager.use(m, .None)?
     Encryption.encrypt_json<T>(e, value, purpose)?
 }
 
 /// Decrypt and decode a JSON value using the default encrypter.
-pub fn EncryptionManager.decrypt_json<T: std.Json>(m: EncryptionManager, payload: str, purpose: Option<str>) -> T fails { EncryptionError, std.json.Bad } {
-    let e: Encryption = EncryptionManager.use(m, .None)?
+pub fn EncryptionManager.decrypt_json<T: std.Json>(m: EncryptionManager, payload: str, purpose: Option<str>) -> T needs { artery.diagnostics.Events } fails { EncryptionError, std.json.Bad } {
+    let e: Encryption = EncryptionManager.use_to_decrypt(m, payload)?
     Encryption.decrypt_json<T>(e, payload, purpose)?
 }

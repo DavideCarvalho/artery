@@ -617,6 +617,34 @@ priv fn flatten_policies(policy: Policy) -> Vec<Policy> {
     out
 }
 
+priv fn emit_breaker(event: str, key: str, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("resilience", event, .Some(now_ms)) { => [artery.diagnostics.text("key", key)] }
+}
+
+priv fn emit_retry(attempt: u64, delay_ms: u64, error: str) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("resilience", "retry", .None) { => [
+        artery.diagnostics.uint("attempt", attempt),
+        artery.diagnostics.uint("delay_ms", delay_ms),
+        artery.diagnostics.text("error", error),
+    ] }
+}
+
+/// The variant of an error. Published instead of its message, which carries
+/// whatever text the operation failed with.
+priv fn error_kind(e: ResilienceError) -> str {
+    match e {
+        .Timeout { .. } => "timeout"
+        .Operation { .. } => "operation"
+        .RetriesExhausted { .. } => "retries_exhausted"
+        .BrokenCircuit { .. } => "broken_circuit"
+        .FailoverFailed { .. } => "failover_failed"
+        .NoTargets => "no_targets"
+        .BulkheadFull { .. } => "bulkhead_full"
+        .FallbackFailed { .. } => "fallback_failed"
+        .UnknownPolicy { .. } => "unknown_policy"
+    }
+}
+
 priv fn run_result<T, E: Show>(
     policies: [Policy],
     index: u64,
@@ -624,7 +652,7 @@ priv fn run_result<T, E: Show>(
     clock: () -> u64,
     op: () -> Result<T, E>,
     on_event: Event -> (),
-) -> Result<T, ResilienceError> {
+) -> Result<T, ResilienceError> needs { artery.diagnostics.Events } {
     let outcome: Result<T, ResilienceError> = try {
         Result<T, ResilienceError>.Ok(run_chain(policies, index, mut state, clock, op, on_event)?)
     } catch {
@@ -640,7 +668,7 @@ priv fn run_chain<T, E: Show>(
     clock: () -> u64,
     op: () -> Result<T, E>,
     on_event: Event -> (),
-) -> T fails { ResilienceError } {
+) -> T needs { artery.diagnostics.Events } fails { ResilienceError } {
     if index >= policies.len() {
         match op() {
             .Ok(value) => return value,
@@ -657,6 +685,7 @@ priv fn run_chain<T, E: Show>(
             if elapsed >= ms {
                 state.metrics.timeouts += 1
                 on_event(Event { kind: .Timeout, ms, elapsed_ms: elapsed })
+                artery.diagnostics.emit("resilience", "timeout", .Some(ended)) { => [artery.diagnostics.uint("ms", ms), artery.diagnostics.uint("elapsed_ms", elapsed)] }
                 fail ResilienceError.Timeout { ms, elapsed_ms: elapsed }
             }
             match outcome {
@@ -682,6 +711,7 @@ priv fn run_chain<T, E: Show>(
                             let delay = backoff.delay(attempt - 1)
                             state.metrics.retries += 1
                             on_event(Event { kind: .Retry, attempt, delay_ms: delay, error: msg })
+                            emit_retry(attempt, delay, error_kind(e))
                         }
                     }
                 }
@@ -695,6 +725,7 @@ priv fn run_chain<T, E: Show>(
             let admission = state.circuits.admit(key, cfg, now)
             if admission.status == .HalfOpen && admission.probe {
                 on_event(Event { kind: .CircuitHalfOpen, key: key.clone() })
+                emit_breaker("breaker_half_open", key, now)
             }
             if !admission.allow {
                 state.metrics.short_circuited += 1
@@ -710,6 +741,7 @@ priv fn run_chain<T, E: Show>(
                     if status == .Closed && admission.probe {
                         state.metrics.circuit_closed += 1
                         on_event(Event { kind: .CircuitClosed, key: key.clone() })
+                        emit_breaker("breaker_closed", key, recorded_at)
                     }
                     value
                 }
@@ -719,6 +751,7 @@ priv fn run_chain<T, E: Show>(
                     if status == .Open {
                         state.metrics.circuit_opened += 1
                         on_event(Event { kind: .CircuitOpened, key: key.clone() })
+                        emit_breaker("breaker_opened", key, recorded_at)
                     }
                     fail e
                 }
@@ -750,7 +783,7 @@ pub fn execute<T, E: Show>(
     clock: () -> u64,
     op: () -> Result<T, E>,
     on_event: Event -> (),
-) -> T fails { ResilienceError } {
+) -> T needs { artery.diagnostics.Events } fails { ResilienceError } {
     let policies = flatten_policies(policy)
     state.metrics.executions += 1
     let outcome = run_result(policies.view_of(), 0, mut state, clock, op, on_event)
@@ -773,7 +806,7 @@ pub fn execute_log<T, E: Show>(
     clock: () -> u64,
     op: () -> Result<T, E>,
     mut log: EventLog,
-) -> T fails { ResilienceError } {
+) -> T needs { artery.diagnostics.Events } fails { ResilienceError } {
     execute(policy, mut state, clock, op, { e => log.push(e.clone()) })?
 }
 
@@ -785,7 +818,7 @@ pub fn execute_with_fallback<T, E: Show>(
     op: () -> Result<T, E>,
     fallback: () -> Result<T, E>,
     on_event: Event -> (),
-) -> T fails { ResilienceError } {
+) -> T needs { artery.diagnostics.Events } fails { ResilienceError } {
     let outcome: Result<T, ResilienceError> = try {
         Result<T, ResilienceError>.Ok(execute(policy, mut state, clock, op, on_event)?)
     } catch {
@@ -798,7 +831,10 @@ pub fn execute_with_fallback<T, E: Show>(
             state.metrics.fallbacks += 1
             on_event(Event { kind: .Fallback, error: cause.clone() })
             match fallback() {
-                .Ok(value) => value,
+                .Ok(value) => {
+                    artery.diagnostics.emit("resilience", "fallback", .None) { => [artery.diagnostics.text("cause", error_kind(primary))] }
+                    value
+                }
                 .Err(e) => {
                     let msg = std.text.show(e)
                     on_event(Event { kind: .FallbackFailed, error: msg.clone() })
@@ -818,7 +854,7 @@ pub fn failover<T, E: Show>(
     run: str -> Result<T, E>,
     policy_for: str -> Policy,
     on_event: Event -> (),
-) -> T fails { ResilienceError } {
+) -> T needs { artery.diagnostics.Events } fails { ResilienceError } {
     if targets.len() == 0 {
         fail ResilienceError.NoTargets
     }
@@ -872,7 +908,7 @@ pub fn Service.run<T, E: Show>(
     clock: () -> u64,
     op: () -> Result<T, E>,
     on_event: Event -> (),
-) -> T fails { ResilienceError } {
+) -> T needs { artery.diagnostics.Events } fails { ResilienceError } {
     let policy = match s.policies.get_cloned(name) {
         .Some(p) => p,
         .None => fail ResilienceError.UnknownPolicy { name: name.clone() },
@@ -886,7 +922,7 @@ pub fn Service.run_log<T, E: Show>(
     clock: () -> u64,
     op: () -> Result<T, E>,
     mut log: EventLog,
-) -> T fails { ResilienceError } {
+) -> T needs { artery.diagnostics.Events } fails { ResilienceError } {
     let policy = match s.policies.get_cloned(name) {
         .Some(p) => p,
         .None => fail ResilienceError.UnknownPolicy { name: name.clone() },
@@ -901,7 +937,7 @@ pub fn Service.failover_run<T, E: Show>(
     run: str -> Result<T, E>,
     policy_for: str -> Policy,
     on_event: Event -> (),
-) -> T fails { ResilienceError } {
+) -> T needs { artery.diagnostics.Events } fails { ResilienceError } {
     failover(mut s.state, clock, targets, run, policy_for, on_event)?
 }
 

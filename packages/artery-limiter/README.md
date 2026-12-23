@@ -89,6 +89,24 @@ pub fn MultiLimiter.specs(ml: MultiLimiter) -> Vec<MultiSpec>
 pub fn parse_duration_ms(text: str) -> Option<u64>
 ```
 
+## Events
+
+Published through `artery.diagnostics.Events` (channel `artery:limiter:<event>`). Functions that
+publish declare `needs { artery.diagnostics.Events }`; provide `Events.Silent` to ignore them.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `allowed` | a consume stayed within the limit | `key`, `limit`, `remaining`, `consumed`, `available_in` |
+| `blocked` | a consume exceeded the limit, `attempt` or `penalize` refused to run, or `block` was called | same as `allowed` |
+| `penalized` | `increment`, or `penalize` after a failure | same as `allowed` |
+| `reset` | `delete` removed a live key, or `reset`/`clear` emptied a limiter | `key` (only for `delete`) |
+
+Events from a `LimiterManager` (and `MultiLimiter`) also carry `limiter`, the limiter name.
+The key is published as given, so do not build keys from secrets. `penalize` publishes
+`penalized` and then `blocked` when the failure reaches the limit and blocks the key, and
+`reset` when a success clears a live key. `decrement` and `set` publish nothing. `reset` and
+`clear` take no clock, so their events have no timestamp.
+
 ## Behaviour notes
 
 - Fixed window from the first request (`expires_at = now_ms + duration_ms`); a

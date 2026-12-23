@@ -28,7 +28,7 @@ RNG state or caller-supplied).
   `ThresholdRule` / `ThresholdTracker`.
 - `telescope.blood` — `Telescope` recorder/query facade, request/query/
   exception input builders and `Stats`.
-- `telescope_tests.blood` — 37 tests.
+- `telescope_tests.blood` — 41 tests.
 
 ## Public API (condensed signatures)
 
@@ -278,6 +278,27 @@ pub fn encode_json(v: Json) -> str
   client-error endpoint, and the full alert notifier transports (Slack/Discord).
 - Ambient async context (`AsyncLocalStorage`) for trace ids/users/origin: all
   correlation fields are explicit inputs here.
+
+## Events
+
+Published with lib `telescope` through the `Events` service of `artery.diagnostics`.
+The `Telescope.record*` functions, `DiagnosticsWatcher.ingest` and
+`ThresholdTracker.evaluate` declare `needs { artery.diagnostics.Events }`.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `entry_recorded` | The store kept an entry | `id`, `type`, `origin` |
+| `entry_dropped` | An entry was sampled out, or its id was already stored | `type`, `reason` (`sampled`, `duplicate`) |
+| `alert_triggered` | A threshold rule started firing | `rule`, `count`, `min_count`, `window_ms` |
+| `alert_resolved` | A firing rule fell below its threshold | `rule`, `count`, `min_count`, `window_ms` |
+
+Entry content and tags are never published. An entry older than everything in a
+full store is evicted as it is recorded and publishes nothing.
+
+**Feeding telescope from the bus:** a reader that records published events into a
+`Telescope` must skip lib `telescope`. Each recorded entry publishes
+`entry_recorded`, so without the filter telescope feeds itself forever. Return
+`false` from `listening("telescope")` and ignore such events in `publish`.
 
 ## Tests
 

@@ -56,6 +56,19 @@ priv struct Store {
     tag_index: std.Map<str, std.Set<str>>
     max_items: u64
     evictions: u64
+    /// Whether the running operation should note its outcomes.
+    noting: bool
+    /// Outcomes of the running operation, published after the lock is released.
+    notes: Vec<Note>
+}
+
+/// One outcome observed under the store lock. `key` is the physical key.
+priv struct Note {
+    event: str
+    key: str
+    /// Why an entry was evicted: `capacity` or `expired`.
+    reason: Option<str>
+    ttl_ms: Option<u64>
 }
 
 /// A cache handle scoped to a namespace prefix. Handles sharing one store are created
@@ -166,6 +179,29 @@ priv fn unlink_entry_tags(mut s: Store, full: str, move entry: Entry) -> Entry {
 // Store operations (callers hold the store mutex)
 // ---------------------------------------------------------------------------
 
+priv fn note(mut s: Store, event: str, key: str) {
+    if s.noting {
+        s.notes.push(Note { event: event.clone(), key: key.clone(), reason: .None, ttl_ms: .None })
+    }
+}
+
+priv fn note_evict(mut s: Store, key: str, reason: str) {
+    if s.noting {
+        s.notes.push(Note { event: "evict", key: key.clone(), reason: .Some(reason.clone()), ttl_ms: .None })
+    }
+}
+
+priv fn note_set(mut s: Store, key: str, ttl_ms: Option<u64>) {
+    if s.noting {
+        s.notes.push(Note { event: "set", key: key.clone(), reason: .None, ttl_ms })
+    }
+}
+
+/// Note the removal of `entry`: an expired one was evicted, a live one forgotten.
+priv fn note_removed(mut s: Store, key: str, live: bool) {
+    if live { note(mut s, "forget", key) } else { note_evict(mut s, key, "expired") }
+}
+
 /// Remove a full key and clean up its tag links. Returns the removed entry.
 priv fn remove_full(mut s: Store, full: str) -> Option<Entry> {
     let found = s.entries.remove(full)
@@ -185,6 +221,7 @@ priv fn evict_over_capacity(mut s: Store) {
         let .Some(full) = oldest else { break }
         let _ = remove_full(mut s, full)
         s.evictions += 1
+        note_evict(mut s, full, "capacity")
     }
 }
 
@@ -204,12 +241,16 @@ priv fn put_entry(mut s: Store, move full: str, prefix: str, move value: Vec<u8>
 /// new entry is already expired at `now_ms`.
 priv fn store_put(mut s: Store, prefix: str, key: str, move value: Vec<u8>, ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
     let full = prefixed_key(prefix, key)
-    let _ = remove_full(mut s, full)
     let zero_ttl = match ttl_ms {
         .Some(t) => t == 0,
         .None => false
     }
+    if remove_full(mut s, full) is .Some(old) {
+        let live = !expired(old, now_ms)
+        if zero_ttl || !live { note_removed(mut s, full, live) }
+    }
     if zero_ttl { return true }
+    note_set(mut s, full, ttl_ms)
     let expires_at: Option<u64> = match ttl_ms {
         .Some(ttl) => .Some(now_ms.saturating_add(ttl)),
         .None => .None
@@ -226,14 +267,20 @@ priv fn store_get_live(mut s: Store, full: str, now_ms: u64) -> Option<Vec<u8>> 
         .Some(entry) => {
             if expired(entry, now_ms) {
                 let _ = unlink_entry_tags(mut s, full, move entry)
+                note_evict(mut s, full, "expired")
+                note(mut s, "miss", full)
                 Option<Vec<u8>>.None
             } else {
                 let out = entry.value.clone()
                 s.entries.insert(full.clone(), entry)
+                note(mut s, "hit", full)
                 Option<Vec<u8>>.Some(out)
             }
         }
-        .None => Option<Vec<u8>>.None
+        .None => {
+            note(mut s, "miss", full)
+            Option<Vec<u8>>.None
+        }
     }
 }
 
@@ -244,6 +291,7 @@ priv fn store_has_live(mut s: Store, full: str, now_ms: u64) -> bool {
         .Some(entry) => {
             if expired(entry, now_ms) {
                 let _ = unlink_entry_tags(mut s, full, move entry)
+                note_evict(mut s, full, "expired")
                 false
             } else {
                 s.entries.insert(full.clone(), entry)
@@ -262,6 +310,7 @@ priv fn store_delete(mut s: Store, full: str, now_ms: u64) -> bool {
         .Some(entry) => {
             let live = !expired(entry, now_ms)
             let _ = unlink_entry_tags(mut s, full, move entry)
+            note_removed(mut s, full, live)
             live
         }
         .None => false
@@ -275,6 +324,8 @@ priv fn store_pull(mut s: Store, full: str, now_ms: u64) -> Option<Vec<u8>> {
         .Some(entry) => {
             let live = !expired(entry, now_ms)
             let unlinked = unlink_entry_tags(mut s, full, move entry)
+            note(mut s, if live { "hit" } else { "miss" }, full)
+            note_removed(mut s, full, live)
             if live {
                 let Entry { value, .. } = unlinked
                 Option<Vec<u8>>.Some(value)
@@ -282,7 +333,10 @@ priv fn store_pull(mut s: Store, full: str, now_ms: u64) -> Option<Vec<u8>> {
                 Option<Vec<u8>>.None
             }
         }
-        .None => Option<Vec<u8>>.None
+        .None => {
+            note(mut s, "miss", full)
+            Option<Vec<u8>>.None
+        }
     }
 }
 
@@ -294,6 +348,7 @@ priv fn store_touch(mut s: Store, full: str, ttl_ms: Option<u64>, now_ms: u64) -
         .Some(entry) => {
             if expired(entry, now_ms) {
                 let _ = unlink_entry_tags(mut s, full, move entry)
+                note_evict(mut s, full, "expired")
                 false
             } else {
                 let expires_at: Option<u64> = match ttl_ms {
@@ -318,7 +373,10 @@ priv fn clear_prefix(mut s: Store, prefix: str) -> u64 {
     })
     let removed: u64 = 0
     for full in move doomed {
-        if remove_full(mut s, full) is .Some(_) { removed += 1 }
+        if remove_full(mut s, full) is .Some(_) {
+            removed += 1
+            note(mut s, "forget", full)
+        }
     }
     removed
 }
@@ -337,7 +395,9 @@ priv fn invalidate_tag_in_store(mut s: Store, prefix: str, tag: str, now_ms: u64
             for full in move doomed {
                 match remove_full(mut s, full) {
                     .Some(entry) => {
-                        if !expired(entry, now_ms) { removed += 1 }
+                        let live = !expired(entry, now_ms)
+                        note_removed(mut s, full, live)
+                        if live { removed += 1 }
                     }
                     .None => ()
                 }
@@ -356,7 +416,10 @@ priv fn prune_in_store(mut s: Store, now_ms: u64) -> u64 {
     })
     let removed: u64 = 0
     for full in move doomed {
-        if remove_full(mut s, full) is .Some(_) { removed += 1 }
+        if remove_full(mut s, full) is .Some(_) {
+            removed += 1
+            note_evict(mut s, full, "expired")
+        }
     }
     removed
 }
@@ -390,6 +453,32 @@ priv fn decode_utf8(bytes: Option<Vec<u8>>) -> Option<str> {
 // Cache handle
 // ---------------------------------------------------------------------------
 
+/// Start noting outcomes; callers publish them after releasing the lock, so a
+/// subscriber may use the cache.
+priv fn begin_notes(mut s: Store, noting: bool) {
+    s.noting = noting
+}
+
+priv fn take_notes(mut s: Store) -> Vec<Note> {
+    s.noting = false
+    std.mem.take(mut s.notes)
+}
+
+priv fn publish_notes(notes: Vec<Note>, now_ms: Option<u64>) -> () needs { artery.diagnostics.Events } {
+    for n in notes {
+        artery.diagnostics.emit("cache", n.event, now_ms) { =>
+            let fields = [artery.diagnostics.text("key", n.key)]
+            if n.reason is .Some(reason) {
+                fields.push(artery.diagnostics.text("reason", reason))
+            }
+            if n.ttl_ms is .Some(ttl) {
+                fields.push(artery.diagnostics.uint("ttl_ms", ttl))
+            }
+            fields
+        }
+    }
+}
+
 /// Create a cache handle with the default prefix (`"bentocache"`) and capacity (1000).
 pub fn Cache.new() -> Cache {
     Cache.with_options(DEFAULT_PREFIX, DEFAULT_MAX_ITEMS)
@@ -405,6 +494,8 @@ pub fn Cache.with_options(prefix: str, max_items: u64) -> Cache {
             tag_index: std.Map.new<str, std.Set<str>>(),
             max_items,
             evictions: 0
+            noting: false
+            notes: []
         }),
         prefix: sanitize_prefix(prefix)
     }
@@ -435,130 +526,172 @@ pub fn Cache.namespace(c: view Cache, name: str) -> Cache {
 
 /// Get a value as UTF-8 text. Missing, expired, or non-UTF-8 entries return `None`.
 /// A hit marks the key most-recently-used.
-pub fn Cache.get(c: view Cache, key: str, now_ms: u64) -> Option<str> {
+pub fn Cache.get(c: view Cache, key: str, now_ms: u64) -> Option<str> needs { artery.diagnostics.Events } {
     decode_utf8(Cache.get_bytes(c, key, now_ms))
 }
 
 /// Get a value as raw bytes. Missing or expired entries return `None`.
 /// A hit marks the key most-recently-used.
-pub fn Cache.get_bytes(c: view Cache, key: str, now_ms: u64) -> Option<Vec<u8>> {
+pub fn Cache.get_bytes(c: view Cache, key: str, now_ms: u64) -> Option<Vec<u8>> needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
     let full = prefixed_key(prefix, key)
-    std.sync.Shared.with_mutex<Store, Option<Vec<u8>>>(c.inner, |mut s: Store| -> Option<Vec<u8>> {
-        store_get_live(mut s, full, now_ms)
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (Option<Vec<u8>>, Vec<Note>)>(c.inner, |mut s: Store| -> (Option<Vec<u8>>, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = store_get_live(mut s, full, now_ms)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Store a UTF-8 value with an optional TTL (`None` = forever) and tags, returning true.
-pub fn Cache.set(c: view Cache, key: str, value: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
+pub fn Cache.set(c: view Cache, key: str, value: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     let bytes = std.bytes.of_str(value)
     Cache.set_bytes(c, key, bytes, ttl_ms, tags, now_ms)
 }
 
 /// Store raw bytes with an optional TTL (`None` = forever) and tags, returning true.
-pub fn Cache.set_bytes(c: view Cache, key: str, value: [u8], ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
+pub fn Cache.set_bytes(c: view Cache, key: str, value: [u8], ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
     let owned = value.to_vec()
-    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
-        store_put(mut s, prefix, key, move owned, ttl_ms, tags, now_ms)
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (bool, Vec<Note>)>(c.inner, |mut s: Store| -> (bool, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = store_put(mut s, prefix, key, move owned, ttl_ms, tags, now_ms)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Store a UTF-8 value with no expiry (mirrors BentoCache `setForever`).
-pub fn Cache.set_forever(c: view Cache, key: str, value: str, tags: [str], now_ms: u64) -> bool {
+pub fn Cache.set_forever(c: view Cache, key: str, value: str, tags: [str], now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     Cache.set(c, key, value, .None, tags, now_ms)
 }
 
 /// Store several entries under one lock. Each entry carries its own TTL and tags.
 /// Returns the number of entries applied.
-pub fn Cache.mset(c: view Cache, entries: [SetEntry], now_ms: u64) -> u64 {
+pub fn Cache.mset(c: view Cache, entries: [SetEntry], now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
-    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (u64, Vec<Note>)>(c.inner, |mut s: Store| -> (u64, Vec<Note>) {
+        begin_notes(mut s, noting)
         let count: u64 = 0
         for e in entries {
             let bytes = std.bytes.of_str(e.value)
             let _ = store_put(mut s, prefix, e.key, move bytes, e.ttl_ms, e.tags, now_ms)
             count += 1
         }
-        count
+        (count, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Get several values in input order. Missing, expired, or non-UTF-8 entries are `None`.
-pub fn Cache.mget(c: view Cache, keys: [str], now_ms: u64) -> Vec<Option<str>> {
+pub fn Cache.mget(c: view Cache, keys: [str], now_ms: u64) -> Vec<Option<str>> needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
-    std.sync.Shared.with_mutex<Store, Vec<Option<str>>>(c.inner, |mut s: Store| -> Vec<Option<str>> {
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (Vec<Option<str>>, Vec<Note>)>(c.inner, |mut s: Store| -> (Vec<Option<str>>, Vec<Note>) {
+        begin_notes(mut s, noting)
         let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(keys.len())
         for key in keys {
             let full = prefixed_key(prefix, key)
             let bytes = store_get_live(mut s, full, now_ms)
             out.push(decode_utf8(bytes))
         }
-        out
+        (out, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Whether a live entry exists for `key`. Marks the key most-recently-used on a hit.
-pub fn Cache.has(c: view Cache, key: str, now_ms: u64) -> bool {
+pub fn Cache.has(c: view Cache, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
     let full = prefixed_key(prefix, key)
-    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
-        store_has_live(mut s, full, now_ms)
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (bool, Vec<Note>)>(c.inner, |mut s: Store| -> (bool, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = store_has_live(mut s, full, now_ms)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// The inverse of `has` (mirrors BentoCache `missing`).
-pub fn Cache.missing(c: view Cache, key: str, now_ms: u64) -> bool {
+pub fn Cache.missing(c: view Cache, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     !Cache.has(c, key, now_ms)
 }
 
 /// Get a live value and delete its key in one lock. Returns `None` when missing, expired,
 /// or not valid UTF-8 (the key is removed in every case).
-pub fn Cache.pull(c: view Cache, key: str, now_ms: u64) -> Option<str> {
+pub fn Cache.pull(c: view Cache, key: str, now_ms: u64) -> Option<str> needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
     let full = prefixed_key(prefix, key)
-    let bytes = std.sync.Shared.with_mutex<Store, Option<Vec<u8>>>(c.inner, |mut s: Store| -> Option<Vec<u8>> {
-        store_pull(mut s, full, now_ms)
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (Option<Vec<u8>>, Vec<Note>)>(c.inner, |mut s: Store| -> (Option<Vec<u8>>, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = store_pull(mut s, full, now_ms)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    let bytes = done.0
     decode_utf8(bytes)
 }
 
 /// Delete one key. Returns true when a live entry was removed; missing or expired keys
 /// return false (an expired entry is still cleaned up).
-pub fn Cache.delete(c: view Cache, key: str, now_ms: u64) -> bool {
+pub fn Cache.delete(c: view Cache, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
     let full = prefixed_key(prefix, key)
-    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
-        store_delete(mut s, full, now_ms)
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (bool, Vec<Note>)>(c.inner, |mut s: Store| -> (bool, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = store_delete(mut s, full, now_ms)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Delete several keys under one lock. Returns the number of live entries removed.
-pub fn Cache.delete_many(c: view Cache, keys: [str], now_ms: u64) -> u64 {
+pub fn Cache.delete_many(c: view Cache, keys: [str], now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
-    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (u64, Vec<Note>)>(c.inner, |mut s: Store| -> (u64, Vec<Note>) {
+        begin_notes(mut s, noting)
         let removed: u64 = 0
         for key in keys {
             let full = prefixed_key(prefix, key)
             if store_delete(mut s, full, now_ms) { removed += 1 }
         }
-        removed
+        (removed, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Remove every entry in this view's namespace, including nested namespaces, and clean up
 /// their tag links. Returns the number of stored entries removed.
-pub fn Cache.clear(c: view Cache) -> u64 {
+pub fn Cache.clear(c: view Cache) -> u64 needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
-    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
-        clear_prefix(mut s, prefix)
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (u64, Vec<Note>)>(c.inner, |mut s: Store| -> (u64, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = clear_prefix(mut s, prefix)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .None)
+    done.0
 }
 
 /// Return the cached value or compute it with `f` and store it under `key` with `ttl_ms`
 /// and `tags`. The factory runs outside the store lock, so it may call the cache; on a
 /// miss it is called once and its result is written with `set` semantics.
-pub fn Cache.get_or_set(c: view Cache, key: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64, f: () -> str) -> str {
+pub fn Cache.get_or_set(c: view Cache, key: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64, f: () -> str) -> str needs { artery.diagnostics.Events } {
     if Cache.get(c, key, now_ms) is .Some(v) { return v }
     let computed = f()
     let _ = Cache.set(c, key, computed, ttl_ms, tags, now_ms)
@@ -567,23 +700,33 @@ pub fn Cache.get_or_set(c: view Cache, key: str, ttl_ms: Option<u64>, tags: [str
 
 /// Reset a live key's TTL to `ttl_ms` from `now_ms` (and mark it most-recently-used).
 /// Returns false when the key is missing or already expired.
-pub fn Cache.touch(c: view Cache, key: str, ttl_ms: u64, now_ms: u64) -> bool {
+pub fn Cache.touch(c: view Cache, key: str, ttl_ms: u64, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
     let full = prefixed_key(prefix, key)
-    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
-        store_touch(mut s, full, .Some(ttl_ms), now_ms)
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (bool, Vec<Note>)>(c.inner, |mut s: Store| -> (bool, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = store_touch(mut s, full, .Some(ttl_ms), now_ms)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Logically expire a live key right now (mirrors BentoCache `expire`). The entry stays
 /// stored until overwritten, pruned, or lazily removed by a later read. Returns false when
 /// the key was missing or already expired.
-pub fn Cache.expire(c: view Cache, key: str, now_ms: u64) -> bool {
+pub fn Cache.expire(c: view Cache, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
     let full = prefixed_key(prefix, key)
-    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
-        store_touch(mut s, full, .Some(0), now_ms)
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (bool, Vec<Note>)>(c.inner, |mut s: Store| -> (bool, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = store_touch(mut s, full, .Some(0), now_ms)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Invalidate a tag in this view's namespace: every entry stored by this exact namespace
@@ -591,24 +734,34 @@ pub fn Cache.expire(c: view Cache, key: str, now_ms: u64) -> bool {
 /// are isolated per namespace prefix, like BentoCache's namespaced tag keys, so this does
 /// not touch entries set through other views (including nested namespaces). Returns the
 /// number of live entries removed.
-pub fn Cache.delete_by_tag(c: view Cache, tag: str, now_ms: u64) -> u64 {
+pub fn Cache.delete_by_tag(c: view Cache, tag: str, now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
     let prefix = c.prefix.clone()
-    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
-        invalidate_tag_in_store(mut s, prefix, tag, now_ms)
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (u64, Vec<Note>)>(c.inner, |mut s: Store| -> (u64, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = invalidate_tag_in_store(mut s, prefix, tag, now_ms)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Alias of `delete_by_tag`.
-pub fn Cache.invalidate_tag(c: view Cache, tag: str, now_ms: u64) -> u64 {
+pub fn Cache.invalidate_tag(c: view Cache, tag: str, now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
     Cache.delete_by_tag(c, tag, now_ms)
 }
 
 /// Remove every expired entry in the whole store (all namespaces), cleaning tag links.
 /// Returns the number of entries removed.
-pub fn Cache.prune(c: view Cache, now_ms: u64) -> u64 {
-    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
-        prune_in_store(mut s, now_ms)
+pub fn Cache.prune(c: view Cache, now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
+    let noting = artery.diagnostics.Events.listening("cache")
+    let done = std.sync.Shared.with_mutex<Store, (u64, Vec<Note>)>(c.inner, |mut s: Store| -> (u64, Vec<Note>) {
+        begin_notes(mut s, noting)
+        let result = prune_in_store(mut s, now_ms)
+        (result, take_notes(mut s))
     })
+    publish_notes(done.1, .Some(now_ms))
+    done.0
 }
 
 /// Number of live entries in this view's namespace (the view and nested namespaces).
@@ -709,7 +862,7 @@ pub fn Manager.namespace(m: Manager, name: str) -> Option<Cache> {
 }
 
 /// Clear every store, returning the total number of entries removed.
-pub fn Manager.clear_all(m: Manager) -> u64 {
+pub fn Manager.clear_all(m: Manager) -> u64 needs { artery.diagnostics.Events } {
     let total: u64 = 0
     let all: [NamedStore] = m.stores.view_linear()
     for i in 0..all.len() {
@@ -719,7 +872,7 @@ pub fn Manager.clear_all(m: Manager) -> u64 {
 }
 
 /// `Cache.get` on the default store.
-pub fn Manager.get(m: Manager, key: str, now_ms: u64) -> Option<str> {
+pub fn Manager.get(m: Manager, key: str, now_ms: u64) -> Option<str> needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.get(c, key, now_ms),
         .None => .None
@@ -727,7 +880,7 @@ pub fn Manager.get(m: Manager, key: str, now_ms: u64) -> Option<str> {
 }
 
 /// `Cache.get_bytes` on the default store.
-pub fn Manager.get_bytes(m: Manager, key: str, now_ms: u64) -> Option<Vec<u8>> {
+pub fn Manager.get_bytes(m: Manager, key: str, now_ms: u64) -> Option<Vec<u8>> needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.get_bytes(c, key, now_ms),
         .None => .None
@@ -735,7 +888,7 @@ pub fn Manager.get_bytes(m: Manager, key: str, now_ms: u64) -> Option<Vec<u8>> {
 }
 
 /// `Cache.set` on the default store.
-pub fn Manager.set(m: Manager, key: str, value: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
+pub fn Manager.set(m: Manager, key: str, value: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.set(c, key, value, ttl_ms, tags, now_ms),
         .None => false
@@ -743,7 +896,7 @@ pub fn Manager.set(m: Manager, key: str, value: str, ttl_ms: Option<u64>, tags: 
 }
 
 /// `Cache.set_bytes` on the default store.
-pub fn Manager.set_bytes(m: Manager, key: str, value: [u8], ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
+pub fn Manager.set_bytes(m: Manager, key: str, value: [u8], ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.set_bytes(c, key, value, ttl_ms, tags, now_ms),
         .None => false
@@ -751,7 +904,7 @@ pub fn Manager.set_bytes(m: Manager, key: str, value: [u8], ttl_ms: Option<u64>,
 }
 
 /// `Cache.set_forever` on the default store.
-pub fn Manager.set_forever(m: Manager, key: str, value: str, tags: [str], now_ms: u64) -> bool {
+pub fn Manager.set_forever(m: Manager, key: str, value: str, tags: [str], now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.set_forever(c, key, value, tags, now_ms),
         .None => false
@@ -759,7 +912,7 @@ pub fn Manager.set_forever(m: Manager, key: str, value: str, tags: [str], now_ms
 }
 
 /// `Cache.mset` on the default store.
-pub fn Manager.mset(m: Manager, entries: [SetEntry], now_ms: u64) -> u64 {
+pub fn Manager.mset(m: Manager, entries: [SetEntry], now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.mset(c, entries, now_ms),
         .None => 0
@@ -767,7 +920,7 @@ pub fn Manager.mset(m: Manager, entries: [SetEntry], now_ms: u64) -> u64 {
 }
 
 /// `Cache.mget` on the default store.
-pub fn Manager.mget(m: Manager, keys: [str], now_ms: u64) -> Vec<Option<str>> {
+pub fn Manager.mget(m: Manager, keys: [str], now_ms: u64) -> Vec<Option<str>> needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.mget(c, keys, now_ms),
         .None => {
@@ -781,7 +934,7 @@ pub fn Manager.mget(m: Manager, keys: [str], now_ms: u64) -> Vec<Option<str>> {
 }
 
 /// `Cache.has` on the default store.
-pub fn Manager.has(m: Manager, key: str, now_ms: u64) -> bool {
+pub fn Manager.has(m: Manager, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.has(c, key, now_ms),
         .None => false
@@ -789,12 +942,12 @@ pub fn Manager.has(m: Manager, key: str, now_ms: u64) -> bool {
 }
 
 /// `Cache.missing` on the default store.
-pub fn Manager.missing(m: Manager, key: str, now_ms: u64) -> bool {
+pub fn Manager.missing(m: Manager, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     !Manager.has(m, key, now_ms)
 }
 
 /// `Cache.pull` on the default store.
-pub fn Manager.pull(m: Manager, key: str, now_ms: u64) -> Option<str> {
+pub fn Manager.pull(m: Manager, key: str, now_ms: u64) -> Option<str> needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.pull(c, key, now_ms),
         .None => .None
@@ -802,7 +955,7 @@ pub fn Manager.pull(m: Manager, key: str, now_ms: u64) -> Option<str> {
 }
 
 /// `Cache.delete` on the default store.
-pub fn Manager.delete(m: Manager, key: str, now_ms: u64) -> bool {
+pub fn Manager.delete(m: Manager, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.delete(c, key, now_ms),
         .None => false
@@ -810,7 +963,7 @@ pub fn Manager.delete(m: Manager, key: str, now_ms: u64) -> bool {
 }
 
 /// `Cache.delete_many` on the default store.
-pub fn Manager.delete_many(m: Manager, keys: [str], now_ms: u64) -> u64 {
+pub fn Manager.delete_many(m: Manager, keys: [str], now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.delete_many(c, keys, now_ms),
         .None => 0
@@ -818,7 +971,7 @@ pub fn Manager.delete_many(m: Manager, keys: [str], now_ms: u64) -> u64 {
 }
 
 /// `Cache.clear` on the default store.
-pub fn Manager.clear(m: Manager) -> u64 {
+pub fn Manager.clear(m: Manager) -> u64 needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.clear(c),
         .None => 0
@@ -826,7 +979,7 @@ pub fn Manager.clear(m: Manager) -> u64 {
 }
 
 /// `Cache.get_or_set` on the default store.
-pub fn Manager.get_or_set(m: Manager, key: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64, f: () -> str) -> str {
+pub fn Manager.get_or_set(m: Manager, key: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64, f: () -> str) -> str needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.get_or_set(c, key, ttl_ms, tags, now_ms, f),
         .None => f()
@@ -834,7 +987,7 @@ pub fn Manager.get_or_set(m: Manager, key: str, ttl_ms: Option<u64>, tags: [str]
 }
 
 /// `Cache.touch` on the default store.
-pub fn Manager.touch(m: Manager, key: str, ttl_ms: u64, now_ms: u64) -> bool {
+pub fn Manager.touch(m: Manager, key: str, ttl_ms: u64, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.touch(c, key, ttl_ms, now_ms),
         .None => false
@@ -842,7 +995,7 @@ pub fn Manager.touch(m: Manager, key: str, ttl_ms: u64, now_ms: u64) -> bool {
 }
 
 /// `Cache.expire` on the default store.
-pub fn Manager.expire(m: Manager, key: str, now_ms: u64) -> bool {
+pub fn Manager.expire(m: Manager, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.expire(c, key, now_ms),
         .None => false
@@ -850,7 +1003,7 @@ pub fn Manager.expire(m: Manager, key: str, now_ms: u64) -> bool {
 }
 
 /// `Cache.delete_by_tag` on the default store.
-pub fn Manager.delete_by_tag(m: Manager, tag: str, now_ms: u64) -> u64 {
+pub fn Manager.delete_by_tag(m: Manager, tag: str, now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.delete_by_tag(c, tag, now_ms),
         .None => 0
@@ -858,12 +1011,12 @@ pub fn Manager.delete_by_tag(m: Manager, tag: str, now_ms: u64) -> u64 {
 }
 
 /// `Cache.invalidate_tag` on the default store.
-pub fn Manager.invalidate_tag(m: Manager, tag: str, now_ms: u64) -> u64 {
+pub fn Manager.invalidate_tag(m: Manager, tag: str, now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
     Manager.delete_by_tag(m, tag, now_ms)
 }
 
 /// `Cache.prune` on the default store's whole shared store.
-pub fn Manager.prune(m: Manager, now_ms: u64) -> u64 {
+pub fn Manager.prune(m: Manager, now_ms: u64) -> u64 needs { artery.diagnostics.Events } {
     match Manager.use(m, m.default_name) {
         .Some(c) => Cache.prune(c, now_ms),
         .None => 0

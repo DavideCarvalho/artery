@@ -534,7 +534,33 @@ pub fn compute_worktree_port_offset(worktree_name: str) -> u64 {
 }
 
 /// Resolves host ports for a set of port definitions keyed by env var name.
-pub fn resolve_host_ports(ports: Vec<PortDef>, offset: u64) -> Map<str, u64> {
+pub fn resolve_host_ports(ports: Vec<PortDef>, offset: u64) -> Map<str, u64> needs { artery.diagnostics.Events } {
+    let resolved = offset_ports(ports, offset)
+    for port in ports {
+        let host = port.base_port + offset
+        emit_port(.Some(port.env_var.clone()), host, host, false)
+    }
+    resolved
+}
+
+/// One host port was picked. `env_var` is absent when the caller asked for a
+/// bare port.
+priv fn emit_port(env_var: Option<str>, preferred: u64, port: u64, collided: bool) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("sail", "port_resolved", .None) { =>
+        let fields = [
+            artery.diagnostics.uint("port", port),
+            artery.diagnostics.uint("preferred", preferred),
+            artery.diagnostics.flag("collided", collided),
+        ]
+        if env_var is .Some(name) {
+            fields.push(artery.diagnostics.text("env_var", name))
+        }
+        fields
+    }
+}
+
+/// Host ports as a pure lookup, for callers that only describe a stack.
+priv fn offset_ports(ports: Vec<PortDef>, offset: u64) -> Map<str, u64> {
     let resolved: Map<str, u64> = Map.new()
     for port in ports {
         resolved.insert(port.env_var.clone(), port.base_port + offset)
@@ -554,7 +580,13 @@ pub fn resolve_container_ports(ports: Vec<PortDef>) -> Map<str, u64> {
 /// Resolve a single host port, scanning upward past caller-supplied occupied
 /// ports and ports already assigned in this call. Deterministic: same inputs,
 /// same output. `preferred` is `base_port + offset`.
-pub fn allocate_free_port(preferred: u64, occupied: Vec<u64>) -> u64 {
+pub fn allocate_free_port(preferred: u64, occupied: Vec<u64>) -> u64 needs { artery.diagnostics.Events } {
+    let port = scan_free_port(preferred, occupied)
+    emit_port(.None, preferred, port, occupied.contains(preferred))
+    port
+}
+
+priv fn scan_free_port(preferred: u64, occupied: Vec<u64>) -> u64 {
     let candidate: u64 = preferred
     while occupied.contains(candidate) && candidate < 65535 {
         candidate += 1
@@ -565,7 +597,7 @@ pub fn allocate_free_port(preferred: u64, occupied: Vec<u64>) -> u64 {
 /// Resolve host ports with deterministic collision handling: each port starts
 /// at `base_port + offset` and scans upward until it finds a port that is not
 /// in `occupied` and not already handed out to an earlier port definition.
-pub fn resolve_host_ports_avoiding(ports: Vec<PortDef>, offset: u64, occupied: Vec<u64>) -> Map<str, u64> {
+pub fn resolve_host_ports_avoiding(ports: Vec<PortDef>, offset: u64, occupied: Vec<u64>) -> Map<str, u64> needs { artery.diagnostics.Events } {
     let taken: Vec<u64> = []
     for v in occupied {
         taken.push(v)
@@ -573,7 +605,8 @@ pub fn resolve_host_ports_avoiding(ports: Vec<PortDef>, offset: u64, occupied: V
     let resolved: Map<str, u64> = Map.new()
     for port in ports {
         let preferred: u64 = port.base_port + offset
-        let chosen: u64 = allocate_free_port(preferred, taken)
+        let chosen: u64 = scan_free_port(preferred, taken)
+        emit_port(.Some(port.env_var.clone()), preferred, chosen, taken.contains(preferred))
         taken.push(chosen)
         resolved.insert(port.env_var.clone(), chosen)
     }
@@ -1584,9 +1617,12 @@ pub fn resolve_port_from_files(
     node_env: Option<str>,
     worktree_name: Option<str>,
     explicit_port: Option<u64>,
-) -> ResolvedPort {
+) -> ResolvedPort needs { artery.diagnostics.Events } {
     match explicit_port {
-        .Some(p) if p > 0 => return ResolvedPort { port: p, base_port: p, offset: 0 },
+        .Some(p) if p > 0 => {
+            emit_port(.Some("PORT"), p, p, false)
+            return ResolvedPort { port: p, base_port: p, offset: 0 }
+        }
         _ => {}
     }
     let candidates = dot_env_candidates(node_env)
@@ -1616,7 +1652,9 @@ pub fn resolve_port_from_files(
         .Some(name) if name.len() > 0 => compute_worktree_port_offset(name),
         _ => 0
     }
-    ResolvedPort { port: base_port + offset, base_port, offset }
+    let port = base_port + offset
+    emit_port(.Some("PORT"), port, port, false)
+    ResolvedPort { port, base_port, offset }
 }
 
 // ---------------------------------------------------------------------------
@@ -1775,8 +1813,23 @@ priv fn unique_services(services: Vec<ServiceName>) -> Vec<ServiceName> {
     out
 }
 
+/// Only service names are published: images, environment and commands may hold
+/// credentials.
+priv fn emit_compose(services: Vec<ServiceName>, app: bool) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("sail", "compose_generated", .None) { =>
+        let names: Vec<artery.diagnostics.Payload> = []
+        for name in services {
+            names.push(artery.diagnostics.Payload.Text(service_key(name)))
+        }
+        [
+            artery.diagnostics.Field { key: "services", value: artery.diagnostics.Payload.List(names) },
+            artery.diagnostics.flag("app", app),
+        ]
+    }
+}
+
 /// Generates a fresh compose file for the given services.
-pub fn generate_compose_file(services: Vec<ServiceName>, options: ComposeOptions) -> str {
+pub fn generate_compose_file(services: Vec<ServiceName>, options: ComposeOptions) -> str needs { artery.diagnostics.Events } {
     let list = unique_services(services)
     let out = std.bytes.Bytes.new()
     out.push_str(COMPOSE_HEADER)
@@ -1817,6 +1870,7 @@ pub fn generate_compose_file(services: Vec<ServiceName>, options: ComposeOptions
             push_config_block(mut out, c)
         }
     }
+    emit_compose(list, false)
     out.to_str() ?? ""
 }
 
@@ -2196,7 +2250,7 @@ pub fn app_network_env(name: ServiceName) -> Vec<(str, str)> {
 /// services. The app gets `depends_on` every selected service, its network
 /// env derived from each service using container ports and service hostnames,
 /// and optional networks attached to all services.
-pub fn generate_app_compose_file(services: Vec<ServiceName>, options: AppComposeOptions) -> str {
+pub fn generate_app_compose_file(services: Vec<ServiceName>, options: AppComposeOptions) -> str needs { artery.diagnostics.Events } {
     let list = unique_services(services)
     let networks: Vec<str> = []
     for n in options.networks {
@@ -2317,6 +2371,7 @@ pub fn generate_app_compose_file(services: Vec<ServiceName>, options: AppCompose
             out.push_str(":\n    driver: bridge\n")
         }
     }
+    emit_compose(list, true)
     out.to_str() ?? ""
 }
 
@@ -2690,7 +2745,7 @@ pub fn build_stack_info(context: SailContext, services: Vec<ServiceName>, option
     let service_infos: Vec<SailServiceInfo> = []
     let app_env: Vec<(str, str)> = []
     for name in services {
-        let host_ports = resolve_host_ports(service_ports(name), context.port_offset)
+        let host_ports = offset_ports(service_ports(name), context.port_offset)
         let port_infos: Vec<ServicePortInfo> = []
         for port in service_ports(name) {
             port_infos.push(ServicePortInfo {
