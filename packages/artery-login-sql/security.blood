@@ -1,0 +1,190 @@
+namespace artery.login.sql
+
+// `artery.login.SecurityStore` over the same database as `SqlLogins`.
+
+/// How many versions `security_migrations` takes.
+pub const SECURITY_MIGRATION_COUNT: i64 = 1
+
+/// The tables of the second factor and of linked accounts, numbered `first`: the next number your
+/// app has not used. `migrations` must have run before them. Once a database has a higher number,
+/// Blood refuses a lower one, so never go back and give these a number in the middle.
+pub fn security_migrations(first: i64, dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let up: str = match dialect {
+        .Sqlite => security_schema("TEXT")
+        .Postgres => security_schema("TEXT COLLATE \"C\"")
+        _ => "artery.login has SQL for SQLite and PostgreSQL only"
+    }
+    [sql.Migration { version: first, name: "artery_login_security", up }]
+}
+
+fn security_schema(text: str) -> str {
+    std.text.join([
+        "CREATE TABLE artery_login_totp (user_id BIGINT PRIMARY KEY, secret TEXT NOT NULL, confirmed BIGINT NOT NULL, last_step BIGINT NOT NULL, recovery TEXT NOT NULL)",
+        "CREATE TABLE artery_login_identities (provider $text NOT NULL, subject $text NOT NULL, user_id BIGINT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (provider, subject))",
+        "CREATE UNIQUE INDEX artery_login_identities_user ON artery_login_identities (user_id, provider)",
+    ], "; ")
+}
+
+@derive(sql.Row)
+priv struct TotpFields {
+    user_id: i64
+    secret: str
+    confirmed: i64
+    last_step: i64
+    recovery: str
+}
+
+@derive(sql.Row)
+priv struct IdentityFields {
+    provider: str
+    subject: str
+    user_id: i64
+    email: str
+}
+
+priv fn totp_of(user_id: u64) -> Option<artery.login.TotpRow> needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let found = done(try sql"SELECT user_id, secret, confirmed, last_step, recovery FROM artery_login_totp WHERE user_id = $user".query_opt<TotpFields>())?
+    let .Some(f) = found else { return .None }
+    .Some(artery.login.TotpRow {
+        user_id: f.user_id.to_u64(), secret: f.secret.clone(), confirmed: f.confirmed != 0
+        last_step: f.last_step.to_u64(), recovery: f.recovery.clone()
+    })
+}
+
+priv fn begin_totp(user_id: u64, secret: str) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let changed = done(try sql"INSERT INTO artery_login_totp (user_id, secret, confirmed, last_step, recovery) VALUES ($user, $secret, 0, 0, '') ON CONFLICT (user_id) DO UPDATE SET secret = excluded.secret WHERE artery_login_totp.confirmed = 0".exec())?
+    changed == 1
+}
+
+priv fn turn_on(user_id: u64, secret: str, step: u64, recovery: str) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let at = step.to_i64()
+    let changed = done(try sql"UPDATE artery_login_totp SET confirmed = 1, last_step = $at, recovery = $recovery WHERE user_id = $user AND confirmed = 0 AND secret = $secret".exec())?
+    changed == 1
+}
+
+priv fn spend_step(user_id: u64, step: u64) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let at = step.to_i64()
+    // One statement: of two requests with one code, one changes the row.
+    let changed = done(try sql"UPDATE artery_login_totp SET last_step = $at WHERE user_id = $user AND confirmed = 1 AND last_step < $at".exec())?
+    changed == 1
+}
+
+priv fn replace_recovery(user_id: u64, expected: str, next: str) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let changed = done(try sql"UPDATE artery_login_totp SET recovery = $next WHERE user_id = $user AND confirmed = 1 AND recovery = $expected".exec())?
+    changed == 1
+}
+
+priv fn drop_totp(user_id: u64) -> () needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let _ = done(try sql"DELETE FROM artery_login_totp WHERE user_id = $user".exec())?
+}
+
+priv fn identity_row(f: IdentityFields) -> artery.login.IdentityRow {
+    artery.login.IdentityRow { provider: f.provider.clone(), subject: f.subject.clone(), user_id: f.user_id.to_u64(), email: f.email.clone() }
+}
+
+priv fn find_identity(provider: str, subject: str) -> Option<artery.login.IdentityRow> needs { sql.Db } fails { artery.login.StoreError } {
+    let found = done(try sql"SELECT provider, subject, user_id, email FROM artery_login_identities WHERE provider = $provider AND subject = $subject".query_opt<IdentityFields>())?
+    match found {
+        .Some(f) => .Some(identity_row(f))
+        .None => .None
+    }
+}
+
+priv fn all_identities(user_id: u64) -> Vec<artery.login.IdentityRow> needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let rows = done(try sql"SELECT provider, subject, user_id, email FROM artery_login_identities WHERE user_id = $user ORDER BY provider".query_as<IdentityFields>())?
+    let out: Vec<artery.login.IdentityRow> = []
+    for i in 0..rows.len() { out.push(identity_row(rows[i])) }
+    out
+}
+
+priv fn insert_identity(i: artery.login.IdentityRow) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let user = i.user_id.to_i64()
+    // Without a target: either of the two unique keys refuses it.
+    let changed = done(try sql"INSERT INTO artery_login_identities (provider, subject, user_id, email) VALUES (${i.provider}, ${i.subject}, $user, ${i.email}) ON CONFLICT DO NOTHING".exec())?
+    changed == 1
+}
+
+priv fn drop_identity(user_id: u64, provider: str) -> () needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let _ = done(try sql"DELETE FROM artery_login_identities WHERE user_id = $user AND provider = $provider".exec())?
+}
+
+priv fn user_sessions(user_id: u64) -> Vec<artery.login.SessionRow> needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let rows = done(try sql"SELECT hash, user_id, version, created_ms, seen_ms, expires_ms FROM artery_sessions WHERE user_id = $user ORDER BY created_ms".query_as<SessionFields>())?
+    let out: Vec<artery.login.SessionRow> = []
+    for i in 0..rows.len() {
+        out.push(artery.login.SessionRow {
+            hash: rows[i].hash.clone(), user_id: rows[i].user_id.to_u64(), version: rows[i].version.to_u64()
+            created_ms: rows[i].created_ms.to_u64(), seen_ms: rows[i].seen_ms.to_u64(), expires_ms: rows[i].expires_ms.to_u64()
+        })
+    }
+    out
+}
+
+priv fn drop_links(user_id: u64, prefix: str) -> () needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let length = prefix.len().to_i64()
+    let _ = done(try sql"DELETE FROM artery_login_tokens WHERE user_id = $user AND substr(kind, 1, CAST($length AS INTEGER)) = $prefix".exec())?
+}
+
+priv fn move_email(id: u64, version: u64, email: str) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let key = id.to_i64()
+    let at = version.to_i64()
+    let written: Result<i64, sql.Error> = try sql"UPDATE artery_users SET email = $email, version = version + 1 WHERE id = $key AND version = $at AND confirmed = 1 AND NOT EXISTS (SELECT 1 FROM artery_users AS other WHERE other.email = $email)".exec()
+    let changed: i64 = match move written {
+        .Ok(count) => count
+        // Somebody took the address between the look and the write: the unique key refused.
+        .Err(_) => {
+            if by_email(email)?.is_none() { fail artery.login.StoreError.Unavailable }
+            0
+        }
+    }
+    if changed != 1 { return false }
+    let _ = done(try sql"DELETE FROM artery_sessions WHERE user_id = $key AND version <= $at".exec())?
+    let _ = done(try sql"DELETE FROM artery_login_tokens WHERE user_id = $key AND version <= $at".exec())?
+    true
+}
+
+priv fn drop_account(id: u64, email: str) -> () needs { sql.Db } fails { artery.login.StoreError } {
+    let key = id.to_i64()
+    // The account first: from here on nothing else of it signs in, wherever this stops.
+    let _ = done(try sql"DELETE FROM artery_users WHERE id = $key".exec())?
+    let _ = done(try sql"DELETE FROM artery_sessions WHERE user_id = $key".exec())?
+    let _ = done(try sql"DELETE FROM artery_login_tokens WHERE user_id = $key".exec())?
+    let _ = done(try sql"DELETE FROM artery_login_totp WHERE user_id = $key".exec())?
+    let _ = done(try sql"DELETE FROM artery_login_identities WHERE user_id = $key".exec())?
+    let _ = done(try sql"DELETE FROM artery_login_limits WHERE subject = $email".exec())?
+}
+
+/// `artery.login.SecurityStore`, on the database `SqlLogins` is on. Like it, not inside a
+/// transaction of your own.
+pub layer SqlSecurity: artery.login.SecurityStore needs { sql.Db } {
+    fn totp(user_id: u64) -> Option<artery.login.TotpRow> fails { artery.login.StoreError } { totp_of(user_id)? }
+    fn start_totp(user_id: u64, secret: str) -> bool fails { artery.login.StoreError } { begin_totp(user_id, secret)? }
+    fn confirm_totp(user_id: u64, secret: str, step: u64, recovery: str) -> bool fails { artery.login.StoreError } {
+        turn_on(user_id, secret, step, recovery)?
+    }
+    fn use_step(user_id: u64, step: u64) -> bool fails { artery.login.StoreError } { spend_step(user_id, step)? }
+    fn swap_recovery(user_id: u64, expected: str, next: str) -> bool fails { artery.login.StoreError } {
+        replace_recovery(user_id, expected, next)?
+    }
+    fn delete_totp(user_id: u64) -> () fails { artery.login.StoreError } { drop_totp(user_id)? }
+    fn identity(provider: str, subject: str) -> Option<artery.login.IdentityRow> fails { artery.login.StoreError } {
+        find_identity(provider, subject)?
+    }
+    fn identities(user_id: u64) -> Vec<artery.login.IdentityRow> fails { artery.login.StoreError } { all_identities(user_id)? }
+    fn add_identity(identity: artery.login.IdentityRow) -> bool fails { artery.login.StoreError } { insert_identity(identity)? }
+    fn delete_identity(user_id: u64, provider: str) -> () fails { artery.login.StoreError } { drop_identity(user_id, provider)? }
+    fn sessions_of(user_id: u64) -> Vec<artery.login.SessionRow> fails { artery.login.StoreError } { user_sessions(user_id)? }
+    fn delete_links(user_id: u64, prefix: str) -> () fails { artery.login.StoreError } { drop_links(user_id, prefix)? }
+    fn change_email(id: u64, version: u64, email: str) -> bool fails { artery.login.StoreError } { move_email(id, version, email)? }
+    fn delete_account(id: u64, email: str) -> () fails { artery.login.StoreError } { drop_account(id, email)? }
+}

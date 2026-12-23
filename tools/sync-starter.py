@@ -82,6 +82,9 @@ def grants_for(starter_manifest):
     for via, caps in re.findall(r"Grant\s*\{\s*via:\s*\[([^\]]*)\],\s*caps:\s*\[([^\]]*)\]", workspace):
         blood_grants.append((re.findall(r'"([^"]+)"', via), caps.strip()))
 
+    # `http` takes `tls`. workspace.blood cannot grant it: `artery.login.oauth` lists `tls` itself.
+    blood_grants.append((["http", "tls"], ".Fs"))
+
     found = {}
 
     def inside_blood(way):

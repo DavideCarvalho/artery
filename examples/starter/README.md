@@ -47,6 +47,14 @@ operation, `artery.login.Login` to the controller's `needs`, and:
 let user = artery.login.require(ctx)?
 ```
 
+## Account page and other ways to sign in
+
+Set `AUTH_KEY` (`head -c 32 /dev/urandom | base64`) for `/account`: a second factor, sessions, a new
+e-mail address and deleting the account. Set `GOOGLE_CLIENT_ID`/`_SECRET`, `GITHUB_CLIENT_ID`/`_SECRET`
+or `OIDC_ISSUER`/`OIDC_CLIENT_ID`/`_SECRET` for a button on the sign in page: see `.env.example`.
+The code is in `account.blood`, the pages in `account-pages/`. Without any of them the app looks as
+it did. Keep `AUTH_KEY`: whoever turned a second factor on needs it to sign in.
+
 E-mails are printed in the terminal. To send them, put `artery.mail.smtp.Smtp` in place of
 `artery.mail.terminal.Terminal` in `workers.blood`, add the package to `package.blood` as its
 README says, and add what it `needs` to the functions of `workers.blood`.

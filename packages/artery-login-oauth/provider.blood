@@ -1,0 +1,169 @@
+namespace artery.login.oauth
+
+/// A service people sign in with. Make one with `google`, `github`, `discover` or `oidc`.
+pub struct Provider {
+    /// In the routes: `/auth/oauth/<name>`. Letters, digits and `-`. It is kept with each linked
+    /// account, so do not change it.
+    pub name: str
+    /// On the button.
+    pub label: str
+    pub client_id: str
+    pub client_secret: str
+    /// What the ID token must say issued it. `""` for GitHub, which has none.
+    pub issuer: str
+    pub auth_url: str
+    pub token_url: str
+    /// The keys of the ID token's signature.
+    pub jwks_url: str = ""
+    /// GitHub's API, where its e-mail addresses are read.
+    pub api_url: str = ""
+    pub scopes: str = "openid email"
+    /// Send the client secret in the `Authorization` header and not in the form.
+    pub basic_auth: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum OAuthError {
+    /// The provider did not answer, or not with what was asked.
+    Provider
+    /// The ID token is not one to believe.
+    BadToken
+}
+
+pub fn google(client_id: str, client_secret: str) -> Provider {
+    Provider {
+        name: "google", label: "Google", client_id: client_id.clone(), client_secret: client_secret.clone()
+        issuer: "https://accounts.google.com"
+        auth_url: "https://accounts.google.com/o/oauth2/v2/auth"
+        token_url: "https://oauth2.googleapis.com/token"
+        jwks_url: "https://www.googleapis.com/oauth2/v3/certs"
+    }
+}
+
+pub fn github(client_id: str, client_secret: str) -> Provider {
+    Provider {
+        name: "github", label: "GitHub", client_id: client_id.clone(), client_secret: client_secret.clone()
+        issuer: ""
+        auth_url: "https://github.com/login/oauth/authorize"
+        token_url: "https://github.com/login/oauth/access_token"
+        api_url: "https://api.github.com"
+        scopes: "read:user user:email"
+    }
+}
+
+/// `https`, or plain http to this machine, for a provider run while developing.
+fn safe_url(url: str) -> bool {
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b >= 127 { return false }
+    }
+    if url.starts_with("https://") { return url.len() > 8 }
+    if !url.starts_with("http://") { return false }
+    let rest: str = url[7..url.len()].clone()
+    let end: u64 = rest.find("/") ?? rest.len()
+    let host: str = rest[0..end].clone()
+    if host.contains("@") { return false }
+    let colon: u64 = host.find(":") ?? host.len()
+    let name: str = host[0..colon].clone()
+    name == "127.0.0.1" || name == "localhost"
+}
+
+/// Whether the name fits in a route and every address is one to send a secret to. A provider
+/// that is not is left out.
+pub fn Provider.usable(p: Provider) -> bool {
+    if p.name.is_empty() || p.name.len() > 32 || p.client_id.is_empty() { return false }
+    for i in 0..p.name.len() {
+        let b = p.name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    if !safe_url(p.auth_url) || !safe_url(p.token_url) { return false }
+    if p.issuer.is_empty() { safe_url(p.api_url) } else { safe_url(p.jwks_url) }
+}
+
+/// What the provider knows your app as, and what your app calls the provider.
+pub struct Registration {
+    /// `Provider.name`.
+    pub name: str
+    pub label: str
+    pub client_id: str
+    pub client_secret: str
+}
+
+/// Read an OpenID Connect provider's own description, at `<issuer>/.well-known/openid-configuration`.
+/// Call it once when the app starts.
+pub fn discover(issuer: str, registered: Registration) -> Provider
+    needs { http.Client } fails { OAuthError }
+{
+    if !safe_url(issuer) { fail OAuthError.Provider }
+    let cut: u64 = if issuer.ends_with("/") { issuer.len() - 1 } else { issuer.len() }
+    let base: str = issuer[0..cut].clone()
+    let body = fetch(http.ClientRequest.get("$base/.well-known/openid-configuration"))?
+    let found: Result<Provider, std.json.Bad> = try described(body.view_of(), registered)
+    let provider: Provider = match move found {
+        .Ok(p) => p
+        .Err(_) => fail OAuthError.Provider
+    }
+    // A description that names another issuer is another provider's.
+    if provider.issuer != issuer || !provider.usable() { fail OAuthError.Provider }
+    provider
+}
+
+fn described(body: [u8], registered: Registration) -> Provider fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(body)
+    let post = false
+    let basic = false
+    let listed = doc.opt_field("token_endpoint_auth_methods_supported")?
+    if listed is .Some(found) {
+        let methods = found
+        while methods.next_elem()? is .Some(one) {
+            let method: str = one.as_str()?
+            if method == "client_secret_post" { post = true }
+            if method == "client_secret_basic" { basic = true }
+        }
+    }
+    Provider {
+        name: registered.name.clone(), label: registered.label.clone()
+        client_id: registered.client_id.clone(), client_secret: registered.client_secret.clone()
+        issuer: doc.field("issuer")?.as_str()?
+        auth_url: doc.field("authorization_endpoint")?.as_str()?
+        token_url: doc.field("token_endpoint")?.as_str()?
+        jwks_url: doc.field("jwks_uri")?.as_str()?
+        // With no list, the standard says the header.
+        basic_auth: !post && (basic || listed.is_none())
+    }
+}
+
+// ── Talking to it ────────────────────────────────────────────────────────────
+
+/// The most bytes read from a provider.
+const MAX_ANSWER: u64 = 262_144
+
+/// The body of a 200. A redirect is not followed: the client secret goes where it was configured.
+fn fetch(move request: http.ClientRequest) -> Vec<u8> needs { http.Client } fails { OAuthError } {
+    let ready = request
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+        .with_max_response_bytes(MAX_ANSWER)
+    match (try http.Client.execute(ready)) {
+        .Ok(response) => {
+            if response.status != 200 || response.body.len() > MAX_ANSWER { fail OAuthError.Provider }
+            response.body.clone()
+        }
+        .Err(_) => fail OAuthError.Provider
+    }
+}
+
+fn with_header(move request: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { OAuthError } {
+    let done: Result<http.ClientRequest, http.InvalidHeader> = try request.with_header(name, value)
+    match move done {
+        .Ok(made) => made
+        .Err(_) => fail OAuthError.Provider
+    }
+}
+
+fn text_of(body: [u8]) -> str fails { OAuthError } {
+    if !std.bytes.is_valid_utf8(body) { fail OAuthError.Provider }
+    let out = std.text.with_capacity(body.len)
+    let pushed: Option<()> = try std.text.push_utf8(mut out, body)
+    if pushed.is_none() { fail OAuthError.Provider }
+    out
+}

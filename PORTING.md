@@ -179,6 +179,9 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 - Error type must be `Discard` (struct/enum of plain values is fine).
 - Lint/naming: `blood lint` checks unused values, `dbg`, naming, etc. Run it.
 
+- A package that a member lists in `deps` cannot also be granted through `grants`: Blood says
+  "exceeds its package.blood edge". `tools/sync-starter.py` keeps what `workspace.blood` cannot.
+
 ## Reading list (inside the installed Blood checkout)
 
 - `/tmp/blood/skills/blood/SKILL.md` — start here.

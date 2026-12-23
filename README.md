@@ -64,6 +64,7 @@ packages/
   artery-state/              artery.state               cache, limits, locks and sessions in SQLite or PostgreSQL
   artery-login/              artery.login               accounts: sign up, sign in, password reset
   artery-login-sql/          artery.login.sql           accounts in SQLite or PostgreSQL
+  artery-login-oauth/        artery.login.oauth         sign in with Google, GitHub or OpenID Connect
   artery-session/            artery.session             session store, flash, cookies
   artery-server/             artery.server              serves the router over HTTP, and static files
   artery-web/                artery.web                 CORS, CSRF and security headers

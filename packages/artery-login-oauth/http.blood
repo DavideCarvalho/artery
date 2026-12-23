@@ -1,0 +1,319 @@
+namespace artery.login.oauth
+
+/// Which providers, and the pages of yours the browser is sent to.
+pub struct OAuth {
+    pub providers: Vec<Provider> = []
+    /// After signing in, unless `?next=/path` asked for another page of the app.
+    pub after: str = "/"
+    /// Where a sign in that did not work goes, with `#error=<code>`.
+    pub signin_path: str = "/login"
+    /// Where one that wants a second factor goes.
+    pub second_path: str = "/second-step"
+    /// Where linking goes back to, with `#linked` or `#error=<code>`.
+    pub account_path: str = "/account"
+}
+
+@derive(artery.Input)
+pub struct Which {
+    @artery.Input(max: 32) pub provider: str
+}
+
+@derive(artery.Input)
+pub struct LinkProof {
+    pub password: str = ""
+}
+
+@derive(std.Json)
+pub struct GoTo {
+    /// Send the browser there.
+    pub url: str
+}
+
+@derive(std.Json)
+pub struct Choice {
+    pub name: str
+    pub label: str
+}
+
+@derive(std.Json)
+pub struct Choices {
+    pub providers: Vec<Choice>
+}
+
+/// Signing in with a provider. Provide `SocialLogin.Live(config)` and add
+/// `SocialLogin.endpoints()` to the router. It needs `artery.login.Login.Full` and its stores.
+@derive(artery.Controller)
+pub service SocialLogin {
+    /// The providers there are, for a page's buttons.
+    @artery.get(path: "/auth/options")
+    fn options() -> Choices
+
+    /// Go to the provider to sign in.
+    @artery.get(path: "/auth/oauth/:provider")
+    fn start(params: Which, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+
+    /// Ask to link a provider's account to who is signed in.
+    @artery.post(path: "/auth/oauth/:provider/link")
+    fn link_account(params: Which, body: LinkProof, ctx: artery.http.HttpContext) -> artery.Reply<GoTo> fails { artery.Failure }
+
+    /// Where the provider sends the browser back.
+    @artery.get(path: "/auth/oauth/:provider/callback")
+    fn callback(params: Which, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+}
+
+fn copy_provider(p: Provider) -> Provider {
+    Provider {
+        name: p.name.clone(), label: p.label.clone(), client_id: p.client_id.clone(), client_secret: p.client_secret.clone()
+        issuer: p.issuer.clone(), auth_url: p.auth_url.clone(), token_url: p.token_url.clone(), jwks_url: p.jwks_url.clone()
+        api_url: p.api_url.clone(), scopes: p.scopes.clone(), basic_auth: p.basic_auth
+    }
+}
+
+/// Another of the same, for each thread of a server: the layer takes it.
+pub fn OAuth.again(c: OAuth) -> OAuth {
+    let providers: Vec<Provider> = []
+    for i in 0..c.providers.len() { providers.push(copy_provider(c.providers[i])) }
+    OAuth {
+        providers, after: c.after.clone(), signin_path: c.signin_path.clone()
+        second_path: c.second_path.clone(), account_path: c.account_path.clone()
+    }
+}
+
+fn found(config: OAuth, name: str) -> Option<Provider> {
+    for i in 0..config.providers.len() {
+        if config.providers[i].name == name && config.providers[i].usable() { return .Some(copy_provider(config.providers[i])) }
+    }
+    .None
+}
+
+fn flow_name(config: artery.login.Config) -> str { "${config.cookie_name()}_oauth" }
+
+fn flow_cookie(config: artery.login.Config, value: str, seconds: u64) -> str {
+    let secure: str = if config.secure() { "; Secure" } else { "" }
+    // Lax: the provider's redirect back is a navigation from another site, and must bring it.
+    "${flow_name(config)}=$value; Path=/; Max-Age=$seconds; HttpOnly; SameSite=Lax$secure"
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+fn gone(to: str) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(303)
+        .header("location", to)
+        .header("cache-control", "no-store")
+        .header("referrer-policy", "no-referrer")
+}
+
+/// Begin one: the row that lets the answer be taken once, and the cookie's value.
+fn begin(provider: Provider, user_id: u64, next: str) -> (str, str)
+    needs { artery.login.LoginStore, std.sys.Clock, std.sys.Random } fails { artery.login.StoreError, OAuthError }
+{
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(33)
+    let .Some(bytes) = drawn else { fail OAuthError.Provider }
+    if bytes.len() != 33 { fail OAuthError.Provider }
+    let secret = std.enc.base64_str(bytes.view_of()[0..32], .UrlNoPad)
+    let now = now_ms()
+    // Now and then, drop what expired: nothing else may ever call for it.
+    if bytes[32] == 0 { artery.login.LoginStore.purge(now)? }
+    artery.login.LoginStore.add_token(artery.login.TokenRow {
+        hash: artery.authkit.hash_opaque_token(secret), user_id, kind: "oauth:${provider.name}", version: 0
+        created_ms: now, expires_ms: now + FLOW_SEC * 1000
+    })?
+    let kept = std.enc.base64_str(std.bytes.of_str(next).view_of(), .UrlNoPad)
+    (secret, "$secret.$kept")
+}
+
+fn next_of(kept: str, fallback: str) -> str {
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(kept, .UrlNoPad)
+    let .Some(bytes) = decoded else { return fallback.clone() }
+    if !std.bytes.is_valid_utf8(bytes.view_of()) { return fallback.clone() }
+    let out = std.text.with_capacity(bytes.len())
+    let pushed: Option<()> = try std.text.push_utf8(mut out, bytes.view_of())
+    if pushed.is_none() { return fallback.clone() }
+    // Checked again here: the cookie is whatever the browser sends.
+    local_path(out, fallback)
+}
+
+fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let differ: u8 = 0
+    for i in 0..a.len() { differ = differ | (a.byte(i) ^ b.byte(i)) }
+    differ == 0
+}
+
+fn code_of(error: artery.login.LoginError) -> str {
+    match error {
+        .LinkFirst => "link_first"
+        .Unverified => "unverified"
+        .Refused { .. } => "refused"
+        .NotSignedIn => "signed_out"
+        .TooMany { .. } => "wait"
+        _ => "failed"
+    }
+}
+
+/// What came back from the provider, once the browser and the answer are known to belong.
+struct Answer {
+    provider: Provider
+    secret: str
+    /// Who asked to link, or 0 to sign in.
+    user_id: u64
+    next: str
+    code: str
+    session: str
+}
+
+/// The code of what went wrong, or where to go and the cookie to set.
+struct Landing {
+    to: str
+    cookie: str
+}
+
+fn finish(config: OAuth, move answer: Answer) -> Landing
+    needs { artery.login.Login, artery.login.Security, http.Client, std.sys.Clock }
+    fails { OAuthError, artery.login.LoginError }
+{
+    let settings = artery.login.Login.config()
+    let identity = identity_of(settings, answer.provider, answer.code, answer.secret, now_ms() / 1000)?
+    if answer.user_id != 0 {
+        // Linked only to who asked, still signed in on this browser.
+        let .Some(user) = artery.login.Login.user(answer.session)? else { fail artery.login.LoginError.NotSignedIn }
+        if user.id != answer.user_id { fail artery.login.LoginError.NotSignedIn }
+        artery.login.Security.link(answer.session, identity)?
+        return Landing { to: "${config.account_path}#linked", cookie: "" }
+    }
+    let entered: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Security.enter(identity, answer.session)
+    match move entered {
+        .Ok(session) => Landing { to: answer.next.clone(), cookie: settings.session_cookie(session.token) }
+        .Err(error) => match move error {
+            .SecondStep { token, .. } => Landing { to: config.second_path.clone(), cookie: settings.second_cookie(token) }
+            other => fail other
+        }
+    }
+}
+
+/// The row of this flow, used up by this look.
+fn take(secret: str, provider: str) -> Option<u64> needs { artery.login.LoginStore, std.sys.Clock } fails { artery.login.StoreError } {
+    let .Some(row) = artery.login.LoginStore.take_token(artery.authkit.hash_opaque_token(secret))? else { return .None }
+    if row.kind != "oauth:$provider" || now_ms() >= row.expires_ms { return .None }
+    .Some(row.user_id)
+}
+
+fn landing(config: OAuth, params: Which, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, http.Client, std.sys.Clock, artery.diagnostics.Events }
+{
+    let settings = artery.login.Login.config()
+    let cleared = flow_cookie(settings, "", 0)
+    let .Some(provider) = found(config, params.provider) else { return artery.not_found() }
+    let request = ctx.request
+    let held: str = settings.cookie_of(request, flow_name(settings)) ?? ""
+    let dot: u64 = held.find(".") ?? 0
+    if held.len() > 1024 || dot == 0 { return gone("${config.signin_path}#error=expired") }
+    let secret: str = held[0..dot].clone()
+    // `state` first: a forged answer must not use up the flow that this browser has open.
+    let state: str = request.input_str("state") ?? ""
+    if !same(state, state_of(secret)) { return gone("${config.signin_path}#error=expired") }
+    // RFC 9207: a provider that names itself must be the one asked.
+    if request.input_str("iss") is .Some(said) && !provider.issuer.is_empty() && said != provider.issuer {
+        return gone("${config.signin_path}#error=failed")
+    }
+    let taken: Result<Option<u64>, artery.login.StoreError> = try take(secret, provider.name)
+    let user_id: u64 = match move taken {
+        .Ok(row) => match row {
+            .Some(id) => id
+            .None => return gone("${config.signin_path}#error=expired").append("set-cookie", cleared)
+        }
+        .Err(_) => return gone("${config.signin_path}#error=failed").append("set-cookie", cleared)
+    }
+    let failure_page: str = if user_id == 0 { config.signin_path.clone() } else { config.account_path.clone() }
+    let code: str = request.input_str("code") ?? ""
+    if code.is_empty() || code.len() > 4096 { return gone("$failure_page#error=cancelled").append("set-cookie", cleared) }
+    let next = next_of(held[dot + 1..held.len()].clone(), config.after)
+    let answer = Answer { provider, secret, user_id, next, code, session: settings.token_of(request) ?? "" }
+    let ended: Result<Landing, artery.login.LoginError> = try {
+        try { finish(config, move answer)? } catch {
+            OAuthError.Provider => fail artery.login.LoginError.Unavailable
+            OAuthError.BadToken => fail artery.login.LoginError.Unverified
+            _ => ?
+        }
+    }
+    match move ended {
+        .Ok(there) => {
+            let out = gone(there.to).append("set-cookie", cleared)
+            if there.cookie.is_empty() { out } else { out.append("set-cookie", there.cookie) }
+        }
+        .Err(error) => {
+            let why = code_of(error)
+            artery.diagnostics.emit("login", "provider_refused", .Some(now_ms())) { => [artery.diagnostics.text("why", why)] }
+            gone("$failure_page#error=$why").append("set-cookie", cleared)
+        }
+    }
+}
+
+/// `SocialLogin` over `Login.Full`, with the `http.Client` that talks to the providers.
+pub layer SocialLogin.Live(config: OAuth): SocialLogin
+    needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, http.Client, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+{
+    fn options() -> Choices {
+        let out: Vec<Choice> = []
+        for i in 0..config.providers.len() {
+            if config.providers[i].usable() {
+                out.push(Choice { name: config.providers[i].name.clone(), label: config.providers[i].label.clone() })
+            }
+        }
+        Choices { providers: out }
+    }
+
+    fn start(params: Which, ctx: artery.http.HttpContext) -> artery.http.HttpResponse {
+        let settings = artery.login.Login.config()
+        let .Some(provider) = found(config, params.provider) else { return artery.not_found() }
+        let next = local_path(ctx.request.input_str("next") ?? "", config.after)
+        let made: Result<(str, str), artery.login.StoreError> = try {
+            try { begin(provider, 0, next)? } catch { OAuthError.Provider => fail artery.login.StoreError.Unavailable, OAuthError.BadToken => fail artery.login.StoreError.Unavailable, _ => ? }
+        }
+        match move made {
+            .Ok(pair) => {
+                let (secret, held) = pair
+                gone(authorize_url(settings, provider, secret)).append("set-cookie", flow_cookie(settings, held, FLOW_SEC))
+            }
+            .Err(_) => gone("${config.signin_path}#error=failed")
+        }
+    }
+
+    fn link_account(params: Which, body: LinkProof, ctx: artery.http.HttpContext) -> artery.Reply<GoTo> fails { artery.Failure } {
+        let settings = artery.login.Login.config()
+        if !settings.allows(ctx.request) { fail artery.Failure.Forbidden { message: "send application/json from this app" } }
+        let .Some(provider) = found(config, params.provider) else { fail artery.Failure.NotFound { message: "no such provider" } }
+        let token: str = settings.token_of(ctx.request) ?? ""
+        // A session alone does not add a way into an account.
+        let user = try { artery.login.Security.prove(token, body.password)? } catch {
+            error => fail link_refused(error)
+        }
+        let made: Result<(str, str), artery.login.StoreError> = try {
+            try { begin(provider, user.id, config.account_path)? } catch { OAuthError.Provider => fail artery.login.StoreError.Unavailable, OAuthError.BadToken => fail artery.login.StoreError.Unavailable, _ => ? }
+        }
+        match move made {
+            .Ok(pair) => {
+                let (secret, held) = pair
+                artery.Reply.new(GoTo { url: authorize_url(settings, provider, secret) })
+                    .header("set-cookie", flow_cookie(settings, held, FLOW_SEC))
+                    .header("cache-control", "no-store")
+            }
+            .Err(_) => fail artery.Failure.Broken
+        }
+    }
+
+    fn callback(params: Which, ctx: artery.http.HttpContext) -> artery.http.HttpResponse { landing(config, params, ctx) }
+}
+
+fn link_refused(error: artery.login.LoginError) -> artery.Failure {
+    match error {
+        .NotSignedIn => artery.Failure.Unauthorized { message: "sign in first" }
+        .Invalid { .. } => artery.Failure.Unprocessable { message: "password is not your password" }
+        .SignInAgain => artery.Failure.Forbidden { message: "sign out and sign in again, then try this" }
+        .TooMany { retry_after } => artery.Failure.TooMany { message: "too many tries, wait a while", retry_after }
+        _ => artery.Failure.Broken
+    }
+}

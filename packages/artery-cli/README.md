@@ -155,7 +155,7 @@ Run `make:*` in the app's folder. They insert above these comments, wherever the
 | `// artery:layers` | `PostsController,` |
 | `// artery:handlers` | `?? Posts.handle(ctx)` |
 | `// artery:jobs` | `claim.on({ job => try send_welcome(job) })` |
-| `// artery:migrations` | `artery.orm.new_table(4, "posts") { mut t => ... },` |
+| `// artery:migrations` | `artery.orm.new_table(5, "posts") { mut t => ... },` |
 | `// artery:seeders` | `if seed_posts()? { ran.push("seeded posts") }` |
 
 A migration gets one more than the highest number in the file with the marker. In an app
