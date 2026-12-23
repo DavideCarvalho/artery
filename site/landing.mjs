@@ -47,7 +47,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
 
   const film = video
     ? `<section class="film" id="film" aria-labelledby="film-title">
-  <h2 id="film-title">2027, <em>the year of the blood</em></h2>
+  <h2 id="film-title">Batteries <em>included.</em></h2>
   <video controls playsinline preload="none" width="1920" height="1080" poster="assets/video/poster.jpg" aria-label="Artery launch film, ${video.seconds} seconds">
     <source src="assets/video/artery-launch.mp4" type="video/mp4">
     <a href="assets/video/artery-launch.mp4">Download the film</a>
