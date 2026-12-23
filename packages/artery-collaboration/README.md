@@ -5,7 +5,7 @@ subsystem of Agora): document registry, fail-closed authorization policy,
 HMAC-signed tokens, in-memory document storage with version history, anchored
 comments, and presence rosters.
 
-Source: `/home/dudousxd/personal/oss/adonis/adonis-collaboration/packages/adonis/src/`
+Source: `adonis-collaboration/packages/adonis/src/`
 (`types.ts`, `documents.ts`, `versioning.ts`, `services/comment_service.ts`,
 `services/presence_service.ts`, `storage/in_memory_storage.ts`,
 `storage/shared.ts`, `auth/token.ts`).
@@ -18,7 +18,7 @@ and tests need no clock provider.
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | `Package { name: "artery.collaboration"  version: "0.6.0" }` |
+| `package.blood` | `Package { name: "artery.collaboration"  version: "0.7.0" }` |
 | `types.blood` | `CollabError`, `Permission`, `TokenUser`, `ConnectionContext`, `ListOrder`, `ListPage`, pagination helpers, JSON helpers, constants |
 | `documents.blood` | Document name/pattern validation, `DocumentRegistry` |
 | `auth.blood` | JWT-style HS256 tokens, `TokenClaims`, `TokenError`, `AccessRule`, `AccessPolicy` |

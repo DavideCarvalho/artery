@@ -1,0 +1,279 @@
+namespace artery.payments.sql
+
+/// What a webhook says, parsed by the caller from the gateway's body. A refund's and a
+/// dispute's `payment_id` is the gateway id of the payment.
+pub enum WebhookEffect {
+    Payment { payment: artery.payments.Payment }
+    Refund { refund: artery.payments.Refund }
+    Dispute { dispute: artery.payments.Dispute }
+    Invoice { invoice: artery.payments.Invoice }
+    /// A subscription the gateway owns. Managed ones are not changed by webhooks.
+    Subscription { subscription: artery.payments.Subscription }
+    /// Only record that the event was seen.
+    Nothing
+}
+
+@derive(Copy, Eq, Show)
+pub enum WebhookResult {
+    Applied
+    /// The event id was processed before. Nothing changed.
+    Duplicate
+    /// The event is older than what is stored. It is recorded, and the status stays.
+    Stale
+}
+
+@derive(Copy)
+priv struct Seen {}
+
+fn record_event(event: artery.payments.WebhookEvent, now_ms: u64) -> () needs { sql.Db } fails { sql.Error, Seen } {
+    try {
+        let _ = sql"INSERT INTO payments_events (provider, event_id, kind, created_at, processed_at) VALUES (${event.provider}, ${event.id}, ${event.kind}, ${event.created_at_ms}, $now_ms)".exec()?
+    } catch {
+        sql.Error.UniqueViolation => fail Seen {}
+        _ => ?
+    }
+}
+
+/// Verify a delivery with the gateway's secret, then `apply_webhook`. The event id is the
+/// signed `webhook-id` header, so a replayed body cannot pass under another id. Fails
+/// `WebhookInvalid` on a bad signature.
+///
+/// `occurred_at_ms` is when the gateway says the event happened, from the body. It orders
+/// subscription and invoice events. The `webhook-timestamp` header is not used for that: it
+/// is the time of this delivery, and a redelivered old event carries a new one.
+pub fn SqlStore.receive_webhook(
+    s: SqlStore,
+    provider: str,
+    headers: artery.payments.WebhookHeaders,
+    kind: str,
+    raw_body: str,
+    occurred_at_ms: Option<u64>,
+    effect: WebhookEffect,
+    now_ms: u64,
+) -> WebhookResult
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    if !artery.payments.Gateway.verify_webhook(provider, raw_body, headers, now_ms) {
+        fail artery.payments.PaymentError.WebhookInvalid
+    }
+    let event = artery.payments.WebhookEvent {
+        id: headers.id.clone()
+        provider: provider.clone()
+        kind: kind.clone()
+        raw_body: ""
+        created_at_ms: occurred_at_ms
+    }
+    s.apply_webhook(event, effect, now_ms)?
+}
+
+/// Apply an event you already verified. Its id is processed once: the record of it and its
+/// effect commit together, so a delivery that fails can be delivered again. The body is not
+/// stored. 2 queries for a duplicate, up to 10 otherwise.
+pub fn SqlStore.apply_webhook(_s: SqlStore, event: artery.payments.WebhookEvent, effect: WebhookEffect, now_ms: u64) -> WebhookResult
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    if event.id.is_empty() || event.provider.is_empty() {
+        fail artery.payments.PaymentError.WebhookInvalid
+    }
+    let seq: u64 = match effect {
+        .Payment { payment: _ } => next_number("payment")?
+        .Subscription { subscription: _ } => next_number("subscription")?
+        .Invoice { invoice: _ } => next_number("invoice")?
+        .Dispute { dispute: _ } => next_number("dispute")?
+        .Refund { refund: _ } => 0
+        .Nothing => 0
+    }
+    // An event without a time counts as sent now.
+    let at: u64 = event.created_at_ms ?? now_ms
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                record_event(event, now_ms)?
+                return apply_effect(event.provider, effect, seq, at, now_ms)?
+            }
+        } catch {
+            Seen {} => return WebhookResult.Duplicate
+            sql.Error.UniqueViolation => continue
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}
+
+fn apply_effect(provider: str, effect: WebhookEffect, seq: u64, at: u64, now_ms: u64) -> WebhookResult
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    match effect {
+        .Payment { payment } => apply_payment(artery.payments.Payment { provider: provider.clone(), ..payment.clone() }, seq, now_ms)?
+        .Refund { refund } => apply_refund_event(provider, refund, now_ms)?
+        .Dispute { dispute } => apply_dispute(artery.payments.Dispute { provider: provider.clone(), ..dispute.clone() }, seq)?
+        .Invoice { invoice } => apply_invoice(artery.payments.Invoice { provider: provider.clone(), ..invoice.clone() }, seq, at)?
+        .Subscription { subscription } => {
+            let stored = save_gateway_subscription(artery.payments.Subscription { provider: provider.clone(), managed: false, ..subscription.clone() }, seq, at)?
+            if stored.status == subscription.status { .Applied } else { .Stale }
+        }
+        .Nothing => .Applied
+    }
+}
+
+/// How many disputes a payment has, and how many of them ended without taking the money.
+fn disputes_of(provider: str, payment_gateway_id: str) -> (u64, u64) needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT count(*) FROM payments_disputes WHERE provider = $provider AND payment_id = $payment_gateway_id".scalar<u64>()?
+    let cleared = sql"SELECT count(*) FROM payments_disputes WHERE provider = $provider AND payment_id = $payment_gateway_id AND status IN ('won', 'canceled', 'expired')".scalar<u64>()?
+    (all, cleared)
+}
+
+fn apply_payment(payment: artery.payments.Payment, seq: u64, now_ms: u64) -> WebhookResult
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let existing = lock_payment(payment.provider, payment.gateway_id)?
+    let before = artery.payments.BillingStore.new()
+    if existing is .Some(row) {
+        before.restore_payment(row.payment()?)
+    }
+    let incoming = payment.clone()
+    // A `disputed` that arrives after its dispute was won is old news.
+    if payment.status is .Disputed {
+        let (all, cleared) = disputes_of(payment.provider, payment.gateway_id)?
+        if all > 0 && all == cleared {
+            if existing is .Some(row) {
+                incoming.status = row.payment()?.status
+            }
+        }
+    }
+    let stored = merge_payment(existing, incoming, seq)?.payment()?
+    artery.payments.publish_payment(before, stored, .Some(now_ms))
+    if stored.status == payment.status { .Applied } else { .Stale }
+}
+
+fn apply_refund_event(provider: str, refund: artery.payments.Refund, now_ms: u64) -> WebhookResult
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    // Fails when the payment is not stored yet, so the gateway delivers the event again.
+    let .Some(row) = lock_payment(provider, refund.payment_id)? else {
+        fail artery.payments.PaymentError.NotFound
+    }
+    if refund.amount.currency != row.currency {
+        fail artery.payments.PaymentError.CurrencyMismatch
+    }
+    if refund.amount.amount <= 0 {
+        fail artery.payments.PaymentError.InvalidAmount
+    }
+    let next = row.clone()
+    match stored_refund(provider, refund.gateway_id)? {
+        .None => {
+            let made = artery.payments.Refund { id: refund.gateway_id.clone(), provider: provider.clone(), ..refund.clone() }
+            insert_refund(made, row)?
+            if made.status != .Failed {
+                next.refund_sum = row.refund_sum + made.amount.amount
+            }
+            artery.payments.publish_refund(made, now_ms)
+        }
+        .Some(known) => {
+            if !move_refund(mut next, known, refund.status)? {
+                return .Stale
+            }
+        }
+    }
+    update_payment(settled_refunds(next))?
+    .Applied
+}
+
+fn dispute_rank(status: artery.payments.DisputeStatus) -> u64 {
+    match status {
+        .Warning => 0
+        .Open => 1
+        .UnderReview => 2
+        .Won => 3
+        .Lost => 3
+        .Canceled => 3
+        .Expired => 3
+    }
+}
+
+fn apply_dispute(dispute: artery.payments.Dispute, seq: u64) -> WebhookResult
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    // The payment first, as everywhere.
+    let payment = lock_payment(dispute.provider, dispute.payment_id)?
+    let _ = sql"UPDATE payments_disputes SET status = status WHERE provider = ${dispute.provider} AND gateway_id = ${dispute.gateway_id}".exec()?
+    let found = sql"SELECT ${dispute_columns()} FROM payments_disputes WHERE provider = ${dispute.provider} AND gateway_id = ${dispute.gateway_id}".query_opt<DisputeRow>()?
+    let merge = artery.payments.BillingStore.new()
+    match found {
+        .Some(row) => {
+            let existing = row.dispute()?
+            let before = dispute_rank(existing.status)
+            if dispute_rank(dispute.status) < before || (before == 3 && dispute.status != existing.status) {
+                return .Stale
+            }
+            merge.restore_dispute(existing)
+        }
+        .None => {}
+    }
+    let saved = merge.save_dispute(artery.payments.Dispute { id: "dis_$seq", ..dispute.clone() })
+    let amount: Option<i64> = match saved.amount {
+        .Some(m) => .Some(m.amount)
+        .None => .None
+    }
+    let currency: Option<str> = match saved.amount {
+        .Some(m) => .Some(m.currency.clone())
+        .None => .None
+    }
+    if found.is_some() {
+        let _ = sql"UPDATE payments_disputes SET status = ${saved.status.as_str()}, amount = $amount, currency = $currency, reason = ${saved.reason}, evidence_due_by = ${saved.evidence_due_by_ms} WHERE id = ${saved.id}".exec()?
+    } else {
+        let _ = sql"INSERT INTO payments_disputes (id, seq, provider, gateway_id, payment_id, status, amount, currency, reason, evidence_due_by, created_at) VALUES (${saved.id}, $seq, ${saved.provider}, ${saved.gateway_id}, ${saved.payment_id}, ${saved.status.as_str()}, $amount, $currency, ${saved.reason}, ${saved.evidence_due_by_ms}, ${saved.created_at_ms})".exec()?
+    }
+    // A won dispute is the one way back from `disputed` to `paid`.
+    if saved.status is .Won {
+        if payment is .Some(row) {
+            let (all, cleared) = disputes_of(saved.provider, saved.payment_id)?
+            if row.status == "disputed" && all == cleared {
+                let next = row.clone()
+                next.status = "paid"
+                update_payment(settled_refunds(next))?
+            }
+        }
+    }
+    .Applied
+}
+
+fn invoice_rank(status: artery.payments.InvoiceStatus) -> u64 {
+    match status {
+        .Draft => 0
+        .Issued => 1
+        .Open => 1
+        .Pending => 1
+        .Failed => 2
+        .Uncollectible => 3
+        .Paid => 4
+        .Void => 4
+        .Canceled => 4
+    }
+}
+
+fn apply_invoice(invoice: artery.payments.Invoice, seq: u64, at: u64) -> WebhookResult
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    let _ = sql"UPDATE payments_invoices SET status = status WHERE provider = ${invoice.provider} AND gateway_id = ${invoice.gateway_id}".exec()?
+    let found = sql"SELECT ${invoice_columns()} FROM payments_invoices WHERE provider = ${invoice.provider} AND gateway_id = ${invoice.gateway_id}".query_opt<InvoiceRow>()?
+    let merge = artery.payments.BillingStore.new()
+    match found {
+        .Some(row) => {
+            let existing = row.invoice()?
+            let before = invoice_rank(existing.status)
+            let after = invoice_rank(invoice.status)
+            if after < before || (after == before && (at < row.event_at || (before == 4 && invoice.status != existing.status))) {
+                return .Stale
+            }
+            merge.restore_invoice(existing)
+        }
+        .None => {}
+    }
+    let saved = merge.save_invoice(artery.payments.Invoice { id: "inv_$seq", ..invoice.clone() })
+    if found.is_some() {
+        let _ = sql"UPDATE payments_invoices SET customer_id = ${saved.customer_id}, subscription_id = ${saved.subscription_id}, status = ${saved.status.as_str()}, amount = ${saved.amount.amount}, currency = ${saved.amount.currency}, number = ${saved.number}, hosted_pdf_url = ${saved.hosted_pdf_url}, event_at = $at WHERE id = ${saved.id}".exec()?
+    } else {
+        let _ = sql"INSERT INTO payments_invoices (id, seq, provider, gateway_id, customer_id, subscription_id, status, amount, currency, number, hosted_pdf_url, created_at, event_at) VALUES (${saved.id}, $seq, ${saved.provider}, ${saved.gateway_id}, ${saved.customer_id}, ${saved.subscription_id}, ${saved.status.as_str()}, ${saved.amount.amount}, ${saved.amount.currency}, ${saved.number}, ${saved.hosted_pdf_url}, ${saved.created_at_ms}, $at)".exec()?
+    }
+    .Applied
+}

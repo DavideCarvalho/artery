@@ -22,6 +22,7 @@ const modules = [
   { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Server & storage',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
   { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in SQL',    group: 'Server & storage',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
   { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in SQL',   group: 'Server & storage',      ns: 'artery.durable.sql',     blurb: 'Workflows that continue after a crash, shared by many workers.' },
+  { id: 'payments-sql', folder: 'artery-payments-sql', title: 'Payments in SQL',  group: 'Server & storage',      ns: 'artery.payments.sql',    blurb: 'Charges and refunds that a crash neither repeats nor forgets.' },
   { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Permissions in SQL', group: 'Server & storage',    ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
   { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in SQL',     group: 'Server & storage',      ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
   // Core
@@ -41,6 +42,9 @@ const modules = [
   // Web
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             group: 'Web',                   ns: 'artery.http',            blurb: 'Router, request, response and cookies.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          group: 'Web',                   ns: 'artery.inertia',         blurb: 'Inertia.js pages, partial reloads, deferred props and scroll.' },
+  { id: 'controller', folder: 'artery-controller',     title: 'Controller',       group: 'Web',                   ns: 'artery.controller',      blurb: 'Routes from a service, with inputs checked and docs written for you.' },
+  { id: 'validate',  folder: 'artery-validate',        title: 'Validation',       group: 'Web',                   ns: 'artery.validate',        blurb: 'Rules on your structs. Every problem at once, and where it is.' },
+  { id: 'openapi',   folder: 'artery-openapi',         title: 'OpenAPI',          group: 'Web',                   ns: 'artery.openapi',         blurb: 'An OpenAPI 3.1 document, with Scalar, Swagger, Redoc or Elements.' },
   { id: 'graphql',   folder: 'artery-graphql',         title: 'GraphQL',          group: 'Web',                   ns: 'artery.graphql',         blurb: 'A GraphQL API from your structs and services, without N+1.' },
   { id: 'api',       folder: 'artery-api',             title: 'Library API',      group: 'Web',                   ns: 'artery.api',             blurb: 'The libraries in your REST and GraphQL API, from one declaration.' },
   // Security
@@ -63,7 +67,7 @@ const modules = [
   { id: 'collaboration', folder: 'artery-collaboration', title: 'Collaboration',  group: 'Realtime',              ns: 'artery.collaboration',   blurb: 'Documents, access rules, versions, comments and presence.' },
   // Agent
   { id: 'mcp',       folder: 'artery-mcp',             title: 'MCP',              group: 'AI',                    ns: 'artery.mcp',             blurb: 'Tools for agents, and a server that speaks the Model Context Protocol.' },
-  { id: 'ai',        folder: 'artery-ai',              title: 'AI',               group: 'AI',                    ns: 'artery.ai',              blurb: 'Messages, model providers, structured output and history.' },
+  { id: 'ai',        folder: 'artery-ai',              title: 'AI',               group: 'AI',                    ns: 'artery.ai',              blurb: 'Messages, the model as a service, structured output and history.' },
   { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'AI',                    ns: 'artery.agent',           blurb: 'The agent loop, with budgets, approvals and guardrails.' },
   // Ops
   { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },

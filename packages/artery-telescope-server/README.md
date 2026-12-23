@@ -8,12 +8,12 @@ response/stat helpers.
 ## Source
 
 - TypeScript package:
-  `/home/dudousxd/personal/oss/adonis/adonis-telescope-server/packages/telescope-server`
+  `adonis-telescope-server/packages/telescope-server`
   (`src/`, `test/`).
 - Sibling Blood package reference for Entry/Store shapes:
   `packages/artery-telescope/store.blood`.
 - Blood package files:
-  - `package.blood` — package `artery.telescope.server` (`version: "0.6.0"`).
+  - `package.blood` — package `artery.telescope.server` (`version: "0.7.0"`).
   - `server.blood` — implementation (`namespace artery.telescope.server`).
   - `server_tests.blood` — sibling tests (22 tests).
   - `README.md` — this file.

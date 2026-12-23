@@ -47,6 +47,10 @@ Replace `Events.Silent` with a reader of your own to get the events too. List
 and may call, only the tools the user has permission for. Your `Policy` still
 applies on top, so permission never gives back a tool the policy denies.
 
+The model is `artery.ai.Model`: provide a layer around the call, such as
+`Model.Scripted` in a test. No provider for a real model is shipped;
+[writing one](../artery-ai/README.md#writing-a-provider) is a layer of that service.
+
 `execute_proposal_as(...)` checks again when an approved proposal runs, since the
 user may have lost the permission in between. It must be the same user and tenant
 the run was for. Otherwise it fails `Forbidden` and the proposal stays approved.
@@ -54,6 +58,7 @@ the run was for. Otherwise it fails `Forbidden` and the proposal stays approved.
 ### Payments with resilience
 
 `charge(...)` and `refund(...)` go through the `payments` policy.
+They reach the gateway through `artery.payments.Gateway`, which you provide next to `App`.
 
 - Only `PaymentError.Unavailable`, a gateway that did not answer, is repeated and
   counted by the breaker. A declined charge is an answer, so it is not.

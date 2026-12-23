@@ -2,7 +2,7 @@
 
 A self-contained Blood port of the headless observations core of
 `@adonis-agora/telescope` (`packages/core/src/` from
-`/home/dudousxd/personal/oss/adonis/adonis-telescope`): entry model, in-memory
+`adonis-telescope`): entry model, in-memory
 store, recorder pipeline (sampling + redaction + fingerprinting), diagnostics
 adapter, alert trackers and the query/summary API. Synchronous, deterministic,
 `std` only, no provider/HTTP/UI dependencies. Every time-based call takes an
@@ -11,7 +11,7 @@ RNG state or caller-supplied).
 
 ## Files
 
-- `package.blood` — package manifest (`artery.telescope`, `0.6.0`).
+- `package.blood` — package manifest (`artery.telescope`, `0.7.0`).
 - `json.blood` — small owned JSON DOM, strict parser, lossy parser, encoder and
   builders used for entry `content`.
 - `store.blood` — `Entry`, `RecordInput`, `EntryFilter`, `MemoryStore`,

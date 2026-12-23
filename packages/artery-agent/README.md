@@ -3,14 +3,18 @@
 Blood port of the pure, synchronous core of the AdonisJS Agora agent package
 (`agora-agent/packages/adonis/src`).
 
-Source: `/home/dudousxd/personal/oss/adonis/adonis-agent/packages/adonis/src`
+Source: `adonis-agent/packages/adonis/src`
 (`types.ts`, `agent-loop.ts`, `confirm-token.ts`, `action-proposal-*.ts`,
 `guardrails/*`).
 
 Everything is deterministic and side-effect free: time is an explicit
 `now_ms: u64` / `started_at_ms`, tool execution is an injected
-`(ToolRequest) -> Result<str, str>` callback, and the model is a trait
-(`ModelProvider`) with a `ScriptedModel` test double built in.
+`(ToolRequest) -> Result<str, str>` callback, and the model is the service
+[`artery.ai.Model`](../artery-ai/README.md), with `Model.Scripted` for tests. What the callback
+and the model layer reach is up to them.
+
+**No provider for a real model is shipped.** [Writing one](../artery-ai/README.md#writing-a-provider)
+is a layer of `artery.ai.Model`.
 
 ## Where things live
 
@@ -25,6 +29,19 @@ The agent is the loop and what governs it. Messages and models are in
 | `governance.blood` | budgets/policy, confirmation subjects/tokens, proposal book, outcomes |
 | `runner.blood` | `LoopConfig`, `run_agent` |
 | `guardrails.blood` | injection/tool-poisoning/PII/secret/keyword detectors, vault, redaction, rule scan |
+
+## Changed in 0.7.0
+
+Breaking, with no aliases: Blood is pre-alpha and so is this.
+
+| Was | Now |
+| --- | --- |
+| `run_agent(mut model, registry, ..)` | `run_agent(registry, ..)` inside `provide { <a layer of artery.ai.Model> }` |
+| `artery.app.run_agent_as(mut model, registry, ..)` | `run_agent_as(registry, ..)`, the same way |
+| `run_agent<M: artery.ai.ModelProvider>` | `needs { artery.ai.Model, .. }`; a function that calls it declares it too |
+| `ScriptedModel.new(turns)` | `artery.ai.Model.Scripted(turns)`, read through `artery.ai.ModelScript` |
+
+The loop itself behaves as before: budgets, approvals, guardrails and events are unchanged.
 
 ## Moved in 0.4.0
 
@@ -115,8 +132,7 @@ AgentRunResult { status, text, messages, metrics, structured, proposal_id, recei
 restatement_messages(messages, answer: str, from_transcript: bool) -> Vec<artery.ai.Message>
 SKIPPED_FOR_CONFIRMATION : str
 
-run_agent<M: artery.ai.ModelProvider>(
-    mut model: M,
+run_agent(
     registry: artery.mcp.ToolRegistry,
     exec: (artery.mcp.ToolRequest) -> Result<str, str>,
     mut proposals: ProposalBook,
@@ -124,7 +140,62 @@ run_agent<M: artery.ai.ModelProvider>(
     config: LoopConfig,
     policy: Policy,
     now_ms: u64,
-) -> AgentRunResult fails { AgentError }
+) -> AgentRunResult needs { artery.ai.Model, artery.diagnostics.Events } fails { AgentError }
+```
+
+A failure of the model, whatever its `artery.ai.AiError`, ends the run with `AgentError.Model`.
+A layer that wraps `artery.ai.Model` can record which it was.
+
+### Tools that reach a database or the network
+
+The callback is a closure or a function, and it uses the services of the function that passes it
+in. That function declares them in its `needs`; leaving one out is a compile error. The same
+holds for `call_result`, `invoke_tool` and `ProposalBook.execute`.
+
+```blood
+pub service Stock {
+    fn count(item: str) -> u64
+}
+
+pub layer Stock.Fixed: Stock {
+    fn count(_item: str) -> u64 {
+        7
+    }
+}
+
+pub fn answer(question: str, mut book: artery.agent.ProposalBook) -> str
+    needs { Stock, artery.ai.Model, artery.diagnostics.Events }
+    fails { artery.agent.AgentError, artery.mcp.ToolError } {
+    let tools = artery.mcp.ToolRegistry.new()
+    tools.register(artery.mcp.ToolDef.read("count", "How many are left", artery.mcp.Schema.object()))?
+    let run = artery.agent.run_agent(
+        tools,
+        { call => .Ok("${Stock.count(call.name)}") },
+        mut book,
+        question,
+        artery.agent.LoopConfig.new(),
+        artery.agent.Policy.new(),
+        0,
+    )?
+    run.text.clone()
+}
+
+test "the agent asks the stock and answers" {
+    let call = artery.ai.ToolCall.new("c1", "count", "{}")
+    provide {
+        Stock.Fixed,
+        artery.diagnostics.Events.Silent,
+        artery.ai.Model.Scripted([
+            artery.ai.ModelTurn.new("").with_calls([call]),
+            artery.ai.ModelTurn.new("seven left"),
+        ]),
+    } {
+        let book = artery.agent.ProposalBook.new()
+        assert answer("how many?", mut book)? == "seven left"
+        let results = artery.ai.ModelScript.requests()[1].messages[1].tool_results ?? []
+        assert results[0].output == "7"
+    }
+}
 ```
 
 ### Guardrails (`guardrails.blood`)
@@ -261,6 +332,7 @@ blood test packages/artery-agent
 blood test --engine vm packages/artery-agent
 ```
 
-The suite has 52 tests. The 4 in `events_tests.blood` record events, which the VM engine
-refuses; the other 48 pass on both engines. The rest of what was 77 tests moved with the code:
+The suite has 53 tests, all passing natively. The VM engine refuses 18 of them, because they
+record events or use `artery.ai.Model.Scripted`, whose state needs the native engine; the other
+35 pass on both. The rest of what was 77 tests moved with the code:
 11 to `artery.mcp` (schema 6, registry 5) and 14 to `artery.ai` (history 7, structured 3, types 4).

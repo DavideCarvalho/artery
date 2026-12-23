@@ -1,0 +1,196 @@
+namespace artery.controller
+
+// Reading the request and writing the answer: what derived code calls.
+
+/// One problem of the request, as the 422 answer lists it.
+@derive(std.Json)
+priv struct Found { pub in: str, pub field: str, pub rule: str, pub message: str }
+
+@derive(std.Json)
+priv struct Refusal { pub errors: Vec<Found> }
+
+@derive(std.Json)
+priv struct Said { pub message: str }
+
+@derive(std.Json)
+priv struct SaidList { pub errors: Vec<Said> }
+
+/// The request while an action's inputs are read.
+pub struct Inputs {
+    ctx: artery.http.HttpContext
+    found: Vec<Found> = []
+    /// 400, 413 or 415 when the body as a whole is refused.
+    status: u16 = 422
+}
+
+pub fn derived_start(ctx: artery.http.HttpContext) -> Inputs { Inputs { ctx: ctx.clone() } }
+
+pub fn derived_route(ctx: artery.http.HttpContext) -> str { ctx.route_name() }
+
+priv fn note(mut inputs: Inputs, source: str, problem: artery.validate.Problem) {
+    if inputs.found.len() < artery.validate.MAX_PROBLEMS {
+        inputs.found.push(Found { in: source.clone(), field: problem.field.clone(), rule: problem.rule.clone(), message: problem.message.clone() })
+    }
+}
+
+priv fn read<T: artery.validate.Input>(mut inputs: Inputs, source: str, value: std.json.Value, loose: bool) -> Option<T> {
+    try { .Some(artery.validate.read_value<T>(value, loose)?) } catch {
+        artery.validate.Invalid { problems } => {
+            for p in problems { note(mut inputs, source, p) }
+            .None
+        }
+    }
+}
+
+priv fn refuse_body(mut inputs: Inputs, status: u16, rule: str, message: str) {
+    inputs.status = status
+    note(mut inputs, "body", artery.validate.Problem { field: "", rule: rule.clone(), message: message.clone() })
+}
+
+priv fn is_json_type(kind: str) -> bool { kind == "application/json" || kind.ends_with("+json") }
+
+pub fn derived_body<T: artery.validate.Input>(mut inputs: Inputs) -> Option<T> {
+    if inputs.ctx.request.content_type() is .Some(kind) && !is_json_type(kind) {
+        refuse_body(mut inputs, 415, "content_type", "must be application/json")
+        return .None
+    }
+    let raw: str = inputs.ctx.request.raw() ?? ""
+    if raw.len() > MAX_BODY_BYTES {
+        refuse_body(mut inputs, 413, "size", "is too large")
+        return .None
+    }
+    let decoded: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw)
+    let .Some(value) = decoded else {
+        refuse_body(mut inputs, 400, "json", "is not valid JSON")
+        return .None
+    }
+    read<T>(mut inputs, "body", value, false)
+}
+
+priv fn text_of(texts: Vec<str>) -> std.json.Value {
+    if texts.len() == 1 { artery.validate.text_value(texts[0]) } else { artery.validate.text_list(texts) }
+}
+
+priv fn object_of(found: Map<str, Vec<str>>) -> std.json.Value {
+    let out = std.json.object()
+    for key in found.keys_view() {
+        if found.get_view(key) is .Some(texts) { out.push(key, text_of(texts)) }
+    }
+    out.finish()
+}
+
+pub fn derived_params<T: artery.validate.Input>(mut inputs: Inputs) -> Option<T> {
+    let out = std.json.object()
+    for name in artery.validate.fields<T>() {
+        if inputs.ctx.params.get(name) is .Some(text) { out.push(name, artery.validate.text_value(text)) }
+    }
+    read<T>(mut inputs, "params", out.finish(), true)
+}
+
+/// Read from the text of the query string, so that a comma is a comma: `?tag=a&tag=b` makes a
+/// list, and so does `tag[]=a`.
+pub fn derived_query<T: artery.validate.Input>(mut inputs: Inputs) -> Option<T> {
+    let wanted = artery.validate.fields<T>()
+    let found: Map<str, Vec<str>> = Map.new()
+    let kept: u64 = 0
+    for pair in inputs.ctx.request.parsed.qs.split("&") {
+        let cut: u64 = pair.find("=") ?? pair.len()
+        let key: str = artery.http.percent_decode(pair[0..cut], true)
+        let name: str = if key.ends_with("[]") { key[0..key.len() - 2].clone() } else { key }
+        if !wanted.contains(name) { continue }
+        kept += 1
+        if kept > MAX_QUERY_VALUES {
+            note(mut inputs, "query", artery.validate.Problem { field: name.clone(), rule: "max_items", message: "is given too many times" })
+            return .None
+        }
+        let value: str = if cut < pair.len() { artery.http.percent_decode(pair[cut + 1..pair.len()], true) } else { "" }
+        let held: Vec<str> = found.remove(name) ?? []
+        held.push(value)
+        found.insert(name, held)
+    }
+    read<T>(mut inputs, "query", object_of(found), true)
+}
+
+/// The most values of known names read from one query string.
+priv const MAX_QUERY_VALUES: u64 = 1000
+
+pub fn derived_headers<T: artery.validate.Input>(mut inputs: Inputs) -> Option<T> {
+    let found: Map<str, Vec<str>> = Map.new()
+    for name in artery.validate.fields<T>() {
+        let texts = inputs.ctx.request.header_all(header_name(name))
+        if !texts.is_empty() { found.insert(name.clone(), texts) }
+    }
+    read<T>(mut inputs, "headers", object_of(found), true)
+}
+
+/// The cookies as they were sent: neither signed nor decoded beyond percent escapes.
+pub fn derived_cookies<T: artery.validate.Input>(mut inputs: Inputs) -> Option<T> {
+    let jar = inputs.ctx.request.cookies()
+    let out = std.json.object()
+    for name in artery.validate.fields<T>() {
+        if jar.get(name) is .Some(text) { out.push(name, artery.validate.text_value(text)) }
+    }
+    read<T>(mut inputs, "cookies", out.finish(), true)
+}
+
+pub fn derived_ok(inputs: Inputs) -> bool { inputs.found.is_empty() }
+
+pub fn derived_refuse(inputs: Inputs) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(inputs.status).json(Refusal { errors: inputs.found.clone() })
+}
+
+/// Only called when `derived_ok` said that every input was read.
+pub fn derived_need<T>(move value: Option<T>) -> T {
+    match move value { .Some(v) => v, .None => never<T>() }
+}
+
+priv fn never<T>() -> T {
+    assert false
+    never<T>()
+}
+
+pub fn derived_answer<T: std.Json>(value: T, status: u64) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(status.to_u16()).json_raw(std.json.encode(value))
+}
+
+pub fn derived_maybe<T: std.Json>(move value: Option<T>, status: u64) -> artery.http.HttpResponse {
+    match move value {
+        .Some(found) => derived_answer<T>(found, status)
+        .None => not_found()
+    }
+}
+
+pub fn derived_reply<T: std.Json>(move reply: Reply<T>, status: u64) -> artery.http.HttpResponse {
+    let out = derived_answer<T>(reply.value, status)
+    for (name, value) in reply.headers { out = out.append(name, value) }
+    out
+}
+
+pub fn derived_empty(status: u64) -> artery.http.HttpResponse { artery.http.HttpResponse.new().status(status.to_u16()) }
+
+priv fn message_response(status: u16, message: str) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(status).json(SaidList { errors: [Said { message: message.clone() }] })
+}
+
+/// The answer a `Failure` gets, for a route of yours that is not an action.
+pub fn failed(failure: Failure) -> artery.http.HttpResponse { derived_failed(failure) }
+
+pub fn derived_failed(failure: Failure) -> artery.http.HttpResponse {
+    match failure {
+        .NotFound { message } => message_response(404, message)
+        .Forbidden { message } => message_response(403, message)
+        .Unauthorized { message } => message_response(401, message)
+        .Conflict { message } => message_response(409, message)
+        .Unprocessable { message } => message_response(422, message)
+        .TooMany { message, retry_after } => {
+            let response = message_response(429, message)
+            if retry_after > 0 { response = response.header("retry-after", "$retry_after") }
+            response
+        }
+        .Broken => message_response(500, "something went wrong")
+    }
+}
+
+pub fn derived_some(move response: artery.http.HttpResponse) -> Option<artery.http.HttpResponse> { .Some(response) }
+
+pub fn derived_none() -> Option<artery.http.HttpResponse> { .None }

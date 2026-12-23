@@ -1,7 +1,7 @@
 # blog
 
-A small blog API: users, posts, comments and tags in a SQLite file, with
-`artery.orm` at the centre.
+A small blog API: users, posts, comments and tags in a SQLite file. One controller on
+`artery.controller`, with `artery.orm` behind it.
 
 ```sh
 export BLOG_TOKEN=pat_$(openssl rand -hex 24) BLOG_GUEST_TOKEN=pat_$(openssl rand -hex 24)
@@ -17,7 +17,7 @@ what the environment says. `DATABASE` (default `blog.db`) and `PORT` (default
 ## Try it
 
 ```sh
-ada="Authorization: Bearer $BLOG_TOKEN" gus="Authorization: Bearer $BLOG_GUEST_TOKEN"
+json="Content-Type: application/json" ada="Authorization: Bearer $BLOG_TOKEN" gus="Authorization: Bearer $BLOG_GUEST_TOKEN"
 curl 'localhost:3333/posts?tag=artery'
 ```
 
@@ -26,10 +26,10 @@ curl 'localhost:3333/posts?tag=artery'
 ```
 
 ```sh
-curl -H "$ada" -d '{"title":"Hello, Blood!","body":"First words.","tags":["blood","news"]}' localhost:3333/posts
+curl -H "$json" -H "$ada" -d '{"title":"Hello, Blood!","body":"First words.","tags":["blood","news"]}' localhost:3333/posts
 curl localhost:3333/posts/hello-blood
-curl -H "$gus" -d '{"body":"Good one."}' localhost:3333/posts/hello-blood/comments
-curl -H "$ada" -X PUT -d '{"title":"Hello again","body":"Edited.","tags":["news"]}' localhost:3333/posts/hello-blood
+curl -H "$json" -H "$gus" -d '{"body":"Good one."}' localhost:3333/posts/hello-blood/comments
+curl -H "$json" -H "$ada" -X PUT -d '{"title":"Hello again","body":"Edited.","tags":["news"]}' localhost:3333/posts/hello-blood
 ```
 
 The last one answers with the new title under the old slug:
@@ -55,6 +55,10 @@ curl -d '{"query":"{ posts(tag: \"blood\") { total data { title author { name } 
 Open http://localhost:3333/graphql in a browser for a playground. To write, put
 `{"Authorization": "Bearer pat_..."}` in its headers.
 
+Open http://localhost:3333/docs for the documentation of the routes, where you can also try
+them. It is written from `controller.blood`: the types, the rules and the doc comments.
+`/openapi.json` is the same for a program.
+
 Every answer has an `x-trace-id`. `/traces/<id>` lists what the modules did for
 that request. For a `POST /posts`:
 
@@ -63,7 +67,7 @@ curl -H "$ada" localhost:3333/traces/<id>
 ```
 
 ```json
-["context:bound","http:request","http:matched","orm:created","orm:attached","cache:forget","http:response","context:released"]
+["context:bound","http:request","http:matched","orm:created","orm:attached","http:response","context:released"]
 ```
 
 ## Routes
@@ -78,23 +82,31 @@ curl -H "$ada" localhost:3333/traces/<id>
 | `DELETE /posts/:slug` | author | Soft delete |
 | `POST /posts/:slug/restore` | author | Brings it back |
 | `POST /posts/:slug/comments` | yes | `{body}`, three a minute for each user |
+| `GET /docs`, `GET /openapi.json` | no | The documentation of the routes above |
 | `GET /graphql` | no | A playground for it |
 | `POST /graphql` | to write, and for drafts | The posts as a GraphQL API |
 | `GET /traces/:id` | yes | What one request did |
 
-Errors are `{"error": "..."}`: 400 unreadable input, 401 no or wrong token, 403
-somebody else's post, 404, 405, 409 the slug is taken (soft deleted posts keep
-theirs), 422 refused by a model's `before_save`, 429 with `retry-after`, and 500
-with the cause on stderr only.
+Errors are `{"errors": [{"message": "..."}]}`. 422 lists everything wrong with the request at
+once, each with where it is:
+
+```json
+{"errors":[{"in":"body","field":"title","rule":"min","message":"must have at least 3 characters"},{"in":"body","field":"body","rule":"required","message":"is required"}]}
+```
+
+The others: 400 a body that is not JSON, 401 no or wrong token, 403 somebody else's post, 404,
+405, 409 the slug is taken (soft deleted posts keep theirs), 415 a body of another type, 429
+with `retry-after`, and 500 with the cause on stderr only.
 
 ## What to read
 
 | File | What is in it |
 | --- | --- |
 | `models.blood` | Models, hooks, relations, migrations, seeder and factory |
-| `handlers.blood` | Queries, pagination, eager loading, the `Atomic` block |
+| `controller.blood` | The routes: what each takes and answers, and the layer that does it |
+| `posts.blood` | Queries, pagination, eager loading, the `Atomic` block |
 | `graph.blood` | The GraphQL types, operations and field resolvers |
-| `main.blood` | Settings, routes, cache, rate limit, errors and the server |
+| `main.blood` | Settings, the other routes and the server |
 
 ## Modules
 
@@ -102,6 +114,7 @@ with the cause on stderr only.
   `has_many`, `belongs_to` and `many_to_many`, pagination, schema helpers, a
   seeder and a factory. The list takes six queries whatever the page holds.
 - `artery.graphql`: the GraphQL API, with one query for each relation of a whole list.
+- `artery.controller` and `artery.validate`: the routes, and the rules of what they take.
 - `artery.authkit`: personal access tokens.
 - `artery.cache`: the list of posts, dropped by tag on every write.
 - `artery.limiter`: comments.

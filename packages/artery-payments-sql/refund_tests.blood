@@ -1,0 +1,207 @@
+namespace artery.payments.sql
+
+fn paid(amount: i64) -> artery.payments.Payment
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let customer = ana()?
+    SqlStore.new().charge("memory", customer.id, brl(amount), keyed("order"), NOW)?
+}
+
+fn refunded(id: str) -> i64 needs { sql.Db } fails { sql.Error, StoreError } {
+    match SqlStore.new().payment(id)? {
+        .Some(p) => p.refunded_amount
+        .None => -1
+    }
+}
+
+test "partial refunds add up to the payment and no more" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let payment = paid(1000)?
+        let _ = published()
+        let first = store.refund("memory", payment.id, .Some(brl(400)), "r1", NOW)?
+        assert first.amount == brl(400)
+        assert first.payment_id == payment.gateway_id
+        assert refunded(payment.id)? == 400
+        assert store.refund("memory", payment.gateway_id, .Some(brl(400)), "r1", NOW)? == first
+        assert asked_refunds() == 1
+        assert published() == ["refunded"]
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(601)), key: "r2", now: NOW })? == "RefundExceedsPayment"
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(1)), key: "r1", now: NOW })? == "KeyReused"
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .None, key: "r1", now: NOW })? == "KeyReused"
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(artery.payments.Money.new(1, "usd")), key: "r2", now: NOW })? == "CurrencyMismatch"
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(0)), key: "r2", now: NOW })? == "InvalidAmount"
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(1)), key: "", now: NOW })? == "KeyRequired"
+        assert code(Op.Refund { payment: "pay_9", amount: .None, key: "r2", now: NOW })? == "NotFound"
+        assert asked_refunds() == 1
+        let rest = store.refund("memory", payment.id, .None, "r2", NOW)?
+        assert rest.amount == brl(600)
+        assert store.refund("memory", payment.id, .None, "r2", NOW)? == rest
+        let .Some(done) = store.payment(payment.id)? else {
+            assert false
+            return
+        }
+        assert done.status == .Refunded && done.refunded_amount == 1000
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(1)), key: "r3", now: NOW })? == "RefundExceedsPayment"
+        assert store.refunds_of(payment.id)?.len() == 2
+        assert reserved()? == 0
+        assert open_count()? == 0
+    }
+}
+
+test "only a paid payment is refunded" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        artery.payments.MemoryGateways.fail_next_charge("memory")
+        let declined = store.charge("memory", customer.id, brl(100), keyed("k"), NOW)?
+        assert code(Op.Refund { payment: declined.id.clone(), amount: .None, key: "r", now: NOW })? == "NotActive"
+        assert asked_refunds() == 0
+    }
+}
+
+test "a refusal frees what was reserved" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let payment = paid(1000)?
+        artery.payments.MemoryGateways.refuse_refunds("memory", true)
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(700)), key: "r1", now: NOW })? == "RefundExceedsPayment"
+        assert reserved()? == 0
+        artery.payments.MemoryGateways.refuse_refunds("memory", false)
+        // The key keeps its answer.
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(700)), key: "r1", now: NOW })? == "RefundExceedsPayment"
+        assert asked_refunds() == 1
+        assert store.refund("memory", payment.id, .None, "r2", NOW)?.amount == brl(1000)
+    }
+}
+
+test "a later refusal does not free an amount an earlier ask may have moved" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let payment = paid(1000)?
+        artery.payments.MemoryGateways.lose_answers("memory", 1)
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(700)), key: "r1", now: NOW })? == "Unavailable"
+        artery.payments.MemoryGateways.refuse_refunds("memory", true)
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(700)), key: "r1", now: NOW })? == "RefundExceedsPayment"
+        assert reserved()? == 700
+        assert open_count()? == 1
+        artery.payments.MemoryGateways.refuse_refunds("memory", false)
+        assert store.refund("memory", payment.id, .Some(brl(700)), "r1", NOW)?.amount == brl(700)
+        assert refunded(payment.id)? == 700
+        assert reserved()? == 0
+    }
+}
+
+test "an unanswered refund keeps its amount out of reach" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let payment = paid(1000)?
+        artery.payments.MemoryGateways.lose_answers("memory", 1)
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(700)), key: "r1", now: NOW })? == "Unavailable"
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(400)), key: "r2", now: NOW })? == "RefundExceedsPayment"
+        assert refunded(payment.id)? == 0
+        let settled = store.settle("memory", "refund", "r1", NOW)?
+        assert settled is .Refunded { refund: _ }
+        assert refunded(payment.id)? == 700
+        assert reserved()? == 0
+    }
+}
+
+test "a crash after each step of a refund is finished by repeating it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let payment = paid(1000)?
+        let _ = published()
+
+        // Dies after reserving, before asking.
+        let _ = store.begin_refund("memory", payment.id, .Some(brl(100)), "a", NOW)?
+        assert reserved()? == 100
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(100)), key: "a", now: NOW })? == "InProgress"
+        let _ = store.refund("memory", payment.id, .Some(brl(100)), "a", LATER)?
+        assert refunded(payment.id)? == 100
+
+        // Dies after the gateway answered, before writing the answer.
+        let _ = store.begin_refund("memory", payment.id, .Some(brl(200)), "b", NOW)?
+        let lost = artery.payments.Gateway.refund("memory", payment.gateway_id, .Some(200), .Some("b"), NOW)?
+        assert refunded(payment.id)? == 100
+        let done = store.refund("memory", payment.id, .Some(brl(200)), "b", LATER)?
+        assert done.gateway_id == lost.gateway_id
+        assert refunded(payment.id)? == 300
+
+        // Dies after writing the answer.
+        let step = store.begin_refund("memory", payment.id, .Some(brl(300)), "c", NOW)?
+        let .Ask { attempt } = step else {
+            assert false
+            return
+        }
+        let answered = artery.payments.Gateway.refund("memory", payment.gateway_id, .Some(300), .Some("c"), NOW)?
+        let recorded = store.record_refund(attempt, answered, NOW)?
+        assert store.refund("memory", payment.id, .Some(brl(300)), "c", LATER)? == recorded
+        assert refunded(payment.id)? == 600
+        assert reserved()? == 0
+        assert rows("payments_refunds")? == 3
+        assert published() == ["refunded", "refunded", "refunded"]
+    }
+}
+
+test "a refund cut after any statement counts once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let payment = paid(100_000)?
+        let _ = published()
+        let cut: u64 = 0
+        for n in 0..40 {
+            let key = "cut:$n"
+            let finished: bool = try {
+                provide { sql.QueryBudget(n) } {
+                    let _ = store.refund("memory", payment.id, .Some(brl(10)), key, NOW)?
+                }
+                true
+            } catch {
+                sql.Error.Usage => false
+                _ => ?
+            }
+            if finished { break }
+            cut += 1
+            let _ = store.refund("memory", payment.id, .Some(brl(10)), key, LATER)?
+            assert refunded(payment.id)? == 10 * cut.to_i64()
+            assert rows("payments_refunds")? == cut
+            assert reserved()? == 0
+            assert open_count()? == 0
+        }
+        assert cut > 8
+        assert published().len() == cut + 1
+    }
+}
+
+test "an open refund is resolved or given up by hand" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let payment = paid(1000)?
+
+        artery.payments.MemoryGateways.outages("memory", 1)
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(700)), key: "gone", now: NOW })? == "Unavailable"
+        assert reserved()? == 700
+        store.abandon("refund", "gone", NOW)?
+        assert reserved()? == 0
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(700)), key: "gone", now: NOW })? == "NotFound"
+
+        let _ = store.begin_refund("memory", payment.id, .Some(brl(300)), "lost", NOW)?
+        assert code(Op.Abandon { kind: "refund", key: "lost", now: NOW })? == "InProgress"
+        let found = artery.payments.Gateway.refund("memory", payment.gateway_id, .Some(300), .Some("lost"), NOW)?
+        let resolved = store.resolve_refund("lost", found, LATER)?
+        assert resolved.amount == brl(300)
+        assert store.refund("memory", payment.id, .Some(brl(300)), "lost", LATER)? == resolved
+        assert refunded(payment.id)? == 300
+        assert reserved()? == 0
+        assert open_count()? == 0
+    }
+}

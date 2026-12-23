@@ -1,0 +1,154 @@
+namespace artery.payments.sql
+
+/// How often the gateway of `provider` was asked for a charge, a refund or a subscription.
+fn asked_charges_of(provider: str) -> u64 needs { artery.payments.MemoryGateways } {
+    let n: u64 = 0
+    for call in artery.payments.MemoryGateways.calls(provider) {
+        if call is .Charge { request: _ } {
+            n += 1
+        }
+    }
+    n
+}
+
+fn asked_charges() -> u64 needs { artery.payments.MemoryGateways } {
+    asked_charges_of("memory")
+}
+
+fn asked_refunds() -> u64 needs { artery.payments.MemoryGateways } {
+    let n: u64 = 0
+    for call in artery.payments.MemoryGateways.calls("memory") {
+        if call is .Refund { payment_id: _, amount: _, idempotency_key: _ } {
+            n += 1
+        }
+    }
+    n
+}
+
+fn asked_subscriptions() -> u64 needs { artery.payments.MemoryGateways } {
+    let n: u64 = 0
+    for call in artery.payments.MemoryGateways.calls("memory") {
+        if call is .CreateSubscription { request: _ } {
+            n += 1
+        }
+    }
+    n
+}
+
+/// 2026-01-15 12:00 UTC.
+const NOW: u64 = 1_768_478_400_000
+
+/// Past any lease taken at `NOW`.
+const LATER: u64 = 1_768_478_500_000
+
+fn brl(amount: i64) -> artery.payments.Money {
+    artery.payments.Money.new(amount, "brl")
+}
+
+fn keyed(key: str) -> artery.payments.ChargeOptions {
+    artery.payments.ChargeOptions { idempotency_key: .Some(key.clone()), ..artery.payments.ChargeOptions.new() }
+}
+
+fn monthly(customer_id: str, key: str) -> artery.payments.SubscriptionRequest {
+    artery.payments.SubscriptionRequest {
+        idempotency_key: .Some(key.clone())
+        managed: .Some(true)
+        ..artery.payments.SubscriptionRequest.new(customer_id, "plan_pro", brl(2990))
+    }
+}
+
+fn install() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+}
+
+fn ana() -> artery.payments.Customer
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let input = artery.payments.CreateCustomerInput {
+        idempotency_key: .Some("signup:ana")
+        email: .Some("ana@example.com")
+        ..artery.payments.CreateCustomerInput.new()
+    }
+    SqlStore.new().create_customer("memory", input, NOW)?
+}
+
+fn rows(table: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<u64>()?
+}
+
+fn open_count() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM payments_attempts WHERE state = 'started'".scalar<u64>()?
+}
+
+fn reserved() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT CAST(coalesce(sum(refund_reserved), 0) AS BIGINT) FROM payments_payments".scalar<i64>()?
+}
+
+/// The next payments events, by name.
+fn published() -> Vec<str> needs { artery.diagnostics.EventLog } {
+    let out: Vec<str> = []
+    for ev in artery.diagnostics.EventLog.drain() {
+        if ev.lib == "payments" {
+            out.push(ev.event.clone())
+        }
+    }
+    out
+}
+
+/// An operation a test expects to fail.
+enum Op {
+    Charge { customer: str, money: artery.payments.Money, options: artery.payments.ChargeOptions, now: u64 }
+    Refund { payment: str, amount: Option<artery.payments.Money>, key: str, now: u64 }
+    Settle { kind: str, key: str, now: u64 }
+    Resolve { key: str, payment: artery.payments.Payment, now: u64 }
+    Abandon { kind: str, key: str, now: u64 }
+    Subscribe { request: artery.payments.SubscriptionRequest, now: u64 }
+    Extend { id: str, until: u64 }
+}
+
+/// The name of the failure of `op`, or `ok`.
+fn code(op: Op) -> str
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, artery.payments.PaymentError } {
+    code_as("memory", op)?
+}
+
+/// `code`, naming the gateway `provider`.
+fn code_as(provider: str, op: Op) -> str
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, artery.payments.PaymentError } {
+    let store = SqlStore.new()
+    try {
+        match op {
+            .Charge { customer, money, options, now } => { let _ = store.charge(provider, customer, money, options, now)? }
+            .Refund { payment, amount, key, now } => { let _ = store.refund(provider, payment, amount, key, now)? }
+            .Settle { kind, key, now } => { let _ = store.settle(provider, kind, key, now)? }
+            .Resolve { key, payment, now } => { let _ = store.resolve_charge(key, payment, now)? }
+            .Abandon { kind, key, now } => { store.abandon(kind, key, now)? }
+            .Subscribe { request, now } => { let _ = store.create_subscription(provider, request, now)? }
+            .Extend { id, until } => { let _ = store.extend(id, until)? }
+        }
+        "ok"
+    } catch {
+        StoreError.KeyRequired => "KeyRequired"
+        StoreError.ReservedKey => "ReservedKey"
+        StoreError.KeyReused => "KeyReused"
+        StoreError.InProgress => "InProgress"
+        StoreError.NeedsResolution => "NeedsResolution"
+        StoreError.ProviderMismatch => "ProviderMismatch"
+        StoreError.NotOpen => "NotOpen"
+        StoreError.Conflict => "Conflict"
+        StoreError.Corrupt => "Corrupt"
+        artery.payments.PaymentError.InvalidAmount => "InvalidAmount"
+        artery.payments.PaymentError.NotFound => "NotFound"
+        artery.payments.PaymentError.NotActive => "NotActive"
+        artery.payments.PaymentError.Declined => "Declined"
+        artery.payments.PaymentError.RefundExceedsPayment => "RefundExceedsPayment"
+        artery.payments.PaymentError.CurrencyMismatch => "CurrencyMismatch"
+        artery.payments.PaymentError.InvalidPeriod => "InvalidPeriod"
+        artery.payments.PaymentError.WebhookInvalid => "WebhookInvalid"
+        artery.payments.PaymentError.Unavailable => "Unavailable"
+        sql.Error.Usage => "sql.Usage"
+        _ => ?
+    }
+}

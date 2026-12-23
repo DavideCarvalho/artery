@@ -1,16 +1,17 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.6.0 --name artery.lock --path packages/artery-lock'
+const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.7.0 --name artery.lock --path packages/artery-lock'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 // What an app needs, and the modules that are the answer.
 const NEEDS = [
   ['A database', ['orm', 'config-sql']],
-  ['A server', ['server', 'http', 'inertia']],
-  ['An API', ['graphql', 'api', 'filter']],
-  ['Login', ['authkit', 'session', 'hash']],
+  ['Controllers', ['controller', 'validate', 'http', 'server']],
+  ['An API with docs', ['openapi', 'graphql', 'api', 'filter']],
+  ['Pages', ['inertia', 'session']],
+  ['Login', ['authkit', 'hash']],
   ['Permissions', ['authz', 'authz-sql']],
-  ['Payments', ['payments']],
+  ['Payments', ['payments', 'payments-sql']],
   ['Speed', ['cache', 'limiter', 'lock']],
   ['Long-running work', ['durable', 'durable-sql', 'resilience']],
   ['Real time', ['websocket', 'sse', 'broadcast', 'collaboration']],
@@ -64,7 +65,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="hero-copy">
       <h1 class="hero-h1" id="hero-title"><span class="hero-title"><span class="hero-title-text" data-text="ARTERY">Artery</span></span>
       <span class="hero-tagline">the <em>framework</em> for Blood. <span class="uline">Batteries included</span>.</span></h1>
-      <p class="hero-lead">An ORM, GraphQL, a server with WebSocket, auth, payments, cache, durable workflows and the rest of ${modules.length} modules. Written together, tested together, and they already know how to work with each other.</p>
+      <p class="hero-lead">Controllers with validation, an ORM, API docs, GraphQL, WebSocket, auth, payments, cache, durable workflows and the rest of ${modules.length} modules. Written together, tested together, and they already know how to work with each other.</p>
       <div class="hero-cta">
         <a class="btn btn-red" href="docs/start/">Get started</a>
         <a class="btn btn-ghost" href="#modules">See the modules</a>
@@ -91,6 +92,30 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <a class="more" href="#modules">All ${modules.length} modules</a>
     </div>
     <ul class="needs-list">${needs}</ul>
+  </div>
+</section>
+
+<section class="reader" id="controllers" aria-labelledby="controllers-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="controllers-title">Write a <em>controller.</em></h2>
+      <p>A route, what it takes and what it answers. The name of a parameter says where it comes from: <code>params</code>, <code>query</code>, <code>body</code>, <code>headers</code> or <code>cookies</code>. Any other name does not compile, and neither does a <code>:id</code> that nobody reads.</p>
+      <p class="aside">Post a title that is too short and a tag that is a number, and the caller hears about both:</p>
+      ${codeBlock(tour.refusal, 'json')}
+      <a class="more" href="docs/modules/controller/">Controller reference</a>
+    </div>
+    ${codeBlock(tour.controller, 'blood')}
+  </div>
+</section>
+
+<section class="docs-shot" id="api-docs" aria-labelledby="api-docs-title">
+  <div class="wrap">
+    <div class="lead-in">
+      <h2 id="api-docs-title">The docs <em>write themselves.</em></h2>
+      <p>Your controllers already say everything. A few lines serve it at <code>/docs</code>: every route, every rule, and a button to try it. Scalar by default; Swagger, Redoc and Stoplight Elements if you prefer. This is the page of <code>examples/blog</code>.</p>
+    </div>
+    <img src="assets/img/api-docs.webp" alt="The generated documentation of a blog API: the list of routes, the rules of the body of POST /posts and a request ready to send" width="1440" height="820" loading="lazy">
+    <a class="more" href="docs/modules/openapi/">OpenAPI reference</a>
   </div>
 </section>
 
@@ -132,7 +157,7 @@ ${film}
   <div class="wrap">
     <div class="lead-in">
       <h2 id="tour-title">Call a module. <em>Read what happened.</em></h2>
-      <p>You write ordinary calls and the modules publish the events. Nothing here is a mock-up: this code ran, and these are the events it published.</p>
+      <p>Inside a controller you write ordinary calls, and the modules publish the events. Nothing here is a mock-up: this code ran, and these are the events it published.</p>
     </div>
     <div class="tour-tabs" role="tablist" aria-label="Modules" data-tabs>${tabs}</div>
     ${panels}

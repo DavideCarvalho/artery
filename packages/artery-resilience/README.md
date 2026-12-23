@@ -6,14 +6,14 @@ resilience policies: timeout, retry with backoff/jitter/predicates, circuit brea
 outer-to-inner wrap composition, typed errors, events, metrics and a named-policy
 registry with no framework binding.
 
-- Package: `artery.resilience` (`package.blood`, version `0.6.0`)
+- Package: `artery.resilience` (`package.blood`, version `0.7.0`)
 - Namespace: `artery.resilience`
 - Implementation: `resilience.blood`
 - Tests: `resilience_tests.blood`
 
 ## Source
 
-Ported from `/home/dudousxd/personal/oss/adonis/adonis-resilience/packages/core/src`:
+Ported from `adonis-resilience/packages/core/src`:
 
 - `errors.ts`, `events.ts`, `policy.ts`, `resilience_service.ts`, `clock.ts`
 - `policies/retry.ts`, `policies/timeout.ts`, `policies/circuit_breaker.ts`,

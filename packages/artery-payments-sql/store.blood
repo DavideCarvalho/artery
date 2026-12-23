@@ -1,0 +1,178 @@
+namespace artery.payments.sql
+
+/// Failures of the store itself. Database failures come as `sql.Error` and refused requests
+/// as `artery.payments.PaymentError`.
+@derive(Copy, Eq, Show)
+pub enum StoreError {
+    /// A charge, refund or subscription needs a non-empty idempotency key.
+    KeyRequired
+    /// Keys that start with `sub:` belong to the renewals.
+    ReservedKey
+    /// The key was used for a different request.
+    KeyReused
+    /// Another process is asking the gateway about this. Try again later with the same key.
+    InProgress
+    /// The attempt is older than the gateway keeps idempotency keys, so asking again could
+    /// charge twice. Look at the gateway, then call `resolve_charge`, `resolve_refund` or
+    /// `abandon`.
+    NeedsResolution
+    /// The gateway named is another provider than the stored record's.
+    ProviderMismatch
+    /// There is no open attempt with that key.
+    NotOpen
+    /// Somebody else kept writing the same rows.
+    Conflict
+    /// A stored row does not read back.
+    Corrupt
+}
+
+/// How many times a transaction starts over after losing a race.
+pub const WRITE_ATTEMPTS: u64 = 10
+
+/// How long one process may take to get an answer from the gateway before another one may
+/// ask again with the same key.
+pub const DEFAULT_LEASE_MS: u64 = 60_000
+
+/// How long an unanswered attempt may still be asked again. Gateways forget idempotency
+/// keys (Stripe after 24 hours).
+pub const DEFAULT_GATEWAY_KEY_TTL_MS: u64 = 82_800_000
+
+/// Billing records in a SQL database. Create the tables with `sql.migrate(migrations(..))`.
+///
+/// Every time is the caller's `now_ms`; processes that share a database should have clocks
+/// that agree to well within `lease_ms`.
+pub struct SqlStore {
+    pub lease_ms: u64
+    pub gateway_key_ttl_ms: u64
+    pub subscriptions: artery.payments.SubscriptionsConfig
+}
+
+pub fn SqlStore.new() -> SqlStore {
+    SqlStore {
+        lease_ms: DEFAULT_LEASE_MS
+        gateway_key_ttl_ms: DEFAULT_GATEWAY_KEY_TTL_MS
+        subscriptions: artery.payments.SubscriptionsConfig.new()
+    }
+}
+
+/// Before anything is written for a provider: some gateway layer answers for it. Without this
+/// a wrong name would close the key.
+fn require_gateway(provider: str) -> () needs { artery.payments.Gateway } fails { artery.payments.PaymentError } {
+    if !artery.payments.Gateway.serves(provider) {
+        fail artery.payments.PaymentError.UnknownDriver
+    }
+}
+
+// ---------------------------------------------------------------- customers
+
+/// Create a customer at the gateway and keep it. Pass `input.idempotency_key` so that a repeat
+/// after a crash gets the same customer. 4 queries (2 when it exists already).
+pub fn SqlStore.create_customer(
+    _s: SqlStore,
+    provider: str,
+    input: artery.payments.CreateCustomerInput,
+    now_ms: u64,
+) -> artery.payments.Customer
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    // Outside any transaction.
+    let made: artery.payments.Customer = artery.payments.Gateway.create_customer(provider, input, now_ms)?
+    let seq = next_number("customer")?
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                return upsert_customer(made, seq)?
+            }
+        } catch {
+            sql.Error.UniqueViolation => continue
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}
+
+fn upsert_customer(made: artery.payments.Customer, seq: u64) -> artery.payments.Customer needs { sql.Db } fails { sql.Error } {
+    // Takes the row lock, so two upserts do not overwrite each other.
+    let _ = sql"UPDATE payments_customers SET gateway_id = gateway_id WHERE provider = ${made.provider} AND gateway_id = ${made.gateway_id}".exec()?
+    let found = sql"SELECT ${customer_columns()} FROM payments_customers WHERE provider = ${made.provider} AND gateway_id = ${made.gateway_id}".query_opt<CustomerRow>()?
+    let merge = artery.payments.BillingStore.new()
+    match found {
+        .Some(row) => {
+            merge.restore_customer(row.customer())
+            let c = merge.upsert_customer(made)
+            let _ = sql"UPDATE payments_customers SET owner_type = ${c.owner_type}, owner_id = ${c.owner_id}, email = ${c.email}, name = ${c.name}, tax_id = ${c.tax_id} WHERE id = ${c.id}".exec()?
+            c
+        }
+        .None => {
+            let c = artery.payments.Customer { id: "bcus_$seq", ..made.clone() }
+            let _ = sql"INSERT INTO payments_customers (id, seq, provider, gateway_id, owner_type, owner_id, email, name, tax_id, created_at) VALUES (${c.id}, $seq, ${c.provider}, ${c.gateway_id}, ${c.owner_type}, ${c.owner_id}, ${c.email}, ${c.name}, ${c.tax_id}, ${c.created_at_ms})".exec()?
+            c
+        }
+    }
+}
+
+/// A customer by local or gateway id. 1 or 2 queries.
+pub fn SqlStore.customer(_s: SqlStore, id: str) -> Option<artery.payments.Customer> needs { sql.Db } fails { sql.Error } {
+    let by_id = sql"SELECT ${customer_columns()} FROM payments_customers WHERE id = $id".query_opt<CustomerRow>()?
+    let found: Option<CustomerRow> = match by_id {
+        .Some(row) => .Some(row.clone())
+        .None => sql"SELECT ${customer_columns()} FROM payments_customers WHERE gateway_id = $id ORDER BY seq LIMIT 1".query_opt<CustomerRow>()?
+    }
+    match found {
+        .Some(row) => .Some(row.customer())
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------- reads
+
+/// A payment by local or gateway id. 1 or 2 queries.
+pub fn SqlStore.payment(_s: SqlStore, id: str) -> Option<artery.payments.Payment> needs { sql.Db } fails { sql.Error, StoreError } {
+    match find_payment_row(id)? {
+        .Some(row) => .Some(row.payment()?)
+        .None => .None
+    }
+}
+
+/// The refunds of a payment (local or gateway id), oldest first. 2 or 3 queries.
+pub fn SqlStore.refunds_of(_s: SqlStore, payment_id: str) -> Vec<artery.payments.Refund> needs { sql.Db } fails { sql.Error, StoreError } {
+    let out: Vec<artery.payments.Refund> = []
+    let .Some(payment) = find_payment_row(payment_id)? else {
+        return out
+    }
+    for row in sql"SELECT ${refund_columns()} FROM payments_refunds WHERE payment_id = ${payment.id} ORDER BY created_at, gateway_id".query_as<RefundRow>()? {
+        out.push(row.refund()?)
+    }
+    out
+}
+
+/// A subscription by local or gateway id. 1 or 2 queries.
+pub fn SqlStore.subscription(_s: SqlStore, id: str) -> Option<artery.payments.Subscription> needs { sql.Db } fails { sql.Error, StoreError } {
+    match find_subscription_row(id)? {
+        .Some(row) => .Some(row.subscription()?)
+        .None => .None
+    }
+}
+
+/// The newest `limit` invoices of a customer. 1 query.
+pub fn SqlStore.invoices(_s: SqlStore, customer_id: str, limit: u64) -> Vec<artery.payments.Invoice> needs { sql.Db } fails { sql.Error, StoreError } {
+    let out: Vec<artery.payments.Invoice> = []
+    for row in sql"SELECT ${invoice_columns()} FROM payments_invoices WHERE customer_id = $customer_id ORDER BY seq DESC LIMIT $limit".query_as<InvoiceRow>()? {
+        out.push(row.invoice()?)
+    }
+    out
+}
+
+/// A dispute by local or gateway id. 1 or 2 queries.
+pub fn SqlStore.dispute(_s: SqlStore, id: str) -> Option<artery.payments.Dispute> needs { sql.Db } fails { sql.Error, StoreError } {
+    let by_id = sql"SELECT ${dispute_columns()} FROM payments_disputes WHERE id = $id".query_opt<DisputeRow>()?
+    let found: Option<DisputeRow> = match by_id {
+        .Some(row) => .Some(row.clone())
+        .None => sql"SELECT ${dispute_columns()} FROM payments_disputes WHERE gateway_id = $id ORDER BY seq LIMIT 1".query_opt<DisputeRow>()?
+    }
+    match found {
+        .Some(row) => .Some(row.dispute()?)
+        .None => .None
+    }
+}

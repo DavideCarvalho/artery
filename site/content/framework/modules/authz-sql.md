@@ -8,16 +8,16 @@ Package {
     deps: [
         Dep {
             name: "artery.authz"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery-authz" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery-authz" }
         }
         Dep {
             name: "artery.authz.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery-authz-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery-authz-sql" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery-diagnostics" }
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

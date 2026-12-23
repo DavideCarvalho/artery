@@ -2,89 +2,258 @@
 /// copies the marked blocks together with the events they published.
 namespace artery.examples.tour
 
-fn lock_stop() -> () needs { artery.diagnostics.Events } fails { artery.lock.LockError } {
-    // tour:begin Lock
-    let locks = artery.lock.Manager.new()
+fn now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 
-    // Two workers want the same invoice.
-    let first = locks.acquire("invoice:42", "worker-a", .Some(30_000), 1_000)
-    let second = locks.acquire("invoice:42", "worker-b", .Some(30_000), 1_250)
-    assert second.is_none()
+/// Let some time pass between two requests.
+fn wait(ms: i64) -> () needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms)) }
 
-    if first is .Some(lock) {
-        locks.release(lock, 4_100)?
+@derive(Copy, artery.validate.Input)
+struct InvoiceId { id: u64 }
+
+// tour:begin Lock
+@derive(artery.controller.Controller)
+service Invoices {
+    /// Send an invoice by e-mail, never twice at once.
+    @artery.controller.post(path: "/invoices/:id/send")
+    fn send(params: InvoiceId) -> () fails { artery.controller.Failure }
+}
+
+layer InvoicesLive(locks: std.sync.Mutex<artery.lock.Manager>, worker: str): Invoices
+    needs { Mail, std.sys.Clock, artery.diagnostics.Events } {
+    fn send(params: InvoiceId) -> () fails { artery.controller.Failure } {
+        let key = "invoice:${params.id}"
+        let held = locks.with { mut m => m.acquire(key, worker, .Some(30_000), now()) }
+        let .Some(lock) = held else {
+            fail artery.controller.Failure.Conflict { message: "it is being sent" }
+        }
+        Mail.deliver(key)
+        let _ = locks.with { mut m => try m.release(lock, now()) }
     }
-    // tour:end
 }
+// tour:end
 
-fn limiter_stop() -> () needs { artery.diagnostics.Events } {
-    // tour:begin Rate limiter
-    let logins = artery.limiter.MemoryStore.new(
-        artery.limiter.Config { requests: 2, duration_ms: 60_000 },
-    )
+/// Stands for a mail server. Another request arrives while it works.
+service Mail { fn deliver(key: str) }
 
-    // The third attempt in a minute is one too many.
-    for at in [1_000u64, 1_400, 1_900] {
-        let _ = logins.consume("login:ana", 1, at)
+layer SlowMail(locks: std.sync.Mutex<artery.lock.Manager>): Mail
+    needs { std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } {
+    fn deliver(key: str) {
+        wait(250)
+        assert locks.with({ mut m => m.acquire(key, "worker-b", .Some(30_000), now()) }).is_none()
+        wait(2_850)
     }
-    // tour:end
 }
 
-fn authz_stop() -> () needs { artery.diagnostics.Events } {
-    // tour:begin Authorization
-    let authz = artery.authz.AuthzService.new(artery.authz.MemoryStore.new())
-    let ana = artery.authz.SubjectRef.user("ana")
-    authz.give_subject_permission(ana, "invoices.read")
+fn lock_stop() -> () needs { std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } {
+    let locks = std.sync.Mutex.new(artery.lock.Manager.new())
+    let sent = try send_twice(locks)
+    let _ = std.sync.Mutex.into_inner<artery.lock.Manager>(move locks)
+    assert sent.is_ok()
+}
 
-    let at = artery.authz.CheckOptions { now_ms: 2_000 }
-    assert authz.can(.Some(ana.clone()), "invoices.read", at)
-
-    let paid = try {
-        let _ = authz.authorize(.Some(ana.clone()), "invoices.pay", at)?
-        true
-    } catch {
-        artery.authz.Forbidden { .. } => false
+fn send_twice(locks: std.sync.Mutex<artery.lock.Manager>) -> ()
+    needs { std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } fails { artery.controller.Failure } {
+    provide { SlowMail(locks) } {
+        provide { InvoicesLive(locks, "worker-a") } { Invoices.send(InvoiceId { id: 42 })? }
     }
-    // tour:end
-    assert !paid
 }
 
-fn payments_stop() -> () needs { artery.diagnostics.Events } fails { artery.payments.PaymentError, artery.payments.MoneyError } {
-    // tour:begin Payments
-    let payments = artery.payments.PaymentsManager.new(artery.payments.MemoryDriver.new("memory"))
-    let ana = payments.create_customer(artery.payments.CreateCustomerInput.new(), 1_000)?
-
-    let price = artery.payments.Money.parse("29.90", "BRL")?
-    let order = artery.payments.ChargeOptions { idempotency_key: .Some("order:1001"), ..artery.payments.ChargeOptions.new() }
-    let payment = payments.charge(ana.id, price, order, 1_200)?
-
-    let half = artery.payments.Money.parse("14.95", "BRL")?
-    let _ = payments.refund(payment.id, .Some(half), .None, 9_000)?
-    // tour:end
+// tour:begin Rate limiter
+@derive(artery.validate.Input)
+struct Credentials {
+    @artery.validate.Input(email: true) email: str
+    @artery.validate.Input(min: 8) password: str
 }
 
-fn count_users(key: str) -> Option<std.json.Value> {
+@derive(artery.controller.Controller)
+service Sessions {
+    /// Log in. Two attempts a minute for each e-mail.
+    @artery.controller.post(path: "/sessions", status: 201)
+    fn store(body: Credentials) -> str fails { artery.controller.Failure }
+}
+
+layer SessionsLive(attempts: std.sync.Mutex<artery.limiter.MemoryStore>): Sessions
+    needs { std.sys.Clock, artery.diagnostics.Events } {
+    fn store(body: Credentials) -> str fails { artery.controller.Failure } {
+        let tried = attempts.with { mut l => l.consume("login:${body.email}", 1, now()) }
+        if tried is .Err(over) {
+            let retry_after = over.response.available_in
+            fail artery.controller.Failure.TooMany { message: "wait a moment", retry_after }
+        }
+        "welcome"
+    }
+}
+// tour:end
+
+fn attempts() -> std.sync.Mutex<artery.limiter.MemoryStore> {
+    std.sync.Mutex.new(artery.limiter.MemoryStore.new(artery.limiter.Config { requests: 2, duration_ms: 60_000 }))
+}
+
+/// Three attempts in a minute. Answers how many were let through.
+fn limiter_stop() -> u64 needs { std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } {
+    let kept = attempts()
+    let through = log_in(kept)
+    let _ = std.sync.Mutex.into_inner<artery.limiter.MemoryStore>(move kept)
+    through
+}
+
+fn log_in(attempts: std.sync.Mutex<artery.limiter.MemoryStore>) -> u64
+    needs { std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } {
+    let through: u64 = 0
+    provide { SessionsLive(attempts) } {
+        for _ in 0..3 {
+            let answer: Option<str> = try Sessions.store(Credentials { email: "ana@example.com", password: "long enough" })
+            if answer.is_some() { through += 1 }
+            wait(400)
+        }
+    }
+    through
+}
+
+// tour:begin Authorization
+@derive(artery.controller.Controller)
+service Bills {
+    /// Pay a bill. The caller needs the permission `invoices.pay`.
+    @artery.controller.post(path: "/bills/:id/pay")
+    fn pay(params: InvoiceId) -> () fails { artery.controller.Failure }
+}
+
+layer BillsLive(user: str): Bills
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    fn pay(params: InvoiceId) -> () fails { artery.controller.Failure } {
+        // Roles and permissions are in the database.
+        let authz = artery.authz.sql.SqlAuthz.new()
+        let who = artery.authz.SubjectRef.user(user)
+        let options = artery.authz.CheckOptions { now_ms: now() }
+        try {
+            let _ = authz.authorize(.Some(who), "invoices.pay", options)?
+        } catch {
+            artery.authz.Forbidden { .. } =>
+                fail artery.controller.Failure.Forbidden { message: "you may not pay bills" }
+            _ => fail artery.controller.Failure.Broken
+        }
+    }
+}
+// tour:end
+
+fn authz_stop() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } fails { sql.Error } {
+    let authz = artery.authz.sql.SqlAuthz.new()
+    authz.give_subject_permission(artery.authz.SubjectRef.user("ana"), "invoices.pay")?
+    for (user, wanted) in [("ana", true), ("bruno", false)] {
+        let paid = provide { BillsLive(user) } { try Bills.pay(InvoiceId { id: 7 }) }
+        assert paid.is_ok() == wanted
+        wait(700)
+    }
+}
+
+@derive(std.Json)
+struct Receipt { payment: str, paid: bool }
+
+@derive(artery.validate.Input)
+struct PaymentId { payment: str }
+
+// tour:begin Payments
+@derive(artery.validate.Input)
+struct Checkout { order: u64, customer: str }
+
+@derive(artery.controller.Controller)
+service Checkouts {
+    /// Pay for an order. Asking twice charges once.
+    @artery.controller.post(path: "/checkouts", status: 201)
+    fn store(body: Checkout) -> Receipt fails { artery.controller.Failure }
+
+    /// Give the money back.
+    @artery.controller.post(path: "/payments/:payment/refund")
+    fn refund(params: PaymentId) -> () fails { artery.controller.Failure }
+}
+
+layer CheckoutsLive: Checkouts
+    needs { sql.Db, artery.payments.Gateway, std.sys.Clock, artery.diagnostics.Events } {
+    fn store(body: Checkout) -> Receipt fails { artery.controller.Failure } {
+        let billing = artery.payments.sql.SqlStore.new()
+        let price = artery.payments.Money.new(2990, "brl")
+        let once = artery.payments.ChargeOptions {
+            idempotency_key: .Some("order:${body.order}")
+            ..artery.payments.ChargeOptions.new()
+        }
+        try {
+            let paid = billing.charge("memory", body.customer, price, once, now())?
+            Receipt { payment: paid.id.clone(), paid: paid.status == .Paid }
+        } catch { _ => fail artery.controller.Failure.Broken }
+    }
+
+    fn refund(params: PaymentId) -> () fails { artery.controller.Failure } {
+        let billing = artery.payments.sql.SqlStore.new()
+        let key = "refund:${params.payment}"
+        try {
+            let _ = billing.refund("memory", params.payment, .None, key, now())?
+        } catch { _ => fail artery.controller.Failure.Broken }
+    }
+}
+// tour:end
+
+fn payments_stop() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, artery.payments.sql.StoreError, artery.payments.PaymentError, artery.controller.Failure } {
+    provide { artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        checkout_twice()?
+    }
+}
+
+fn checkout_twice() -> ()
+    needs { sql.Db, artery.payments.Gateway, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, artery.payments.sql.StoreError, artery.payments.PaymentError, artery.controller.Failure } {
+    let input = artery.payments.CreateCustomerInput.new()
+    let ana = artery.payments.sql.SqlStore.new().create_customer("memory", input, now())?
+    provide { CheckoutsLive } {
+        let first = Checkouts.store(Checkout { order: 1001, customer: ana.id.clone() })?
+        wait(400)
+        let again = Checkouts.store(Checkout { order: 1001, customer: ana.id.clone() })?
+        assert first.paid && first.payment == again.payment
+        wait(7_400)
+        Checkouts.refund(PaymentId { payment: first.payment })?
+    }
+}
+
+fn prop(key: str) -> Option<std.json.Value> {
     if key == "users" { .Some(std.json.Value.from_u64(3)) } else { .None }
 }
 
-fn inertia_stop() -> () needs { artery.diagnostics.Events } fails { artery.http.HttpError, artery.inertia.InertiaError } {
-    // tour:begin Inertia
+// tour:begin Inertia
+@derive(artery.controller.Controller)
+service Pages {
+    /// The page `Users/Index`, rendered by React, Vue or Svelte.
+    @artery.controller.get(path: "/users")
+    fn users(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+        fails { artery.controller.Failure }
+}
+
+layer PagesLive(build: str): Pages needs { std.sys.Clock, artery.diagnostics.Events } {
+    fn users(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+        fails { artery.controller.Failure } {
+        let inertia = artery.inertia.Inertia.new(ctx.request, artery.inertia.Config.new(build))
+
+        // `stats` is deferred: the browser asks for it after the first render.
+        let props: Vec<artery.inertia.Prop> = [
+            artery.inertia.Prop.lazy("users"),
+            artery.inertia.Prop.deferred("stats"),
+        ]
+        artery.controller.or_broken { =>
+            try {
+                let page = inertia.render("Users/Index", props.clone(), now()) { key => prop(key) }?
+                .Ok(inertia.finish(page, now()))
+            } catch { e => .Err(e) }
+        }?
+    }
+}
+// tour:end
+
+fn inertia_stop() -> () needs { std.sys.Clock, artery.diagnostics.Events } fails { artery.http.HttpError, artery.controller.Failure } {
     let request = artery.http.HttpRequest.get("/users")?
         .with_header("x-inertia", "true")
         .with_header("x-inertia-version", "build-41")
-    let inertia = artery.inertia.Inertia.new(request, artery.inertia.Config.new("build-42"))
-
-    // `stats` is deferred: the client fetches it after the first render.
-    let props: Vec<artery.inertia.Prop> = [
-        artery.inertia.Prop.lazy("users"),
-        artery.inertia.Prop.deferred("stats"),
-    ]
-    let page = inertia.render("Users/Index", move props, 1_000) { key => count_users(key) }?
-
+    let answer = provide { PagesLive("build-42") } { Pages.users(artery.http.HttpContext.new(request))? }
     // This browser still runs build-41, so it is told to reload.
-    let response = inertia.finish(page, 1_004)
-    assert response.get_status() == 409
-    // tour:end
+    assert answer.get_status() == 409
 }
 
 // tour:begin model
@@ -120,34 +289,94 @@ fn authors() -> () needs { sql.Db } fails { sql.Error } {
 }
 // tour:end
 
-@derive(sql.Table, sql.Params, Eq, Show)
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
 @sql.Table(name: "posts")
 struct Post {
     id: i64 = 0
     user_id: i64
     title: str
     published: bool = false
+    deleted_at: Option<i64> = .None
 }
 
-impl artery.orm.Model for Post {}
+impl artery.orm.Model for Post {
+    fn deleted_at_column() -> str { "deleted_at" }
+}
 
-fn orm_stop() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.orm.Rejected } {
-    let _ = sql.migrate([
+@derive(Copy, artery.validate.Input)
+struct PostId { id: i64 }
+
+// tour:begin controller
+@derive(artery.validate.Input)
+struct NewPost {
+    @artery.validate.Input(trim: true, min: 3, max: 120) title: str
+    @artery.validate.Input(max_items: 5) tags: Vec<str> = []
+}
+
+@derive(Copy, artery.validate.Input)
+struct Page { @artery.validate.Input(min: 1) page: u64 = 1 }
+
+@derive(artery.controller.Controller)
+service Posts {
+    /// Published posts, newest first.
+    @artery.controller.get(path: "/posts")
+    fn index(query: Page) -> Vec<Post> fails { artery.controller.Failure }
+
+    /// Write a post.
+    @artery.controller.post(path: "/posts", status: 201)
+    fn store(body: NewPost) -> Post fails { artery.controller.Failure }
+
+    /// Delete a post. It can be restored.
+    @artery.controller.delete(path: "/posts/:id")
+    fn destroy(params: PostId) -> () fails { artery.controller.Failure }
+}
+// tour:end
+
+// tour:begin ORM
+layer PostsLive: Posts
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    fn index(query: Page) -> Vec<Post> fails { artery.controller.Failure } {
+        let posts = artery.orm.query<Post>().order_by(sql.desc(Post.c().id))
+        artery.controller.or_broken { => try posts.paginate(query.page, 20) }?.rows.clone()
+    }
+
+    fn store(body: NewPost) -> Post fails { artery.controller.Failure } {
+        try {
+            artery.orm.create(Post { user_id: 1, title: body.title.clone() })?
+        } catch {
+            artery.orm.Rejected { reason } =>
+                fail artery.controller.Failure.Unprocessable { message: reason }
+            _ => fail artery.controller.Failure.Broken
+        }
+    }
+
+    fn destroy(params: PostId) -> () fails { artery.controller.Failure } {
+        let .Some(post) = artery.controller.or_broken { =>
+            try artery.orm.find_by<Post, i64>("id", params.id)
+        }? else {
+            fail artery.controller.Failure.NotFound { message: "no such post" }
+        }
+        // Posts have a `deleted_at` column, so the row is marked and can come back.
+        try { artery.orm.delete(post)? } catch { _ => fail artery.controller.Failure.Broken }
+    }
+}
+// tour:end
+
+fn orm_stop() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } fails { sql.Error, artery.controller.Failure } {
+    let tables: Vec<sql.Migration> = [
         artery.orm.create_table<User>(1, "users", .Sqlite),
         artery.orm.create_table<Post>(2, "posts", .Sqlite),
-    ])?
-    // tour:begin ORM
-    let ana = artery.orm.create(User { email: "ana@example.com" })?
-    let post = artery.orm.create(Post { user_id: ana.id, title: "Hello" })?
-
-    post.published = true
-    let _ = artery.orm.save(post)?
-
-    // Users have a `deleted_at` column, so the row is marked and can come back.
-    artery.orm.delete(ana)?
-    assert artery.orm.query<User>().count()? == 0
-    let _ = artery.orm.restore(ana)?
-    // tour:end
+    ]
+    for one in artery.authz.sql.migrations(3, .Sqlite) { tables.push(one.clone()) }
+    let next = 3 + artery.authz.sql.MIGRATION_COUNT
+    for one in artery.payments.sql.migrations(next, .Sqlite) { tables.push(one.clone()) }
+    let _ = sql.migrate(tables)?
+    provide { PostsLive } {
+        let post = Posts.store(NewPost { title: "Hello, Blood", tags: [] })?
+        wait(900)
+        Posts.destroy(PostId { id: post.id })?
+        assert Posts.index(Page {})?.is_empty()
+    }
     authors()?
 }
 
@@ -201,13 +430,13 @@ fn wiring() -> artery.app.AppConfig {
     }
 }
 
-fn run() -> u64 needs { artery.diagnostics.Events } {
+fn run() -> u64 needs { std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } {
     let request = artery.context.Context { trace_id: "t1" }
     provide {
         artery.app.App.Standalone(wiring()),
         artery.context.Scope.With(request),
     } {
-        limiter_stop()
+        let _ = limiter_stop()
         // Telescope kept what the request did, under one trace.
         artery.telescope.Recorder.by_trace("t1").len()
     }
@@ -245,6 +474,19 @@ fn print_line(line: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError }
     std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
 }
 
+/// What a caller gets for a request that is wrong in two places.
+fn refusal() -> str needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { artery.http.HttpError, artery.http.RouterError } {
+    let router = artery.controller.router([Posts.endpoints()])?
+    let request = artery.http.HttpRequest.post("/posts")?
+        .with_header("content-type", "application/json")
+        .with_raw_body("{ \"title\": \"Hi\", \"tags\": [\"blood\", 7] }")
+    let result = provide { PostsLive } {
+        router.dispatch_with(request) { ctx => Posts.handle(ctx) ?? artery.controller.not_found() }
+    }
+    assert result.response.get_status() == 422
+    result.response.body_text()
+}
+
 fn show(title: str) -> () needs { artery.diagnostics.EventLog, std.sys.Stdio } fails { std.sys.IoError } {
     print_line("# $title")?
     for ev in artery.diagnostics.EventLog.drain() {
@@ -252,25 +494,26 @@ fn show(title: str) -> () needs { artery.diagnostics.EventLog, std.sys.Stdio } f
     }
 }
 
-fn walk() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, artery.diagnostics.EventLog, std.sys.Stdio } fails {
+fn walk() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events, artery.diagnostics.EventLog, std.sys.Stdio } fails {
+    artery.controller.Failure,
     artery.http.HttpError,
-    artery.inertia.InertiaError,
-    artery.lock.LockError,
-    artery.orm.Rejected,
-    artery.payments.MoneyError,
+    artery.http.RouterError,
     artery.payments.PaymentError,
+    artery.payments.sql.StoreError,
     sql.Error,
     std.sys.IoError,
 } {
+    print_line("= ${refusal()?}")?
+    let _ = artery.diagnostics.EventLog.drain()
     orm_stop()?
     show("ORM")?
     graphql_stop()
     show("GraphQL")?
-    lock_stop()?
+    lock_stop()
     show("Lock")?
-    limiter_stop()
+    assert limiter_stop() == 2
     show("Rate limiter")?
-    authz_stop()
+    authz_stop()?
     show("Authorization")?
     payments_stop()?
     show("Payments")?
@@ -279,7 +522,7 @@ fn walk() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, artery
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } fails { sql.Error } {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), CountDenials() } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), CountDenials() } {
         let outcome: Option<()> = try walk()
         if outcome.is_none() {
             std.sys.Stdio.eprintln("a tour stop failed")

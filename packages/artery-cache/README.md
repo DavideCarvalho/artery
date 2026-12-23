@@ -5,12 +5,12 @@ memory driver) from the AdonisJS cache package.
 
 ## Source
 
-- TypeScript package: `/home/dudousxd/personal/oss/adonis/cache`
+- TypeScript package: `cache`
   (`src/`, `index.ts`, `tests/`).
 - In-memory semantics reference: `bentocache` (`build/index.js`,
   `build/src/drivers/memory.js`, `base_driver.js`, tag system, namespaces).
 - Blood package files:
-  - `package.blood` — package `artery.cache` (`version: "0.6.0"`).
+  - `package.blood` — package `artery.cache` (`version: "0.7.0"`).
   - `cache.blood` — implementation (`namespace artery.cache`).
   - `cache_tests.blood` — 39 sibling tests.
   - `README.md` — this file.

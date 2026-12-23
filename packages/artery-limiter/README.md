@@ -3,7 +3,7 @@
 Blood port of `@adonisjs/limiter` (and the `rate-limiter-flexible` memory
 semantics it wraps).
 
-Source: `/home/dudousxd/personal/oss/adonis/limiter` (`src/limiter.ts`,
+Source: `limiter` (`src/limiter.ts`,
 `src/limiter_manager.ts`, `src/multi_limiter.ts`, `src/response.ts`,
 `src/types.ts`, `src/stores/memory.ts`, `src/stores/bridge.ts`, `src/errors.ts`)
 and `node_modules/rate-limiter-flexible/lib/{RateLimiterMemory.js,

@@ -7,7 +7,7 @@ string format, compatible with `@phc/format`.
 > constant-time compare). Blood is pre-alpha and `std.crypto` is **unaudited**.
 > Do not use this package in production.
 
-Source: `/home/dudousxd/personal/oss/adonis/adonis-core/node_modules/@adonisjs/hash/build/`
+Source: `adonis-core/node_modules/@adonisjs/hash/build/`
 (`src/drivers/{argon,scrypt,fake}.js`, `src/hash.js`, `src/hash_manager.js`) and
 `@phc/format`.
 

@@ -4,7 +4,7 @@ Synchronous Blood port of the core of `@adonis-agora/cms` — config-first colle
 globals, schema and document validation, drafts/publish, versions, localization, preview
 tokens and an in-memory repository.
 
-Source: `/home/dudousxd/personal/oss/adonis-cms/packages/adonis/src/` (schema, validation,
+Source: `adonis-cms/packages/adonis/src/` (schema, validation,
 repository, versions and preview token modules).
 
 ## Ported API

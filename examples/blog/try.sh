@@ -35,11 +35,12 @@ stop() {
 trap 'stop; rm -rf "$work"' EXIT
 ada=(-H "Authorization: Bearer $BLOG_TOKEN")
 gus=(-H "Authorization: Bearer $BLOG_GUEST_TOKEN")
-req() { curl -s -m 5 "$@"; }
-status() { curl -s -m 5 -o /dev/null -w '%{http_code}' "$@"; }
+json=(-H "Content-Type: application/json")
+req() { curl -s -m 5 "${json[@]}" "$@"; }
+status() { curl -s -m 5 "${json[@]}" -o /dev/null -w '%{http_code}' "$@"; }
 header() { # name, curl arguments
   local name=$1; shift
-  curl -s -m 5 -D - -o /dev/null "$@" | tr -d '\r' | sed -n "s/^$name: //Ip"
+  curl -s -m 5 "${json[@]}" -D - -o /dev/null "$@" | tr -d '\r' | sed -n "s/^$name: //Ip"
 }
 
 blood build artery.examples.blog.main -o "$binary" || exit 1
@@ -54,7 +55,7 @@ has "newest first, five to a page" '"page":1,"last_page":2,"total":6' "$(req "$u
 has "with author, tags and comment count" '{"slug":"demo-post-1","title":"Demo post 1","author":"Ada","tags":["blood"],"comments":1}' "$(req "$url/posts?page=2")"
 has "filtered by tag" '"total":3' "$(req "$url/posts?tag=artery")"
 has "a page past the end is empty" '"data":[]' "$(req "$url/posts?page=9")"
-expect "a page that is not a number" 400 "$(status "$url/posts?page=x")"
+expect "a page that is not a number" 422 "$(status "$url/posts?page=x")"
 has "one post with its comments" '"comments":[{"author":"Gus","body":"Nice start."}]' "$(req "$url/posts/demo-post-1")"
 expect "no such post" 404 "$(status "$url/posts/nothing")"
 
@@ -63,7 +64,9 @@ post='{"title":"Hello, Blood!","body":"First words.","tags":["Blood","news"]}'
 expect "writing needs a token" 401 "$(status -X POST -d "$post" "$url/posts")"
 expect "a wrong token is refused" 401 "$(status -H 'Authorization: Bearer pat_nobody_token_0001' -X POST -d "$post" "$url/posts")"
 expect "a body that is not JSON" 400 "$(status "${ada[@]}" -X POST -d '{' "$url/posts")"
-expect "a short title" '{"error":"a title has 3 to 120 characters"}' "$(req "${ada[@]}" -X POST -d '{"title":"no","body":"x"}' "$url/posts")"
+expect "everything wrong is told at once" '{"errors":[{"in":"body","field":"title","rule":"min","message":"must have at least 3 characters"},{"in":"body","field":"body","rule":"required","message":"is required"},{"in":"body","field":"tags[1]","rule":"type","message":"must be text"}]}' "$(req "${ada[@]}" -X POST -d '{"title":" no ","tags":["a",1]}' "$url/posts")"
+expect "a body of another type" 415 "$(curl -s -m 5 -o /dev/null -w "%{http_code}" "${ada[@]}" -H "Content-Type: text/plain" -d "$post" "$url/posts")"
+expect "a hostile query string" 200 "$(status -g "$url/posts?a[99999999999999999999999]=1")"
 expect "a bad tag" 422 "$(status "${ada[@]}" -X POST -d '{"title":"Half written","body":"x","tags":["!!"]}' "$url/posts")"
 expect "leaves no post behind" 404 "$(status "$url/posts/half-written")"
 trace=4bf92f3577b34da6a3ce929d0e0e4736
@@ -92,10 +95,11 @@ expect "a comment needs a token" 401 "$(status -X POST -d '{"body":"x"}' "$url/p
 expect "an empty comment" 422 "$(status "${gus[@]}" -X POST -d '{"body":" "}' "$url/posts/hello-blood/comments")"
 expect "a comment is added" 201 "$(comment)"
 expect "and another" 201 "$(comment)"
-expect "the fourth attempt in a minute waits" 429 "$(comment)"
+expect "and a third" 201 "$(comment)"
+expect "the fourth in a minute waits" 429 "$(comment)"
 wait_for=$(header retry-after "${gus[@]}" -X POST -d '{"body":"x"}' "$url/posts/hello-blood/comments")
 expect "and is told how long" 1 "$(grep -cxE '[1-9]|[1-5][0-9]|60' <<<"$wait_for")"
-has "the list counts them" '"slug":"hello-blood","title":"Hello again","author":"Ada","tags":["news"],"comments":2' "$(req "$url/posts")"
+has "the list counts them" '"slug":"hello-blood","title":"Hello again","author":"Ada","tags":["news"],"comments":3' "$(req "$url/posts")"
 
 # Soft delete
 expect "somebody else may not delete" 403 "$(status "${gus[@]}" -X DELETE "$url/posts/hello-blood")"
@@ -113,6 +117,13 @@ expect "a draft is saved" 201 "$(status "${ada[@]}" -X POST -d "$draft" "$url/po
 expect "nobody else sees it" 404 "$(status "${gus[@]}" "$url/posts/not-yet")"
 expect "its author does" 200 "$(status "${ada[@]}" "$url/posts/not-yet")"
 
+# Documentation
+has "the docs page opens" 'api-reference' "$(req "$url/docs")"
+document=$(req "$url/openapi.json")
+has "every route is described" '"operationId":"posts.comment"' "$document"
+has "with its rules" '"maxLength":120' "$document"
+has "and what it needs" '"security":[{"token":[]}]' "$document"
+
 # GraphQL
 gql() { local q=$1; shift; req "$@" -X POST -d "{\"query\":\"$q\"}" "$url/graphql"; }
 has "graphql lists with authors, tags and comments" '{"title":"Hello again","author":{"name":"Ada"},"tags":["news"],"comments":[{"body":' "$(gql '{ posts { data { title author { name } tags comments { body } } } }')"
@@ -126,9 +137,9 @@ has "twice is a conflict" 'CONFLICT' "$(gql "$write" "${ada[@]}")"
 has "the list knows the new post" 'from-graphql' "$(req "$url/posts")"
 has "a field that does not exist" 'Cannot query field' "$(gql '{ posts { nope } }')"
 has "the playground opens" 'GraphiQL.createFetcher' "$(req "$url/graphql")"
-expect "a body that is not GraphQL" 400 "$(status -X POST -d 'x' "$url/graphql")"
+expect "a body that is not GraphQL" 422 "$(status -X POST -d 'x' "$url/graphql")"
 
-expect "an unknown route" '{"error":"no such route"}' "$(req "$url/nope")"
+expect "an unknown route" '{"errors":[{"message":"not found"}]}' "$(req "$url/nope")"
 expect "a method the route does not take" 405 "$(status -X PATCH "$url/posts")"
 stop
 expect "it stops cleanly" 0 "$?"
@@ -143,7 +154,7 @@ expect "the token is not in the file" absent "$kept"
 sqlite=$(command -v sqlite3 || true)
 if [ -n "$sqlite" ]; then
   "$sqlite" "$DATABASE" 'DROP TABLE post_tags'
-  expect "a broken database says nothing to the caller" '{"error":"something went wrong"}' "$(req "$url/posts?page=2")"
+  expect "a broken database says nothing to the caller" '{"errors":[{"message":"something went wrong"}]}' "$(req "$url/posts?page=2")"
   has "and the log says why" 'blog: the database failed' "$(cat "$work/log")"
 else
   echo "skip  the 500 answer: no sqlite3 here (the tests cover it)"

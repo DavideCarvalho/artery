@@ -1,7 +1,7 @@
 # artery.authz
 
 Blood port of the `@adonis-agora/authz` core (`packages/core/src` in
-`/home/dudousxd/personal/oss/adonis/adonis-authz`), the tenant-aware RBAC /
+`adonis-authz`), the tenant-aware RBAC /
 permission-gate library.
 
 Source files ported:
