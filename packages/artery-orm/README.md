@@ -5,19 +5,33 @@ model; queries, relations, transactions, factories and migrations are functions.
 
 ## Install
 
-It comes with the whole framework: see [Getting started](/docs/start/). To use it, add
-`sql` and a driver to your `package.blood` as well:
+It comes with the whole framework. A project that uses it also names `sql` and a
+database driver, so its `package.blood` differs a little from the one in
+[Getting started](/docs/start/):
 
 ```blood
-Dep { name: "sql", source: .Blood, caps: [.Clock] }
-Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+Package {
+    name: "app"
+    deps: [
+        Dep {
+            name: "artery"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.3.0", path: "packages/artery" }
+            caps: [.Clock, .Random]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
+        Grant { via: ["artery", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
+    ]
+}
 ```
 
-and let the driver reach the file:
-
-```blood
-Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-```
+Only the driver may touch the disk. Then run `blood pkg lock`.
 
 `provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) }` around your program
 opens a file. Tests use `sql.sqlite.Memory`.

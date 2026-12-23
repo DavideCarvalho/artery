@@ -139,8 +139,9 @@ which includes every test that records events.
 | Agent | `artery.agent` | 77 | 73, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 7 | 1, 6 refused | 0 | TLS, HTTP/2, WebSockets, streaming, parallel requests |
+| ORM | `artery.orm` | 90 | 6, 84 refused | 0 | pivot extras, grouped counts, row locks, down migrations, PostgreSQL untested |
 | Config in SQL | `artery.config.sql` | 8 | 0, 8 refused | 0 | MySQL, tenant keys, PostgreSQL untested |
-| **Total** | **29 modules** | **1,224** | **1000, 224 refused** | **0** | |
+| **Total** | **30 modules** | **1,314** | **1006, 308 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
