@@ -26,7 +26,8 @@ const modules = [
   { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Permissions in SQL', group: 'Server & storage',    ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
   { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in SQL',     group: 'Server & storage',      ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
   // Core
-  { id: 'cli',       folder: 'artery-cli',             title: 'Command line',     group: 'Core',                  ns: 'artery.cli',             blurb: 'Starts an app, and writes its models, controllers and tests.' },
+  { id: 'cli',       folder: 'artery-cli',             title: 'Command line',     group: 'Core',                  ns: 'artery.cli',             blurb: 'Starts an app, runs it while you write, and changes its database.' },
+  { id: 'deploy',    folder: 'artery-cli',             title: 'Deploy',           group: 'Core',                  ns: 'artery.cli',             blurb: 'A server with HTTPS, backups, and updates that lose no request.', readme: 'DEPLOY.md' },
   { id: 'app',       folder: 'artery-app',             title: 'App',              group: 'Core',                  ns: 'artery.app',             blurb: 'One configuration that makes the modules work together.' },
   { id: 'context',   folder: 'artery-context',         title: 'Context',          group: 'Core',                  ns: 'artery.context',         blurb: 'Request-scoped values, baggage and W3C trace parents.' },
   { id: 'config',    folder: 'artery-config',          title: 'Config',           group: 'Core',                  ns: 'artery.config',          blurb: 'Central configuration with masking, versioning and diffs.' },

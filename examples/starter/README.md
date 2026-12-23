@@ -8,7 +8,7 @@ artery dev               # http://localhost:3333, again after each change
 blood test
 ```
 
-`artery dev` reads `.env` (copy `.env.example`). A server does not: give it its variables there.
+`artery dev` and `artery db:*` read `.env` (copy `.env.example`). A server does not: give it its variables there.
 
 | Where | What |
 | --- | --- |

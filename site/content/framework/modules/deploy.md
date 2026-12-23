@@ -1,0 +1,195 @@
+## Before the first real user
+
+E-mails are **printed in the log**, with their sign-up and password links, which are secrets.
+Put `artery.mail.smtp.Smtp` in place of `artery.mail.terminal.Terminal` in `server.blood`
+(see [artery.mail.smtp](../artery-mail-smtp/README.md)).
+
+## Settings
+
+The app reads environment variables. `.env` is only for `artery dev`: on a server, set them in
+systemd or Docker, as below.
+
+| Variable | On a server |
+| --- | --- |
+| `ORIGIN` | The address people use, such as `https://shop.example`. Links in e-mails start with it, other origins may not change anything, and the session cookie is `Secure` |
+| `PROXIES` | `1` behind Caddy. Login then limits attempts by the address Caddy wrote in `X-Forwarded-For`, and the dashboard stops trusting "this machine" |
+| `PUBLIC` | `yes` to answer other machines. Leave it unset when Caddy runs on the same machine. The Docker image sets it |
+| `PORT` | 3333 unless set |
+| `DATABASE` | The SQLite file |
+| `DATABASE_URL` | For an app made with `--postgres` |
+| `TELESCOPE_PASSWORD` | 12 bytes or more, to reach `/telescope`. Without it the dashboard is closed |
+
+Set `PROXIES` to the number of proxies that are really there. Too many, and a visitor can write
+the address the app believes.
+
+## With systemd
+
+The machine that builds needs Git, Blood 0.0.19, Clang 16 or newer and `lld`. The server needs
+Linux on x86-64 (Haswell or newer) or arm64, with a glibc no older than the builder's, and the
+system's certificates (`ca-certificates`) if the app connects anywhere with TLS.
+
+```sh
+blood pkg fetch
+blood build shop.main --release -o server
+```
+
+On the server, once:
+
+```sh
+sudo useradd --system --no-create-home shop
+sudo mkdir -p /opt/shop /etc/shop
+```
+
+Put `server` and the folder `public/` in `/opt/shop`. In `/etc/shop/env`, readable by root only
+(`chmod 600`):
+
+```sh
+ORIGIN=https://shop.example
+PROXIES=1
+DATABASE=/var/lib/shop/app.db
+TELESCOPE_PASSWORD=something-long-and-your-own
+```
+
+`/etc/systemd/system/shop@.service`. The part after `@` is the port, so that two copies can run
+while you update:
+
+```ini
+[Unit]
+Description=shop on port %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=shop
+WorkingDirectory=/opt/shop
+EnvironmentFile=/etc/shop/env
+Environment=PORT=%i
+ExecStart=/opt/shop/server
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+StateDirectory=shop
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now shop@3333
+curl http://127.0.0.1:3333/health      # ok
+journalctl -u shop@3333 -f
+```
+
+## With Docker
+
+The app has a `Dockerfile`: one stage builds with Blood, the other holds the program and
+`public/`, and runs as a user that is not root. The build downloads Blood and its packages.
+
+```sh
+docker build -t shop .
+docker run -d --name shop --restart unless-stopped \
+    -p 127.0.0.1:3333:3333 -v shop-data:/data \
+    -e ORIGIN=https://shop.example -e PROXIES=1 -e TELESCOPE_PASSWORD=... shop
+```
+
+Publish on `127.0.0.1` as above, or the port is open to everybody, past Caddy. `docker stop`
+sends `SIGTERM`, and the app finishes the requests it has and exits. With `--postgres`, give
+`DATABASE_URL` and drop the volume: `compose.yaml` is for development only.
+
+## HTTPS with Caddy
+
+`/etc/caddy/Caddyfile`. Caddy gets the certificate, passes `Host` on, and writes the visitor's
+address in `X-Forwarded-For`:
+
+```
+shop.example {
+    reverse_proxy 127.0.0.1:3333 {
+        lb_try_duration 10s
+    }
+}
+```
+
+`lb_try_duration` makes Caddy wait and try again while nothing listens on the port, instead of
+answering 502 at once. To have browsers refuse plain HTTP from then on, which cannot be taken
+back, add `.hsts(31536000)` to `policy()` in `settings.blood`.
+
+## Health
+
+`GET /health` answers `200 ok` when the database answers and `503 unavailable` when it does not,
+and says nothing else. It needs no session and is not recorded in the dashboard. Point your
+monitoring at `https://shop.example/health`.
+
+## Backups
+
+### SQLite
+
+The database is three files (`app.db`, `app.db-wal`, `app.db-shm`), and recent writes are in the
+second. **Copying `app.db` alone loses them.** SQLite's own tool takes a whole copy while the
+app runs (`apt install sqlite3`). Run it as the user that owns the files:
+
+```sh
+sudo -u shop sqlite3 /var/lib/shop/app.db ".timeout 5000" ".backup '/var/lib/shop/backup.db'"
+sqlite3 /var/lib/shop/backup.db "PRAGMA integrity_check"
+```
+
+Then copy `backup.db` to another machine. With Docker, the files are in the folder that
+`docker volume inspect shop-data` names.
+
+To restore, stop the app, remove all three files, copy the backup to `app.db`, give it to the
+app's user and start the app.
+
+### PostgreSQL
+
+```sh
+pg_dump --format=custom --file=shop.dump "$DATABASE_URL"
+pg_restore --no-owner --dbname="$EMPTY_DATABASE_URL" shop.dump
+```
+
+## Updating
+
+The app creates missing tables when it starts. Back up first.
+
+### The short way
+
+Replace `server` (with `mv`, since a running program cannot be written over) and restart:
+
+```sh
+sudo mv server.new /opt/shop/server && sudo systemctl restart shop@3333
+```
+
+The app finishes the requests it has, for up to 5 seconds. Caddy holds new ones while nothing
+listens. But **a request that arrives while the old copy is still finishing is not answered**:
+it can end as a 502. On a quiet app that window is a few milliseconds.
+
+### Without losing requests
+
+Start the new version on another port, move Caddy to it, then stop the old one:
+
+```sh
+sudo mv server.new /opt/shop/server
+sudo systemctl start shop@3334
+curl --retry 20 --retry-connrefused --retry-delay 1 -f http://127.0.0.1:3334/health
+sudo sed -i 's/127.0.0.1:3333/127.0.0.1:3334/' /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+sudo systemctl disable --now shop@3333
+sudo systemctl enable shop@3334
+```
+
+Next time, the other way round. For a moment both copies run on one database, so a change to the
+tables must be one the old copy can live with: add a column in one release, remove the old one in
+a later release. What a copy holds in memory, such as the dashboard's records, starts empty. Accounts,
+sessions and the counts of wrong passwords are in the database.
+
+With Docker the same works with two containers on two ports and one volume.
+
+Answers that stay open, such as event streams and WebSockets, are cut when a copy stops: their
+clients must connect again.
+
+## Module layout
+
+Package `artery-cli` (implementation in `app.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `generate.blood`, `job.blood`, `main.blood`, `make.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `postgres.blood`, `refusal.blood`, `template.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`).
