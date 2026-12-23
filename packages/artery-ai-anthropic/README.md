@@ -126,8 +126,9 @@ is `strict`: every object closed, arrays with one item type, no free-form values
 as they are. When the history has tool calls and the request offers no tool, their names are
 declared and `tool_choice` is `none`.
 
-**Structured output.** `output_config.format`, with objects closed, numeric bounds moved into the
-description (`run_agent` still checks them) and a nullable enum written as `anyOf`. A schema the
+**Structured output.** `output_config.format`, with objects closed, references written out, and the
+rules the API does not take (numeric bounds, list limits, defaults) said in the description;
+`generate_object` and `run_agent` still check them. A nullable enum is written as `anyOf`. A schema the
 API cannot enforce, such as an object with arbitrary keys, is asked for in the system prompt
 instead and read from the text. Check `ModelTurn.structured`.
 

@@ -136,8 +136,10 @@ Strict mode wants every object closed and every property required. An optional p
 as required and nullable, and the `null` is taken out of the arguments or the answer again.
 
 A schema that cannot be said that way goes **without** strict (`strict: false`), as written:
-open objects (`Schema.object()` included), `any`, arrays without `items`, an optional property
-that also accepts `null`, enums on non-strings, more than 10 levels or too large. The model is
+maps and objects with no listed properties (`Schema.object()`), `any`, arrays without `items`,
+types that hold themselves, enums on non-strings, more than 10 levels or too large. An object that
+lists its properties is closed, and a rule strict mode has no word for, such as a default, is said
+in the description. The model is
 then only guided: tool arguments are validated by the agent loop as always, and a structured
 answer that does not fit is `SchemaFailed`.
 

@@ -1,11 +1,63 @@
 # artery.ai
 
-What it takes to talk to a model: messages, conversations, the `Model` service, history trimming
-and structured output. No loop and no tool execution; that is `artery.agent`.
+Ask a model for text, for text as it is written, or for a value of your own type, whoever makes
+the model. The provider is a layer: [`artery.ai.anthropic`](../artery-ai-anthropic/README.md),
+[`artery.ai.openai`](../artery-ai-openai/README.md), or one you write.
 
-Ported from `agora-agent/packages/adonis/src` (`types.ts` and the history and structured-output
-helpers). Depends on `artery.diagnostics` and, for `Schema`, `ValidationIssue` and `ToolDef`,
-on `artery.mcp`.
+Tools and several steps are in [`artery.agent`](../artery-agent/README.md). Below the calls are
+messages, conversations, history trimming and structured output, ported from
+`agora-agent/packages/adonis/src`. Depends on `artery.diagnostics`, `artery.mcp` and
+`artery.validate`.
+
+## One call, one answer
+
+The model comes from the layer, so changing provider is one line and nothing below changes.
+
+```blood
+fn why() -> str needs { artery.ai.Model } fails { artery.ai.AiError } {
+    let answer = artery.ai.generate_text(artery.ai.Prompt { system: "Be brief.", prompt: "Why is blood red?" })?
+    answer.text
+}
+
+fn as_it_is_written(show: str -> ()) -> artery.ai.TextResult needs { artery.ai.Model } fails { artery.ai.AiError } {
+    artery.ai.stream_text(artery.ai.Prompt { prompt: "Why is blood red?" }) { piece => show(piece); true }?
+}
+```
+
+A `Prompt` takes `prompt`, `messages`, or both: `prompt` is then the next message of the user.
+A result has `text`, `usage`, `stop` and `messages`, the conversation to go on with. Look at
+`stop`: `MaxTokens` means the text is cut and `Refused` that the model declined. When the
+function given to `stream_text` answers `false`, the turn is canceled and the result has what had
+arrived, `canceled` set, and no usage.
+
+## A value of your own type
+
+```blood
+@derive(artery.validate.Input)
+struct Recipe {
+    /// What to call it.
+    @artery.validate.Input(min: 3, max: 80) name: str
+    @artery.validate.Input(min_items: 1) steps: Vec<str>
+}
+
+fn soup() -> str needs { artery.ai.Model } fails { artery.ai.ObjectError } {
+    let made = artery.ai.generate_object<Recipe>(artery.ai.Prompt { prompt: "A soup.", repairs: 2 })?
+    made.object.name.clone()
+}
+```
+
+The model is given the JSON Schema of `Recipe` with its rules, and what it sends back is read
+with the same rules, `check` function included. Every problem goes back to it at once for another
+try, `repairs` times (1 by default), and the usage of all tries is added up. `made.messages` holds
+the prompt and the accepted answer, without the repairs.
+
+`ObjectError` says why there is no object: `Model { error }`, `Refused`, `Cut` (out of tokens,
+never retried) or `Invalid { problems, attempts, usage }`, with the fields and rules that failed
+and no values. A turn that was cut, declined or failed its schema is never answered as an object.
+`object_error_message` writes it as a sentence.
+
+With tools and several steps, use
+[`artery.agent.generate_text`](../artery-agent/README.md#a-prompt-and-tools).
 
 ## Files
 
@@ -13,6 +65,7 @@ on `artery.mcp`.
 | --- | --- |
 | `types.blood` | `Role`, `Message`, `MessageUsage`, `Replay`, `ToolCall`, `ToolResult`, `Conversation` |
 | `model.blood` | `Model`, `Model.Scripted`, `ModelScript`, `ModelRequest`, `ModelTurn`, `ModelDelta`, `StopReason`, `stream`, `AiError` |
+| `generate.blood` | `Prompt`, `generate_text`, `stream_text`, `generate_object` |
 | `history.blood` | `HistoryWindow`, dangling-call repair, tool-call settlement |
 | `structured.blood` | JSON extraction, repair instruction, default prompt |
 

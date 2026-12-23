@@ -78,6 +78,50 @@ pub struct AgentRunResult {
     pub receipts: Vec<ProposalReceipt> = [],
     /// The model ran out of tokens, so `text` is cut.
     pub truncated: bool = false
+    /// The tokens of every model call of the run, what the provider's cache took included.
+    pub usage: artery.ai.MessageUsage = artery.ai.MessageUsage {}
+    /// Why the last model turn stopped. `Other` for a run that was canceled.
+    pub stop: artery.ai.StopReason = .Done
+}
+
+/// What `stream_text` gives out while a run goes on.
+@derive(Eq, Show)
+pub enum AgentPart {
+    /// A piece of what the model writes.
+    Text { text: str }
+    /// A piece of a readable summary of the reasoning, from providers that give one.
+    Thinking { text: str }
+    /// A tool call starts. Its arguments are on the messages of the result.
+    ToolCall { id: str, name: str }
+    /// What came of a call: an output, an error, a refusal or a confirmation receipt.
+    ToolResult { result: artery.ai.ToolResult }
+    /// One model turn and its calls are over. `step` counts from 1.
+    StepFinished { step: u64, stop: artery.ai.StopReason, usage: artery.ai.MessageUsage }
+}
+
+/// Error recorded on tool calls that were skipped because the run was canceled.
+pub const SKIPPED_AFTER_CANCEL: str = "Skipped because the run was stopped."
+
+/// One model call read as it is written, giving its pieces to `on`. `None` when `on` said to
+/// stop: `written` then holds the text that had arrived.
+priv fn ask_streaming(
+    request: artery.ai.ModelRequest,
+    on: AgentPart -> bool,
+    mut written: str,
+    mut announced: Set<str>,
+) -> Option<artery.ai.ModelTurn> needs { artery.ai.Model } fails { AgentError } {
+    let read: Result<Option<artery.ai.ModelTurn>, artery.ai.AiError> = try artery.ai.stream(request) { piece =>
+        match piece {
+            .Text { text } => { std.text.push(mut written, text); on(.Text { text: text.clone() }) }
+            .Thinking { text } => on(.Thinking { text: text.clone() })
+            .ToolCall { id, name } => { let _ = announced.insert(id.clone()); on(.ToolCall { id: id.clone(), name: name.clone() }) }
+            .Finished { .. } => true
+        }
+    }
+    match move read {
+        .Ok(turn) => turn
+        .Err(_) => fail AgentError.Model
+    }
 }
 
 /// The messages a structured restatement passes to the model: the last non-empty user message and
@@ -178,6 +222,22 @@ pub fn run_agent(
     policy: Policy,
     now_ms: u64,
 ) -> AgentRunResult needs { artery.ai.Model, artery.diagnostics.Events } fails { AgentError } {
+    run_watched(registry, exec, mut proposals, .Some(user_text.clone()), config, policy, now_ms, false, { _ => true })?
+}
+
+/// The loop behind `run_agent`, `generate_text` and `stream_text`. `user_text` is added after the
+/// transcript; `streaming` reads the model turns as they are written and `on` hears the run.
+fn run_watched(
+    registry: artery.mcp.ToolRegistry,
+    exec: (artery.mcp.ToolRequest) -> Result<str, str>,
+    mut proposals: ProposalBook,
+    user_text: Option<str>,
+    config: LoopConfig,
+    policy: Policy,
+    now_ms: u64,
+    streaming: bool,
+    on: AgentPart -> bool,
+) -> AgentRunResult needs { artery.ai.Model, artery.diagnostics.Events } fails { AgentError } {
     artery.diagnostics.emit("agent", "run_started", .Some(now_ms)) { => [
         artery.diagnostics.text("run_id", config.run_id),
         artery.diagnostics.text("actor_id", config.actor_id),
@@ -186,7 +246,7 @@ pub fn run_agent(
         artery.diagnostics.uint("max_tokens", policy.budgets.max_tokens),
     ] }
     try {
-        run_steps(registry, exec, mut proposals, user_text, config, policy, now_ms)?
+        run_steps(registry, exec, mut proposals, user_text, config, policy, now_ms, streaming, on)?
     } catch {
         e => {
             artery.diagnostics.emit("agent", "run_failed", .Some(now_ms)) { => [
@@ -202,10 +262,12 @@ fn run_steps(
     registry: artery.mcp.ToolRegistry,
     exec: (artery.mcp.ToolRequest) -> Result<str, str>,
     mut proposals: ProposalBook,
-    user_text: str,
+    user_text: Option<str>,
     config: LoopConfig,
     policy: Policy,
     now_ms: u64,
+    streaming: bool,
+    on: AgentPart -> bool,
 ) -> AgentRunResult needs { artery.ai.Model, artery.diagnostics.Events } fails { AgentError } {
     let metrics = RunMetrics {
         steps: 0,
@@ -223,15 +285,38 @@ fn run_steps(
     for message in config.transcript.clone() {
         messages.push(message.clone())
     }
-    messages.push(artery.ai.Message.user(user_text))
+    if user_text is .Some(text) { messages.push(artery.ai.Message.user(text)) }
+    let usage = artery.ai.MessageUsage {}
     let receipts: Vec<ProposalReceipt> = []
     let receipts = receipts
 
     for _step in 0..policy.budgets.max_steps {
         let prompt = messages.clone()
-        let tools = policy.visible_tools(registry)
+        let tools = policy.visible_tools_for(registry, config.actor_roles)
         let request = artery.ai.ModelRequest.chat(config.system, prompt, tools)
-        let turn = ask(request)?
+        let written = ""
+        let announced: Set<str> = Set.new()
+        let turn: artery.ai.ModelTurn = if streaming {
+            match ask_streaming(request, on, mut written, mut announced)? {
+                .Some(found) => found
+                .None => {
+                    metrics.model_calls += 1
+                    if !written.is_empty() { messages.push(artery.ai.Message.assistant(written)) }
+                    return AgentRunResult {
+                        status: .Canceled,
+                        text: written.clone(),
+                        messages: messages.clone(),
+                        metrics: finalize_metrics(mut metrics, config.started_at_ms, now_ms),
+                        receipts: receipts.clone(),
+                        usage,
+                        stop: .Other,
+                    }
+                }
+            }
+        } else {
+            ask(request)?
+        }
+        usage = usage.plus(turn.usage)
         metrics.model_calls += 1
         metrics.input_tokens += turn.usage.input_tokens
         metrics.output_tokens += turn.usage.output_tokens
@@ -251,6 +336,8 @@ fn run_steps(
             match config.structured_output.clone() {
                 .None => {
                     messages.push(artery.ai.Message { replay: turn.replay.clone(), ..artery.ai.Message.assistant(answer) })
+                    // The run is over, so there is nothing left to stop.
+                    let _ = on(.StepFinished { step: metrics.steps, stop: turn.stop, usage: turn.usage })
                     publish_completed(config.run_id, metrics, now_ms)
                     return AgentRunResult {
                         status: .Completed,
@@ -261,6 +348,8 @@ fn run_steps(
                         proposal_id: .None,
                         receipts: receipts.clone(),
                         truncated: turn.stop == .MaxTokens,
+                        usage,
+                        stop: turn.stop,
                     }
                 }
                 .Some(schema) => {
@@ -289,6 +378,7 @@ fn run_steps(
                             schema,
                         )
                         let reply = ask(sreq)?
+                        usage = usage.plus(reply.usage)
                         metrics.model_calls += 1
                         metrics.input_tokens += reply.usage.input_tokens
                         metrics.output_tokens += reply.usage.output_tokens
@@ -347,6 +437,8 @@ fn run_steps(
                         structured: .Some(final_value),
                         proposal_id: .None,
                         receipts: receipts.clone(),
+                        usage,
+                        stop: turn.stop,
                     }
                 }
             }
@@ -357,8 +449,20 @@ fn run_steps(
         let results = results
         let awaiting: Option<str> = .None
         let awaiting = awaiting
+        let stopped = false
         for index in 0..calls.len() {
             let call = calls[index].clone()
+            if !stopped && !announced.contains(call.id) && !on(.ToolCall { id: call.id.clone(), name: call.name.clone() }) {
+                stopped = true
+            }
+            // One result was added for each call before this one.
+            if results.len() > 0 && !stopped && !on(.ToolResult { result: results[results.len() - 1].clone() }) {
+                stopped = true
+            }
+            if stopped {
+                results.push(artery.ai.ToolResult.failed(call.id, call.name, SKIPPED_AFTER_CANCEL))
+                continue
+            }
             if awaiting.is_some() {
                 publish_tool_denied(call.name, "awaiting_approval", config.run_id, now_ms)
                 metrics.tool_calls += 1
@@ -453,7 +557,10 @@ fn run_steps(
                         }
                         continue
                     }
-                    let origin = artery.mcp.CallOrigin { now_ms: .Some(now_ms), key: "run_id", id: config.run_id.clone() }
+                    let origin = artery.mcp.CallOrigin {
+                        now_ms: .Some(now_ms), key: "run_id", id: config.run_id.clone()
+                        actor_id: config.actor_id.clone(), roles: config.actor_roles.clone(), tenant_ref: config.tenant_ref.clone()
+                    }
                     match registry.call_from(call.name, call.arguments, exec, origin) {
                         .Ok(output) => {
                             results.push(artery.ai.ToolResult {
@@ -478,6 +585,13 @@ fn run_steps(
             }
         }
 
+        if !stopped && results.len() > 0 && !on(.ToolResult { result: results[results.len() - 1].clone() }) {
+            stopped = true
+        }
+        if !stopped && !on(.StepFinished { step: metrics.steps, stop: turn.stop, usage: turn.usage }) {
+            stopped = true
+        }
+
         messages.push(artery.ai.Message {
             role: .Assistant,
             content: turn.text.clone(),
@@ -496,9 +610,22 @@ fn run_steps(
                     structured: .None,
                     proposal_id: .Some(proposal_id),
                     receipts: receipts.clone(),
+                    usage,
+                    stop: turn.stop,
                 }
             }
             .None => {}
+        }
+        if stopped {
+            return AgentRunResult {
+                status: .Canceled,
+                text: turn.text.clone(),
+                messages: messages.clone(),
+                metrics: finalize_metrics(mut metrics, config.started_at_ms, now_ms),
+                receipts: receipts.clone(),
+                usage,
+                stop: .Other,
+            }
         }
     }
 
