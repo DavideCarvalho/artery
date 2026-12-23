@@ -124,6 +124,32 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
 `Crew`: `threads` (16), `waiting` (64), `stall_ms` (30 s).
 
+### Controllers
+
+Keep the routes of a `Site` in an `artery.http.RouteTable`, not in a `Router`:
+
+```blood
+layer Api: artery.server.Site needs { Users, artery.diagnostics.Events } {
+    let routes: artery.http.RouteTable = routes()
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        routes.dispatch_with(request) { ctx => Users.handle(ctx) ?? artery.controller.not_found() }.response.clone()
+    }
+}
+
+fn routes() -> artery.http.RouteTable {
+    let made: Option<artery.http.RouteTable> = try artery.controller.table([Users.endpoints()])
+    // Two actions with one route: a mistake in the program.
+    assert made.is_some()
+    made ?? artery.http.RouteTable.new()
+}
+```
+
+A `Router` holds functions, which Blood does not let cross threads. In a thread that also uses
+`http.Client.Live`, as a model of `artery.ai` does, `blood build` then fails with "the worker
+reaches a layer whose state `router` every thread would then read at once", although
+`blood check` passes. Any other state of your layers must be data, or in a `std.sync.Mutex`.
+
 ### State
 
 Each thread makes its own layers, so anything a layer keeps in itself exists once per thread: a

@@ -133,6 +133,12 @@ let result = router.dispatch_with(request) { ctx => match ctx.route_name() {
 } }
 ```
 
+`Router.table()` gives the routes as a `RouteTable`: plain data, with `dispatch_with` and without
+handlers or middleware. A layer in a thread of `artery.server.serve_many` can keep it whatever
+else the thread uses, which is not so for a `Router`.
+
+`artery.http.stream` answers in pieces, from any handler: see `outlet.blood`.
+
 The closure can use every service and value of its caller. Matching, middleware,
 404 and 405 work as in `dispatch`.
 

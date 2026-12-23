@@ -65,16 +65,18 @@ layer ChatsLive: Chats
 
 fn now_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }
 
-fn routes() -> artery.http.Router {
-    let router: Option<artery.http.Router> = try artery.controller.router([Chats.endpoints()])
-    router ?? artery.http.Router.new()
+fn routes() -> artery.http.RouteTable {
+    let made: Option<artery.http.RouteTable> = try artery.controller.table([Chats.endpoints()])
+    // Two actions with one route: a mistake in the program.
+    assert made.is_some()
+    made ?? artery.http.RouteTable.new()
 }
 
 layer Site: artery.server.Site needs { Chats, artery.diagnostics.Events } {
-    let router: artery.http.Router = routes()
+    let routes: artery.http.RouteTable = routes()
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
-        router.dispatch_with(request) { ctx => Chats.handle(ctx) ?? artery.controller.not_found() }.response.clone()
+        routes.dispatch_with(request) { ctx => Chats.handle(ctx) ?? artery.controller.not_found() }.response.clone()
     }
 }
 

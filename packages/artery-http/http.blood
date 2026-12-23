@@ -3291,13 +3291,6 @@ fn beats(a: Vec<RouteToken>, b: Vec<RouteToken>) -> bool {
     false
 }
 
-fn entry_supports_method(route: Route, method: str) -> bool {
-    if Route.has_method(route, method) {
-        return true
-    }
-    method == "HEAD" && Route.has_method(route, "GET")
-}
-
 // The HTTP router. Register routes with `add`, `add_group`, `add_resource`,
 // register named middleware with `middleware`, then call `commit`.
 pub struct MiddlewareEntry {
@@ -3308,6 +3301,8 @@ pub struct MiddlewareEntry {
 pub struct Router {
     pub pending: Vec<Route> = []
     entries: Vec<StoreEntry> = []
+    /// `entries` as data, in the same order: what matching reads.
+    table: RouteTable = RouteTable {}
     names: Map<str, u64> = Map.new()
     pub committed: bool = false
     pub global_middleware: Vec<str> = []
@@ -3453,6 +3448,11 @@ pub fn Router.commit(mut r: Router) fails { RouterError } {
         }
         pi += 1
     }
+    let rows: Vec<TableRow> = []
+    for entry in entries {
+        rows.push(TableRow { info: Route.to_info(entry.route), pattern: entry.pattern.clone(), tokens: entry.tokens.clone() })
+    }
+    r.table = RouteTable { rows }
     r.entries = entries
     r.names = names
     r.committed = true
@@ -3464,57 +3464,18 @@ fn lookup_entry_index(r: Router, name: str) -> Option<u64> {
 
 // Match a raw pathname and HTTP method. Follows AdonisJS `Router.match(uri, method, shouldDecodeParam)`.
 pub fn Router.match(r: Router, uri: str, method: str, should_decode_param: bool) -> MatchOutcome {
-    let segs = path_segments(uri)
-    let m = upper_str(method)
-    let best_index: Option<u64> = .None
-    let best_params: Option<Params> = .None
-    let path_matched = false
-    let allowed: Vec<str> = []
-    let i = 0
-    while i < r.entries.len() {
-        let entry = r.entries[i]
-        let matched = match_tokens(entry.tokens, segs, should_decode_param, entry.route.matchers, entry.pattern)
-        match matched {
-            .Some(params) => {
-                path_matched = true
-                if entry_supports_method(entry.route, m) {
-                    let take = match best_index {
-                        .None => true
-                        .Some(bi) => beats(entry.tokens, r.entries[bi].tokens)
-                    }
-                    if take {
-                        best_index = .Some(i)
-                        best_params = .Some(params)
-                    }
-                } else {
-                    push_allowed(mut allowed, entry.methods)
-                }
-            }
-            .None => {}
-        }
-        i += 1
-    }
-    match best_index {
-        .Some(index) => {
+    match r.table.find(uri, method, should_decode_param) {
+        .Row { index, params } => {
             let entry = r.entries[index]
-            let params = match best_params {
-                .Some(p) => p
-                .None => Params.new()
-            }
             MatchOutcome.Matched(MatchedRoute {
                 route: entry.route.clone()
                 params
-                route_key: "${m}-${entry.pattern}"
+                route_key: r.table.key(index, method)
                 middleware: entry.middleware.clone()
             })
         }
-        .None => {
-            if path_matched {
-                MatchOutcome.MethodNotAllowed { allowed }
-            } else {
-                MatchOutcome.NotFound
-            }
-        }
+        .MethodNotAllowed { allowed } => .MethodNotAllowed { allowed }
+        .NotFound => .NotFound
     }
 }
 
@@ -3675,14 +3636,14 @@ fn param_names(params: Params) -> str {
     std.text.join(names, ",")
 }
 
-fn emit_matched(method: str, matched: MatchedRoute) -> () needs { artery.diagnostics.Events } {
+fn emit_matched(method: str, route_key: str, params: Params, route: RouteInfo) -> () needs { artery.diagnostics.Events } {
     artery.diagnostics.emit("http", "matched", .None) { =>
         let fields = [
             artery.diagnostics.text("method", method),
-            artery.diagnostics.text("route", matched.route_key),
-            artery.diagnostics.text("params", param_names(matched.params)),
+            artery.diagnostics.text("route", route_key),
+            artery.diagnostics.text("params", param_names(params)),
         ]
-        if matched.route.name is .Some(name) {
+        if route.name is .Some(name) {
             fields.push(artery.diagnostics.text("name", name))
         }
         fields
@@ -3739,68 +3700,130 @@ fn Router.dispatch_through(
     request: HttpRequest,
     answer: (Route, HttpContext) -> HttpResponse,
 ) -> DispatchResult needs { artery.diagnostics.Events } {
+    r.table.dispatch_row(request) { index, ctx =>
+        let held = ctx.clone()
+        match through_middleware(r, r.entries[index].middleware, mut held) {
+            .Some(stopped) => stopped
+            .None => answer(r.entries[index].route, held)
+        }
+    }
+}
+
+// Run the middleware of a route in order. The first that answers ends it.
+fn through_middleware(r: Router, tags: Vec<str>, mut ctx: HttpContext) -> Option<HttpResponse> {
+    for tag in tags {
+        for i in 0..r.middleware_registry.len() {
+            if r.middleware_registry[i].name != tag { continue }
+            let f = r.middleware_registry[i].handler
+            if f(mut ctx) is .Some(response) { return .Some(response.clone()) }
+            break
+        }
+    }
+    .None
+}
+
+/// The routes of a router as plain data: no handlers and no middleware. Unlike a `Router`, whose
+/// handlers are functions, it can be the state of a layer in a thread of a server, whatever else
+/// that thread uses. `Router.table` and `artery.controller.table` make one.
+pub struct RouteTable {
+    rows: Vec<TableRow> = []
+}
+
+/// A table without routes: everything is a 404.
+pub fn RouteTable.new() -> RouteTable { RouteTable {} }
+
+struct TableRow {
+    info: RouteInfo
+    pattern: str
+    tokens: Vec<RouteToken>
+}
+
+enum Found {
+    Row { index: u64, params: Params }
+    MethodNotAllowed { allowed: Vec<str> }
+    NotFound
+}
+
+/// The committed routes, for `RouteTable.dispatch_with`. Fails with `MissingMiddleware` when a
+/// route has middleware, which a table cannot run: put that work in the handler.
+pub fn Router.table(r: Router) -> RouteTable fails { RouterError } {
+    for entry in r.entries {
+        if !entry.middleware.is_empty() {
+            fail RouterError.MissingMiddleware { name: entry.middleware[0].clone() }
+        }
+    }
+    r.table.clone()
+}
+
+/// `Router.dispatch_with`, for a table: `handle` answers every matched route.
+pub fn RouteTable.dispatch_with(
+    t: RouteTable,
+    request: HttpRequest,
+    handle: HttpContext -> HttpResponse,
+) -> DispatchResult needs { artery.diagnostics.Events } {
+    t.dispatch_row(request) { _, ctx => handle(ctx) }
+}
+
+fn RouteTable.key(t: RouteTable, index: u64, method: str) -> str {
+    "${upper_str(method)}-${t.rows[index].pattern}"
+}
+
+fn supports(info: RouteInfo, method: str) -> bool {
+    info.methods.contains(method) || (method == "HEAD" && info.methods.contains("GET"))
+}
+
+fn RouteTable.find(t: RouteTable, uri: str, method: str, should_decode_param: bool) -> Found {
+    let segs = path_segments(uri)
+    let m = upper_str(method)
+    let best: Option<u64> = .None
+    let best_params = Params.new()
+    let path_matched = false
+    let allowed: Vec<str> = []
+    for i in 0..t.rows.len() {
+        let row = t.rows[i]
+        let .Some(params) = match_tokens(row.tokens, segs, should_decode_param, row.info.matchers, row.pattern) else { continue }
+        path_matched = true
+        if !supports(row.info, m) {
+            push_allowed(mut allowed, row.info.methods)
+            continue
+        }
+        let take = match best {
+            .None => true
+            .Some(b) => beats(row.tokens, t.rows[b].tokens)
+        }
+        if take {
+            best = .Some(i)
+            best_params = params
+        }
+    }
+    if best is .Some(index) { return .Row { index, params: best_params } }
+    if path_matched { .MethodNotAllowed { allowed } } else { .NotFound }
+}
+
+fn RouteTable.dispatch_row(
+    t: RouteTable,
+    request: HttpRequest,
+    answer: (u64, HttpContext) -> HttpResponse,
+) -> DispatchResult needs { artery.diagnostics.Events } {
     let method = HttpRequest.method(request)
     let uri = request.parsed.path
     let decode = request.parsed.needs_param_decode
     artery.diagnostics.emit("http", "request", .None) { => [artery.diagnostics.text("method", method)] }
-    match Router.match(r, uri, method, decode) {
-        .Matched(matched) => {
-            emit_matched(method, matched)
+    match t.find(uri, method, decode) {
+        .Row { index, params } => {
+            let info = t.rows[index].info.clone()
+            let key = t.key(index, method)
+            emit_matched(method, key, params, info)
             let req = request.clone()
-            req.params = matched.params.clone()
+            req.params = params.clone()
             let ctx = HttpContext.new(req)
-            ctx.params = matched.params.clone()
-            ctx.route = .Some(Route.to_info(matched.route))
-            ctx.route_key = matched.route_key.clone()
-            let short_circuit: Option<HttpResponse> = .None
-            let idx = 0
-            while idx < matched.middleware.len() {
-                let tag = matched.middleware[idx].clone()
-                let found: Option<u64> = .None
-                let mi: u64 = 0
-                while mi < r.middleware_registry.len() {
-                    if r.middleware_registry[mi].name == tag {
-                        found = .Some(mi)
-                        break
-                    }
-                    mi += 1
-                }
-                match found {
-                    .Some(fi) => {
-                        let f = r.middleware_registry[fi].handler
-                        match f(mut ctx) {
-                            .Some(resp) => {
-                                let owned: HttpResponse = resp.clone()
-                                short_circuit = .Some(owned)
-                                break
-                            }
-                            .None => {}
-                        }
-                    }
-                    .None => {}
-                }
-                idx += 1
-            }
-            let response: HttpResponse = match short_circuit.clone() {
-                .Some(resp) => {
-                    let out: HttpResponse = resp.clone()
-                    out
-                }
-                .None => {
-                    answer(matched.route, ctx)
-                }
-            }
+            ctx.params = params.clone()
+            ctx.route = .Some(info)
+            ctx.route_key = key.clone()
+            let response = answer(index, ctx)
             let status = response.status_code
             emit_response(method, status.to_u64())
-            DispatchResult {
-                response
-                status
-                matched: true
-                route_key: matched.route_key
-                allowed_methods: []
-                error: .None
-                params: matched.params
-            }
+            DispatchResult { response, status, matched: true, route_key: key, allowed_methods: [], error: .None, params }
         }
         .MethodNotAllowed { allowed } => {
             let allow = join_allowed(allowed)
