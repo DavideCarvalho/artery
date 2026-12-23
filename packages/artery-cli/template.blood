@@ -1,6 +1,7 @@
 namespace artery.cli
 
-// Written by tools/sync-starter.py from examples/starter. Do not edit: change the starter.
+// Written by tools/sync-starter.py from examples/starter and tools/starter-postgres.
+// Do not edit: change those.
 
 /// The release an app made by `artery new` depends on.
 fn release() -> str {
@@ -12,8 +13,18 @@ struct TemplateFile {
     text: str
 }
 
+/// The app `new` writes.
 fn template() -> Vec<TemplateFile> {
     [
+        TemplateFile {
+            path: ".dockerignore"
+            text: r#".blood/
+.env
+*.db*
+*.sqlite*
+server
+"#
+        },
         TemplateFile {
             path: ".env.example"
             text: r#"# Copy to .env and change what you need. `artery dev` reads .env; a server does not.
@@ -23,6 +34,7 @@ fn template() -> Vec<TemplateFile> {
 # DATABASE=starter.db
 # ORIGIN=http://localhost:3333
 # PUBLIC=yes
+# PROXIES=1
 # TELESCOPE_PASSWORD="12 bytes or more"
 "#
         },
@@ -33,6 +45,44 @@ fn template() -> Vec<TemplateFile> {
 .env
 # The built program.
 starter
+"#
+        },
+        TemplateFile {
+            path: "Dockerfile"
+            text: r#"# Builds the app with Blood, then copies the program and public/ into a small image.
+#
+#   docker build -t starter .
+#   docker run -p 3333:3333 -e ORIGIN=https://app.example -v starter-data:/data starter
+
+FROM debian:trixie-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld
+RUN curl -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh \
+    && sh /tmp/blood-install.sh --version 0.0.19
+ENV PATH=/root/.blood/bin:$PATH
+WORKDIR /src
+COPY . .
+RUN blood pkg fetch && blood build starter.main --release -o /out/server
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home app
+WORKDIR /app
+COPY --from=build /out/server /app/server
+COPY --from=build /src/public /app/public
+# Listen on every address of the container, or nothing outside it could reach the app.
+ENV PUBLIC=yes
+# sqlite-begin
+# The database is one file. Mount a volume on /data, or it goes with the container.
+RUN mkdir /data && chown app /data
+VOLUME /data
+ENV DATABASE=/data/app.db
+# sqlite-end
+USER app
+EXPOSE 3333
+# The app finishes the requests it has, then exits.
+STOPSIGNAL SIGTERM
+CMD ["/app/server"]
 "#
         },
         TemplateFile {
@@ -54,11 +104,16 @@ blood test
 | `controllers/` | Routes and what they do |
 | `models/` | Your tables, as structs |
 | `migrations.blood` | The tables, in order |
+| `database.blood` | Which database, and how it is opened |
 | `routes.blood` | The list of controllers |
-| `settings.blood` | Port, database, address, who sees the dashboard |
+| `settings.blood` | Port, database, address, proxies, who sees the dashboard |
 | `server.blood` | What the app uses, put together |
 | `public/` | Files served as they are |
 | `.env.example` | The variables `settings.blood` reads; copy to `.env` for `artery dev` |
+| `Dockerfile` | The image of the app, for a server |
+
+`GET /health` answers 200 when the database does and 503 when not. To put the app on a server,
+see [DEPLOY.md](https://github.com/DavideCarvalho/artery/blob/main/packages/artery-cli/DEPLOY.md).
 
 `artery make:crud Post title:str body:str` adds a model, its table, a controller and a test.
 
@@ -138,6 +193,72 @@ layer NotesController: Notes needs { sql.Db, std.sys.Clock, artery.diagnostics.E
 "#
         },
         TemplateFile {
+            path: "database.blood"
+            text: r#"namespace starter
+
+// What depends on which database the app is on. `artery new --postgres` writes another version
+// of this file.
+
+/// DATABASE, a SQLite file.
+fn database() -> str needs { std.sys.Env } {
+    std.sys.Env.var("DATABASE") ?? "starter.db"
+}
+
+/// Create the tables that are missing.
+fn prepare(database: str) -> () needs { std.sys.Host } fails { sql.Error } {
+    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(migrations())?
+    }
+}
+
+/// One thread of the server, with a database connection of its own.
+fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // Opening fails `Busy` while another thread is opening the same file.
+    for _ in 0..100 {
+        let ended: Result<(), sql.Error> = try attend(seat, app, hashing, config)
+        match ended {
+            .Ok(_) => return
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(_) => break
+        }
+    }
+    std.sys.Stdio.eprintln("a thread could not open ${config.database}")
+}
+
+fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    // `trusted`: `prepare` already had the whole file checked. Otherwise each write by another
+    // thread makes this connection check it all again.
+    let options = sql.sqlite.OpenOptions { trusted: true }
+    provide { sql.sqlite.Open(config.database, options) } { serve(seat, app, hashing, config) }
+}
+"#
+        },
+        TemplateFile {
+            path: "deploy_tests.blood"
+            text: r#"namespace starter
+
+test "health says whether the database answers" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        assert health().get_status() == 200 && health().body_text() == "ok"
+        sql.exec_script("DROP TABLE schema_migrations")?
+        assert health().get_status() == 503 && health().body_text() == "unavailable"
+    }
+}
+
+test "behind a proxy nobody counts as this machine, and login reads the address the proxy wrote" {
+    let config = Settings { port: 3333, database: "", origin: "http://localhost:3333", public: false, telescope: .None, proxies: 0 }
+    assert telescope(config).access is .Local
+    assert accounts(config).proxies == 0
+    config.proxies = 1
+    assert telescope(config).access is .Denied
+    assert accounts(config).proxies == 1
+}
+"#
+        },
+        TemplateFile {
             path: "login_tests.blood"
             text: r#"namespace starter
 
@@ -210,13 +331,6 @@ fn migrations() -> Vec<sql.Migration> {
     ]
     for table in tables { accounts.push(table.clone()) }
     accounts
-}
-
-/// Create the tables that are missing.
-fn prepare(database: str) -> () needs { std.sys.Host } fails { sql.Error } {
-    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions {}) } {
-        let _ = sql.migrate(migrations())?
-    }
 }
 "#
         },
@@ -469,28 +583,10 @@ fn routes(docs: artery.Docs) -> artery.http.RouteTable {
             path: "server.blood"
             text: r#"namespace starter
 
-/// One thread of the server, with a database connection of its own.
-fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    // Opening fails `Busy` while another thread is opening the same file.
-    for _ in 0..100 {
-        let ended: Result<(), sql.Error> = try attend(seat, app, hashing, config)
-        match ended {
-            .Ok(_) => return
-            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(20))
-            .Err(_) => break
-        }
-    }
-    std.sys.Stdio.eprintln("a thread could not open ${config.database}")
-}
-
-/// Everything the app uses, from the outside in.
-fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
-    // `trusted`: `prepare` already had the whole file checked. Otherwise each write by another
-    // thread makes this connection check it all again.
-    let options = sql.sqlite.OpenOptions { trusted: true }
-    provide { artery.diagnostics.Events.Silent, sql.sqlite.Open(config.database, options), artery.server.Outlet.At(seat) } {
+/// What a thread of the server does with its database connection. `database.blood` calls it.
+fn serve(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { artery.diagnostics.Events.Silent, artery.server.Outlet.At(seat) } {
         provide { artery.app.App.Over(app) } {
             // E-mails are printed here. `artery.mail.smtp.Smtp` sends them.
             provide { artery.login.sql.SqlLogins, artery.mail.terminal.Terminal(artery.mail.terminal.Config {}) } {
@@ -510,6 +606,7 @@ layer Site(dashboard: artery.telescope.ui.Config): artery.server.Site
     let public: artery.server.Folder = files()
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        if request.pathname() == "/health" { return health() }
         let context = artery.server.context_of(request, std.sys.Clock.now())
         artery.telescope.ui.watch(request, context.trace_id, dashboard) { =>
             if web.before(request) is .Some(refused) { return refused }
@@ -517,6 +614,15 @@ layer Site(dashboard: artery.telescope.ui.Config): artery.server.Site
             web.after(request, response)
         }
     }
+}
+
+/// GET /health, for a load balancer or a supervisor: whether the database answers, and nothing
+/// more. It is answered before Telescope, so it is not recorded, and it asks for no session.
+fn health() -> artery.http.HttpResponse needs { sql.Db } {
+    let asked: Result<i64, sql.Error> = try sql"SELECT count(*) FROM schema_migrations".scalar<i64>()
+    let status: u16 = if asked.is_ok() { 200 } else { 503 }
+    let said: str = if asked.is_ok() { "ok" } else { "unavailable" }
+    artery.http.HttpResponse.new().status(status).header("cache-control", "no-store").text(said)
 }
 
 /// What the modules record in here belongs to this request.
@@ -539,7 +645,7 @@ fn respond(table: artery.http.RouteTable, docs: artery.Docs, request: artery.htt
 struct Settings {
     /// PORT
     port: u16
-    /// DATABASE, a SQLite file.
+    /// Where the data is: see `database.blood`.
     database: str
     /// ORIGIN: where people reach the app. Links in e-mails start with it.
     origin: str
@@ -547,6 +653,8 @@ struct Settings {
     public: bool
     /// TELESCOPE_PASSWORD, 12 bytes or more. Without it the dashboard is for this machine only.
     telescope: Option<str>
+    /// PROXIES: how many proxies of yours are in front of the app, 1 behind Caddy.
+    proxies: u64
 }
 
 fn settings() -> Settings needs { std.sys.Env } {
@@ -554,10 +662,11 @@ fn settings() -> Settings needs { std.sys.Env } {
     let port: u16 = if number == 0 || number > 65_535 { 3333 } else { number.to_u16() }
     Settings {
         port
-        database: std.sys.Env.var("DATABASE") ?? "starter.db"
+        database: database()
         origin: std.sys.Env.var("ORIGIN") ?? "http://localhost:$port"
         public: std.sys.Env.var("PUBLIC") == .Some("yes")
         telescope: std.sys.Env.var("TELESCOPE_PASSWORD")
+        proxies: std.num.parse_u64(std.sys.Env.var("PROXIES") ?? "0") ?? 0
     }
 }
 
@@ -566,7 +675,7 @@ fn telescope(config: Settings) -> artery.telescope.ui.Config {
     let access: artery.telescope.ui.Access = match config.telescope {
         .Some(password) => .Password(password.clone())
         // Behind a proxy everybody seems to be on this machine.
-        .None => if config.public || !config.origin.starts_with("http://localhost") { .Denied } else { .Local }
+        .None => if config.proxies > 0 || config.public || !config.origin.starts_with("http://localhost") { .Denied } else { .Local }
     }
     artery.telescope.ui.Config { access }
 }
@@ -575,6 +684,8 @@ fn telescope(config: Settings) -> artery.telescope.ui.Config {
 fn accounts(config: Settings) -> artery.login.Config {
     let login = artery.login.Config.new(config.origin)
     login.name = "Starter"
+    // Who is asking is then what your proxy wrote in `X-Forwarded-For`.
+    login.proxies = config.proxies
     login
 }
 
@@ -611,6 +722,230 @@ fn token_in(text: str) -> str {
     rest[0..end].clone()
 }
 "##
+        },
+    ]
+}
+
+/// What `new --postgres` writes in place of those, or beside them.
+fn postgres_template() -> Vec<TemplateFile> {
+    [
+        TemplateFile {
+            path: ".env.example"
+            text: r#"# Copy to .env and change what you need. `artery dev` reads .env; a server does not.
+# What the environment already has wins.
+
+# PORT=3333
+# DATABASE_URL="postgres://app:app@127.0.0.1:5432/app?sslmode=disable"
+# ORIGIN=http://localhost:3333
+# PUBLIC=yes
+# PROXIES=1
+# TELESCOPE_PASSWORD="12 bytes or more"
+"#
+        },
+        TemplateFile {
+            path: "Dockerfile"
+            text: r#"# Builds the app with Blood, then copies the program and public/ into a small image.
+#
+#   docker build -t starter .
+#   docker run -p 3333:3333 -e ORIGIN=https://app.example -v starter-data:/data starter
+
+FROM debian:trixie-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld
+RUN curl -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh \
+    && sh /tmp/blood-install.sh --version 0.0.19
+ENV PATH=/root/.blood/bin:$PATH
+WORKDIR /src
+COPY . .
+RUN blood pkg fetch && blood build starter.main --release -o /out/server
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home app
+WORKDIR /app
+COPY --from=build /out/server /app/server
+COPY --from=build /src/public /app/public
+# Listen on every address of the container, or nothing outside it could reach the app.
+ENV PUBLIC=yes
+USER app
+EXPOSE 3333
+# The app finishes the requests it has, then exits.
+STOPSIGNAL SIGTERM
+CMD ["/app/server"]
+"#
+        },
+        TemplateFile {
+            path: "POSTGRES.md"
+            text: r#"# PostgreSQL
+
+This app keeps its data in PostgreSQL.
+
+```sh
+docker compose up -d     # PostgreSQL on 127.0.0.1:5432
+blood run
+blood test
+```
+
+Without Docker, point both at a server of yours:
+
+| Variable | What |
+| --- | --- |
+| `DATABASE_URL` | What the app uses. The default is the database of `compose.yaml` |
+| `TEST_DATABASE_URL` | What the tests use, with the same default. Each test works in temporary tables: nothing in that database is read, changed or left behind |
+
+Each thread of the server keeps one connection, 16 in all, and can open up to four. Count them
+against `max_connections` for every copy of the app. A connection is checked before it is used,
+so a database that is restarted costs no request; while it is down, requests that need it fail
+and `/health` answers 503. At start, the app waits 30 seconds for the database.
+
+For a database across a network, say `?sslmode=verify-full` in the URL. **Blood's TLS is 1.3
+only, and unaudited**: prefer a private network.
+"#
+        },
+        TemplateFile {
+            path: "compose.yaml"
+            text: r#"# PostgreSQL for development, on this machine only. `docker compose up -d`, then `artery dev`.
+# The password is not a secret and this is not for a server.
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - data:/var/lib/postgresql/data
+volumes:
+  data:
+"#
+        },
+        TemplateFile {
+            path: "database.blood"
+            text: r#"namespace starter
+
+// What depends on which database the app is on: PostgreSQL.
+
+/// The database of `compose.yaml`, for development.
+fn local_database() -> str {
+    "postgres://app:app@127.0.0.1:5432/app?sslmode=disable"
+}
+
+/// DATABASE_URL: `postgres://user:password@host:port/name`. It holds a password: never print it.
+fn database() -> str needs { std.sys.Env } {
+    std.sys.Env.var("DATABASE_URL") ?? local_database()
+}
+
+/// At most `connections`. Each is checked before it is used, one more round trip for a query,
+/// so that a database that was restarted costs no request.
+fn pooled(url: str, connections: u64) -> sql.pg.PoolConfig fails { sql.Error } {
+    let parsed: Option<pg.Config> = try pg.Config.from_url(url)
+    let .Some(server) = parsed else { fail sql.Error.Usage }
+    sql.pg.PoolConfig { pg: server.clone(), max_size: connections, test_on_checkout: true }
+}
+
+/// Create the tables that are missing. A database that is still starting is waited for.
+fn prepare(database: str) -> () needs { std.sys.Host } fails { sql.Error } {
+    let asked: Result<sql.pg.PoolConfig, sql.Error> = try pooled(database, 1)
+    if asked.is_err() {
+        std.sys.Stdio.eprintln("DATABASE_URL is not a postgres:// address")
+        fail sql.Error.Usage
+    }
+    for _ in 0..60 {
+        let ended: Result<(), sql.Error> = try migrate_once(database)
+        match ended {
+            .Ok(_) => return
+            .Err(.Connection) => std.sys.Clock.sleep(std.time.millis(500))
+            .Err(_) => break
+        }
+    }
+    // Once more, to fail with what is wrong.
+    migrate_once(database)?
+}
+
+fn migrate_once(database: str) -> () needs { std.sys.Host } fails { sql.Error } {
+    provide { sql.pg.Open(pooled(database, 1)?) } {
+        let _ = sql.migrate(migrations())?
+    }
+}
+
+/// One thread of the server, with connections of its own: one, unless a request needs a
+/// second while it holds a transaction.
+fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let ended: Result<(), sql.Error> = try attend(seat, app, hashing, config)
+    if ended.is_err() {
+        std.sys.Stdio.eprintln("a thread could not set up its database connection")
+    }
+}
+
+fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { sql.Error } {
+    provide { sql.pg.Open(pooled(config.database, 4)?) } { serve(seat, app, hashing, config) }
+}
+"#
+        },
+        TemplateFile {
+            path: "database_tests.blood"
+            text: r#"namespace starter
+
+// The tests run on PostgreSQL. Each one has temporary tables of its own, which go when it ends:
+// they run at once, and nothing that is in the database is read, changed or left behind.
+
+/// TEST_DATABASE_URL, or the database of `compose.yaml`. Never DATABASE_URL, which may be the
+/// one of production.
+fn scratch() -> sql.pg.PoolConfig needs { std.sys.Env } {
+    let url: str = std.sys.Env.var("TEST_DATABASE_URL") ?? local_database()
+    let asked: Option<sql.pg.PoolConfig> = try pooled(url, 1)
+    assert asked.is_some()
+    asked ?? sql.pg.PoolConfig { pg: pg.Config { host: "", user: "", database: "" } }
+}
+
+/// `sql.migrate` into temporary tables. Call it before anything else touches the database.
+fn migrate_scratch(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    // `pg_temp` and nothing else: every name without a schema is then a temporary table.
+    sql.exec_script("SET search_path TO pg_temp")?
+    sql.migrate(migrations)?
+}
+"#
+        },
+        TemplateFile {
+            path: "package.blood"
+            text: r#"Package {
+    name: "starter"
+    entry: "starter.main"
+    deps: [
+        Dep { name: "artery" }
+        Dep { name: "artery.app" }
+        Dep { name: "artery.context" }
+        Dep { name: "artery.diagnostics" }
+        Dep { name: "artery.http" }
+        Dep { name: "artery.login", caps: [.Clock, .Random] }
+        Dep { name: "artery.login.sql", caps: [.Clock, .Random] }
+        Dep { name: "artery.mail" }
+        Dep { name: "artery.mail.terminal", caps: [.Stdio] }
+        Dep { name: "artery.openapi" }
+        Dep { name: "artery.orm", caps: [.Clock] }
+        Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.ui", caps: [.Clock] }
+        Dep { name: "artery.web", caps: [.Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["artery.login", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.login", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.server", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["artery.server", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["artery.server", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["artery.server", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+"#
         },
     ]
 }

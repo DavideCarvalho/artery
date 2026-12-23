@@ -15,11 +15,16 @@ blood test
 | `controllers/` | Routes and what they do |
 | `models/` | Your tables, as structs |
 | `migrations.blood` | The tables, in order |
+| `database.blood` | Which database, and how it is opened |
 | `routes.blood` | The list of controllers |
-| `settings.blood` | Port, database, address, who sees the dashboard |
+| `settings.blood` | Port, database, address, proxies, who sees the dashboard |
 | `server.blood` | What the app uses, put together |
 | `public/` | Files served as they are |
 | `.env.example` | The variables `settings.blood` reads; copy to `.env` for `artery dev` |
+| `Dockerfile` | The image of the app, for a server |
+
+`GET /health` answers 200 when the database does and 503 when not. To put the app on a server,
+see [DEPLOY.md](https://github.com/DavideCarvalho/artery/blob/main/packages/artery-cli/DEPLOY.md).
 
 `artery make:crud Post title:str body:str` adds a model, its table, a controller and a test.
 

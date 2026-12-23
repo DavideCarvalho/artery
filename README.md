@@ -117,7 +117,9 @@ examples/live/               a chat over WebSocket and server-sent events
 examples/chat/               a chat page with useChat, streamed, with approvals
 examples/orders/             an API and its workers: orders that survive kill -9
 examples/config-server/      a configuration service over HTTP and SQLite
+examples/starter/            the app `artery new` writes
 examples/tour/               the code shown on the landing page
+tools/starter-postgres/      what `artery new --postgres` writes differently
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
   sync-content.mjs           pulls module READMEs into the docs pages

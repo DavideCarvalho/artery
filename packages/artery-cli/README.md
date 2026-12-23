@@ -35,6 +35,7 @@ sees them.
 | Command | What it writes |
 | --- | --- |
 | `artery new <name>` | A folder with a working app, then `blood pkg lock` |
+| `artery new <name> --postgres` | The same app on PostgreSQL |
 | `artery make:model <Name> field:type ...` | `models/<name>.blood` and a migration |
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood` |
@@ -104,6 +105,17 @@ One variable a line. What the environment already has wins over the file, so
 server, give the program its variables from what starts it: `Environment=` or `EnvironmentFile=`
 in a systemd unit, `--env` or `env_file` for a container.
 
+## On PostgreSQL
+
+`--postgres` writes the same app with `sql.pg`: `DATABASE_URL`, a `compose.yaml` with PostgreSQL
+for development, and `POSTGRES.md`. Its tests need a PostgreSQL server: `TEST_DATABASE_URL`, or
+the one of `compose.yaml`. Each test works in temporary tables.
+
+## On a server
+
+Every new app has a `Dockerfile`. [DEPLOY.md](DEPLOY.md) covers systemd, Docker, HTTPS with
+Caddy, settings, backups and updating.
+
 ## Where new code goes
 
 Run `make:*` in the app's folder. They insert above these comments, wherever the files are:
@@ -152,7 +164,11 @@ python3 tools/sync-starter.py --check  # exit 1 when it is stale
 ```
 
 The script copies every text file of the starter, and works out the `grants` an app outside
-this repository needs from the package manifests. In the new app, `starter` becomes the app's
+this repository needs from the package manifests. For `--postgres` it also keeps the files of
+`tools/starter-postgres`, a `package.blood` with `sql.pg` for `sql.sqlite`, and a `Dockerfile`
+without the SQLite lines; `for_postgres` in `postgres.blood` rewrites the tests and migrations.
+Nothing builds those files here: after changing them or the starter, make an app with
+`artery new pgshop --from . --postgres` and run its tests. In the new app, `starter` becomes the app's
 name wherever it stands as a whole word, comments included.
 
 The generated model and controller follow `models/note.blood` and `controllers/notes.blood`.
