@@ -1,0 +1,208 @@
+namespace artery.server
+
+/// The most a publish that did not wake the server waits for it.
+const PUBLISH_WAIT_MS: u64 = 50
+
+/// Judges, on the loop's thread, the streams that other threads asked for. Their arrival
+/// reaches the loop here, in the turn that opens them, never before.
+layer Admit(desk: Desk): http.WorkerLane needs { http.WorkerLane, Inbox } {
+    fn drain_into(reactor: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let count = http.WorkerLane.drain_into(reactor, mut out)
+        let asked = desk.asked()
+        for pair in move asked {
+            let (conn, ask) = move pair
+            let value = Inbox.admit(conn, move ask)
+            out.push(http.OffloadResult<http.Outcome> { conn, value: move value })
+            count += 1
+        }
+        count
+    }
+    ..
+}
+
+/// The reactor's side of `serve_live_many`: `Front`'s routes, but every method of a
+/// socket path stays with the `Gateway` it wraps.
+layer Crowd(desk: Desk, paths: Vec<str>): http.Exchange needs { http.Exchange } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        let patterns: Vec<str> = ["/", "/*rest"]
+        for path in paths {
+            if !patterns.contains(path) { patterns.push(path.clone()) }
+        }
+        for pattern in patterns {
+            for method in every_method() {
+                id += 1
+                if paths.contains(pattern) {
+                    b.add_with_plan(method, pattern, id, http.BodyPlan.Buffer {})?
+                } else {
+                    b.add_with_plan(method, pattern, id, http.BodyPlan.Worker {})?
+                }
+            }
+        }
+    }
+
+    /// A socket path, or a target no route takes.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.body_plan is .Worker { .. } || meta.route_id == http.NO_ROUTE {
+            odd(desk, meta, req)
+        } else {
+            http.Exchange.handle(meta, mut req, body)
+        }
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        desk.pull(meta.request_id, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        desk.forget(meta.request_id)
+        http.Exchange.on_close(meta, reason)
+    }
+    ..
+}
+
+/// Paths Blood's router takes literally.
+fn exact_path(path: str) -> bool {
+    path.starts_with("/") && !path.contains(":") && !path.contains("*") && !path.contains("{") && !path.contains("?") && !path.contains("#")
+}
+
+fn check_paths(paths: Vec<str>) fails { std.sys.IoError } {
+    for path in paths {
+        if !exact_path(path) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "Realtime.socket_paths takes exact paths, not \"$path\"")
+        }
+    }
+}
+
+/// One thread: run the worker function. The loop sees when nobody is left.
+fn occupy(move desk: Desk, number: u64, work: Seat -> ()) {
+    let seat = Seat { desk, number }
+    work(seat)
+    let _ = seat.desk.leave()
+    let Seat { desk: held, number: _ } = move seat
+    held.release()
+}
+
+/// What runs on the calling thread.
+fn lead(listener: std.os.Fd, signals: std.sys.SignalWatcher, settings: http.ServeOptions, live: Realtime, desk: Desk) -> Option<std.sys.IoError>
+    needs { Site, Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let paths = live.socket_paths.clone()
+    provide { http.SseHub.None, Late(desk), Lane(desk), Admit(desk), Gateway(live), Crowd(desk, paths) } {
+        run_live(listener, signals, settings, live, PUBLISH_WAIT_MS, { => desk.halted() })
+    }
+}
+
+fn Desk.deserted(d: Desk) -> bool { d.room(|mut r: Room| -> bool { r.deserted }) }
+
+/// Whether the loop is to drain: nobody is left to answer, or `stop` said so.
+fn Desk.halted(d: Desk) -> bool { d.room(|mut r: Room| -> bool { r.halt || r.deserted }) }
+
+/// Ask `stop` every 50 ms, until it says so or the server is over.
+fn watch_live(move desk: Desk, stop: () -> bool) needs { std.sys.Clock } {
+    while !desk.room(|mut r: Room| -> bool { r.closing }) {
+        if stop() {
+            desk.room(|mut r: Room| {
+                r.halt = true
+                r.signal()
+            })
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    desk.release()
+}
+
+fn lead_settings(options: Options, crew: Crew) -> http.ServeOptions {
+    http.ServeOptions {
+        config: http.Config { max_body: options.max_body, idle_ms: options.read_ms, write_ms: std.num.max<u64>(1, crew.stall_ms) }
+        drain_ms: options.drain_ms
+        tick_ms: .Some(PUBLISH_WAIT_MS)
+    }
+}
+
+/// `serve_live` with a `Crew`: `crew.threads` requests are answered at once, each in a
+/// thread of its own, while this thread keeps the event streams and sockets.
+///
+/// `work` runs once on each thread. It provides that thread's layers, among them
+/// `Publishing.At(seat)` and `Outlet.At(seat)`, and calls `Seat.attend_live`:
+///
+/// ```
+/// fn attend(seat: artery.server.Seat) needs { artery.broadcast.Broadcast } {
+///     provide { artery.server.Publishing.At(seat), artery.server.Outlet.At(seat) } {
+///         provide { artery.diagnostics.Events.Silent, Shop } { seat.attend_live() }
+///     }
+/// }
+/// ```
+///
+/// Sockets are upgraded only on `live.socket_paths`, by this thread, with the `Site` and
+/// `Sockets` provided around the call. Those of the threads answer everything else.
+/// `Sockets.allow` runs on this thread, for streams too, so it must be quick.
+///
+/// Stops and fails as `serve_many` does. Streams are closed and sockets get close code 1001.
+pub fn serve_live_many(port: u16, options: Options, live: Realtime, crew: Crew, ready: u16 -> (), work: Seat -> ()) -> ()
+    needs { Site, Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, CrewError } {
+    check_crew(crew)?
+    check_paths(live.socket_paths)?
+    let listener: std.os.Fd = http.listen_on(if options.public { http.ANY_ADDR } else { http.LOOPBACK }, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port_used = std.sys.Net.local_port(listener)?
+    // Before the threads start, or a signal would kill the process.
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let desk = Desk.new(crew, true)
+    defer desk.release()
+    ready(port_used)
+    let failed: Option<std.sys.IoError> = .None
+    let deserted = false
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for number in 0..crew.threads {
+            threads.push_linear(fork { occupy(desk.share(), number, work) })
+        }
+        failed = lead(listener, signals, lead_settings(options, crew), live, desk)
+        deserted = desk.deserted()
+        desk.shut()
+        // Given back before waiting for the threads, so that a second Ctrl+C can still
+        // end a process whose handler does not return.
+        std.sys.Signals.close(move signals) ?? ()
+        for t in move threads { t.join_ok() }
+    }
+    if failed is .Some(e) { fail e.clone() }
+    if deserted { fail CrewError.Deserted }
+}
+
+/// `serve_live_many` for a program with a reason of its own to stop: it also stops once
+/// `stop` answers true, asked every 50 ms. Ctrl+C and SIGTERM still stop the server.
+///
+/// `stop` runs on a thread of its own, as under `serve_many_until`, so it may use only
+/// what is safe to share.
+pub fn serve_live_many_until(port: u16, options: Options, live: Realtime, crew: Crew, ready: u16 -> (), work: Seat -> (), stop: () -> bool) -> ()
+    needs { Site, Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, CrewError } {
+    check_crew(crew)?
+    check_paths(live.socket_paths)?
+    let listener: std.os.Fd = http.listen_on(if options.public { http.ANY_ADDR } else { http.LOOPBACK }, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port_used = std.sys.Net.local_port(listener)?
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let desk = Desk.new(crew, true)
+    defer desk.release()
+    ready(port_used)
+    let failed: Option<std.sys.IoError> = .None
+    let deserted = false
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Forked before the threads: the compiler loses `stop` when it comes after them.
+        threads.push_linear(fork { watch_live(desk.share(), stop) })
+        for number in 0..crew.threads {
+            threads.push_linear(fork { occupy(desk.share(), number, work) })
+        }
+        failed = lead(listener, signals, lead_settings(options, crew), live, desk)
+        deserted = desk.deserted()
+        desk.shut()
+        std.sys.Signals.close(move signals) ?? ()
+        for t in move threads { t.join_ok() }
+    }
+    if failed is .Some(e) { fail e.clone() }
+    if deserted { fail CrewError.Deserted }
+}

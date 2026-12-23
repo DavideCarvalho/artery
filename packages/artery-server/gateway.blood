@@ -40,6 +40,10 @@ pub struct Realtime {
     pub stream_write_ms: u64 = 10_000
     /// Whether the `publish` op is accepted at all. Rules still apply.
     pub client_publish: bool = false
+    /// The paths that may answer with a socket under `serve_live_many`, such as `/ws`.
+    /// Exact paths, not patterns: every request to one is answered by the server's own
+    /// thread, with the `Site` provided around `serve_live_many`.
+    pub socket_paths: Vec<str> = []
 }
 
 pub fn Realtime.new(move rules: artery.broadcast.Rules) -> Realtime {
@@ -86,6 +90,8 @@ struct GateState {
     upgrading: Map<u64, Upgrading>
     streams: Set<u64>
     sockets: u64
+    /// The server is stopping: no stream a thread asked for can be opened any more.
+    stopping: bool = false
 }
 
 fn gate_cell() -> std.sync.Mutex<GateState> {
@@ -96,6 +102,12 @@ service Inbox {
     fn arrivals() -> Vec<Arrival>
     /// Tell the request side how many sockets are open.
     fn occupancy(sockets: u64)
+    /// The loop gave up on a stream. The server may never report it closed, as when its
+    /// client had left before it was opened, and it must stop counting against the limit.
+    fn ended(conn: u64)
+    fn stopping()
+    /// Judge a stream a thread asked for, as `handle` does for its own.
+    fn admit(conn: http.ConnId, move ask: StreamAsk) -> http.Outcome
 }
 
 fn status_reply(status: u16, reason: str) -> http.Outcome {
@@ -117,8 +129,10 @@ fn carried_head(status: u16, response: artery.http.HttpResponse, skip_type: bool
     http.ResponseHead { status, headers }
 }
 
-fn open_stream(live: Realtime, meta: http.RequestMeta, request: artery.http.HttpRequest, response: artery.http.HttpResponse, stream: artery.sse.Stream, state: std.sync.Mutex<GateState>) -> http.Outcome needs { Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events } {
-    if request.method() != "GET" {
+/// Judge a request for a stream and, when it may have one, note it for the loop.
+/// `resume` is the id the client has seen, `mark` where a new listener starts.
+fn open_stream(live: Realtime, conn: http.ConnId, get: bool, stream: artery.sse.Stream, move head: http.ResponseHead, resume: Option<u64>, mark: u64, state: std.sync.Mutex<GateState>) -> http.Outcome needs { Sockets, artery.diagnostics.Events } {
+    if !get {
         return status_reply(405, "a stream is opened with GET")
     }
     if stream.topics.len() == 0 || stream.topics.len() > live.max_topics {
@@ -133,10 +147,8 @@ fn open_stream(live: Realtime, meta: http.RequestMeta, request: artery.http.Http
     if state.with({ mut s => s.streams.len() }) >= live.max_streams {
         return status_reply(503, "too many streams")
     }
-    let resume = artery.sse.resume_after(request)
     let resumed = resume.is_some()
-    let after = resume ?? artery.broadcast.Broadcast.last_id()
-    let conn = meta.conn_id
+    let after = resume ?? mark
     let topics = stream.topics.clone()
     let retry_ms = stream.retry_ms
     state.with({ mut s =>
@@ -144,7 +156,7 @@ fn open_stream(live: Realtime, meta: http.RequestMeta, request: artery.http.Http
         s.arrivals.push(Arrival.Streaming { conn, topics: topics.clone(), after, resumed, retry_ms })
     })
     http.Outcome.Sse {
-        head: carried_head(response.get_status(), response, false)
+        head: move head
         config: http.SseConfig { max_queue_bytes: live.stream_queue, heartbeat_ms: stream.heartbeat_ms, write_timeout_ms: live.stream_write_ms }
     }
 }
@@ -197,7 +209,10 @@ layer Gateway(live: Realtime): http.Exchange, Inbox needs { Site, Sockets, arter
         }
         let response = Site.answer(request)
         if artery.sse.requested(response) is .Some(stream) {
-            return open_stream(live, meta, request, response, stream, state)
+            let head = carried_head(response.get_status(), response, false)
+            let resume = artery.sse.resume_after(request)
+            let mark = artery.broadcast.Broadcast.last_id()
+            return open_stream(live, meta.conn_id, request.method() == "GET", stream, move head, resume, mark, state)
         }
         if artery.websocket.requested(response) is .Some(socket) {
             return open_socket(live, meta, request, response, socket, state)
@@ -237,4 +252,24 @@ layer Gateway(live: Realtime): http.Exchange, Inbox needs { Site, Sockets, arter
     fn arrivals() -> Vec<Arrival> { state.with({ mut s => std.mem.take(mut s.arrivals) }) }
 
     fn occupancy(sockets: u64) { state.with({ mut s => s.sockets = sockets }) }
+
+    fn ended(conn: u64) { state.with({ mut s => { let _ = s.streams.remove(conn) } }) }
+
+    fn admit(conn: http.ConnId, move ask: StreamAsk) -> http.Outcome {
+        let StreamAsk { get, stream, head, resume, mark, parting } = move ask
+        match open_stream(live, conn, get, stream, move head, resume, mark, state) {
+            .Sse { head, config } => if state.with({ mut s => s.stopping }) {
+                state.with({ mut s =>
+                    let _ = s.streams.remove(conn.raw())
+                    s.arrivals.retain({ a => !(a is .Streaming { conn: opened, .. } && opened == conn) })
+                })
+                http.Outcome.Reply(move parting)
+            } else {
+                http.Outcome.Sse { head: move head, config }
+            }
+            refused => refused
+        }
+    }
+
+    fn stopping() { state.with({ mut s => s.stopping = true }) }
 }

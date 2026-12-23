@@ -1,7 +1,8 @@
 # live
 
-A chat room in one page: `artery.server.serve_live` with a WebSocket and an
-`EventSource` listening to the same topic.
+A chat room in one page: `artery.server.serve_live_many` with a WebSocket and an
+`EventSource` listening to the same topic. Requests are answered by eight threads; the
+socket path `/ws` by the thread that keeps the connections.
 
 ```sh
 export LIVE_TOKEN=$(openssl rand -hex 24)

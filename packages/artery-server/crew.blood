@@ -35,6 +35,28 @@ enum Job {
     Odd { request: artery.http.HttpRequest, meta: http.RequestMeta, flight: http.FlightId, minor: u8 }
 }
 
+/// An event stream a thread's `Site` asked for. The loop judges it and opens it: the
+/// rules may call `Sockets`, which is a service of the loop's thread.
+struct StreamAsk {
+    get: bool
+    stream: artery.sse.Stream
+    head: http.ResponseHead
+    resume: Option<u64>
+    /// The last id published when the site had answered: a new listener starts after it,
+    /// so nothing published while the request travels to the loop is missed.
+    mark: u64
+    /// The whole answer for a server that is stopping: the start of the stream and no
+    /// more, so the client comes back and resumes. A stream opened then would be closed
+    /// after its head, before it was told where it starts.
+    parting: http.Response
+}
+
+/// What a thread answers a request with.
+enum Answer {
+    Whole { outcome: http.Outcome }
+    Stream { ask: StreamAsk }
+}
+
 struct Waiting {
     id: u64
     job: Job
@@ -70,6 +92,8 @@ struct Place {
 struct Room {
     wake: Option<http.OffloadWake>
     done: Vec<http.OffloadResult<http.Outcome>>
+    /// Streams asked for by threads, not yet judged.
+    asked: Vec<(http.ConnId, StreamAsk)>
     /// Answers to `Job.Odd`.
     piped: Vec<http.PipeAction>
     /// In the order they came: the oldest is served first.
@@ -83,6 +107,10 @@ struct Room {
     /// Threads whose worker function has not returned.
     crew: u64
     closing: bool = false
+    /// Every worker function returned while the server was still running.
+    deserted: bool = false
+    /// The `stop` of `serve_live_many_until` answered true.
+    halt: bool = false
 }
 
 struct DeskInner {
@@ -95,6 +123,8 @@ struct DeskInner {
     space: Vec<std.sync.Semaphore>
     threads: u64
     waiting: u64
+    /// Set under `serve_live_many`: streams can be opened, and sockets only by the loop.
+    live: bool
     room: std.sync.Mutex<Room>
 }
 
@@ -103,7 +133,7 @@ struct Desk {
     inner: std.sync.Shared<DeskInner>
 }
 
-fn Desk.new(crew: Crew) -> Desk {
+fn Desk.new(crew: Crew, live: bool) -> Desk {
     let calls = std.sync.Channel.new<u8>(crew.threads)
     let anchor = calls.sink()
     let space: Vec<std.sync.Semaphore> = []
@@ -112,20 +142,31 @@ fn Desk.new(crew: Crew) -> Desk {
         space.push(std.sync.Semaphore.new(0))
         places.push(Place {})
     }
-    let room = Room { wake: .None, done: [], piped: [], queued: [], flights: Map.new(), places, crew: crew.threads }
+    let room = Room { wake: .None, done: [], asked: [], piped: [], queued: [], flights: Map.new(), places, crew: crew.threads }
     Desk {
         inner: std.sync.Shared.new(DeskInner {
-            anchor, calls, space, threads: crew.threads, waiting: crew.waiting, room: std.sync.Mutex.new(room)
+            anchor, calls, space, threads: crew.threads, waiting: crew.waiting, live, room: std.sync.Mutex.new(room)
         })
     }
 }
 
 fn Desk.share(d: Desk) -> Desk { Desk { inner: d.inner.share() } }
 
+fn Desk.is_live(d: Desk) -> bool {
+    std.sync.Shared.with<DeskInner, bool>(d.inner, |i: DeskInner| -> bool { i.live })
+}
+
+/// End the reactor's wait: something was published.
+fn Desk.stir(d: Desk) { d.room(|mut r: Room| { r.signal() }) }
+
+fn Desk.asked(d: Desk) -> Vec<(http.ConnId, StreamAsk)> {
+    d.room(|mut r: Room| -> Vec<(http.ConnId, StreamAsk)> { std.mem.replace(mut r.asked, []) })
+}
+
 fn Desk.release(move d: Desk) {
     let Desk { inner } = move d
     std.sync.Shared.release_with<DeskInner>(move inner, |move i: DeskInner| {
-        let DeskInner { anchor, calls, space: _, threads: _, waiting: _, room } = move i
+        let DeskInner { anchor, calls, space: _, threads: _, waiting: _, live: _, room } = move i
         anchor.release()
         calls.release()
         let Room { wake, .. } = room.into_inner()
@@ -224,12 +265,18 @@ fn Room.release(mut r: Room, seat: u64, id: u64) -> Option<Flight> {
 }
 
 /// The thread is done with its request: send `reply`, or end the answer it opened.
-fn Desk.finish(d: Desk, seat: u64, id: u64, mut reply: Option<http.Outcome>) {
+fn Desk.finish(d: Desk, seat: u64, id: u64, mut reply: Option<Answer>) {
     d.room(|mut r: Room| {
         let .Some(f) = r.release(seat, id) else { return }
         if !f.opened {
-            if !f.gone && std.mem.replace<Option<http.Outcome>>(mut reply, .None) is .Some(value) {
-                r.hand(f.conn, move value)
+            if f.gone { return }
+            match std.mem.replace<Option<Answer>>(mut reply, .None) {
+                .Some(.Whole { outcome }) => r.hand(f.conn, move outcome)
+                .Some(.Stream { ask }) => {
+                    r.asked.push((f.conn, move ask))
+                    if r.asked.len() == 1 { r.signal() }
+                }
+                .None => {}
             }
             return
         }
@@ -352,7 +399,12 @@ fn Desk.shut(d: Desk) {
 fn Desk.leave(d: Desk) -> bool {
     d.room(|mut r: Room| -> bool {
         r.crew -= 1
-        r.crew == 0 && !r.closing
+        let last = r.crew == 0 && !r.closing
+        if last {
+            r.deserted = true
+            r.signal()
+        }
+        last
     })
 }
 
@@ -369,21 +421,46 @@ pub fn Seat.number(s: Seat) -> u64 { s.number }
 /// Answer requests with the provided `Site` until the server stops.
 ///
 /// Provide `Outlet.At(seat)` around it, together with the `Site`, so that
-/// `artery.http.stream` sends each piece at once.
+/// `artery.http.stream` sends each piece at once. Under `serve_live_many` use
+/// `attend_live`: this one answers 500 to a request for an event stream.
 pub fn Seat.attend(s: Seat) needs { Site } {
+    s.turns({ => Option<u64>.None })
+}
+
+/// `attend` for `serve_live_many`: the `Site` may also answer with
+/// `artery.sse.Stream`. Provide `Publishing.At(seat)` around both, so that what this
+/// thread publishes reaches listeners at once.
+pub fn Seat.attend_live(s: Seat) needs { Site, artery.broadcast.Broadcast } {
+    s.turns({ => Option<u64>.Some(artery.broadcast.Broadcast.last_id()) })
+}
+
+/// `mark` answers the last id published, or nothing when this thread cannot open streams.
+fn Seat.turns(s: Seat, mark: () -> Option<u64>) needs { Site } {
+    let live = s.desk.is_live()
     loop {
         if s.desk.take(s.number) is .Some((id, job)) {
             match move job {
                 .Wire { req } => {
-                    let reply: http.Outcome = match read_request(req) {
-                        .Ok(request) => .Reply(write_response(Site.answer(request)))
-                        .Err(status) => .Reply(http.Response.status(status))
+                    let answer: Answer = match read_request(req) {
+                        .Ok(request) => {
+                            let response = Site.answer(request)
+                            if live { live_answer(request, response, mark) } else { Answer.Whole { outcome: .Reply(write_response(response)) } }
+                        }
+                        .Err(status) => Answer.Whole { outcome: .Reply(http.Response.status(status)) }
                     }
-                    let held: Option<http.Outcome> = .Some(move reply)
+                    let held: Option<Answer> = .Some(move answer)
                     s.desk.finish(s.number, id, mut held)
                 }
                 .Odd { request, meta, flight, minor } => {
                     let response = Site.answer(request)
+                    // Such a request is answered through a lane that cannot hold a stream.
+                    let response = if live && asks_socket(response) {
+                        refused(500, socket_advice(request))
+                    } else if live && artery.sse.requested(response).is_some() {
+                        refused(400, "open an event stream on a plain path")
+                    } else {
+                        response
+                    }
                     s.desk.finish_odd(s.number, id, meta, flight, minor, response)
                 }
             }
@@ -391,6 +468,40 @@ pub fn Seat.attend(s: Seat) needs { Site } {
             break
         }
     }
+}
+
+fn asks_socket(response: artery.http.HttpResponse) -> bool {
+    artery.websocket.requested(response).is_some()
+}
+
+fn socket_advice(request: artery.http.HttpRequest) -> str {
+    "this server upgrades only the paths in Realtime.socket_paths: add \"${request.pathname()}\" to it"
+}
+
+fn refused(status: u16, reason: str) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(status).text(reason)
+}
+
+/// What a thread of `serve_live_many` does with what its `Site` said.
+fn live_answer(request: artery.http.HttpRequest, response: artery.http.HttpResponse, mark: () -> Option<u64>) -> Answer {
+    if asks_socket(response) {
+        return .Whole { outcome: status_reply(500, socket_advice(request)) }
+    }
+    let wanted = artery.sse.requested(response)
+    let .Some(stream) = move wanted else {
+        return .Whole { outcome: .Reply(write_response(response)) }
+    }
+    let .Some(last) = mark() else {
+        return .Whole { outcome: status_reply(500, "call Seat.attend_live, not Seat.attend, to open event streams") }
+    }
+    let get = request.method() == "GET"
+    let head = carried_head(response.get_status(), response, false)
+    let resume = artery.sse.resume_after(request)
+    let start = std.bytes.Bytes.new()
+    artery.sse.encode_start(mut start, stream.retry_ms, .Some(resume ?? last))
+    let text: str = start.view_of().to_str() ?? ""
+    let parting = write_response(response.clone().remove_header(artery.sse.MARKER).send(text))
+    .Stream { ask: StreamAsk { get, stream: move stream, head: move head, resume, mark: last, parting: move parting } }
 }
 
 /// Send `head` now. False when this answer cannot go in pieces.
@@ -485,6 +596,18 @@ pub layer Outlet.At(seat: Seat): artery.http.Outlet {
     fn close(complete: bool) -> () { seat.desk.close(seat.number, complete) }
 }
 
+/// Provides `Broadcast` to a thread of `serve_live_many`: it forwards to the one around
+/// it and wakes the server, so that listeners get the event at once rather than at the
+/// server's next tick.
+pub layer Publishing.At(seat: Seat): artery.broadcast.Broadcast needs { artery.broadcast.Broadcast } {
+    fn publish(topic: str, name: str, data: str) -> u64 {
+        let id = artery.broadcast.Broadcast.publish(topic, name, data)
+        if id > 0 { seat.desk.stir() }
+        id
+    }
+    ..
+}
+
 /// Puts each request in the hands of the desk.
 layer Lane(desk: Desk): http.WorkerLane {
     fn is_active() -> bool { true }
@@ -493,8 +616,11 @@ layer Lane(desk: Desk): http.WorkerLane {
     fn max_response_bytes() -> u64 { 4_611_686_018_427_387_904 }
 
     fn claim_reactor(_reactor: u64, move wake: http.OffloadWake) -> bool {
+        // There is one reactor, and it claims again on turns of a loop of our own, then
+        // with no wake: keep the first one, which is the real one.
         let given: Option<http.OffloadWake> = .Some(move wake)
         let old = desk.room(|mut r: Room| -> Option<http.OffloadWake> {
+            if r.wake.is_some() { return .None }
             std.mem.replace<Option<http.OffloadWake>>(mut r.wake, std.mem.replace<Option<http.OffloadWake>>(mut given, .None))
         })
         if move old is .Some(w) { w.release() }
@@ -568,20 +694,7 @@ layer Front(desk: Desk): http.Exchange {
 
     /// Only a target no route takes gets here, and it goes to a thread all the same.
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        match read_request(req) {
-            .Err(status) => .Reply(http.Response.status(status))
-            .Ok(request) => {
-                let flight = http.FlightId.new(meta.request_id)
-                let job: Option<Job> = .Some(.Odd { request: request.clone(), meta, flight, minor: req.head().minor })
-                let head = req.head().method is .Head
-                // `old`: a late answer is whole, never in pieces.
-                let entry = Flight { pending: std.bytes.Bytes.new(), conn: meta.conn_id, old: true, head }
-                if !desk.submit(meta.request_id, move entry, mut job) {
-                    return .Reply(busy().to_response())
-                }
-                .Pipe { upstream: http.ClientRequest.get(""), flight }
-            }
-        }
+        odd(desk, meta, req)
     }
 
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -589,6 +702,24 @@ layer Front(desk: Desk): http.Exchange {
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { desk.forget(meta.request_id) }
+}
+
+/// Hand a request no route takes to a thread, to be answered through the pipe lane.
+fn odd(desk: Desk, meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+    match read_request(req) {
+        .Err(status) => .Reply(http.Response.status(status))
+        .Ok(request) => {
+            let flight = http.FlightId.new(meta.request_id)
+            let job: Option<Job> = .Some(.Odd { request: request.clone(), meta, flight, minor: req.head().minor })
+            let head = req.head().method is .Head
+            // `old`: a late answer is whole, never in pieces.
+            let entry = Flight { pending: std.bytes.Bytes.new(), conn: meta.conn_id, old: true, head }
+            if !desk.submit(meta.request_id, move entry, mut job) {
+                return .Reply(busy().to_response())
+            }
+            .Pipe { upstream: http.ClientRequest.get(""), flight }
+        }
+    }
 }
 
 fn server_config(port: u16, options: Options, crew: Crew) -> http.ServerConfig {
@@ -760,7 +891,7 @@ pub fn serve_many(port: u16, options: Options, crew: Crew, ready: u16 -> (), wor
         }
     }
     defer handle.release()
-    let desk = Desk.new(crew)
+    let desk = Desk.new(crew, false)
     defer desk.release()
     // Connections wait in the listener until the loop starts.
     ready(handle.port())
@@ -782,7 +913,7 @@ pub fn serve_many_until(port: u16, options: Options, crew: Crew, ready: u16 -> (
     check_crew(crew)?
     let (server, handle) = http.BoundServer.bind(server_config(port, options, crew))?
     defer handle.release()
-    let desk = Desk.new(crew)
+    let desk = Desk.new(crew, false)
     defer desk.release()
     ready(handle.port())
     let (failed, deserted) = staff_until(move server, desk, handle, crew.threads, work, stop)
