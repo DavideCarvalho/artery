@@ -1,0 +1,466 @@
+namespace artery.payments.sql
+
+// The tables as Blood values.
+
+@derive(sql.Row, Copy)
+struct NumberRow {
+    value: u64
+}
+
+/// The next number of a sequence, for a local id and the insertion order. Taken outside the
+/// transaction that uses it, so numbers may be skipped. 1 query.
+fn next_number(name: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE payments_sequences SET value = value + 1 WHERE name = $name RETURNING value".returning_one<NumberRow>()?.value
+}
+
+fn flag(on: bool) -> u64 {
+    if on { 1 } else { 0 }
+}
+
+@derive(sql.Row)
+struct CustomerRow {
+    id: str
+    provider: str
+    gateway_id: str
+    owner_type: Option<str>
+    owner_id: Option<str>
+    email: Option<str>
+    name: Option<str>
+    tax_id: Option<str>
+    created_at: u64
+}
+
+fn customer_columns() -> sql.Query {
+    sql.frag("id, provider, gateway_id, owner_type, owner_id, email, name, tax_id, created_at")
+}
+
+fn CustomerRow.customer(r: CustomerRow) -> artery.payments.Customer {
+    artery.payments.Customer {
+        id: r.id.clone()
+        gateway_id: r.gateway_id.clone()
+        provider: r.provider.clone()
+        owner_type: r.owner_type.clone()
+        owner_id: r.owner_id.clone()
+        email: r.email.clone()
+        name: r.name.clone()
+        tax_id: r.tax_id.clone()
+        created_at_ms: r.created_at
+    }
+}
+
+@derive(sql.Row)
+struct PaymentRow {
+    id: str
+    seq: u64
+    provider: str
+    gateway_id: str
+    amount: i64
+    currency: str
+    status: str
+    customer_id: Option<str>
+    subscription_id: Option<str>
+    external_reference: Option<str>
+    /// The larger of `refund_sum` and `gateway_refunded`.
+    refunded_amount: i64
+    /// The refunds in `payments_refunds` that did not fail.
+    refund_sum: i64
+    /// The largest total the gateway reported.
+    gateway_refunded: i64
+    /// Asked from the gateway and not answered yet.
+    refund_reserved: i64
+    method: Option<str>
+    description: Option<str>
+    created_at: u64
+    paid_at: Option<u64>
+}
+
+fn payment_columns() -> sql.Query {
+    sql.frag("id, seq, provider, gateway_id, amount, currency, status, customer_id, subscription_id, external_reference, refunded_amount, refund_sum, gateway_refunded, refund_reserved, method, description, created_at, paid_at")
+}
+
+fn PaymentRow.payment(r: PaymentRow) -> artery.payments.Payment fails { StoreError } {
+    let .Some(status) = artery.payments.BillingStatus.parse(r.status) else {
+        fail StoreError.Corrupt
+    }
+    let method: Option<artery.payments.PaymentMethod> = match r.method {
+        .Some(m) => .Some(artery.payments.PaymentMethod.parse(m))
+        .None => .None
+    }
+    artery.payments.Payment {
+        id: r.id.clone()
+        gateway_id: r.gateway_id.clone()
+        provider: r.provider.clone()
+        amount: artery.payments.Money.new(r.amount, r.currency)
+        status
+        customer_id: r.customer_id.clone()
+        subscription_id: r.subscription_id.clone()
+        external_reference: r.external_reference.clone()
+        refunded_amount: r.refunded_amount
+        method
+        description: r.description.clone()
+        created_at_ms: r.created_at
+        paid_at_ms: r.paid_at
+    }
+}
+
+fn find_payment_row(id: str) -> Option<PaymentRow> needs { sql.Db } fails { sql.Error } {
+    let by_id = sql"SELECT ${payment_columns()} FROM payments_payments WHERE id = $id".query_opt<PaymentRow>()?
+    match by_id {
+        .Some(row) => .Some(row.clone())
+        .None => sql"SELECT ${payment_columns()} FROM payments_payments WHERE gateway_id = $id ORDER BY seq LIMIT 1".query_opt<PaymentRow>()?
+    }
+}
+
+/// Lock the row of a payment and read it. Inside a transaction, nobody else changes it until
+/// the commit. 2 queries (1 when there is none).
+fn lock_payment(provider: str, gateway_id: str) -> Option<PaymentRow> needs { sql.Db } fails { sql.Error } {
+    let locked = sql"UPDATE payments_payments SET version = version + 1 WHERE provider = $provider AND gateway_id = $gateway_id".exec()?
+    if locked == 0 {
+        return .None
+    }
+    sql"SELECT ${payment_columns()} FROM payments_payments WHERE provider = $provider AND gateway_id = $gateway_id".query_opt<PaymentRow>()?
+}
+
+fn insert_payment(r: PaymentRow) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO payments_payments (id, seq, provider, gateway_id, amount, currency, status, customer_id, subscription_id, external_reference, refunded_amount, refund_sum, gateway_refunded, refund_reserved, method, description, created_at, paid_at, version) VALUES (${r.id}, ${r.seq}, ${r.provider}, ${r.gateway_id}, ${r.amount}, ${r.currency}, ${r.status}, ${r.customer_id}, ${r.subscription_id}, ${r.external_reference}, ${r.refunded_amount}, ${r.refund_sum}, ${r.gateway_refunded}, ${r.refund_reserved}, ${r.method}, ${r.description}, ${r.created_at}, ${r.paid_at}, 1)".exec()?
+}
+
+/// Write a row that `lock_payment` locked.
+fn update_payment(r: PaymentRow) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE payments_payments SET amount = ${r.amount}, currency = ${r.currency}, status = ${r.status}, customer_id = ${r.customer_id}, subscription_id = ${r.subscription_id}, external_reference = ${r.external_reference}, refunded_amount = ${r.refunded_amount}, refund_sum = ${r.refund_sum}, gateway_refunded = ${r.gateway_refunded}, refund_reserved = ${r.refund_reserved}, method = ${r.method}, description = ${r.description}, paid_at = ${r.paid_at} WHERE id = ${r.id}".exec()?
+}
+
+/// `row` with its refund total recomputed: `refunded` once everything came back.
+fn settled_refunds(row: PaymentRow) -> PaymentRow {
+    let out = row.clone()
+    out.refunded_amount = if row.refund_sum > row.gateway_refunded { row.refund_sum } else { row.gateway_refunded }
+    if out.status == "paid" && out.amount > 0 && out.refunded_amount >= out.amount {
+        out.status = "refunded"
+    }
+    out
+}
+
+/// Store what a gateway says about a payment on top of what is stored: the library's
+/// `save_payment` merge, with a status that only moves forward. `locked` is the row
+/// `lock_payment` answered, `seq` the number a new row takes.
+fn merge_payment(locked: Option<PaymentRow>, incoming: artery.payments.Payment, seq: u64) -> PaymentRow
+    needs { sql.Db } fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let merge = artery.payments.BillingStore.new()
+    let next: artery.payments.Payment = incoming.clone()
+    if locked is .Some(row) {
+        let existing = row.payment()?
+        if !artery.payments.Money.same_currency(existing.amount, incoming.amount) {
+            fail artery.payments.PaymentError.CurrencyMismatch
+        }
+        next.status = artery.payments.advance_status(existing.status, incoming.status)
+        // Once money moved, the amount is settled.
+        if existing.status is .Paid || existing.status is .Refunded || existing.status is .Disputed {
+            next.amount = existing.amount.clone()
+        }
+        if incoming.method.is_none() { next.method = existing.method }
+        if existing.paid_at_ms.is_some() { next.paid_at_ms = existing.paid_at_ms }
+        merge.restore_payment(existing)
+    }
+    let saved = merge.save_payment(next)
+    let method: Option<str> = match saved.method {
+        .Some(m) => .Some(m.as_str())
+        .None => .None
+    }
+    let reported: i64 = if incoming.status is .Refunded { saved.amount.amount } else { incoming.refunded_amount }
+    let before_gateway: i64 = match locked {
+        .Some(row) => row.gateway_refunded
+        .None => 0
+    }
+    let row = PaymentRow {
+        id: match locked {
+            .Some(r) => r.id.clone()
+            .None => "pay_$seq"
+        }
+        seq: match locked {
+            .Some(r) => r.seq
+            .None => seq
+        }
+        provider: saved.provider.clone()
+        gateway_id: saved.gateway_id.clone()
+        amount: saved.amount.amount
+        currency: saved.amount.currency.clone()
+        status: saved.status.as_str()
+        customer_id: saved.customer_id.clone()
+        subscription_id: saved.subscription_id.clone()
+        external_reference: saved.external_reference.clone()
+        refunded_amount: 0
+        refund_sum: match locked {
+            .Some(r) => r.refund_sum
+            .None => 0
+        }
+        gateway_refunded: if reported > before_gateway { reported } else { before_gateway }
+        refund_reserved: match locked {
+            .Some(r) => r.refund_reserved
+            .None => 0
+        }
+        method
+        description: saved.description.clone()
+        created_at: saved.created_at_ms
+        paid_at: saved.paid_at_ms
+    }
+    let out = settled_refunds(row)
+    if locked.is_some() {
+        update_payment(out)?
+    } else {
+        insert_payment(out)?
+    }
+    out
+}
+
+@derive(sql.Row)
+struct RefundRow {
+    provider: str
+    gateway_id: str
+    payment_id: str
+    payment_gateway_id: str
+    amount: i64
+    currency: str
+    status: str
+    idempotency_key: Option<str>
+    created_at: u64
+}
+
+fn refund_columns() -> sql.Query {
+    sql.frag("provider, gateway_id, payment_id, payment_gateway_id, amount, currency, status, idempotency_key, created_at")
+}
+
+fn parse_refund_status(text: str) -> artery.payments.RefundStatus fails { StoreError } {
+    match text {
+        "succeeded" => .Succeeded
+        "pending" => .Pending
+        "failed" => .Failed
+        _ => fail StoreError.Corrupt
+    }
+}
+
+/// Like the library's refunds, `id` and `payment_id` are the gateway's.
+fn RefundRow.refund(r: RefundRow) -> artery.payments.Refund fails { StoreError } {
+    artery.payments.Refund {
+        id: r.gateway_id.clone()
+        gateway_id: r.gateway_id.clone()
+        payment_id: r.payment_gateway_id.clone()
+        provider: r.provider.clone()
+        amount: artery.payments.Money.new(r.amount, r.currency)
+        status: parse_refund_status(r.status)?
+        idempotency_key: r.idempotency_key.clone()
+        created_at_ms: r.created_at
+    }
+}
+
+@derive(sql.Row)
+struct SubscriptionRow {
+    id: str
+    seq: u64
+    gateway_id: Option<str>
+    provider: str
+    customer_id: str
+    status: str
+    plan_id: str
+    quantity: u64
+    amount: Option<i64>
+    currency: Option<str>
+    cycle: str
+    managed: u64
+    method: Option<str>
+    description: Option<str>
+    external_reference: Option<str>
+    current_period_start: Option<u64>
+    current_period_end: Option<u64>
+    next_charge_at: Option<u64>
+    trial_end: Option<u64>
+    cancel_at_period_end: u64
+    ends_at: Option<u64>
+    last_renewal_error: Option<str>
+    last_renewal_attempt_at: Option<u64>
+    renewal_failure_count: u64
+    payment_method_id: Option<str>
+    created_at: u64
+    event_at: u64
+    version: u64
+}
+
+fn subscription_columns() -> sql.Query {
+    sql.frag("id, seq, gateway_id, provider, customer_id, status, plan_id, quantity, amount, currency, cycle, managed, method, description, external_reference, current_period_start, current_period_end, next_charge_at, trial_end, cancel_at_period_end, ends_at, last_renewal_error, last_renewal_attempt_at, renewal_failure_count, payment_method_id, created_at, event_at, version")
+}
+
+fn SubscriptionRow.subscription(r: SubscriptionRow) -> artery.payments.Subscription fails { StoreError } {
+    let .Some(status) = artery.payments.SubscriptionStatus.parse(r.status) else {
+        fail StoreError.Corrupt
+    }
+    let amount: Option<artery.payments.Money> = match r.amount {
+        .Some(a) => .Some(artery.payments.Money.new(a, r.currency.clone() ?? ""))
+        .None => .None
+    }
+    artery.payments.Subscription {
+        id: r.id.clone()
+        gateway_id: r.gateway_id.clone()
+        provider: r.provider.clone()
+        customer_id: r.customer_id.clone()
+        status
+        plan_id: r.plan_id.clone()
+        quantity: r.quantity
+        amount
+        cycle: r.cycle.clone()
+        managed: r.managed != 0
+        method: r.method.clone()
+        description: r.description.clone()
+        external_reference: r.external_reference.clone()
+        current_period_start_ms: r.current_period_start
+        current_period_end_ms: r.current_period_end
+        next_charge_at_ms: r.next_charge_at
+        trial_end_ms: r.trial_end
+        cancel_at_period_end: r.cancel_at_period_end != 0
+        ends_at_ms: r.ends_at
+        last_renewal_error: r.last_renewal_error.clone()
+        last_renewal_attempt_at_ms: r.last_renewal_attempt_at
+        renewal_failure_count: r.renewal_failure_count
+        payment_method_id: r.payment_method_id.clone()
+        created_at_ms: r.created_at
+    }
+}
+
+fn find_subscription_row(id: str) -> Option<SubscriptionRow> needs { sql.Db } fails { sql.Error } {
+    let by_id = sql"SELECT ${subscription_columns()} FROM payments_subscriptions WHERE id = $id".query_opt<SubscriptionRow>()?
+    match by_id {
+        .Some(row) => .Some(row.clone())
+        .None => sql"SELECT ${subscription_columns()} FROM payments_subscriptions WHERE gateway_id = $id ORDER BY seq LIMIT 1".query_opt<SubscriptionRow>()?
+    }
+}
+
+/// Lock the row of a subscription and read it. 2 queries (1 when there is none).
+fn lock_subscription(id: str) -> Option<SubscriptionRow> needs { sql.Db } fails { sql.Error } {
+    let locked = sql"UPDATE payments_subscriptions SET version = version + 1 WHERE id = $id".exec()?
+    if locked == 0 {
+        return .None
+    }
+    sql"SELECT ${subscription_columns()} FROM payments_subscriptions WHERE id = $id".query_opt<SubscriptionRow>()?
+}
+
+fn insert_subscription(sub: artery.payments.Subscription, seq: u64, event_at: u64) -> () needs { sql.Db } fails { sql.Error } {
+    let amount: Option<i64> = match sub.amount {
+        .Some(m) => .Some(m.amount)
+        .None => .None
+    }
+    let currency: Option<str> = match sub.amount {
+        .Some(m) => .Some(m.currency.clone())
+        .None => .None
+    }
+    let _ = sql"INSERT INTO payments_subscriptions (id, seq, gateway_id, provider, customer_id, status, plan_id, quantity, amount, currency, cycle, managed, method, description, external_reference, current_period_start, current_period_end, next_charge_at, trial_end, cancel_at_period_end, ends_at, last_renewal_error, last_renewal_attempt_at, renewal_failure_count, payment_method_id, created_at, held, event_at, version) VALUES (${sub.id}, $seq, ${sub.gateway_id}, ${sub.provider}, ${sub.customer_id}, ${sub.status.as_str()}, ${sub.plan_id}, ${sub.quantity}, $amount, $currency, ${sub.cycle}, ${flag(sub.managed)}, ${sub.method}, ${sub.description}, ${sub.external_reference}, ${sub.current_period_start_ms}, ${sub.current_period_end_ms}, ${sub.next_charge_at_ms}, ${sub.trial_end_ms}, ${flag(sub.cancel_at_period_end)}, ${sub.ends_at_ms}, ${sub.last_renewal_error}, ${sub.last_renewal_attempt_at_ms}, ${sub.renewal_failure_count}, ${sub.payment_method_id}, ${sub.created_at_ms}, 0, $event_at, 1)".exec()?
+}
+
+/// Write back a row that was locked in this transaction.
+fn update_subscription_row(sub: artery.payments.Subscription) -> () needs { sql.Db } fails { sql.Error } {
+    let amount: Option<i64> = match sub.amount {
+        .Some(m) => .Some(m.amount)
+        .None => .None
+    }
+    let currency: Option<str> = match sub.amount {
+        .Some(m) => .Some(m.currency.clone())
+        .None => .None
+    }
+    let _ = sql"UPDATE payments_subscriptions SET status = ${sub.status.as_str()}, plan_id = ${sub.plan_id}, quantity = ${sub.quantity}, amount = $amount, currency = $currency, cycle = ${sub.cycle}, method = ${sub.method}, description = ${sub.description}, external_reference = ${sub.external_reference}, current_period_start = ${sub.current_period_start_ms}, current_period_end = ${sub.current_period_end_ms}, next_charge_at = ${sub.next_charge_at_ms}, trial_end = ${sub.trial_end_ms}, cancel_at_period_end = ${flag(sub.cancel_at_period_end)}, ends_at = ${sub.ends_at_ms}, last_renewal_error = ${sub.last_renewal_error}, last_renewal_attempt_at = ${sub.last_renewal_attempt_at_ms}, renewal_failure_count = ${sub.renewal_failure_count}, payment_method_id = ${sub.payment_method_id} WHERE id = ${sub.id}".exec()?
+}
+
+@derive(sql.Row)
+struct InvoiceRow {
+    id: str
+    provider: str
+    gateway_id: str
+    customer_id: Option<str>
+    subscription_id: Option<str>
+    status: str
+    amount: i64
+    currency: str
+    number: Option<str>
+    hosted_pdf_url: Option<str>
+    created_at: u64
+    event_at: u64
+}
+
+fn invoice_columns() -> sql.Query {
+    sql.frag("id, provider, gateway_id, customer_id, subscription_id, status, amount, currency, number, hosted_pdf_url, created_at, event_at")
+}
+
+fn parse_invoice_status(text: str) -> artery.payments.InvoiceStatus fails { StoreError } {
+    match text {
+        "draft" => .Draft
+        "open" => .Open
+        "paid" => .Paid
+        "void" => .Void
+        "uncollectible" => .Uncollectible
+        "issued" => .Issued
+        "pending" => .Pending
+        "failed" => .Failed
+        "canceled" => .Canceled
+        _ => fail StoreError.Corrupt
+    }
+}
+
+fn InvoiceRow.invoice(r: InvoiceRow) -> artery.payments.Invoice fails { StoreError } {
+    artery.payments.Invoice {
+        id: r.id.clone()
+        gateway_id: r.gateway_id.clone()
+        provider: r.provider.clone()
+        customer_id: r.customer_id.clone()
+        subscription_id: r.subscription_id.clone()
+        status: parse_invoice_status(r.status)?
+        amount: artery.payments.Money.new(r.amount, r.currency)
+        number: r.number.clone()
+        hosted_pdf_url: r.hosted_pdf_url.clone()
+        created_at_ms: r.created_at
+    }
+}
+
+@derive(sql.Row)
+struct DisputeRow {
+    id: str
+    provider: str
+    gateway_id: str
+    payment_id: str
+    status: str
+    amount: Option<i64>
+    currency: Option<str>
+    reason: Option<str>
+    evidence_due_by: Option<u64>
+    created_at: u64
+}
+
+fn dispute_columns() -> sql.Query {
+    sql.frag("id, provider, gateway_id, payment_id, status, amount, currency, reason, evidence_due_by, created_at")
+}
+
+fn parse_dispute_status(text: str) -> artery.payments.DisputeStatus fails { StoreError } {
+    match text {
+        "warning" => .Warning
+        "open" => .Open
+        "under_review" => .UnderReview
+        "won" => .Won
+        "lost" => .Lost
+        "canceled" => .Canceled
+        "expired" => .Expired
+        _ => fail StoreError.Corrupt
+    }
+}
+
+fn DisputeRow.dispute(r: DisputeRow) -> artery.payments.Dispute fails { StoreError } {
+    let amount: Option<artery.payments.Money> = match r.amount {
+        .Some(a) => .Some(artery.payments.Money.new(a, r.currency.clone() ?? ""))
+        .None => .None
+    }
+    artery.payments.Dispute {
+        id: r.id.clone()
+        gateway_id: r.gateway_id.clone()
+        payment_id: r.payment_id.clone()
+        provider: r.provider.clone()
+        status: parse_dispute_status(r.status)?
+        amount
+        reason: r.reason.clone()
+        evidence_due_by_ms: r.evidence_due_by
+        created_at_ms: r.created_at
+    }
+}

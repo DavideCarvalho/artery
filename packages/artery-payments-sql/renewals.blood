@@ -1,0 +1,182 @@
+namespace artery.payments.sql
+
+/// What `claim_renewal` decided about a due subscription.
+enum RenewalStep {
+    Ask { attempt: Attempt }
+    Settled { outcome: artery.payments.RenewalOutcome }
+    Skip
+}
+
+/// Take the row only if nobody touched it since it was read.
+fn unchanged(row: SubscriptionRow) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"UPDATE payments_subscriptions SET version = version + 1 WHERE id = ${row.id} AND version = ${row.version}".exec()?
+    n == 1
+}
+
+/// Start over an attempt whose last try got a definite no.
+fn retry_attempt(a: Attempt) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE payments_attempts SET state = 'started', request = ${a.request}, amount = ${a.amount}, currency = ${a.currency}, result_id = NULL, error = NULL, claim = ${a.claim}, asks = 1, lease_until = ${a.lease_until}, created_at = ${a.created_at} WHERE kind = ${a.kind} AND idempotency_key = ${a.idempotency_key}".exec()?
+}
+
+/// Inside a transaction: decide, on a row nobody changed, what to do with a due subscription.
+fn SqlStore.claim_renewal(s: SqlStore, row: SubscriptionRow, now_ms: u64) -> RenewalStep
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    if !unchanged(row)? {
+        return RenewalStep.Skip
+    }
+    let sub = row.subscription()?
+    let store = artery.payments.BillingStore.new()
+    store.restore_subscription(sub)
+    if sub.cancel_at_period_end {
+        let outcome = artery.payments.close_at_period_end(mut store, sub, now_ms)
+        if store.find_subscription(sub.id) is .Some(closed) {
+            update_subscription_row(closed)?
+        }
+        artery.payments.publish_renewal(artery.payments.BillingStore.new(), store, outcome, sub.provider, now_ms)
+        return RenewalStep.Settled { outcome }
+    }
+    let period: artery.payments.RenewalPeriod = artery.payments.renewal_period(sub, now_ms)
+    // Any try of this period may have been paid after all: a webhook can say so after a decline.
+    if paid_try(sub.id, period.start_ms)? is .Some(id) {
+        let outcome = artery.payments.settle_renewal(mut store, sub, period, stored_payment(id)?, now_ms)
+        if store.find_subscription(sub.id) is .Some(updated) {
+            update_subscription_row(updated)?
+        }
+        return RenewalStep.Settled { outcome }
+    }
+    // Each try after a decline has its own key: see `cycle_charge_request`.
+    let wanted = artery.payments.cycle_charge_request(sub, period.start_ms, false)
+    let key: str = wanted.idempotency_key.clone() ?? ""
+    let request = request_from(wanted)
+    let money: artery.payments.Money = match sub.amount {
+        .Some(m) => m.clone()
+        .None => artery.payments.Money.new(0, "brl")
+    }
+    let made = Attempt {
+        subscription_id: .Some(sub.id.clone())
+        period_start: period.start_ms
+        period_end: period.end_ms
+        ..s.fresh("charge", key, request, "renewal", sub.provider, money.amount, money.currency, now_ms)
+    }
+    let .Some(old) = find_attempt("charge", key)? else {
+        insert_attempt(made)?
+        return RenewalStep.Ask { attempt: made }
+    }
+    if old.state == "started" {
+        return RenewalStep.Skip
+    }
+    let again = Attempt {
+        claim: old.claim + 1
+        purpose: old.purpose.clone()
+        ..made.clone()
+    }
+    retry_attempt(again)?
+    RenewalStep.Ask { attempt: again }
+}
+
+/// The payment of a finished charge for this period that did not fail, whatever its key. 1 query.
+fn paid_try(subscription_id: str, period_start: u64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT p.id FROM payments_attempts a JOIN payments_payments p ON p.id = a.result_id WHERE a.subscription_id = $subscription_id AND a.state = 'done' AND a.kind = 'charge' AND a.period_start = $period_start AND p.status <> 'failed' ORDER BY a.created_at LIMIT 1".scalar_opt<str>()?
+}
+
+fn open_charge(subscription_id: str) -> Option<Attempt> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${attempt_columns()} FROM payments_attempts WHERE subscription_id = $subscription_id AND state = 'started' ORDER BY created_at LIMIT 1".query_opt<Attempt>()?
+}
+
+fn SqlStore.begin_renewal(s: SqlStore, row: SubscriptionRow, now_ms: u64) -> RenewalStep
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    // An unanswered charge of this subscription comes first, whatever period it is for.
+    if open_charge(row.id)? is .Some(a) {
+        if a.lease_until > now_ms {
+            return RenewalStep.Skip
+        }
+        if now_ms >= a.created_at + s.gateway_key_ttl_ms {
+            // Only if the row is as read: somebody may be resolving the attempt just now.
+            let _ = sql"UPDATE payments_subscriptions SET held = 1 WHERE id = ${row.id} AND version = ${row.version}".exec()?
+            let outcome = artery.payments.RenewalOutcome {
+                error: .Some("The attempt is too old to repeat; resolve it.")
+                ..artery.payments.unanswered_renewal(row.subscription()?)
+            }
+            return RenewalStep.Settled { outcome }
+        }
+        if s.take_over(a, now_ms)? is .Some(mine) {
+            return RenewalStep.Ask { attempt: mine }
+        }
+        return RenewalStep.Skip
+    }
+    try {
+        provide { artery.orm.Atomic() } {
+            return s.claim_renewal(row, now_ms)?
+        }
+    } catch {
+        // Another worker got there: the next pass sees what it left.
+        sql.Error.UniqueViolation => return RenewalStep.Skip
+        sql.Error.Busy => return RenewalStep.Skip
+        _ => ?
+    }
+    RenewalStep.Skip
+}
+
+/// Charge the managed subscriptions of `provider` that are due at `now_ms`, up to
+/// `limit` of them, oldest first. Several workers may run it at once: each subscription and
+/// period is charged once, under the key of `cycle_charge_request`. A worker that dies leaves
+/// an open attempt, which any pass takes over once its lease ends. A row someone else is
+/// working on is left out of the result.
+///
+/// 1 query for the page and 15 for a row that renews (measured: 16 for a page of one).
+pub fn SqlStore.renew_due(
+    s: SqlStore,
+    provider: str,
+    now_ms: u64,
+    limit: u64,
+) -> Vec<artery.payments.RenewalOutcome>
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    require_gateway(provider)?
+    let due = sql"SELECT ${subscription_columns()} FROM payments_subscriptions WHERE provider = $provider AND managed = 1 AND held = 0 AND next_charge_at <= $now_ms AND status IN ('active', 'past_due', 'trialing') ORDER BY next_charge_at, seq LIMIT $limit".query_as<SubscriptionRow>()?
+    let outcomes: Vec<artery.payments.RenewalOutcome> = []
+    for row in due {
+        let step: RenewalStep = try {
+            s.begin_renewal(row, now_ms)?
+        } catch {
+            StoreError.InProgress => RenewalStep.Skip
+            _ => ?
+        }
+        match step {
+            .Skip => continue
+            .Settled { outcome } => outcomes.push(outcome.clone())
+            .Ask { attempt } => {
+                if s.ask_renewal(row, attempt, now_ms)? is .Some(outcome) {
+                    outcomes.push(outcome.clone())
+                }
+            }
+        }
+    }
+    outcomes
+}
+
+/// Ask for a claimed renewal. A gateway that fails is an `unavailable` outcome, and the pass
+/// goes on.
+fn SqlStore.ask_renewal(
+    s: SqlStore,
+    row: SubscriptionRow,
+    a: Attempt,
+    now_ms: u64,
+) -> Option<artery.payments.RenewalOutcome>
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let request = charge_request_of(a)?
+    let answer: Result<artery.payments.Payment, artery.payments.PaymentError> = try artery.payments.Gateway.charge(a.provider, request, now_ms)
+    match answer {
+        .Ok(payment) => s.record_charge(a, payment, now_ms)?.outcome.clone()
+        .Err(e) => {
+            give_up_charge(a, e, now_ms)?
+            let sub = row.subscription()?
+            let outcome = artery.payments.unanswered_renewal(sub)
+            let store = artery.payments.BillingStore.new()
+            store.restore_subscription(sub)
+            artery.payments.publish_renewal(artery.payments.BillingStore.new(), store, outcome, sub.provider, now_ms)
+            .Some(outcome)
+        }
+    }
+}

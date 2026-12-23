@@ -1,0 +1,268 @@
+namespace artery.payments.sql
+
+// Workers on their own database connections, started together. On SQLite they share a file;
+// for PostgreSQL this file is rewritten to share a database.
+
+/// Where the workers of one test meet.
+fn race_db(dir: str, name: str) -> str {
+    std.path.join(dir, name)
+}
+
+/// What one worker does.
+enum Job {
+    Charge { customer: str }
+    Refund { payment: str }
+    Renew
+    Deliver
+}
+
+/// What one worker saw: what answered and what was refused. `asked` is filled in by the test,
+/// from the gateway all workers share.
+@derive(Eq, Show)
+struct Tally {
+    asked: u64
+    done: u64
+    busy: u64
+    short: u64
+    other: u64
+    /// Workers that got something done.
+    workers: u64
+    ids: Vec<str>
+}
+
+fn empty_tally() -> Tally {
+    Tally { asked: 0, done: 0, busy: 0, short: 0, other: 0, workers: 0, ids: [] }
+}
+
+fn add(mut into: Tally, more: Tally) {
+    into.asked += more.asked
+    into.done += more.done
+    into.busy += more.busy
+    into.short += more.short
+    into.other += more.other
+    into.workers += more.workers
+    for id in more.ids {
+        into.ids.push(id.clone())
+    }
+}
+
+fn work(job: Job, worker: u64) -> Tally
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let seen = empty_tally()
+    let store = SqlStore.new()
+    match job {
+        .Charge { customer } => {
+            let payment = store.charge("memory", customer, brl(1000), keyed("one"), NOW)?
+            seen.done = 1
+            seen.ids.push(payment.id.clone())
+        }
+        .Refund { payment } => {
+            let refund = store.refund("memory", payment, .Some(brl(100)), "partial:$worker", NOW)?
+            seen.done = 1
+            seen.ids.push(refund.gateway_id.clone())
+        }
+        .Renew => {
+            // Until a pass finds nothing left to take.
+            for _ in 0..200 {
+                let pass = store.renew_due("memory", 1_771_243_200_000, 5)?
+                for outcome in pass {
+                    if outcome.result is .Renewed {
+                        seen.done += 1
+                        seen.ids.push(outcome.subscription_id.clone())
+                    } else {
+                        seen.other += 1
+                    }
+                }
+                if rows_due()? == 0 { break }
+            }
+        }
+        .Deliver => {
+            let result = store.apply_webhook(event("same", NOW), reported("pi_hook", .Paid), NOW)?
+            if result is .Applied { seen.done = 1 } else { seen.busy = 1 }
+        }
+    }
+    seen.workers = if seen.done > 0 { 1 } else { 0 }
+    seen
+}
+
+fn rows_due() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM payments_subscriptions WHERE next_charge_at <= 1771243200000".scalar<u64>()?
+}
+
+fn worker(db: str, job: Job, n: u64, index: u64, ready: std.sync.Atomic<u64>, start: std.sync.WaitFlag) -> Tally
+    needs { std.sys.Fs, artery.payments.Gateway } {
+    let out = empty_tally()
+    let connected: bool = false
+    for _ in 0..4000 {
+        try {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+                let _ = sql"SELECT value FROM payments_sequences WHERE name = 'payment'".scalar<u64>()?
+                connected = true
+                meet(n, ready, start)
+                out = work(job, index)?
+            }
+        } catch {
+            StoreError.InProgress => { out.busy = 1 }
+            artery.payments.PaymentError.RefundExceedsPayment => { out.short = 1 }
+            sql.Error.Busy => {
+                // Opening the file is what may be busy; a busy answer later is a failure.
+                if connected { out.other = 1 }
+            }
+            _ => {
+                let _ = dbg("worker $index failed")
+                out.other = 1
+            }
+        }
+        if connected { break }
+        pause(5_000_000)
+    }
+    out
+}
+
+fn pause(ns: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ns)
+    std.sync.WaitFlag.close(move flag)
+}
+
+/// Where the workers wait for each other. SQLite lets them in one by one, so there is nothing
+/// to wait for; the PostgreSQL version of this file holds them until all are connected.
+fn meet(n: u64, ready: std.sync.Atomic<u64>, start: std.sync.WaitFlag) {
+    let _ = ready.fetch_add(1, .SeqCst)
+}
+
+/// `n` workers, each its own task, all connected before any of them starts.
+fn together(db: str, job: Job, n: u64) -> Tally
+    needs { std.tasks.Tasks, std.sys.Fs, artery.payments.Gateway, artery.payments.MemoryGateways } {
+    let ready = std.sync.Atomic.new(0u64)
+    let start = std.sync.WaitFlag.new()
+    let out = empty_tally()
+    let before = asked_charges() + asked_refunds()
+    scope {
+        let tasks = Vec.new()
+        for i in 0..n {
+            tasks.push(fork { worker(db, job, n, i, ready, start) })
+        }
+        for task in move tasks {
+            let seen: Tally = std.tasks.Task.join_ok(move task)
+            add(mut out, seen)
+        }
+    }
+    assert_all_met(ready.load(.SeqCst), n)
+    out.asked = asked_charges() + asked_refunds() - before
+    std.sync.WaitFlag.close(move start)
+    out
+}
+
+fn assert_all_met(met: u64, n: u64) {
+    assert met == n
+}
+
+fn distinct(ids: [str]) -> u64 {
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        let _ = seen.insert(id.clone())
+    }
+    seen.len()
+}
+
+test "twenty charges with one key ask the gateway once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        let dir = std.r#test.TempDir.with_prefix("pay-race")?
+        let db = race_db(std.r#test.TempDir.path(dir), "payrace1")
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let customer: str = ""
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+            install()?
+            customer = ana()?.id.clone()
+        }
+        for round in 0..1 {
+            let seen = together(db, Job.Charge { customer: customer.clone() }, 20)
+            let _ = dbg("round $round: asked ${seen.asked}, paid ${seen.done}, in progress ${seen.busy}, other ${seen.other}")
+            assert seen.asked == 1
+            assert seen.other == 0
+            assert seen.done >= 1 && seen.done + seen.busy == 20
+            assert distinct(seen.ids) == 1
+        }
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+            assert rows("payments_payments")? == 1
+            assert rows("payments_attempts")? == 1
+            assert open_count()? == 0
+        }
+    }
+}
+
+test "twenty partial refunds never exceed the payment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        let dir = std.r#test.TempDir.with_prefix("pay-race")?
+        let db = race_db(std.r#test.TempDir.path(dir), "payrace2")
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let payment: str = ""
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+            install()?
+            let customer = ana()?
+            payment = SqlStore.new().charge("memory", customer.id, brl(1000), keyed("order"), NOW)?.id.clone()
+        }
+        let seen = together(db, Job.Refund { payment: payment.clone() }, 20)
+        let _ = dbg("asked ${seen.asked}, refunded ${seen.done}, refused ${seen.short}, other ${seen.other}")
+        assert seen.done == 10 && seen.short == 10 && seen.other == 0
+        assert seen.asked == 10
+        assert distinct(seen.ids) == 10
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+            let .Some(done) = SqlStore.new().payment(payment)? else {
+                assert false
+                return
+            }
+            assert done.refunded_amount == 1000 && done.status == .Refunded
+            assert sql"SELECT CAST(sum(amount) AS BIGINT) FROM payments_refunds".scalar<i64>()? == 1000
+            assert rows("payments_refunds")? == 10
+            assert reserved()? == 0
+            assert open_count()? == 0
+        }
+    }
+}
+
+test "four renewal workers charge each subscription once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        let dir = std.r#test.TempDir.with_prefix("pay-race")?
+        let db = race_db(std.r#test.TempDir.path(dir), "payrace3")
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+            install()?
+            let customer = ana()?
+            for i in 0..40 {
+                let _ = SqlStore.new().create_subscription("memory", monthly(customer.gateway_id, "open:$i"), NOW)?
+            }
+        }
+        let seen = together(db, Job.Renew, 4)
+        let _ = dbg("asked ${seen.asked}, renewed ${seen.done}, busy ${seen.busy}, other ${seen.other}, workers that renewed ${seen.workers}")
+        assert seen.other == 0 && seen.busy == 0
+        assert seen.asked == 40 && seen.done == 40
+        assert distinct(seen.ids) == 40
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+            assert rows("payments_payments")? == 80
+            assert rows("payments_attempts")? == 120
+            assert rows_due()? == 0
+            assert open_count()? == 0
+        }
+    }
+}
+
+test "one event delivered twenty times at once is applied once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        let dir = std.r#test.TempDir.with_prefix("pay-race")?
+        let db = race_db(std.r#test.TempDir.path(dir), "payrace4")
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+            install()?
+        }
+        let seen = together(db, Job.Deliver, 20)
+        let _ = dbg("applied ${seen.done}, duplicate ${seen.busy}, other ${seen.other}")
+        assert seen.done == 1 && seen.busy == 19 && seen.other == 0
+        provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}), artery.diagnostics.Events.Silent } {
+            assert rows("payments_events")? == 1
+            assert rows("payments_payments")? == 1
+        }
+    }
+}

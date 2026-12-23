@@ -1,0 +1,292 @@
+namespace artery.payments.sql
+
+enum RefundStep {
+    Ask { attempt: Attempt }
+    Done { refund: artery.payments.Refund }
+}
+
+fn stored_refund(provider: str, gateway_id: str) -> Option<artery.payments.Refund> needs { sql.Db } fails { sql.Error, StoreError } {
+    let found = sql"SELECT ${refund_columns()} FROM payments_refunds WHERE provider = $provider AND gateway_id = $gateway_id".query_opt<RefundRow>()?
+    match found {
+        .Some(row) => .Some(row.refund()?)
+        .None => .None
+    }
+}
+
+/// Inside a transaction: check the balance, keep `wanted` minor units (everything left when
+/// `.None`) out of reach of other refunds, and write the attempt down.
+fn reserve_refund(made: Attempt, gateway_id: str, wanted: Option<i64>) -> Attempt
+    needs { sql.Db } fails { sql.Error, artery.payments.PaymentError } {
+    let .Some(row) = lock_payment(made.provider, gateway_id)? else {
+        fail artery.payments.PaymentError.NotFound
+    }
+    if row.status == "refunded" {
+        fail artery.payments.PaymentError.RefundExceedsPayment
+    }
+    if row.status != "paid" {
+        fail artery.payments.PaymentError.NotActive
+    }
+    let left: i64 = row.amount - row.refunded_amount - row.refund_reserved
+    let amount: i64 = wanted ?? left
+    if amount <= 0 || amount > left {
+        fail artery.payments.PaymentError.RefundExceedsPayment
+    }
+    let next = row.clone()
+    next.refund_reserved = row.refund_reserved + amount
+    update_payment(next)?
+    let attempt = made.clone()
+    attempt.amount = amount
+    insert_attempt(attempt)?
+    attempt
+}
+
+/// Reserve the amount of a refund and write the attempt down, or find the one the key already
+/// stands for.
+fn SqlStore.begin_refund(
+    s: SqlStore,
+    provider: str,
+    payment_id: str,
+    amount: Option<artery.payments.Money>,
+    key: str,
+    now_ms: u64,
+) -> RefundStep needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    require_key(key)?
+    require_gateway(provider)?
+    let .Some(row) = find_payment_row(payment_id)? else {
+        fail artery.payments.PaymentError.NotFound
+    }
+    if row.provider != provider {
+        fail StoreError.ProviderMismatch
+    }
+    let capabilities: artery.payments.DriverCapabilities = artery.payments.Gateway.capabilities(provider)
+    if !capabilities.refunds {
+        fail artery.payments.PaymentError.CapabilityUnsupported
+    }
+    let wanted: Option<i64> = artery.payments.check_refund_amount(row.payment()?, amount)?
+    let request = Request {
+        full: wanted.is_none()
+        payment_gateway_id: .Some(row.gateway_id.clone())
+        ..blank_request(row.customer_id.clone() ?? "")
+    }
+    for _ in 0..WRITE_ATTEMPTS {
+        match find_attempt("refund", key)? {
+            .None => {
+                let made = Attempt {
+                    payment_id: .Some(row.id.clone())
+                    ..s.fresh("refund", key, request, "refund", provider, 0, row.currency, now_ms)
+                }
+                try {
+                    provide { artery.orm.Atomic() } {
+                        return RefundStep.Ask { attempt: reserve_refund(made, row.gateway_id, wanted)? }
+                    }
+                } catch {
+                    sql.Error.UniqueViolation => continue
+                    sql.Error.Busy => continue
+                    _ => ?
+                }
+            }
+            .Some(a) => {
+                if a.provider != provider {
+                    fail StoreError.ProviderMismatch
+                }
+                let same_amount: bool = match wanted {
+                    .Some(n) => !request_of(a)?.full && n == a.amount
+                    .None => request_of(a)?.full
+                }
+                if a.payment_id != .Some(row.id.clone()) || !same_amount {
+                    fail StoreError.KeyReused
+                }
+                if a.state == "done" {
+                    let .Some(refund) = stored_refund(provider, a.result_id.clone() ?? "")? else {
+                        fail StoreError.Corrupt
+                    }
+                    return RefundStep.Done { refund }
+                }
+                if a.state == "refused" {
+                    fail refusal(a)
+                }
+                if s.take_over(a, now_ms)? is .Some(mine) {
+                    return RefundStep.Ask { attempt: mine }
+                }
+            }
+        }
+    }
+    fail StoreError.Conflict
+}
+
+/// Refund a payment (local or gateway id), everything that is left (`amount = .None`) or a
+/// part of it in the payment's currency. The amount is reserved before the gateway is asked,
+/// so refunds never add up to more than the payment, and freed if the gateway refuses. The
+/// key is required and works as in `charge`.
+///
+/// 14 queries for a new partial refund.
+pub fn SqlStore.refund(
+    s: SqlStore,
+    provider: str,
+    payment_id: str,
+    amount: Option<artery.payments.Money>,
+    idempotency_key: str,
+    now_ms: u64,
+) -> artery.payments.Refund
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    match s.begin_refund(provider, payment_id, amount, idempotency_key, now_ms)? {
+        .Done { refund } => refund.clone()
+        .Ask { attempt } => s.ask_refund(attempt, now_ms)?
+    }
+}
+
+fn SqlStore.ask_refund(s: SqlStore, a: Attempt, now_ms: u64) -> artery.payments.Refund
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let gateway_id: str = request_of(a)?.payment_gateway_id.clone() ?? ""
+    let answer: Result<artery.payments.Refund, artery.payments.PaymentError> =
+        try artery.payments.Gateway.refund(a.provider, gateway_id, .Some(a.amount), .Some(a.idempotency_key.clone()), now_ms)
+    match answer {
+        .Ok(refund) => s.record_refund(a, refund, now_ms)?
+        .Err(e) => {
+            give_up_refund(a, e)?
+            artery.payments.publish_unavailable(e, "refund", a.provider, now_ms)
+            fail e
+        }
+    }
+}
+
+fn give_up_refund(a: Attempt, e: artery.payments.PaymentError) -> ()
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    if e is .Unavailable || !conclusive(a, e) {
+        release(a)?
+        return
+    }
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                let _ = refuse_refund(a, error_name(e))?
+                return
+            }
+        } catch {
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}
+
+/// Inside a transaction: close the attempt and free what it reserved.
+fn refuse_refund(a: Attempt, reason: str) -> bool needs { sql.Db } fails { sql.Error, StoreError } {
+    let current = lock_attempt(a.kind, a.idempotency_key)?
+    if current.state != "started" || current.claim != a.claim {
+        return false
+    }
+    let gateway_id: str = request_of(current)?.payment_gateway_id.clone() ?? ""
+    let .Some(row) = lock_payment(current.provider, gateway_id)? else {
+        fail StoreError.Corrupt
+    }
+    let next = row.clone()
+    next.refund_reserved = row.refund_reserved - current.amount
+    update_payment(next)?
+    finish_attempt(current, "refused", .None, .Some(reason.clone()))?
+    true
+}
+
+fn insert_refund(refund: artery.payments.Refund, payment: PaymentRow) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO payments_refunds (provider, gateway_id, payment_id, payment_gateway_id, amount, currency, status, idempotency_key, created_at) VALUES (${payment.provider}, ${refund.gateway_id}, ${payment.id}, ${payment.gateway_id}, ${refund.amount.amount}, ${refund.amount.currency}, ${refund.status.as_str()}, ${refund.idempotency_key}, ${refund.created_at_ms})".exec()?
+}
+
+/// `failed` is final, and `pending` never follows an answer.
+fn newer_status(known: artery.payments.RefundStatus, told: artery.payments.RefundStatus) -> artery.payments.RefundStatus {
+    if known == .Failed || (known == .Succeeded && told == .Pending) { known } else { told }
+}
+
+/// Inside a transaction, with `row` locked: give a stored refund a newer status, and take its
+/// amount back out of the total when it failed. False when `told` is old news.
+fn move_refund(mut row: PaymentRow, known: artery.payments.Refund, told: artery.payments.RefundStatus) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let status = newer_status(known.status, told)
+    if status == known.status {
+        return status == told
+    }
+    let _ = sql"UPDATE payments_refunds SET status = ${status.as_str()} WHERE provider = ${known.provider} AND gateway_id = ${known.gateway_id}".exec()?
+    if status is .Failed {
+        row.refund_sum -= known.amount.amount
+        let total: i64 = if row.refund_sum > row.gateway_refunded { row.refund_sum } else { row.gateway_refunded }
+        if row.status == "refunded" && total < row.amount {
+            row.status = "paid"
+        }
+    }
+    true
+}
+
+/// Store the refund, move its amount from reserved to refunded and finish the attempt.
+fn SqlStore.record_refund(_s: SqlStore, a: Attempt, refund: artery.payments.Refund, now_ms: u64) -> artery.payments.Refund
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError } {
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                return record_refund_once(a, refund, now_ms)?
+            }
+        } catch {
+            sql.Error.UniqueViolation => continue
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}
+
+fn record_refund_once(a: Attempt, refund: artery.payments.Refund, now_ms: u64) -> artery.payments.Refund
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError } {
+    let current = lock_attempt(a.kind, a.idempotency_key)?
+    let gateway_id: str = request_of(current)?.payment_gateway_id.clone() ?? ""
+    let .Some(row) = lock_payment(current.provider, gateway_id)? else {
+        fail StoreError.Corrupt
+    }
+    let next = row.clone()
+    let known = stored_refund(current.provider, refund.gateway_id)?
+    let stored: artery.payments.Refund = match known {
+        // A webhook told of it first, and counted it. The answer may still be newer.
+        .Some(r) => {
+            let _ = move_refund(mut next, r, refund.status)?
+            artery.payments.Refund { status: newer_status(r.status, refund.status), ..r.clone() }
+        }
+        .None => {
+            let made = artery.payments.Refund {
+                id: refund.gateway_id.clone()
+                payment_id: row.gateway_id.clone()
+                provider: current.provider.clone()
+                idempotency_key: .Some(current.idempotency_key.clone())
+                ..refund.clone()
+            }
+            insert_refund(made, row)?
+            if made.status != .Failed {
+                next.refund_sum = row.refund_sum + made.amount.amount
+            }
+            artery.payments.publish_refund(made, now_ms)
+            made
+        }
+    }
+    if current.state != "done" {
+        if current.state == "started" {
+            next.refund_reserved = row.refund_reserved - current.amount
+        }
+        finish_attempt(current, "done", .Some(stored.gateway_id.clone()), .None)?
+    }
+    update_payment(settled_refunds(next))?
+    stored
+}
+
+/// Finish an open refund with the one you found at the gateway, without asking it again.
+pub fn SqlStore.resolve_refund(s: SqlStore, key: str, refund: artery.payments.Refund, now_ms: u64) -> artery.payments.Refund
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let a = idle_attempt("refund", key, now_ms)?
+    if refund.amount.currency != a.currency {
+        fail artery.payments.PaymentError.CurrencyMismatch
+    }
+    if refund.amount.amount != a.amount {
+        fail artery.payments.PaymentError.InvalidAmount
+    }
+    s.record_refund(a, refund, now_ms)?
+}

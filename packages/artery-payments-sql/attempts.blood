@@ -1,0 +1,252 @@
+namespace artery.payments.sql
+
+// Every question to the gateway about money is written down first, under its idempotency key:
+//
+// 1. commit an attempt `started`, holding the whole request and a lease;
+// 2. ask the gateway, outside any transaction;
+// 3. commit the answer and `done` together.
+//
+// A process that dies leaves the attempt `started`. Once the lease is over, repeating the
+// operation asks again with the same key and the same request. `open_attempts` lists them.
+
+/// An attempt as stored. `state` is `started`, `done` or `refused`; `purpose` is `charge`,
+/// `opening`, `renewal`, `refund` or `subscription`.
+@derive(sql.Row, Eq, Show)
+struct Attempt {
+    kind: str
+    idempotency_key: str
+    purpose: str
+    state: str
+    provider: str
+    request: str
+    payment_id: Option<str>
+    subscription_id: Option<str>
+    period_start: u64
+    period_end: u64
+    amount: i64
+    currency: str
+    result_id: Option<str>
+    error: Option<str>
+    claim: u64
+    asks: u64
+    lease_until: u64
+    created_at: u64
+}
+
+/// What the gateway was, or will be, asked.
+@derive(std.Json, Eq, Show)
+struct Request {
+    customer: str
+    method: Option<str>
+    description: Option<str>
+    external_reference: Option<str>
+    payment_method_id: Option<str>
+    setup_future_usage: Option<str>
+    confirm: bool
+    off_session: bool
+    /// A refund of everything that was left.
+    full: bool
+    payment_gateway_id: Option<str>
+    plan_id: Option<str>
+    cycle: Option<str>
+    quantity: u64
+    trial_days: Option<u64>
+    start_ms: Option<u64>
+}
+
+fn blank_request(customer: str) -> Request {
+    Request {
+        customer: customer.clone()
+        method: .None
+        description: .None
+        external_reference: .None
+        payment_method_id: .None
+        setup_future_usage: .None
+        confirm: true
+        off_session: false
+        full: false
+        payment_gateway_id: .None
+        plan_id: .None
+        cycle: .None
+        quantity: 1
+        trial_days: .None
+        start_ms: .None
+    }
+}
+
+fn request_of(a: Attempt) -> Request fails { StoreError } {
+    try {
+        std.json.decode<Request>(a.request)?
+    } catch {
+        std.json.Bad { .. } => fail StoreError.Corrupt
+    }
+}
+
+fn attempt_columns() -> sql.Query {
+    sql.frag("kind, idempotency_key, purpose, state, provider, request, payment_id, subscription_id, period_start, period_end, amount, currency, result_id, error, claim, asks, lease_until, created_at")
+}
+
+fn find_attempt(kind: str, key: str) -> Option<Attempt> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${attempt_columns()} FROM payments_attempts WHERE kind = $kind AND idempotency_key = $key".query_opt<Attempt>()?
+}
+
+/// Lock an attempt until the commit and read it.
+fn lock_attempt(kind: str, key: str) -> Attempt needs { sql.Db } fails { sql.Error, StoreError } {
+    let _ = sql"UPDATE payments_attempts SET claim = claim WHERE kind = $kind AND idempotency_key = $key".exec()?
+    let .Some(found) = find_attempt(kind, key)? else {
+        fail StoreError.NotOpen
+    }
+    found
+}
+
+fn insert_attempt(a: Attempt) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO payments_attempts (kind, idempotency_key, purpose, state, provider, request, payment_id, subscription_id, period_start, period_end, amount, currency, result_id, error, claim, asks, lease_until, created_at) VALUES (${a.kind}, ${a.idempotency_key}, ${a.purpose}, ${a.state}, ${a.provider}, ${a.request}, ${a.payment_id}, ${a.subscription_id}, ${a.period_start}, ${a.period_end}, ${a.amount}, ${a.currency}, ${a.result_id}, ${a.error}, ${a.claim}, ${a.asks}, ${a.lease_until}, ${a.created_at})".exec()?
+}
+
+/// A `started` attempt that its writer is about to ask the gateway about.
+fn SqlStore.fresh(s: SqlStore, kind: str, key: str, request: Request, purpose: str, provider: str, amount: i64, currency: str, now_ms: u64) -> Attempt {
+    Attempt {
+        kind: kind.clone()
+        idempotency_key: key.clone()
+        purpose: purpose.clone()
+        state: "started"
+        provider: provider.clone()
+        request: std.json.encode(request)
+        payment_id: .None
+        subscription_id: .None
+        period_start: 0
+        period_end: 0
+        amount
+        currency: currency.clone()
+        result_id: .None
+        error: .None
+        claim: 1
+        asks: 1
+        lease_until: now_ms + s.lease_ms
+        created_at: now_ms
+    }
+}
+
+/// Claim a `started` attempt to ask the gateway again. `.None` when it changed meanwhile:
+/// read it again. 1 query.
+fn SqlStore.take_over(s: SqlStore, a: Attempt, now_ms: u64) -> Option<Attempt>
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    if a.lease_until > now_ms {
+        fail StoreError.InProgress
+    }
+    if now_ms >= a.created_at + s.gateway_key_ttl_ms {
+        fail StoreError.NeedsResolution
+    }
+    let until = now_ms + s.lease_ms
+    let n = sql"UPDATE payments_attempts SET claim = claim + 1, asks = asks + 1, lease_until = $until WHERE kind = ${a.kind} AND idempotency_key = ${a.idempotency_key} AND claim = ${a.claim} AND state = 'started'".exec()?
+    if n != 1 {
+        return .None
+    }
+    let out = a.clone()
+    out.claim = a.claim + 1
+    out.asks = a.asks + 1
+    out.lease_until = until
+    .Some(out)
+}
+
+/// Give the lease back after the gateway did not answer, so the same key can be repeated at
+/// once. 1 query.
+fn release(a: Attempt) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE payments_attempts SET lease_until = 0 WHERE kind = ${a.kind} AND idempotency_key = ${a.idempotency_key} AND claim = ${a.claim} AND state = 'started'".exec()?
+}
+
+fn finish_attempt(a: Attempt, state: str, result_id: Option<str>, error: Option<str>) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE payments_attempts SET state = $state, result_id = $result_id, error = $error, lease_until = 0 WHERE kind = ${a.kind} AND idempotency_key = ${a.idempotency_key}".exec()?
+}
+
+/// Whether an error the gateway gave proves that nothing happened under this key. Later asks
+/// only trust a decline: an earlier ask may have gone through.
+fn conclusive(a: Attempt, e: artery.payments.PaymentError) -> bool {
+    a.asks == 1 || e is .Declined
+}
+
+fn error_name(e: artery.payments.PaymentError) -> str {
+    match e {
+        .UnknownDriver => "unknown_driver"
+        .NotFound => "not_found"
+        .NotManaged => "not_managed"
+        .NotActive => "not_active"
+        .NotResumable => "not_resumable"
+        .Declined => "declined"
+        .InvalidAmount => "invalid_amount"
+        .RefundExceedsPayment => "refund_exceeds_payment"
+        .CurrencyMismatch => "currency_mismatch"
+        .CapabilityUnsupported => "capability_unsupported"
+        .InvalidPeriod => "invalid_period"
+        .WebhookInvalid => "webhook_invalid"
+        .WebhookSecretMissing => "webhook_secret_missing"
+        .NotConfigured => "not_configured"
+        .Empty => "empty"
+        .Unavailable => "unavailable"
+    }
+}
+
+/// The error a refused attempt answers when its key is repeated.
+fn refusal(a: Attempt) -> artery.payments.PaymentError {
+    match a.error.clone() ?? "" {
+        "unknown_driver" => .UnknownDriver
+        "not_found" => .NotFound
+        "not_managed" => .NotManaged
+        "not_active" => .NotActive
+        "not_resumable" => .NotResumable
+        "invalid_amount" => .InvalidAmount
+        "refund_exceeds_payment" => .RefundExceedsPayment
+        "currency_mismatch" => .CurrencyMismatch
+        "capability_unsupported" => .CapabilityUnsupported
+        "invalid_period" => .InvalidPeriod
+        "webhook_invalid" => .WebhookInvalid
+        "webhook_secret_missing" => .WebhookSecretMissing
+        "not_configured" => .NotConfigured
+        "empty" => .Empty
+        _ => .Declined
+    }
+}
+
+fn require_key(key: str) -> () fails { StoreError } {
+    if key.is_empty() {
+        fail StoreError.KeyRequired
+    }
+    if key.starts_with("sub:") {
+        fail StoreError.ReservedKey
+    }
+}
+
+/// An open attempt: the gateway may or may not have done it.
+@derive(Eq, Show)
+pub struct OpenAttempt {
+    /// `charge`, `refund` or `subscription`.
+    pub kind: str
+    pub key: str
+    pub purpose: str
+    pub provider: str
+    pub amount: artery.payments.Money
+    pub subscription_id: Option<str>
+    pub created_at_ms: u64
+    /// Too old to ask again: `settle` answers `NeedsResolution`.
+    pub stale: bool
+}
+
+/// The attempts that nobody is working on: `started` with the lease over, oldest lease first.
+/// A job calls `settle` for each. 1 query.
+pub fn SqlStore.open_attempts(s: SqlStore, now_ms: u64, limit: u64) -> Vec<OpenAttempt> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT ${attempt_columns()} FROM payments_attempts WHERE state = 'started' AND lease_until <= $now_ms ORDER BY lease_until, created_at LIMIT $limit".query_as<Attempt>()?
+    let out: Vec<OpenAttempt> = []
+    for a in rows {
+        out.push(OpenAttempt {
+            kind: a.kind.clone()
+            key: a.idempotency_key.clone()
+            purpose: a.purpose.clone()
+            provider: a.provider.clone()
+            amount: artery.payments.Money.new(a.amount, a.currency)
+            subscription_id: a.subscription_id.clone()
+            created_at_ms: a.created_at
+            stale: now_ms >= a.created_at + s.gateway_key_ttl_ms
+        })
+    }
+    out
+}

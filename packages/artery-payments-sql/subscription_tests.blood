@@ -1,0 +1,387 @@
+namespace artery.payments.sql
+
+/// Past the first period of a monthly subscription opened at `NOW`.
+const DUE: u64 = 1_771_243_200_000
+
+fn sub_of(id: str) -> artery.payments.Subscription needs { sql.Db } fails { sql.Error, StoreError } {
+    subscription_of(id)?
+}
+
+fn opened() -> str
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let customer = ana()?
+    SqlStore.new().create_subscription("memory", monthly(customer.gateway_id, "open"), NOW)?.id.clone()
+}
+
+test "a managed subscription is charged once when it opens" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let made = store.create_subscription("memory", monthly(customer.gateway_id, "open"), NOW)?
+        assert made.id == "msub_1" && made.status == .Active && made.mode == .Managed
+        assert made.charge.is_some()
+        assert published() == ["charged"]
+        let again = store.create_subscription("memory", monthly(customer.gateway_id, "open"), LATER)?
+        assert again.id == made.id && again.charge == made.charge
+        assert asked_charges() == 1
+        let sub = sub_of(made.id)?
+        assert sub.next_charge_at_ms == sub.current_period_end_ms
+        let other = artery.payments.SubscriptionRequest { plan_id: "plan_other", ..monthly(customer.gateway_id, "open") }
+        assert code(Op.Subscribe { request: other, now: NOW })? == "KeyReused"
+
+        let trial = artery.payments.SubscriptionRequest { trial_days: .Some(7), ..monthly(customer.gateway_id, "trial") }
+        let trying = store.create_subscription("memory", trial, NOW)?
+        assert trying.status == .Trialing && trying.charge.is_none()
+        assert asked_charges() == 1
+        assert open_count()? == 0
+    }
+}
+
+test "a declined or silent first charge" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        artery.payments.MemoryGateways.fail_next_charge("memory")
+        let request = monthly(customer.gateway_id, "open")
+        assert code(Op.Subscribe { request: monthly(customer.gateway_id, "open"), now: NOW })? == "Declined"
+        assert sub_of("msub_1")?.status == .Canceled
+        assert code(Op.Subscribe { request, now: NOW })? == "Declined"
+        assert asked_charges() == 1
+
+        artery.payments.MemoryGateways.lose_answers("memory", 1)
+        assert code(Op.Subscribe { request: monthly(customer.gateway_id, "second"), now: NOW })? == "Unavailable"
+        assert sub_of("msub_2")?.status == .Incomplete
+        // Not due while it waits for its first charge.
+        assert store.renew_due("memory", DUE, 10)?.is_empty()
+        let done = store.create_subscription("memory", monthly(customer.gateway_id, "second"), NOW)?
+        assert done.id == "msub_2" && done.status == .Active
+        assert rows("payments_payments")? == 2
+        assert open_count()? == 0
+    }
+}
+
+test "opening a subscription cut after any statement charges once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let cut: u64 = 0
+        for n in 0..60 {
+            let key = "cut:$n"
+            let subs = rows("payments_subscriptions")?
+            let paid = rows("payments_payments")?
+            let finished: bool = try {
+                provide { sql.QueryBudget(n) } {
+                    let _ = store.create_subscription("memory", monthly(customer.gateway_id, key), NOW)?
+                }
+                true
+            } catch {
+                sql.Error.Usage => false
+                _ => ?
+            }
+            if finished { break }
+            cut += 1
+            let done = store.create_subscription("memory", monthly(customer.gateway_id, key), LATER)?
+            assert done.status == .Active
+            assert rows("payments_subscriptions")? == subs + 1
+            assert rows("payments_payments")? == paid + 1
+            assert open_count()? == 0
+        }
+        assert cut > 8
+    }
+}
+
+test "a renewal is charged once per period" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let id = opened()?
+        let _ = published()
+        assert store.renew_due("memory", NOW, 10)?.is_empty()
+        let pass = store.renew_due("memory", DUE, 10)?
+        assert pass.len() == 1 && pass[0].result == .Renewed
+        assert store.renew_due("memory", DUE, 10)?.is_empty()
+        assert asked_charges() == 2
+        assert published() == ["charged", "renewed"]
+        let sub = sub_of(id)?
+        assert sub.status == .Active && sub.next_charge_at_ms.unwrap_or(0) > DUE
+    }
+}
+
+test "a declined renewal is retried an hour later" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let id = opened()?
+        artery.payments.MemoryGateways.fail_next_charge("memory")
+        let pass = store.renew_due("memory", DUE, 10)?
+        assert pass.len() == 1 && pass[0].result == .PastDue && pass[0].failure_count == 1
+        assert sub_of(id)?.status == .PastDue
+        assert store.renew_due("memory", DUE + 1, 10)?.is_empty()
+        let retry = store.renew_due("memory", DUE + 3_600_000, 10)?
+        assert retry.len() == 1 && retry[0].result == .Renewed
+        assert sub_of(id)?.renewal_failure_count == 0
+        assert rows("payments_payments")? == 3
+        assert open_count()? == 0
+    }
+}
+
+test "an unanswered renewal is repeated, not charged again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let _ = opened()?
+        let _ = published()
+        artery.payments.MemoryGateways.lose_answers("memory", 1)
+        let pass = store.renew_due("memory", DUE, 10)?
+        assert pass.len() == 1 && pass[0].result == .Unavailable
+        assert published() == ["unavailable"]
+        let next = store.renew_due("memory", DUE, 10)?
+        assert next.len() == 1 && next[0].result == .Renewed
+        assert next[0].payment_id == .Some("pi_2")
+        assert rows("payments_payments")? == 2
+    }
+}
+
+test "a worker that dies leaves its renewal to another" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let id = opened()?
+
+        // Dies after claiming, before asking.
+        let .Some(row) = find_subscription_row(id)? else {
+            assert false
+            return
+        }
+        assert store.begin_renewal(row, DUE)? is .Ask { attempt: _ }
+        assert store.renew_due("memory", DUE + 1, 10)?.is_empty()
+        assert code(Op.Extend { id: id.clone(), until: DUE + 999_999_999 })? == "InProgress"
+        let pass = store.renew_due("memory", DUE + 100_000, 10)?
+        assert pass.len() == 1 && pass[0].result == .Renewed
+        assert asked_charges() == 2
+
+        // Dies after the gateway answered, before writing the answer.
+        let second: u64 = sub_of(id)?.next_charge_at_ms.unwrap_or(0)
+        let .Some(row) = find_subscription_row(id)? else {
+            assert false
+            return
+        }
+        let .Ask { attempt } = store.begin_renewal(row, second)? else {
+            assert false
+            return
+        }
+        let lost = artery.payments.Gateway.charge("memory", charge_request_of(attempt)?, second)?
+        let pass = store.renew_due("memory", second + 100_000, 10)?
+        assert pass.len() == 1 && pass[0].payment_id == .Some(lost.gateway_id.clone())
+        assert rows("payments_payments")? == 3
+        assert open_count()? == 0
+    }
+}
+
+test "a renewal pass cut after any statement charges the period once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let id = opened()?
+        let _ = published()
+        let cut: u64 = 0
+        let at: u64 = DUE
+        for n in 0..40 {
+            let paid = rows("payments_payments")?
+            let finished: bool = try {
+                provide { sql.QueryBudget(n) } {
+                    let _ = store.renew_due("memory", at, 10)?
+                }
+                true
+            } catch {
+                sql.Error.Usage => false
+                _ => ?
+            }
+            if !finished {
+                cut += 1
+                let _ = store.renew_due("memory", at + 100_000, 10)?
+            }
+            assert rows("payments_payments")? == paid + 1
+            assert open_count()? == 0
+            assert published() == ["charged", "renewed"]
+            at = sub_of(id)?.next_charge_at_ms.unwrap_or(0)
+            if finished { break }
+        }
+        assert cut > 8
+    }
+}
+
+test "canceling at period end stops the charge" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let id = opened()?
+        let _ = published()
+        assert store.cancel("memory", id, true, NOW)?.cancel_at_period_end
+        assert !store.resume("memory", id, NOW)?.cancel_at_period_end
+        let _ = store.cancel("memory", id, true, NOW)?
+        let pass = store.renew_due("memory", DUE, 10)?
+        assert pass.len() == 1 && pass[0].result == .Canceled
+        assert sub_of(id)?.status == .Canceled
+        assert asked_charges() == 1
+        assert published() == ["canceled", "canceled", "canceled"]
+    }
+}
+
+test "a charge that lands after a cancellation does not revive the subscription" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let id = opened()?
+        artery.payments.MemoryGateways.lose_answers("memory", 1)
+        let _ = store.renew_due("memory", DUE, 10)?
+        let _ = store.cancel("memory", id, false, DUE)?
+        // Not due any more: the settle job finds it.
+        assert store.renew_due("memory", DUE, 10)?.is_empty()
+        let open = store.open_attempts(DUE, 10)?
+        assert open.len() == 1 && open[0].purpose == "renewal"
+        let _ = store.settle("memory", "charge", open[0].key, DUE)?
+        let sub = sub_of(id)?
+        assert sub.status == .Canceled && sub.next_charge_at_ms.is_none()
+        assert sub.current_period_end_ms.unwrap_or(0) > DUE
+        assert rows("payments_payments")? == 2
+    }
+}
+
+test "a stale renewal is held until somebody resolves it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let id = opened()?
+        artery.payments.MemoryGateways.lose_answers("memory", 1)
+        let _ = store.renew_due("memory", DUE, 10)?
+        let late = DUE + 90_000_000
+        let pass = store.renew_due("memory", late, 10)?
+        assert pass.len() == 1 && pass[0].result == .Unavailable
+        assert store.renew_due("memory", late, 10)?.is_empty()
+        assert asked_charges() == 2
+        let .Some(found) = artery.payments.Gateway.find_payment("memory", "pi_2")? else {
+            assert false
+            return
+        }
+        let key = store.open_attempts(late, 10)?[0].key.clone()
+        let _ = store.resolve_charge(key, found, late)?
+        assert sub_of(id)?.next_charge_at_ms.unwrap_or(0) > DUE
+        assert open_count()? == 0
+        // The next period renews again.
+        assert store.renew_due("memory", sub_of(id)?.next_charge_at_ms.unwrap_or(0), 10)?.len() == 1
+    }
+}
+
+test "changes to a managed subscription" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let id = opened()?
+        let update = artery.payments.SubscriptionUpdate { amount: .Some(brl(3990)), ..artery.payments.SubscriptionUpdate.new() }
+        assert store.update_subscription("memory", id, update, NOW)?.amount == .Some(brl(3990))
+        assert store.update_payment_method(id, "pm_2", NOW)?.payment_method_id == .Some("pm_2")
+        let longer = store.extend(id, DUE + 999_999_999)?
+        assert longer.next_charge_at_ms == .Some(DUE + 999_999_999)
+        assert code(Op.Extend { id: id.clone(), until: NOW })? == "InvalidPeriod"
+        assert store.renew_due("memory", DUE, 10)?.is_empty()
+    }
+}
+
+test "a gateway subscription is created once and can be canceled" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let request = artery.payments.SubscriptionRequest { managed: .Some(false), ..monthly(customer.gateway_id, "gw") }
+        let made = store.create_subscription("memory", request, NOW)?
+        assert made.mode == .Gateway && made.gateway_id == .Some("gsub_1")
+        let again = store.create_subscription("memory", artery.payments.SubscriptionRequest { managed: .Some(false), ..monthly(customer.gateway_id, "gw") }, NOW)?
+        assert again.id == made.id
+        assert asked_subscriptions() == 1
+        assert store.cancel("memory", made.id, false, NOW)?.status == .Canceled
+        assert store.renew_due("memory", DUE, 10)?.is_empty()
+        assert open_count()? == 0
+    }
+}
+
+test "a gateway subscription cut after any statement is stored once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let cut: u64 = 0
+        for n in 0..30 {
+            let key = "gw:$n"
+            let subs = rows("payments_subscriptions")?
+            let finished: bool = try {
+                provide { sql.QueryBudget(n) } {
+                    let _ = store.create_subscription("memory", artery.payments.SubscriptionRequest { managed: .Some(false), ..monthly(customer.gateway_id, key) }, NOW)?
+                }
+                true
+            } catch {
+                sql.Error.Usage => false
+                _ => ?
+            }
+            if finished { break }
+            cut += 1
+            let done = store.create_subscription("memory", artery.payments.SubscriptionRequest { managed: .Some(false), ..monthly(customer.gateway_id, key) }, LATER)?
+            assert done.mode == .Gateway
+            assert rows("payments_subscriptions")? == subs + 1
+            assert open_count()? == 0
+        }
+        assert cut > 3
+    }
+}
+
+test "settle finishes a gateway subscription left open" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let request = artery.payments.SubscriptionRequest { managed: .Some(false), ..monthly(customer.gateway_id, "gw") }
+        // Dies after the gateway answered, before writing the answer.
+        let cut: bool = try {
+            provide { sql.QueryBudget(2) } {
+                let _ = store.create_subscription("memory", request, NOW)?
+            }
+            false
+        } catch {
+            sql.Error.Usage => true
+            _ => ?
+        }
+        assert cut
+        assert asked_subscriptions() == 1
+        let open = store.open_attempts(LATER, 10)?
+        assert open.len() == 1 && open[0].kind == "subscription"
+        let settled = store.settle("memory", "subscription", "gw", LATER)?
+        assert settled is .Subscribed { subscription: _ }
+        // Asked again with the same key: the gateway still has one.
+        assert asked_subscriptions() == 2 && artery.payments.Gateway.find_subscription("memory", "gsub_2")?.is_none()
+        assert rows("payments_subscriptions")? == 1
+        assert open_count()? == 0
+    }
+}
+
+test "a declined renewal that turns out paid is not charged again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let id = opened()?
+        artery.payments.MemoryGateways.fail_next_charge("memory")
+        let declined = store.renew_due("memory", DUE, 10)?
+        assert declined.len() == 1 && declined[0].result == .PastDue
+        // The gateway changes its mind and says so with a webhook, before the retry is due.
+        let gateway_id: str = declined[0].payment_id.clone() ?? ""
+        assert store.apply_webhook(event("late", DUE + 10), reported(gateway_id, .Paid), DUE + 10)? == .Applied
+        let asked = asked_charges()
+        let retry = store.renew_due("memory", DUE + 3_600_000, 10)?
+        assert asked_charges() == asked
+        assert retry.len() == 1 && retry[0].result == .Renewed && retry[0].payment_id == .Some(gateway_id)
+        assert sub_of(id)?.status == .Active
+    }
+}

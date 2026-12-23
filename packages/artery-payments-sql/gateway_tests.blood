@@ -1,0 +1,81 @@
+namespace artery.payments.sql
+
+/// Charge through `provider`, and whether nobody serves it.
+fn unserved_charge(provider: str, customer: str, key: str) -> bool
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    try {
+        let _ = SqlStore.new().charge(provider, customer, brl(100), keyed(key), NOW)?
+        false
+    } catch {
+        artery.payments.PaymentError.UnknownDriver => true
+        _ => ?
+    }
+}
+
+test "a name no gateway serves writes nothing, so the key stays usable" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        assert unserved_charge("memroy", customer.id, "k")?
+        assert rows("payments_attempts")? == 0
+        assert store.charge("memory", customer.id, brl(100), keyed("k"), NOW)?.status == .Paid
+    }
+}
+
+test "one database holds two gateways, and settle takes each attempt to its own" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory"), artery.payments.MemoryGateway.new("other")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let first = store.charge("memory", customer.id, brl(100), keyed("a"), NOW)?
+        artery.payments.MemoryGateways.lose_answers("other", 1)
+        assert code_as("other", Op.Charge { customer: customer.id.clone(), money: brl(200), options: keyed("b"), now: NOW })? == "Unavailable"
+        assert code_as("other", Op.Refund { payment: first.id.clone(), amount: .None, key: "r", now: NOW })? == "ProviderMismatch"
+        for open in store.open_attempts(LATER, 10)? {
+            assert open.provider == "other"
+            let _ = store.settle(open.provider, open.kind, open.key, LATER)?
+        }
+        assert open_count()? == 0
+        assert rows("payments_payments")? == 2
+        assert asked_charges_of("memory") == 1 && asked_charges_of("other") == 2
+    }
+}
+
+test "a refund that came back failed frees its amount" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let paid = store.charge("memory", customer.id, brl(1000), keyed("k"), NOW)?
+        artery.payments.MemoryGateways.fail_next_refund("memory")
+        assert store.refund("memory", paid.id, .None, "r1", NOW)?.status == .Failed
+        assert reserved()? == 0
+        assert store.refund("memory", paid.id, .None, "r2", NOW)?.amount == brl(1000)
+    }
+}
+
+test "a new payment method after a decline is charged under a new key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let opened = store.create_subscription("memory", monthly(customer.gateway_id, "open"), NOW)?
+        let due = opened.current_period_end_ms ?? 0
+        let base = artery.payments.cycle_idempotency_key(opened.id, due)
+        artery.payments.MemoryGateways.fail_next_charge("memory")
+        assert store.renew_due("memory", due, 10)?[0].result == .PastDue
+        let _ = store.update_payment_method(opened.id, "pm_new", due + 1)?
+        assert store.renew_due("memory", due + 1, 10)?[0].result == .Renewed
+        let keys: Vec<str> = []
+        for call in artery.payments.MemoryGateways.calls("memory") {
+            if call is .Charge { request } {
+                keys.push(request.idempotency_key.clone() ?? "")
+            }
+        }
+        assert keys.len() == 3
+        assert keys[1] == base && keys[2] == "$base:retry1"
+        assert open_count()? == 0
+    }
+}

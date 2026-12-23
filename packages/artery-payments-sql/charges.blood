@@ -1,0 +1,403 @@
+namespace artery.payments.sql
+
+/// What `begin_charge` found: a question to ask, or the answer already stored.
+enum ChargeStep {
+    Ask { attempt: Attempt }
+    Done { payment: artery.payments.Payment }
+}
+
+/// What recording a charge did. `outcome` is set when it settled a renewal.
+struct Recorded {
+    payment: artery.payments.Payment
+    outcome: Option<artery.payments.RenewalOutcome>
+}
+
+fn request_from(c: artery.payments.ChargeRequest) -> Request {
+    Request {
+        method: c.method.clone()
+        description: c.description.clone()
+        external_reference: c.external_reference.clone()
+        payment_method_id: c.payment_method_id.clone()
+        setup_future_usage: c.setup_future_usage.clone()
+        confirm: c.confirm
+        off_session: c.off_session
+        ..blank_request(c.customer_id.clone() ?? "")
+    }
+}
+
+fn charge_request_of(a: Attempt) -> artery.payments.ChargeRequest fails { StoreError } {
+    let r = request_of(a)?
+    artery.payments.ChargeRequest {
+        customer_id: .Some(r.customer.clone())
+        money: artery.payments.Money.new(a.amount, a.currency)
+        method: r.method.clone()
+        description: r.description.clone()
+        external_reference: r.external_reference.clone()
+        subscription_id: a.subscription_id.clone()
+        payment_method_id: r.payment_method_id.clone()
+        idempotency_key: .Some(a.idempotency_key.clone())
+        confirm: r.confirm
+        off_session: r.off_session
+        setup_future_usage: r.setup_future_usage.clone()
+    }
+}
+
+fn stored_payment(id: str) -> artery.payments.Payment needs { sql.Db } fails { sql.Error, StoreError } {
+    let .Some(row) = find_payment_row(id)? else {
+        fail StoreError.Corrupt
+    }
+    row.payment()?
+}
+
+/// Write down a charge before asking for it, or find the one the key already stands for.
+fn SqlStore.begin_charge(
+    s: SqlStore,
+    provider: str,
+    customer_id: str,
+    money: artery.payments.Money,
+    options: artery.payments.ChargeOptions,
+    now_ms: u64,
+) -> ChargeStep needs { sql.Db, artery.payments.Gateway } fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let key: str = options.idempotency_key.clone() ?? ""
+    require_key(key)?
+    require_gateway(provider)?
+    if money.amount <= 0 {
+        fail artery.payments.PaymentError.InvalidAmount
+    }
+    let asked = artery.payments.Money.new(money.amount, money.currency)
+    let .Some(customer) = s.customer(customer_id)? else {
+        fail artery.payments.PaymentError.NotFound
+    }
+    if options.method is .Some(method) {
+        if !artery.payments.Gateway.supported_methods(provider).contains(method) {
+            fail artery.payments.PaymentError.CapabilityUnsupported
+        }
+    }
+    let request = request_from(artery.payments.charge_request(customer.gateway_id, asked, options))
+    for _ in 0..WRITE_ATTEMPTS {
+        match find_attempt("charge", key)? {
+            .None => {
+                let made = s.fresh("charge", key, request, "charge", provider, asked.amount, asked.currency, now_ms)
+                try {
+                    insert_attempt(made)?
+                    return ChargeStep.Ask { attempt: made }
+                } catch {
+                    sql.Error.UniqueViolation => continue
+                    sql.Error.Busy => continue
+                    _ => ?
+                }
+            }
+            .Some(a) => {
+                if a.provider != provider {
+                    fail StoreError.ProviderMismatch
+                }
+                let before = request_of(a)?
+                let same = a.purpose == "charge" && a.amount == asked.amount && a.currency == asked.currency
+                    && before.customer == request.customer && before.method == request.method
+                    && before.payment_method_id == request.payment_method_id
+                    && before.external_reference == request.external_reference
+                if !same {
+                    fail StoreError.KeyReused
+                }
+                if a.state == "done" {
+                    return ChargeStep.Done { payment: stored_payment(a.result_id.clone() ?? "")? }
+                }
+                if a.state == "refused" {
+                    fail refusal(a)
+                }
+                if s.take_over(a, now_ms)? is .Some(mine) {
+                    return ChargeStep.Ask { attempt: mine }
+                }
+            }
+        }
+    }
+    fail StoreError.Conflict
+}
+
+/// Charge a customer (local or gateway id). `options.idempotency_key` is required: repeating
+/// the call with it answers the same payment, finishes a charge that a crash left open, or
+/// fails `InProgress` while somebody else is asking. A decline is a `Failed` payment, and the
+/// same key answers it again; use a new key to try again.
+///
+/// 9 queries for a new charge of a customer named by local id, 3 for the repeat of a finished
+/// one.
+pub fn SqlStore.charge(
+    s: SqlStore,
+    provider: str,
+    customer_id: str,
+    money: artery.payments.Money,
+    options: artery.payments.ChargeOptions,
+    now_ms: u64,
+) -> artery.payments.Payment
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    match s.begin_charge(provider, customer_id, money, options, now_ms)? {
+        .Done { payment } => payment.clone()
+        .Ask { attempt } => s.ask_charge(attempt, now_ms)?.payment.clone()
+    }
+}
+
+/// Ask the gateway about a claimed attempt, outside any transaction, and record the answer.
+fn SqlStore.ask_charge(s: SqlStore, a: Attempt, now_ms: u64) -> Recorded
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let request = charge_request_of(a)?
+    let answer: Result<artery.payments.Payment, artery.payments.PaymentError> = try artery.payments.Gateway.charge(a.provider, request, now_ms)
+    match answer {
+        .Ok(payment) => s.record_charge(a, payment, now_ms)?
+        .Err(e) => {
+            give_up_charge(a, e, now_ms)?
+            if a.purpose != "renewal" {
+                artery.payments.publish_unavailable(e, if a.purpose == "opening" { "subscription" } else { "charge" }, a.provider, now_ms)
+            }
+            fail e
+        }
+    }
+}
+
+/// The gateway answered with an error.
+fn give_up_charge(a: Attempt, e: artery.payments.PaymentError, now_ms: u64) -> ()
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    if e is .Unavailable || !conclusive(a, e) {
+        release(a)?
+        return
+    }
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                let _ = refuse_charge(a, error_name(e), now_ms)?
+                return
+            }
+        } catch {
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}
+
+/// Inside a transaction: nothing was charged under this attempt, unless somebody else holds
+/// it by now.
+fn refuse_charge(a: Attempt, reason: str, now_ms: u64) -> bool needs { sql.Db } fails { sql.Error, StoreError } {
+    let locked: Option<SubscriptionRow> = match a.subscription_id {
+        .Some(id) => lock_subscription(id)?
+        .None => .None
+    }
+    let current = lock_attempt(a.kind, a.idempotency_key)?
+    if current.state != "started" || current.claim != a.claim {
+        return false
+    }
+    finish_attempt(a, "refused", .None, .Some(reason.clone()))?
+    if locked is .Some(row) {
+        if a.purpose == "opening" && row.status == "incomplete" {
+            let store = artery.payments.BillingStore.new()
+            store.restore_subscription(row.subscription()?)
+            if store.update_subscription(row.id, artery.payments.ending_patch(now_ms)) is .Some(ended) {
+                update_subscription_row(ended)?
+            }
+        }
+    }
+    true
+}
+
+/// Store the gateway's payment, finish the attempt and apply it to the subscription it pays
+/// for, in one transaction.
+fn SqlStore.record_charge(_s: SqlStore, a: Attempt, payment: artery.payments.Payment, now_ms: u64) -> Recorded
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let seq = next_number("payment")?
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                return record_charge_once(a, payment, seq, now_ms)?
+            }
+        } catch {
+            sql.Error.UniqueViolation => continue
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}
+
+fn record_charge_once(a: Attempt, payment: artery.payments.Payment, seq: u64, now_ms: u64) -> Recorded
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    // Lock order everywhere: subscription, attempt, payment.
+    let locked: Option<SubscriptionRow> = match a.subscription_id {
+        .Some(id) => lock_subscription(id)?
+        .None => .None
+    }
+    let current = lock_attempt(a.kind, a.idempotency_key)?
+
+    let existing = lock_payment(a.provider, payment.gateway_id)?
+    let before = artery.payments.BillingStore.new()
+    if existing is .Some(row) {
+        before.restore_payment(row.payment()?)
+    }
+    let incoming = artery.payments.Payment {
+        provider: a.provider.clone()
+        subscription_id: a.subscription_id.clone()
+        ..payment.clone()
+    }
+    let stored = merge_payment(existing, incoming, seq)?.payment()?
+
+    let settles: bool = if current.state == "done" {
+        // A second answer matters only when the first was a decline and this one is not.
+        stored.status != .Failed && stored_payment(current.result_id.clone() ?? "")?.status == .Failed
+    } else {
+        // A late decline must not end a newer try that is under way.
+        stored.status != .Failed || current.claim == a.claim
+    }
+    if !settles {
+        artery.payments.publish_payment(before, stored, .Some(now_ms))
+        let answer: artery.payments.Payment = match current.result_id {
+            .Some(id) => stored_payment(id)?
+            .None => stored.clone()
+        }
+        return Recorded { payment: answer, outcome: .None }
+    }
+
+    finish_attempt(current, "done", .Some(stored.id.clone()), .None)?
+    let outcome: Option<artery.payments.RenewalOutcome> = .None
+    if current.purpose == "renewal" {
+        let .Some(row) = locked else { fail StoreError.Corrupt }
+        let after = artery.payments.BillingStore.new()
+        after.restore_payment(stored)
+        let sub = row.subscription()?
+        after.restore_subscription(sub)
+        let period = artery.payments.RenewalPeriod { start_ms: current.period_start, end_ms: current.period_end }
+        let settled = artery.payments.settle_renewal(mut after, sub, period, stored, now_ms)
+        if after.find_subscription(sub.id) is .Some(updated) {
+            update_subscription_row(updated)?
+        }
+        release_hold(sub.id)?
+        artery.payments.publish_renewal(before, after, settled, current.provider, now_ms)
+        outcome = .Some(settled)
+    } else {
+        artery.payments.publish_payment(before, stored, .Some(now_ms))
+        if current.purpose == "opening" {
+            if locked is .Some(row) {
+                if row.status == "incomplete" {
+                    let sub = row.subscription()?
+                    let store = artery.payments.BillingStore.new()
+                    store.restore_subscription(sub)
+                    let patch: artery.payments.SubscriptionPatch = if stored.status is .Failed {
+                        artery.payments.ending_patch(now_ms)
+                    } else {
+                        artery.payments.SubscriptionPatch {
+                            status: .Some(.Active)
+                            next_charge_at_ms: sub.current_period_end_ms
+                            ..artery.payments.SubscriptionPatch.new()
+                        }
+                    }
+                    if store.update_subscription(sub.id, patch) is .Some(updated) {
+                        update_subscription_row(updated)?
+                    }
+                }
+                release_hold(row.id)?
+            }
+        }
+    }
+    Recorded { payment: stored, outcome }
+}
+
+fn release_hold(subscription_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE payments_subscriptions SET held = 0 WHERE id = $subscription_id AND held = 1".exec()?
+}
+
+// ---------------------------------------------------------------- settling
+
+/// What `settle` finished.
+pub enum Settled {
+    Charged { payment: artery.payments.Payment }
+    Refunded { refund: artery.payments.Refund }
+    Subscribed { subscription: artery.payments.Subscription }
+}
+
+fn open_attempt(kind: str, key: str) -> Attempt needs { sql.Db } fails { sql.Error, StoreError } {
+    let .Some(a) = find_attempt(kind, key)? else {
+        fail StoreError.NotOpen
+    }
+    if a.state != "started" {
+        fail StoreError.NotOpen
+    }
+    a
+}
+
+/// Ask the gateway again about an open attempt, with its key and its request, and record the
+/// answer. For the job that goes through `open_attempts`, which says each attempt's provider.
+pub fn SqlStore.settle(s: SqlStore, provider: str, kind: str, key: str, now_ms: u64) -> Settled
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let a = open_attempt(kind, key)?
+    if a.provider != provider {
+        fail StoreError.ProviderMismatch
+    }
+    require_gateway(provider)?
+    let .Some(mine) = s.take_over(a, now_ms)? else {
+        fail StoreError.InProgress
+    }
+    if mine.kind == "charge" {
+        Settled.Charged { payment: s.ask_charge(mine, now_ms)?.payment.clone() }
+    } else if mine.kind == "refund" {
+        Settled.Refunded { refund: s.ask_refund(mine, now_ms)? }
+    } else {
+        Settled.Subscribed { subscription: s.ask_gateway_subscription(mine, now_ms)? }
+    }
+}
+
+/// The attempt `resolve_*` or `abandon` may close: open, and nobody working on it.
+fn idle_attempt(kind: str, key: str, now_ms: u64) -> Attempt needs { sql.Db } fails { sql.Error, StoreError } {
+    let a = open_attempt(kind, key)?
+    if a.lease_until > now_ms {
+        fail StoreError.InProgress
+    }
+    a
+}
+
+/// Finish an open charge with the payment you found at the gateway, without asking it again.
+/// For attempts that are too old to repeat.
+pub fn SqlStore.resolve_charge(s: SqlStore, key: str, payment: artery.payments.Payment, now_ms: u64) -> artery.payments.Payment
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let a = idle_attempt("charge", key, now_ms)?
+    if payment.amount.currency != a.currency {
+        fail artery.payments.PaymentError.CurrencyMismatch
+    }
+    if payment.amount.amount != a.amount {
+        fail artery.payments.PaymentError.InvalidAmount
+    }
+    s.record_charge(a, payment, now_ms)?.payment.clone()
+}
+
+/// Give up an open attempt: you checked that the gateway did nothing under this key. A
+/// refund's reservation is freed, a first subscription charge cancels the subscription, a
+/// renewal is tried again by the next pass, and repeating a charge or refund key fails.
+pub fn SqlStore.abandon(_s: SqlStore, kind: str, key: str, now_ms: u64) -> ()
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError } {
+    let a = idle_attempt(kind, key, now_ms)?
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                let applied: bool = if a.kind == "refund" {
+                    refuse_refund(a, "not_found")?
+                } else {
+                    refuse_charge(a, "not_found", now_ms)?
+                }
+                if !applied {
+                    fail StoreError.InProgress
+                }
+                if a.subscription_id is .Some(id) {
+                    release_hold(id)?
+                }
+                return
+            }
+        } catch {
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}

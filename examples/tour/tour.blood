@@ -7,7 +7,7 @@ fn now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).
 /// Let some time pass between two requests.
 fn wait(ms: i64) -> () needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms)) }
 
-@derive(artery.validate.Input)
+@derive(Copy, artery.validate.Input)
 struct InvoiceId { id: u64 }
 
 // tour:begin Lock
@@ -136,7 +136,7 @@ layer BillsLive(user: str): Bills
 }
 // tour:end
 
-fn authz_stop() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } fails { sql.Error, artery.authz.AuthzError } {
+fn authz_stop() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events } fails { sql.Error } {
     let authz = artery.authz.sql.SqlAuthz.new()
     authz.give_subject_permission(artery.authz.SubjectRef.user("ana"), "invoices.pay")?
     for (user, wanted) in [("ana", true), ("bruno", false)] {
@@ -146,18 +146,72 @@ fn authz_stop() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, 
     }
 }
 
-fn payments_stop() -> () needs { artery.diagnostics.Events } fails { artery.payments.PaymentError, artery.payments.MoneyError } {
-    // tour:begin Payments
-    let payments = artery.payments.PaymentsManager.new(artery.payments.MemoryDriver.new("memory"))
-    let ana = payments.create_customer(artery.payments.CreateCustomerInput.new(), 1_000)?
+@derive(std.Json)
+struct Receipt { payment: str, paid: bool }
 
-    let price = artery.payments.Money.parse("29.90", "BRL")?
-    let order = artery.payments.ChargeOptions { idempotency_key: .Some("order:1001"), ..artery.payments.ChargeOptions.new() }
-    let payment = payments.charge(ana.id, price, order, 1_200)?
+@derive(artery.validate.Input)
+struct PaymentId { payment: str }
 
-    let half = artery.payments.Money.parse("14.95", "BRL")?
-    let _ = payments.refund(payment.id, .Some(half), .None, 9_000)?
-    // tour:end
+// tour:begin Payments
+@derive(artery.validate.Input)
+struct Checkout { order: u64, customer: str }
+
+@derive(artery.controller.Controller)
+service Checkouts {
+    /// Pay for an order. Asking twice charges once.
+    @artery.controller.post(path: "/checkouts", status: 201)
+    fn store(body: Checkout) -> Receipt fails { artery.controller.Failure }
+
+    /// Give the money back.
+    @artery.controller.post(path: "/payments/:payment/refund")
+    fn refund(params: PaymentId) -> () fails { artery.controller.Failure }
+}
+
+layer CheckoutsLive: Checkouts
+    needs { sql.Db, artery.payments.Gateway, std.sys.Clock, artery.diagnostics.Events } {
+    fn store(body: Checkout) -> Receipt fails { artery.controller.Failure } {
+        let billing = artery.payments.sql.SqlStore.new()
+        let price = artery.payments.Money.new(2990, "brl")
+        let once = artery.payments.ChargeOptions {
+            idempotency_key: .Some("order:${body.order}")
+            ..artery.payments.ChargeOptions.new()
+        }
+        try {
+            let paid = billing.charge("memory", body.customer, price, once, now())?
+            Receipt { payment: paid.id.clone(), paid: paid.status == .Paid }
+        } catch { _ => fail artery.controller.Failure.Broken }
+    }
+
+    fn refund(params: PaymentId) -> () fails { artery.controller.Failure } {
+        let billing = artery.payments.sql.SqlStore.new()
+        let key = "refund:${params.payment}"
+        try {
+            let _ = billing.refund("memory", params.payment, .None, key, now())?
+        } catch { _ => fail artery.controller.Failure.Broken }
+    }
+}
+// tour:end
+
+fn payments_stop() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, artery.payments.sql.StoreError, artery.payments.PaymentError, artery.controller.Failure } {
+    provide { artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        checkout_twice()?
+    }
+}
+
+fn checkout_twice() -> ()
+    needs { sql.Db, artery.payments.Gateway, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, artery.payments.sql.StoreError, artery.payments.PaymentError, artery.controller.Failure } {
+    let input = artery.payments.CreateCustomerInput.new()
+    let ana = artery.payments.sql.SqlStore.new().create_customer("memory", input, now())?
+    provide { CheckoutsLive } {
+        let first = Checkouts.store(Checkout { order: 1001, customer: ana.id.clone() })?
+        wait(400)
+        let again = Checkouts.store(Checkout { order: 1001, customer: ana.id.clone() })?
+        assert first.paid && first.payment == again.payment
+        wait(7_400)
+        Checkouts.refund(PaymentId { payment: first.payment })?
+    }
 }
 
 fn prop(key: str) -> Option<std.json.Value> {
@@ -249,7 +303,7 @@ impl artery.orm.Model for Post {
     fn deleted_at_column() -> str { "deleted_at" }
 }
 
-@derive(artery.validate.Input)
+@derive(Copy, artery.validate.Input)
 struct PostId { id: i64 }
 
 // tour:begin controller
@@ -259,7 +313,7 @@ struct NewPost {
     @artery.validate.Input(max_items: 5) tags: Vec<str> = []
 }
 
-@derive(artery.validate.Input)
+@derive(Copy, artery.validate.Input)
 struct Page { @artery.validate.Input(min: 1) page: u64 = 1 }
 
 @derive(artery.controller.Controller)
@@ -314,6 +368,8 @@ fn orm_stop() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, ar
         artery.orm.create_table<Post>(2, "posts", .Sqlite),
     ]
     for one in artery.authz.sql.migrations(3, .Sqlite) { tables.push(one.clone()) }
+    let next = 3 + artery.authz.sql.MIGRATION_COUNT
+    for one in artery.payments.sql.migrations(next, .Sqlite) { tables.push(one.clone()) }
     let _ = sql.migrate(tables)?
     provide { PostsLive } {
         let post = Posts.store(NewPost { title: "Hello, Blood", tags: [] })?
@@ -439,12 +495,11 @@ fn show(title: str) -> () needs { artery.diagnostics.EventLog, std.sys.Stdio } f
 }
 
 fn walk() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events, artery.diagnostics.EventLog, std.sys.Stdio } fails {
-    artery.authz.AuthzError,
     artery.controller.Failure,
     artery.http.HttpError,
     artery.http.RouterError,
-    artery.payments.MoneyError,
     artery.payments.PaymentError,
+    artery.payments.sql.StoreError,
     sql.Error,
     std.sys.IoError,
 } {

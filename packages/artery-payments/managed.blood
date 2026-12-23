@@ -47,37 +47,44 @@ fn managed_cycle(cycle: str) -> str {
     if cycle.is_empty() { "MONTHLY" } else { ascii_upper(cycle) }
 }
 
-fn charge_cycle<D: PaymentsDriver>(
-    mut driver: D,
-    subscription_id: str,
-    amount: Money,
-    customer_id: str,
-    description: Option<str>,
-    external_reference: Option<str>,
-    method: Option<str>,
-    payment_method_id: Option<str>,
-    period_start_ms: u64,
-    foreground: bool,
-    now_ms: u64,
-) -> Payment fails { PaymentError } {
-    let req = ChargeRequest {
-        customer_id: .Some(customer_id.clone())
-        money: amount.clone()
-        method: method.clone()
-        description: description.clone()
-        external_reference: external_reference.clone()
-        subscription_id: .Some(subscription_id.clone())
-        payment_method_id: payment_method_id.clone()
-        idempotency_key: .Some(cycle_idempotency_key(subscription_id, period_start_ms))
+/// The key of the next charge for the cycle of `row` starting at `period_start_ms`. The first
+/// try uses `cycle_idempotency_key`. Each try after a decline gets `:retry<n>`: a gateway keeps
+/// answering a key with its first decline, and refuses the key when the payment method or the
+/// price changed. A try the gateway did not answer keeps its key.
+fn renewal_idempotency_key(row: Subscription, period_start_ms: u64, foreground: bool) -> str {
+    let key: str = cycle_idempotency_key(row.id, period_start_ms)
+    if foreground || row.renewal_failure_count == 0u64 {
+        key
+    } else {
+        "$key:retry${row.renewal_failure_count}"
+    }
+}
+
+/// The charge that pays for the cycle of `row` starting at `period_start_ms`. The first one
+/// is asked with the customer present (`foreground`), the later ones without.
+pub fn cycle_charge_request(row: Subscription, period_start_ms: u64, foreground: bool) -> ChargeRequest {
+    let amount: Money = match row.amount {
+        .Some(m) => m.clone()
+        .None => Money.new(0i64, "brl")
+    }
+    ChargeRequest {
+        customer_id: .Some(row.customer_id.clone())
+        money: amount
+        method: row.method.clone()
+        description: row.description.clone()
+        external_reference: row.external_reference.clone()
+        subscription_id: .Some(row.id.clone())
+        payment_method_id: row.payment_method_id.clone()
+        idempotency_key: .Some(renewal_idempotency_key(row, period_start_ms, foreground))
         confirm: true
         off_session: if foreground { false } else { true }
         setup_future_usage: if foreground { .Some("off_session") } else { .None }
     }
-    driver.charge(req, now_ms)?
 }
 
-/// What a subscription becomes when its first charge did not go through.
-fn canceled_opening(now_ms: u64) -> SubscriptionPatch {
+/// What a subscription becomes when it stops now: its opening charge did not go through, or
+/// it was to cancel at the end of the period that is over.
+pub fn ending_patch(now_ms: u64) -> SubscriptionPatch {
     SubscriptionPatch {
         status: .Some(.Canceled)
         clear_next_charge_at: true
@@ -86,19 +93,9 @@ fn canceled_opening(now_ms: u64) -> SubscriptionPatch {
     }
 }
 
-/// Create a subscription this library owns. The gateway is asked only for a charge (unless the
-/// subscription starts with a trial), never for a subscription of its own. Without a trial the
-/// first cycle is charged immediately; a declined first charge cancels the row and fails with
-/// `Declined` (no `active` row is left behind). When the gateway does not answer, the row is
-/// removed the same way and the call fails `Unavailable`; `PaymentsManager.create_subscription`
-/// also forgets the row, so repeating the call the same day reuses the idempotency key. A trial starts `Trialing` with no charge and
-/// `next_charge_at = trial_end = start + trial_days`.
-pub fn create_managed_subscription<D: PaymentsDriver>(
-    mut driver: D,
-    mut store: BillingStore,
-    request: SubscriptionRequest,
-    now_ms: u64,
-) -> ManagedSubscriptionResult fails { PaymentError } {
+/// The row of a managed subscription that `request` asks for, without an id: `Trialing` with a
+/// trial, `Active` without, its first period set.
+pub fn new_managed_subscription(request: SubscriptionRequest, provider: str, now_ms: u64) -> Subscription fails { PaymentError } {
     if request.amount.amount <= 0i64 {
         fail PaymentError.InvalidAmount
     }
@@ -116,10 +113,10 @@ pub fn create_managed_subscription<D: PaymentsDriver>(
         .None => advance_period(start, cycle)
     }
     let status: SubscriptionStatus = if trial_end is .Some(_) { .Trialing } else { .Active }
-    let row = Subscription {
+    Subscription {
         id: ""
         gateway_id: .None
-        provider: driver.provider()
+        provider: provider.clone()
         customer_id: request.customer_id.clone()
         status
         plan_id: request.plan_id.clone()
@@ -142,8 +139,26 @@ pub fn create_managed_subscription<D: PaymentsDriver>(
         payment_method_id: request.payment_method_id.clone()
         created_at_ms: now_ms
     }
+}
+
+/// Create a subscription this library owns. The gateway is asked only for a charge (unless the
+/// subscription starts with a trial), never for a subscription of its own. Without a trial the
+/// first cycle is charged immediately; a declined first charge cancels the row and fails with
+/// `Declined` (no `active` row is left behind). When the gateway does not answer, the row is
+/// removed the same way and the call fails `Unavailable`; `PaymentsManager.create_subscription`
+/// also forgets the row, so repeating the call the same day reuses the idempotency key. A trial starts `Trialing` with no charge and
+/// `next_charge_at = trial_end = start + trial_days`.
+pub fn create_managed_subscription(
+    provider: str,
+    mut store: BillingStore,
+    request: SubscriptionRequest,
+    now_ms: u64,
+) -> ManagedSubscriptionResult needs { Gateway } fails { PaymentError } {
+    let row: Subscription = new_managed_subscription(request, provider, now_ms)?
     let stored: Subscription = store.create_managed_subscription(row)
-    if trial_end is .Some(_) {
+    let start: u64 = stored.current_period_start_ms.unwrap_or(now_ms)
+    let period_end: u64 = stored.current_period_end_ms.unwrap_or(now_ms)
+    if stored.status is .Trialing {
         return ManagedSubscriptionResult {
             id: stored.id.clone()
             status: stored.status
@@ -152,29 +167,17 @@ pub fn create_managed_subscription<D: PaymentsDriver>(
             charge: .None
         }
     }
-    let attempt: Result<Payment, PaymentError> = try charge_cycle(
-        mut driver,
-        stored.id.clone(),
-        request.amount.clone(),
-        request.customer_id.clone(),
-        request.description.clone(),
-        request.external_reference.clone(),
-        request.method.clone(),
-        request.payment_method_id.clone(),
-        start,
-        true,
-        now_ms,
-    )
+    let attempt: Result<Payment, PaymentError> = try Gateway.charge(provider, cycle_charge_request(stored, start, true), now_ms)
     let charge: Payment = match attempt {
         .Ok(payment) => payment
         .Err(e) => {
-            let _ = store.update_subscription(stored.id, canceled_opening(now_ms))
+            let _ = store.update_subscription(stored.id, ending_patch(now_ms))
             fail e
         }
     }
     let _ = store.save_payment(charge)
     if charge.status is .Failed {
-        let _ = store.update_subscription(stored.id, canceled_opening(now_ms))
+        let _ = store.update_subscription(stored.id, ending_patch(now_ms))
         fail PaymentError.Declined
     }
     ManagedSubscriptionResult {
@@ -186,82 +189,58 @@ pub fn create_managed_subscription<D: PaymentsDriver>(
     }
 }
 
-/// Charge every managed subscription of this driver's provider whose cycle is due at or before
-/// `now_ms`, up to `limit` rows. A row scheduled to cancel at period end is closed without a
-/// charge (`Canceled`). A declined renewal does not advance the period; it marks the row
-/// `PastDue`, records the error, and schedules the next attempt using `DEFAULT_RENEWAL_RETRY_DELAYS_HOURS`
-/// (1, 6, 24, 72 hours, last repeating). A successful renewal advances the period, sets the row
-/// `Active`, clears the failure streak and trial marker, and reports `Renewed`.
-pub fn renew_due_managed_subscriptions<D: PaymentsDriver>(
-    mut driver: D,
-    mut store: BillingStore,
-    now_ms: u64,
-    limit: u64,
-) -> Vec<RenewalOutcome> {
-    let provider: str = driver.provider()
-    let due: Vec<Subscription> = store.list_due_managed_subscriptions(.Some(provider), now_ms, limit)
-    let outcomes: Vec<RenewalOutcome> = []
-    for row in due {
-        if row.cancel_at_period_end {
-            let patch = SubscriptionPatch {
-                status: .Some(.Canceled)
-                clear_next_charge_at: true
-                ends_at_ms: .Some(now_ms)
-                ..SubscriptionPatch.new()
-            }
-            let _ = store.update_subscription(row.id, patch)
-            outcomes.push(RenewalOutcome {
-                subscription_id: row.id.clone()
-                result: .Canceled
-                error: .None
-                failure_count: row.renewal_failure_count
-                external_reference: row.external_reference.clone()
-                payment_id: .None
-            })
-            continue
-        }
-        let period_start: u64 = match row.current_period_end_ms {
-            .Some(v) => v
-            .None => now_ms
-        }
-        let cycle: str = managed_cycle(row.cycle)
-        let period_end: u64 = advance_period(period_start, cycle)
-        let amount: Money = match row.amount {
-            .Some(m) => m.clone()
-            .None => Money.new(0i64, "brl")
-        }
-        let attempt: Result<Payment, PaymentError> = try charge_cycle(
-            mut driver,
-            row.id.clone(),
-            amount,
-            row.customer_id.clone(),
-            row.description.clone(),
-            row.external_reference.clone(),
-            row.method.clone(),
-            row.payment_method_id.clone(),
-            period_start,
-            false,
-            now_ms,
-        )
-        let charge: Payment = match attempt {
-            .Ok(payment) => payment
-            .Err(_) => {
-                outcomes.push(RenewalOutcome {
-                    subscription_id: row.id.clone()
-                    result: .Unavailable
-                    error: .Some("The gateway did not answer.")
-                    failure_count: row.renewal_failure_count
-                    external_reference: row.external_reference.clone()
-                    payment_id: .None
-                })
-                continue
-            }
-        }
-        let _ = store.save_payment(charge)
-        if charge.status is .Failed {
-            let failure_count: u64 = row.renewal_failure_count + 1u64
-            let message: str = "The gateway declined the charge."
-            let retry_at: u64 = next_retry_at(now_ms, failure_count, DEFAULT_RENEWAL_RETRY_DELAYS_HOURS)
+/// The period a renewal of `row` pays for.
+@derive(Copy, Eq, Show)
+pub struct RenewalPeriod {
+    pub start_ms: u64
+    pub end_ms: u64
+}
+
+pub fn renewal_period(row: Subscription, now_ms: u64) -> RenewalPeriod {
+    let start: u64 = match row.current_period_end_ms {
+        .Some(v) => v
+        .None => now_ms
+    }
+    RenewalPeriod { start_ms: start, end_ms: advance_period(start, managed_cycle(row.cycle)) }
+}
+
+/// Close a subscription that was to cancel at the end of the period now over.
+pub fn close_at_period_end(mut store: BillingStore, row: Subscription, now_ms: u64) -> RenewalOutcome {
+    let _ = store.update_subscription(row.id, ending_patch(now_ms))
+    RenewalOutcome {
+        subscription_id: row.id.clone()
+        result: .Canceled
+        error: .None
+        failure_count: row.renewal_failure_count
+        external_reference: row.external_reference.clone()
+        payment_id: .None
+    }
+}
+
+/// The outcome of a renewal whose charge got no answer. Nothing changes.
+pub fn unanswered_renewal(row: Subscription) -> RenewalOutcome {
+    RenewalOutcome {
+        subscription_id: row.id.clone()
+        result: .Unavailable
+        error: .Some("The gateway did not answer.")
+        failure_count: row.renewal_failure_count
+        external_reference: row.external_reference.clone()
+        payment_id: .None
+    }
+}
+
+/// Apply the gateway's answer for `period` to the subscription `row`, as it is now.
+///
+/// A row that was canceled or ended while the charge was under way stays that way: a paid
+/// charge only records the period it paid for. A period end that was moved past `period`
+/// meanwhile is kept.
+pub fn settle_renewal(mut store: BillingStore, row: Subscription, period: RenewalPeriod, charge: Payment, now_ms: u64) -> RenewalOutcome {
+    let closed: bool = row.status is .Canceled || row.status is .Ended
+    if charge.status is .Failed {
+        let failure_count: u64 = row.renewal_failure_count + 1u64
+        let message: str = "The gateway declined the charge."
+        let retry_at: u64 = next_retry_at(now_ms, failure_count, DEFAULT_RENEWAL_RETRY_DELAYS_HOURS)
+        if !closed {
             let patch = SubscriptionPatch {
                 status: .Some(.PastDue)
                 last_renewal_error: .Some(message.clone())
@@ -271,36 +250,80 @@ pub fn renew_due_managed_subscriptions<D: PaymentsDriver>(
                 ..SubscriptionPatch.new()
             }
             let _ = store.update_subscription(row.id, patch)
-            outcomes.push(RenewalOutcome {
-                subscription_id: row.id.clone()
-                result: .PastDue
-                error: .Some(message)
-                failure_count
-                external_reference: row.external_reference.clone()
-                payment_id: .Some(charge.gateway_id.clone())
-            })
-            continue
         }
-        let patch = SubscriptionPatch {
+        return RenewalOutcome {
+            subscription_id: row.id.clone()
+            result: .PastDue
+            error: .Some(message)
+            failure_count
+            external_reference: row.external_reference.clone()
+            payment_id: .Some(charge.gateway_id.clone())
+        }
+    }
+    let end: u64 = match row.current_period_end_ms {
+        .Some(current) => if current > period.end_ms { current } else { period.end_ms }
+        .None => period.end_ms
+    }
+    let patch: SubscriptionPatch = if closed {
+        SubscriptionPatch {
+            current_period_start_ms: .Some(period.start_ms)
+            current_period_end_ms: .Some(end)
+            ..SubscriptionPatch.new()
+        }
+    } else {
+        SubscriptionPatch {
             status: .Some(.Active)
-            current_period_start_ms: .Some(period_start)
-            current_period_end_ms: .Some(period_end)
-            next_charge_at_ms: .Some(period_end)
+            current_period_start_ms: .Some(period.start_ms)
+            current_period_end_ms: .Some(end)
+            next_charge_at_ms: .Some(end)
             clear_trial_end: true
             clear_last_renewal_error: true
             last_renewal_attempt_at_ms: .Some(now_ms)
             renewal_failure_count: .Some(0u64)
             ..SubscriptionPatch.new()
         }
-        let _ = store.update_subscription(row.id, patch)
-        outcomes.push(RenewalOutcome {
-            subscription_id: row.id.clone()
-            result: .Renewed
-            error: .None
-            failure_count: 0u64
-            external_reference: row.external_reference.clone()
-            payment_id: .Some(charge.gateway_id.clone())
-        })
+    }
+    let _ = store.update_subscription(row.id, patch)
+    RenewalOutcome {
+        subscription_id: row.id.clone()
+        result: if closed { .Canceled } else { .Renewed }
+        error: .None
+        failure_count: 0u64
+        external_reference: row.external_reference.clone()
+        payment_id: .Some(charge.gateway_id.clone())
+    }
+}
+
+/// Charge every managed subscription of `provider` whose cycle is due at or before
+/// `now_ms`, up to `limit` rows. A row scheduled to cancel at period end is closed without a
+/// charge (`Canceled`). A declined renewal does not advance the period; it marks the row
+/// `PastDue`, records the error, and schedules the next attempt using `DEFAULT_RENEWAL_RETRY_DELAYS_HOURS`
+/// (1, 6, 24, 72 hours, last repeating). A successful renewal advances the period, sets the row
+/// `Active`, clears the failure streak and trial marker, and reports `Renewed`.
+pub fn renew_due_managed_subscriptions(
+    provider: str,
+    mut store: BillingStore,
+    now_ms: u64,
+    limit: u64,
+) -> Vec<RenewalOutcome> needs { Gateway } {
+    let due: Vec<Subscription> = store.list_due_managed_subscriptions(.Some(provider.clone()), now_ms, limit)
+    let outcomes: Vec<RenewalOutcome> = []
+    for row in due {
+        if row.cancel_at_period_end {
+            outcomes.push(close_at_period_end(mut store, row, now_ms))
+            continue
+        }
+        let period: RenewalPeriod = renewal_period(row, now_ms)
+        let attempt: Result<Payment, PaymentError> = try Gateway.charge(provider, cycle_charge_request(row, period.start_ms, false), now_ms)
+        let charge: Payment = match attempt {
+            .Ok(payment) => payment
+            .Err(_) => {
+                outcomes.push(unanswered_renewal(row))
+                continue
+            }
+        }
+        let _ = store.save_payment(charge)
+        outcomes.push(settle_renewal(mut store, row, period, charge, now_ms))
     }
     outcomes
 }

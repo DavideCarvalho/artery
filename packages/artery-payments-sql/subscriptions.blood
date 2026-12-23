@@ -1,0 +1,474 @@
+namespace artery.payments.sql
+
+fn subscription_of(id: str) -> artery.payments.Subscription needs { sql.Db } fails { sql.Error, StoreError } {
+    let .Some(row) = find_subscription_row(id)? else {
+        fail StoreError.Corrupt
+    }
+    row.subscription()?
+}
+
+fn result_of(
+    sub: artery.payments.Subscription,
+    mode: artery.payments.SubscriptionMode,
+    charge: Option<artery.payments.Payment>,
+) -> artery.payments.SubscriptionResult {
+    artery.payments.SubscriptionResult {
+        id: sub.id.clone()
+        status: sub.status
+        mode
+        provider: sub.provider.clone()
+        gateway_id: sub.gateway_id.clone()
+        current_period_start_ms: sub.current_period_start_ms
+        current_period_end_ms: sub.current_period_end_ms
+        charge: charge.clone()
+    }
+}
+
+fn opening_attempt(subscription_id: str) -> Option<Attempt> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${attempt_columns()} FROM payments_attempts WHERE subscription_id = $subscription_id AND purpose = 'opening'".query_opt<Attempt>()?
+}
+
+/// Write down a managed subscription, its key and, without a trial, its first charge.
+fn SqlStore.open_managed(
+    s: SqlStore,
+    key: str,
+    request: Request,
+    row: artery.payments.Subscription,
+    seq: u64,
+    now_ms: u64,
+) -> Option<Attempt> needs { sql.Db } fails { sql.Error } {
+    let amount: i64 = match row.amount {
+        .Some(m) => m.amount
+        .None => 0
+    }
+    let currency: str = match row.amount {
+        .Some(m) => m.currency.clone()
+        .None => ""
+    }
+    let trial: bool = row.status is .Trialing
+    let sub = artery.payments.Subscription {
+        id: "msub_$seq"
+        status: if trial { .Trialing } else { .Incomplete }
+        next_charge_at_ms: if trial { row.next_charge_at_ms } else { .None }
+        ..row.clone()
+    }
+    insert_subscription(sub, seq, 0)?
+    let creation = Attempt {
+        state: "done"
+        subscription_id: .None
+        result_id: .Some(sub.id.clone())
+        lease_until: 0
+        ..s.fresh("subscription", key, request, "subscription", sub.provider, amount, currency, now_ms)
+    }
+    insert_attempt(creation)?
+    if trial {
+        return .None
+    }
+    let start: u64 = sub.current_period_start_ms.unwrap_or(now_ms)
+    let charge = request_from(artery.payments.cycle_charge_request(sub, start, true))
+    let cycle_key: str = artery.payments.cycle_idempotency_key(sub.id, start)
+    let opening = Attempt {
+        subscription_id: .Some(sub.id.clone())
+        period_start: start
+        period_end: sub.current_period_end_ms.unwrap_or(now_ms)
+        ..s.fresh("charge", cycle_key, charge, "opening", sub.provider, amount, currency, now_ms)
+    }
+    insert_attempt(opening)?
+    .Some(opening)
+}
+
+/// Where the first charge of a subscription stands: asked, repeated or already answered.
+fn SqlStore.finish_opening(
+    s: SqlStore,
+    subscription_id: str,
+    claimed: Option<Attempt>,
+    now_ms: u64,
+) -> artery.payments.SubscriptionResult
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let charge: Option<artery.payments.Payment> = .None
+    if claimed is .Some(mine) {
+        charge = .Some(s.ask_charge(mine, now_ms)?.payment.clone())
+    } else {
+        for _ in 0..WRITE_ATTEMPTS {
+            let .Some(a) = opening_attempt(subscription_id)? else { break }
+            if a.state == "done" {
+                charge = .Some(stored_payment(a.result_id.clone() ?? "")?)
+                break
+            }
+            if a.state == "refused" {
+                fail refusal(a)
+            }
+            if s.take_over(a, now_ms)? is .Some(mine) {
+                charge = .Some(s.ask_charge(mine, now_ms)?.payment.clone())
+                break
+            }
+        }
+    }
+    if charge is .Some(payment) {
+        if payment.status is .Failed {
+            fail artery.payments.PaymentError.Declined
+        }
+    }
+    result_of(subscription_of(subscription_id)?, .Managed, charge)
+}
+
+/// Create a subscription in the mode `resolve_subscription_mode` answers for
+/// `store.subscriptions`. `request.idempotency_key` is required, and repeating the call with it
+/// finishes what a crash or a silent gateway left open.
+///
+/// A managed subscription with no trial is stored `incomplete`, then charged, and becomes
+/// `active`; a declined first charge cancels it and fails `Declined`.
+pub fn SqlStore.create_subscription(
+    s: SqlStore,
+    provider: str,
+    request: artery.payments.SubscriptionRequest,
+    now_ms: u64,
+) -> artery.payments.SubscriptionResult
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let key: str = request.idempotency_key.clone() ?? ""
+    require_key(key)?
+    require_gateway(provider)?
+    if request.method is .Some(method) {
+        if !artery.payments.Gateway.supported_methods(provider).contains(method) {
+            fail artery.payments.PaymentError.CapabilityUnsupported
+        }
+    }
+    let mode: artery.payments.SubscriptionMode = artery.payments.resolve_subscription_mode(s.subscriptions, provider, request.managed)
+    if mode is .Gateway {
+        if !artery.payments.gateway_performs(artery.payments.Gateway.capabilities(provider), .Create) {
+            fail artery.payments.PaymentError.CapabilityUnsupported
+        }
+    }
+    // Checks the amount, and gives the managed row.
+    let row = artery.payments.new_managed_subscription(request, provider, now_ms)?
+    let asked = Request {
+        method: request.method.clone()
+        description: request.description.clone()
+        external_reference: request.external_reference.clone()
+        payment_method_id: request.payment_method_id.clone()
+        plan_id: .Some(request.plan_id.clone())
+        cycle: .Some(request.cycle.clone())
+        quantity: request.quantity
+        trial_days: request.trial_days
+        start_ms: request.start_ms
+        ..blank_request(request.customer_id)
+    }
+    let amount = artery.payments.Money.new(request.amount.amount, request.amount.currency)
+    for _ in 0..WRITE_ATTEMPTS {
+        match find_attempt("subscription", key)? {
+            .None => {
+                if mode is .Managed {
+                    let seq = next_number("subscription")?
+                    let opened: Option<Option<Attempt>> = .None
+                    try {
+                        provide { artery.orm.Atomic() } {
+                            opened = .Some(s.open_managed(key, asked, row, seq, now_ms)?)
+                        }
+                    } catch {
+                        sql.Error.UniqueViolation => { opened = .None }
+                        sql.Error.Busy => { opened = .None }
+                        _ => ?
+                    }
+                    if opened is .Some(claimed) {
+                        return s.finish_opening("msub_$seq", claimed, now_ms)?
+                    }
+                } else {
+                    let made = s.fresh("subscription", key, asked, "subscription", provider, amount.amount, amount.currency, now_ms)
+                    let written: bool = try {
+                        insert_attempt(made)?
+                        true
+                    } catch {
+                        sql.Error.UniqueViolation => false
+                        sql.Error.Busy => false
+                        _ => ?
+                    }
+                    if written {
+                        let sub = s.ask_gateway_subscription(made, now_ms)?
+                        return result_of(sub, .Gateway, .None)
+                    }
+                }
+            }
+            .Some(a) => {
+                if a.provider != provider {
+                    fail StoreError.ProviderMismatch
+                }
+                let before = request_of(a)?
+                let same = a.amount == amount.amount && a.currency == amount.currency
+                    && before.customer == asked.customer && before.plan_id == asked.plan_id
+                    && before.cycle == asked.cycle && before.quantity == asked.quantity
+                    && before.method == asked.method && before.payment_method_id == asked.payment_method_id
+                    && before.trial_days == asked.trial_days
+                if !same {
+                    fail StoreError.KeyReused
+                }
+                if a.state == "refused" {
+                    fail refusal(a)
+                }
+                if a.state == "done" {
+                    let sub = subscription_of(a.result_id.clone() ?? "")?
+                    if sub.managed {
+                        return s.finish_opening(sub.id, .None, now_ms)?
+                    }
+                    return result_of(sub, .Gateway, .None)
+                }
+                if s.take_over(a, now_ms)? is .Some(mine) {
+                    let sub = s.ask_gateway_subscription(mine, now_ms)?
+                    return result_of(sub, .Gateway, .None)
+                }
+            }
+        }
+    }
+    fail StoreError.Conflict
+}
+
+/// Ask the gateway for the subscription of a claimed attempt and record it.
+fn SqlStore.ask_gateway_subscription(_s: SqlStore, a: Attempt, now_ms: u64) -> artery.payments.Subscription
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let r = request_of(a)?
+    let request = artery.payments.SubscriptionRequest {
+        cycle: r.cycle.clone() ?? "MONTHLY"
+        quantity: r.quantity
+        method: r.method.clone()
+        description: r.description.clone()
+        trial_days: r.trial_days
+        start_ms: r.start_ms
+        external_reference: r.external_reference.clone()
+        idempotency_key: .Some(a.idempotency_key.clone())
+        payment_method_id: r.payment_method_id.clone()
+        ..artery.payments.SubscriptionRequest.new(r.customer, r.plan_id.clone() ?? "", artery.payments.Money.new(a.amount, a.currency))
+    }
+    let answer: Result<artery.payments.Subscription, artery.payments.PaymentError> = try artery.payments.Gateway.create_subscription(a.provider, request, now_ms)
+    match answer {
+        .Ok(sub) => {
+            let seq = next_number("subscription")?
+            for _ in 0..WRITE_ATTEMPTS {
+                try {
+                    provide { artery.orm.Atomic() } {
+                        let current = lock_attempt(a.kind, a.idempotency_key)?
+                        let stored = save_gateway_subscription(sub, seq, now_ms)?
+                        finish_attempt(current, "done", .Some(stored.id.clone()), .None)?
+                        return stored
+                    }
+                } catch {
+                    sql.Error.UniqueViolation => continue
+                    sql.Error.Busy => continue
+                    _ => ?
+                }
+            }
+            fail StoreError.Conflict
+        }
+        .Err(e) => {
+            if e is .Unavailable || !conclusive(a, e) {
+                release(a)?
+            } else {
+                let _ = sql"UPDATE payments_attempts SET state = 'refused', error = ${error_name(e)}, lease_until = 0 WHERE kind = ${a.kind} AND idempotency_key = ${a.idempotency_key} AND claim = ${a.claim} AND state = 'started'".exec()?
+            }
+            artery.payments.publish_unavailable(e, "subscription", a.provider, now_ms)
+            fail e
+        }
+    }
+}
+
+fn lock_gateway_subscription(provider: str, gateway_id: str) -> Option<SubscriptionRow> needs { sql.Db } fails { sql.Error } {
+    let locked = sql"UPDATE payments_subscriptions SET version = version + 1 WHERE provider = $provider AND gateway_id = $gateway_id AND managed = 0".exec()?
+    if locked == 0 {
+        return .None
+    }
+    sql"SELECT ${subscription_columns()} FROM payments_subscriptions WHERE provider = $provider AND gateway_id = $gateway_id".query_opt<SubscriptionRow>()?
+}
+
+/// Inside a transaction: the library's `save_gateway_subscription` on the stored row. A
+/// subscription that was canceled or ended does not come back.
+fn save_gateway_subscription(sub: artery.payments.Subscription, seq: u64, event_at: u64) -> artery.payments.Subscription
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    let gateway_id: str = sub.gateway_id.clone() ?? ""
+    let locked = lock_gateway_subscription(sub.provider, gateway_id)?
+    let merge = artery.payments.BillingStore.new()
+    match locked {
+        .Some(row) => {
+            let existing = row.subscription()?
+            let closed: bool = existing.status is .Canceled || existing.status is .Ended
+            let reopens: bool = !(sub.status is .Canceled || sub.status is .Ended)
+            if (closed && reopens) || event_at < row.event_at {
+                return existing
+            }
+            merge.restore_subscription(existing)
+            let saved = merge.save_gateway_subscription(sub)
+            update_subscription_row(saved)?
+            let _ = sql"UPDATE payments_subscriptions SET event_at = $event_at WHERE id = ${saved.id}".exec()?
+            saved
+        }
+        .None => {
+            let saved = merge.save_gateway_subscription(artery.payments.Subscription { id: "gsub_$seq", ..sub.clone() })
+            insert_subscription(saved, seq, event_at)?
+            saved
+        }
+    }
+}
+
+// ---------------------------------------------------------------- changes
+
+/// Run one of the manager's operations on a copy that holds only this subscription.
+fn manager_of(provider: str, sub: artery.payments.Subscription) -> artery.payments.PaymentsManager {
+    let m = artery.payments.PaymentsManager.new(provider)
+    m.store.restore_subscription(sub)
+    m
+}
+
+/// A change to a subscription.
+enum Change {
+    Cancel { at_period_end: bool }
+    Resume
+    Update { update: artery.payments.SubscriptionUpdate }
+}
+
+fn apply_change(
+    mut manager: artery.payments.PaymentsManager,
+    id: str,
+    change: Change,
+    now_ms: u64,
+) -> artery.payments.Subscription needs { artery.payments.Gateway, artery.diagnostics.Events } fails { artery.payments.PaymentError } {
+    match change {
+        .Cancel { at_period_end } => manager.cancel(id, at_period_end, now_ms)?
+        .Resume => manager.resume(id, now_ms)?
+        .Update { update } => manager.update_subscription(id, update, now_ms)?
+    }
+}
+
+/// A managed subscription is changed under its row lock. A gateway one is changed at the
+/// gateway first, outside any transaction, then stored; repeat the call after a crash.
+fn SqlStore.change(
+    _s: SqlStore,
+    provider: str,
+    id: str,
+    change: Change,
+    now_ms: u64,
+) -> artery.payments.Subscription
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let .Some(found) = find_subscription_row(id)? else {
+        fail artery.payments.PaymentError.NotFound
+    }
+    if found.managed != 0 {
+        for _ in 0..WRITE_ATTEMPTS {
+            try {
+                provide { artery.orm.Atomic() } {
+                    let .Some(row) = lock_subscription(found.id)? else {
+                        fail artery.payments.PaymentError.NotFound
+                    }
+                    let manager = manager_of(row.provider, row.subscription()?)
+                    let changed = apply_change(mut manager, row.id, change, now_ms)?
+                    update_subscription_row(changed)?
+                    return changed
+                }
+            } catch {
+                sql.Error.Busy => continue
+                _ => ?
+            }
+        }
+        fail StoreError.Conflict
+    }
+    if found.provider != provider {
+        fail StoreError.ProviderMismatch
+    }
+    let manager = manager_of(provider, found.subscription()?)
+    let changed = apply_change(mut manager, found.id, change, now_ms)?
+    let seq = next_number("subscription")?
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                return save_gateway_subscription(changed, seq, now_ms)?
+            }
+        } catch {
+            sql.Error.UniqueViolation => continue
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}
+
+/// Cancel a subscription (local or gateway id) now or at the end of its period.
+pub fn SqlStore.cancel(s: SqlStore, provider: str, id: str, at_period_end: bool, now_ms: u64) -> artery.payments.Subscription
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    s.change(provider, id, Change.Cancel { at_period_end }, now_ms)?
+}
+
+pub fn SqlStore.resume(s: SqlStore, provider: str, id: str, now_ms: u64) -> artery.payments.Subscription
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    s.change(provider, id, Change.Resume, now_ms)?
+}
+
+pub fn SqlStore.update_subscription(
+    s: SqlStore,
+    provider: str,
+    id: str,
+    update: artery.payments.SubscriptionUpdate,
+    now_ms: u64,
+) -> artery.payments.Subscription
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    s.change(provider, id, Change.Update { update: update.clone() }, now_ms)?
+}
+
+fn has_open_charge(subscription_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT ${attempt_columns()} FROM payments_attempts WHERE subscription_id = $subscription_id AND state = 'started' LIMIT 1".query_opt<Attempt>()?
+    found.is_some()
+}
+
+/// Move the end of the period and the next charge forward. Fails `InProgress` while a charge
+/// of this subscription is unanswered.
+pub fn SqlStore.extend(_s: SqlStore, id: str, until_ms: u64) -> artery.payments.Subscription
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                let .Some(row) = lock_subscription(id)? else {
+                    fail artery.payments.PaymentError.NotFound
+                }
+                if has_open_charge(row.id)? {
+                    fail StoreError.InProgress
+                }
+                let store = artery.payments.BillingStore.new()
+                store.restore_subscription(row.subscription()?)
+                let changed = artery.payments.extend_managed_subscription(mut store, row.id, until_ms)?
+                update_subscription_row(changed)?
+                return changed
+            }
+        } catch {
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}
+
+/// Replace the saved payment method of a managed subscription.
+pub fn SqlStore.update_payment_method(_s: SqlStore, id: str, payment_method_id: str, now_ms: u64) -> artery.payments.Subscription
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    for _ in 0..WRITE_ATTEMPTS {
+        try {
+            provide { artery.orm.Atomic() } {
+                let .Some(row) = lock_subscription(id)? else {
+                    fail artery.payments.PaymentError.NotFound
+                }
+                let store = artery.payments.BillingStore.new()
+                store.restore_subscription(row.subscription()?)
+                let changed = artery.payments.update_managed_payment_method(mut store, row.id, payment_method_id, now_ms)?
+                update_subscription_row(changed)?
+                return changed
+            }
+        } catch {
+            sql.Error.Busy => continue
+            _ => ?
+        }
+    }
+    fail StoreError.Conflict
+}

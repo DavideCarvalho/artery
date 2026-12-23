@@ -1,0 +1,228 @@
+namespace artery.payments.sql
+
+test "a charge is stored and its key answers it again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        assert customer.id == "bcus_1"
+        let first = store.charge("memory", customer.id, brl(2990), keyed("order:1"), NOW)?
+        assert first.status == .Paid
+        assert first.amount == brl(2990)
+        assert first.customer_id == .Some(customer.gateway_id.clone())
+        assert published() == ["charged"]
+        let again = store.charge("memory", customer.gateway_id, brl(2990), keyed("order:1"), LATER)?
+        assert again == first
+        assert asked_charges() == 1
+        assert published().is_empty()
+        assert store.payment(first.id)? == .Some(first.clone())
+        assert store.payment(first.gateway_id)? == .Some(first.clone())
+        assert rows("payments_payments")? == 1
+        assert open_count()? == 0
+    }
+}
+
+test "a key stands for one request" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory"), artery.payments.MemoryGateway.new("other")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let bob = store.create_customer("memory", artery.payments.CreateCustomerInput.new(), NOW)?
+        let _ = store.charge("memory", customer.id, brl(100), keyed("k"), NOW)?
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(101), options: keyed("k"), now: NOW })? == "KeyReused"
+        assert code(Op.Charge { customer: customer.id.clone(), money: artery.payments.Money.new(100, "usd"), options: keyed("k"), now: NOW })? == "KeyReused"
+        assert code(Op.Charge { customer: bob.id.clone(), money: brl(100), options: keyed("k"), now: NOW })? == "KeyReused"
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(100), options: artery.payments.ChargeOptions.new(), now: NOW })? == "KeyRequired"
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(100), options: keyed(""), now: NOW })? == "KeyRequired"
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(100), options: keyed("sub:msub_1:2026-01-01"), now: NOW })? == "ReservedKey"
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(0), options: keyed("z"), now: NOW })? == "InvalidAmount"
+        assert code(Op.Charge { customer: "nobody", money: brl(100), options: keyed("z"), now: NOW })? == "NotFound"
+        assert code_as("other", Op.Charge { customer: customer.id.clone(), money: brl(100), options: keyed("k"), now: NOW })? == "ProviderMismatch"
+        assert asked_charges() == 1
+        assert asked_charges_of("other") == 0
+    }
+}
+
+test "a decline is the answer of its key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        artery.payments.MemoryGateways.fail_next_charge("memory")
+        let declined = store.charge("memory", customer.id, brl(500), keyed("k"), NOW)?
+        assert declined.status == .Failed
+        assert store.charge("memory", customer.id, brl(500), keyed("k"), NOW)? == declined
+        assert asked_charges() == 1
+        assert published() == ["charge_failed"]
+        assert store.charge("memory", customer.id, brl(500), keyed("k2"), NOW)?.status == .Paid
+    }
+}
+
+test "a crash after each step of a charge is finished by repeating it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+
+        // Dies after writing the attempt down, before asking.
+        assert store.begin_charge("memory", customer.id, brl(100), keyed("a"), NOW)? is .Ask { attempt: _ }
+        assert open_count()? == 1
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(100), options: keyed("a"), now: NOW + 1 })? == "InProgress"
+        assert asked_charges() == 0
+        let listed = store.open_attempts(LATER, 10)?
+        assert listed.len() == 1
+        assert listed[0].key == "a" && listed[0].kind == "charge" && !listed[0].stale
+        assert store.open_attempts(NOW, 10)?.is_empty()
+        assert store.charge("memory", customer.id, brl(100), keyed("a"), LATER)?.status == .Paid
+        assert asked_charges() == 1
+
+        // Dies after the gateway answered, before writing the answer.
+        let step = store.begin_charge("memory", customer.id, brl(200), keyed("b"), NOW)?
+        let .Ask { attempt } = step else {
+            assert false
+            return
+        }
+        let lost = artery.payments.Gateway.charge("memory", charge_request_of(attempt)?, NOW)?
+        assert rows("payments_payments")? == 1
+        let done = store.charge("memory", customer.id, brl(200), keyed("b"), LATER)?
+        assert done.gateway_id == lost.gateway_id
+        assert asked_charges() == 3
+        assert rows("payments_payments")? == 2
+
+        // Dies after writing the answer.
+        let step = store.begin_charge("memory", customer.id, brl(300), keyed("c"), NOW)?
+        let .Ask { attempt } = step else {
+            assert false
+            return
+        }
+        let answered = artery.payments.Gateway.charge("memory", charge_request_of(attempt)?, NOW)?
+        let recorded = store.record_charge(attempt, answered, NOW)?
+        assert store.charge("memory", customer.id, brl(300), keyed("c"), LATER)? == recorded.payment
+        assert asked_charges() == 4
+        assert rows("payments_payments")? == 3
+        assert open_count()? == 0
+        assert published() == ["charged", "charged", "charged"]
+    }
+}
+
+test "a charge cut after any statement ends as one payment" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let _ = published()
+        let cut: u64 = 0
+        for n in 0..40 {
+            let key = "cut:$n"
+            let before = rows("payments_payments")?
+            let finished: bool = try {
+                provide { sql.QueryBudget(n) } {
+                    let _ = store.charge("memory", customer.id, brl(100), keyed(key), NOW)?
+                }
+                true
+            } catch {
+                sql.Error.Usage => false
+                _ => ?
+            }
+            if finished { break }
+            cut += 1
+            let done = store.charge("memory", customer.id, brl(100), keyed(key), LATER)?
+            assert done.status == .Paid
+            assert rows("payments_payments")? == before + 1
+            assert open_count()? == 0
+        }
+        assert cut > 5
+        // Every key charged once and said so once.
+        assert rows("payments_payments")? == cut + 1
+        assert published().len() == cut + 1
+    }
+}
+
+test "a silent gateway leaves the attempt open and the same key finishes it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        artery.payments.MemoryGateways.lose_answers("memory", 1)
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(100), options: keyed("k"), now: NOW })? == "Unavailable"
+        assert published() == ["unavailable"]
+        assert open_count()? == 1
+        assert rows("payments_payments")? == 0
+        // At once: the lease was given back.
+        let done = store.charge("memory", customer.id, brl(100), keyed("k"), NOW)?
+        assert done.status == .Paid
+        assert done.gateway_id == "pi_1"
+        assert rows("payments_payments")? == 1
+    }
+}
+
+test "an attempt too old to repeat is resolved by hand" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        artery.payments.MemoryGateways.lose_answers("memory", 1)
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(100), options: keyed("k"), now: NOW })? == "Unavailable"
+        let day = NOW + 86_400_000
+        assert store.open_attempts(day, 10)?[0].stale
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(100), options: keyed("k"), now: day })? == "NeedsResolution"
+        assert code(Op.Settle { kind: "charge", key: "k", now: day })? != "ok"
+        assert asked_charges() == 1
+        let .Some(found) = artery.payments.Gateway.find_payment("memory", "pi_1")? else {
+            assert false
+            return
+        }
+        assert code(Op.Resolve { key: "k", payment: artery.payments.Payment { amount: brl(1), ..found.clone() }, now: day })? == "InvalidAmount"
+        let resolved = store.resolve_charge("k", found, day)?
+        assert resolved.status == .Paid
+        assert store.charge("memory", customer.id, brl(100), keyed("k"), day)? == resolved
+        assert open_count()? == 0
+        assert code(Op.Abandon { kind: "charge", key: "k", now: day })? == "NotOpen"
+
+        artery.payments.MemoryGateways.outages("memory", 1)
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(100), options: keyed("gone"), now: NOW })? == "Unavailable"
+        store.abandon("charge", "gone", day)?
+        assert code(Op.Charge { customer: customer.id.clone(), money: brl(100), options: keyed("gone"), now: day })? == "NotFound"
+    }
+}
+
+test "settle finishes what a crash left" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let _ = store.begin_charge("memory", customer.id, brl(100), keyed("k"), NOW)?
+        assert code(Op.Settle { kind: "charge", key: "k", now: NOW })? != "ok"
+        let settled = store.settle("memory", "charge", "k", LATER)?
+        if settled is .Charged { payment } {
+            assert payment.status == .Paid
+        } else {
+            assert false
+        }
+        assert open_count()? == 0
+        assert code(Op.Settle { kind: "charge", key: "k", now: LATER })? != "ok"
+    }
+}
+
+test "queries of a charge" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        provide { sql.QueryBudget(100) } {
+            let _ = store.charge("memory", customer.id, brl(100), keyed("k"), NOW)?
+            let _ = dbg(sql.QueryBudgetCtrl.used())
+            assert sql.QueryBudgetCtrl.used() <= 12
+        }
+        provide { sql.QueryBudget(100) } {
+            let _ = store.charge("memory", customer.id, brl(100), keyed("k"), NOW)?
+            let _ = dbg(sql.QueryBudgetCtrl.used())
+            assert sql.QueryBudgetCtrl.used() <= 4
+        }
+        provide { sql.QueryBudget(100) } {
+            let _ = store.refund("memory", "pay_1", .Some(brl(10)), "r", NOW)?
+            let _ = dbg(sql.QueryBudgetCtrl.used())
+            assert sql.QueryBudgetCtrl.used() <= 18
+        }
+    }
+}

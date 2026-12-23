@@ -1,0 +1,166 @@
+namespace artery.payments
+
+const GW_NOW: u64 = 1_700_000_000_000u64
+
+/// A second gateway, written the way a real one is: it answers for `name`, passes every other
+/// name down, and leaves what it does not offer to `..`. This one approves everything with ids
+/// of its own.
+layer Gateway.Flat(name: str): Gateway needs { Gateway } {
+    fn serves(provider: str) -> bool {
+        provider == name || Gateway.serves(provider)
+    }
+    fn supported_methods(provider: str) -> Vec<str> {
+        if provider != name { return Gateway.supported_methods(provider) }
+        ["pix"]
+    }
+    fn capabilities(provider: str) -> DriverCapabilities {
+        if provider != name { return Gateway.capabilities(provider) }
+        DriverCapabilities { subscriptions: false, invoices: false, ..DriverCapabilities.new() }
+    }
+    fn charge(provider: str, req: ChargeRequest, now_ms: u64) -> Payment fails { PaymentError } {
+        if provider != name { return Gateway.charge(provider, req, now_ms)? }
+        let id = "flat_${req.idempotency_key ?? "none"}"
+        Payment {
+            id: id.clone(), gateway_id: id.clone(), provider: name.clone(), amount: req.money.clone()
+            status: .Paid, customer_id: req.customer_id.clone(), subscription_id: req.subscription_id.clone()
+            external_reference: .None, refunded_amount: 0i64, method: .Some(.Pix), description: .None
+            created_at_ms: now_ms, paid_at_ms: .Some(now_ms)
+        }
+    }
+    ..
+}
+
+fn gw_options(method: str, key: str) -> ChargeOptions {
+    ChargeOptions { method: .Some(method.clone()), idempotency_key: .Some(key.clone()), ..ChargeOptions.new() }
+}
+
+fn gw_unavailable<T>(outcome: Result<T, PaymentError>) -> bool {
+    match outcome {
+        .Err(e) => e is .Unavailable
+        .Ok(_) => false
+    }
+}
+
+fn gw_unknown<T>(outcome: Result<T, PaymentError>) -> bool {
+    match outcome {
+        .Err(e) => e is .UnknownDriver
+        .Ok(_) => false
+    }
+}
+
+test "two gateways of one program are routed by payment method" {
+    provide { artery.diagnostics.Events.Silent, Gateway.Memory([MemoryGateway.new("memory")]), Gateway.Flat("flat") } {
+        let m = PaymentsManager.new("memory")
+        m.register("flat", "flat")
+        m.route("pix", "flat")
+        let ana = m.create_customer(CreateCustomerInput.new(), GW_NOW)?
+        let card = m.charge(ana.id, Money.new(100, "brl"), gw_options("credit_card", "a"), GW_NOW)?
+        let pix = m.charge(ana.id, Money.new(200, "brl"), gw_options("pix", "b"), GW_NOW)?
+        assert card.provider == "memory" && card.gateway_id == "pi_1"
+        assert pix.provider == "flat" && pix.gateway_id == "flat_b"
+        assert MemoryGateways.calls("memory").len() == 2
+        assert Gateway.serves("flat") && Gateway.serves("memory") && !Gateway.serves("other")
+    }
+}
+
+test "without a gateway for a name every operation says so" {
+    provide { artery.diagnostics.Events.Silent, Gateway.None } {
+        assert !Gateway.serves("memory")
+        assert !Gateway.capabilities("memory").refunds
+        assert gw_unknown(try Gateway.charge("memory", ChargeRequest.new(Money.new(1, "brl")), GW_NOW))
+        assert gw_unknown(try Gateway.find_payment("memory", "pi_1"))
+        assert !Gateway.verify_webhook("memory", "{}", WebhookHeaders.new(), GW_NOW)
+    }
+}
+
+test "a lookup that gets no answer fails instead of answering not found" {
+    provide { artery.diagnostics.Events.Silent, Gateway.Memory([MemoryGateway.new("memory")]) } {
+        assert Gateway.find_payment("memory", "pi_1")?.is_none()
+        MemoryGateways.unreachable("memory", true)
+        assert gw_unavailable(try Gateway.find_payment("memory", "pi_1"))
+        assert gw_unavailable(try Gateway.find_customer("memory", "cus_1"))
+        assert gw_unavailable(try Gateway.find_subscription("memory", "gsub_1"))
+        assert gw_unavailable(try Gateway.list_invoices("memory", ""))
+        let m = PaymentsManager.new("memory")
+        assert gw_unavailable(try m.sync_payment("pi_1", .None))
+        MemoryGateways.unreachable("memory", false)
+        assert m.sync_payment("pi_1", .None)?.is_none()
+    }
+}
+
+test "a refund that came back failed gives nothing back" {
+    provide { artery.diagnostics.Events.Recorded(), Gateway.Memory([MemoryGateway.new("memory")]) } {
+        let m = PaymentsManager.new("memory")
+        let ana = m.create_customer(CreateCustomerInput.new(), GW_NOW)?
+        let paid = m.charge(ana.id, Money.new(1000, "brl"), ChargeOptions.new(), GW_NOW)?
+        let _ = artery.diagnostics.EventLog.drain()
+        MemoryGateways.fail_next_refund("memory")
+        let failed = m.refund(paid.id, .None, .Some("r1"), GW_NOW)?
+        assert failed.status == .Failed
+        let after = m.store.payment_by_id(paid.id) ?? paid
+        assert after.refunded_amount == 0 && after.status == .Paid
+        assert artery.diagnostics.EventLog.drain().is_empty()
+        assert m.store.refunds().len() == 1
+        // All of it can still be refunded.
+        assert m.refund(paid.id, .None, .Some("r2"), GW_NOW)?.amount == Money.new(1000, "brl")
+        let done = m.store.payment_by_id(paid.id) ?? paid
+        assert done.refunded_amount == 1000 && done.status == .Refunded
+    }
+}
+
+/// The idempotency keys of the charges the gateway was asked for, oldest first.
+fn gw_charge_keys() -> Vec<str> needs { MemoryGateways } {
+    let out: Vec<str> = []
+    for call in MemoryGateways.calls("memory") {
+        if call is .Charge { request } {
+            out.push(request.idempotency_key.clone() ?? "")
+        }
+    }
+    out
+}
+
+test "each try of a renewal after a decline has its own key, an unanswered one keeps it" {
+    provide { artery.diagnostics.Events.Silent, Gateway.Memory([MemoryGateway.new("memory")]) } {
+        let store = BillingStore.new()
+        let request = SubscriptionRequest { start_ms: .Some(GW_NOW), ..SubscriptionRequest.new("cus_1", "pro", Money.new(1990, "brl")) }
+        let opened = create_managed_subscription("memory", mut store, request, GW_NOW)?
+        let due = opened.current_period_end_ms
+        let base = cycle_idempotency_key(opened.id, due)
+        MemoryGateways.fail_next_charge("memory")
+        let _ = renew_due_managed_subscriptions("memory", mut store, due, 10)
+        MemoryGateways.outages("memory", 1)
+        let _ = renew_due_managed_subscriptions("memory", mut store, due + DAY_MS, 10)
+        let paid = renew_due_managed_subscriptions("memory", mut store, due + DAY_MS, 10)
+        assert paid.len() == 1 && paid[0].result == .Renewed
+        let keys = gw_charge_keys()
+        assert keys.len() == 4
+        assert keys[1] == base
+        assert keys[2] == "$base:retry1" && keys[3] == "$base:retry1"
+    }
+}
+
+/// How many payments the shared gateway was asked for.
+fn gw_ask(n: u64) -> bool needs { Gateway } {
+    let request = ChargeRequest { idempotency_key: .Some("same"), ..ChargeRequest.new(Money.new(n.to_i64() + 1, "brl")) }
+    let outcome = try Gateway.charge("memory", request, GW_NOW)
+    outcome.is_ok()
+}
+
+test "tasks share the state of the memory gateways" {
+    provide { std.tasks.PoolTasks } {
+        provide { Gateway.Memory([MemoryGateway.new("memory")]) } {
+            scope {
+                let tasks = Vec.new()
+                for i in 0..20 {
+                    tasks.push(fork { gw_ask(i) })
+                }
+                for task in move tasks {
+                    assert std.tasks.Task.join_ok(move task)
+                }
+            }
+            assert MemoryGateways.calls("memory").len() == 20
+            assert Gateway.find_payment("memory", "pi_1")?.is_some()
+            assert Gateway.find_payment("memory", "pi_2")?.is_none()
+        }
+    }
+}

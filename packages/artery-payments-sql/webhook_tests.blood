@@ -1,0 +1,233 @@
+namespace artery.payments.sql
+
+fn event(id: str, at: u64) -> artery.payments.WebhookEvent {
+    artery.payments.WebhookEvent { id: id.clone(), provider: "memory", kind: "test", raw_body: "", created_at_ms: .Some(at) }
+}
+
+fn reported(gateway_id: str, status: artery.payments.BillingStatus) -> WebhookEffect {
+    WebhookEffect.Payment { payment: artery.payments.Payment {
+        id: ""
+        gateway_id: gateway_id.clone()
+        provider: "memory"
+        amount: brl(1000)
+        status
+        customer_id: .None
+        subscription_id: .None
+        external_reference: .None
+        refunded_amount: 0
+        method: .None
+        description: .None
+        created_at_ms: NOW
+        paid_at_ms: .None
+    } }
+}
+
+fn refund_of(gateway_id: str, refund_id: str, amount: i64, status: artery.payments.RefundStatus) -> WebhookEffect {
+    WebhookEffect.Refund { refund: artery.payments.Refund {
+        id: refund_id.clone()
+        gateway_id: refund_id.clone()
+        payment_id: gateway_id.clone()
+        provider: "memory"
+        amount: brl(amount)
+        status
+        idempotency_key: .None
+        created_at_ms: NOW
+    } }
+}
+
+fn dispute_of(gateway_id: str, status: artery.payments.DisputeStatus) -> WebhookEffect {
+    WebhookEffect.Dispute { dispute: artery.payments.Dispute {
+        id: ""
+        gateway_id: "dp_1"
+        payment_id: gateway_id.clone()
+        provider: "memory"
+        status
+        amount: .Some(brl(1000))
+        reason: .None
+        evidence_due_by_ms: .None
+        created_at_ms: NOW
+    } }
+}
+
+fn state_of(id: str) -> (str, i64) needs { sql.Db } fails { sql.Error, StoreError } {
+    let .Some(p) = SqlStore.new().payment(id)? else {
+        return ("missing", 0)
+    }
+    (p.status.as_str(), p.refunded_amount)
+}
+
+test "an event is processed once and a late one does not go back" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        install()?
+        let store = SqlStore.new()
+        assert store.apply_webhook(event("e1", NOW), reported("pi_9", .Paid), NOW)? == .Applied
+        assert store.apply_webhook(event("e1", NOW), reported("pi_9", .Paid), NOW)? == .Duplicate
+        assert published() == ["charged"]
+        assert store.apply_webhook(event("e2", NOW - 5), reported("pi_9", .Failed), NOW)? == .Stale
+        assert store.apply_webhook(event("e3", NOW - 5), reported("pi_9", .Pending), NOW)? == .Stale
+        assert state_of("pi_9")?.0 == "paid"
+        assert store.apply_webhook(event("e4", NOW + 5), reported("pi_9", .Refunded), NOW)? == .Applied
+        assert store.apply_webhook(event("e5", NOW), reported("pi_9", .Paid), NOW)? == .Stale
+        assert state_of("pi_9")?.0 == "refunded"
+        assert rows("payments_events")? == 5
+    }
+}
+
+test "an effect that fails leaves no record of the event" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        install()?
+        let store = SqlStore.new()
+        let refused: bool = try {
+            let _ = store.apply_webhook(event("e1", NOW), refund_of("pi_9", "re_1", 10, .Succeeded), NOW)?
+            false
+        } catch {
+            artery.payments.PaymentError.NotFound => true
+            _ => ?
+        }
+        assert refused
+        assert rows("payments_events")? == 0
+        let _ = store.apply_webhook(event("e0", NOW), reported("pi_9", .Paid), NOW)?
+        assert store.apply_webhook(event("e1", NOW), refund_of("pi_9", "re_1", 10, .Succeeded), NOW)? == .Applied
+        assert state_of("pi_9")? == ("paid", 10)
+    }
+}
+
+test "a webhook that arrives before the answer is counted once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let .Ask { attempt } = store.begin_charge("memory", customer.id, brl(1000), keyed("k"), NOW)? else {
+            assert false
+            return
+        }
+        let answer = artery.payments.Gateway.charge("memory", charge_request_of(attempt)?, NOW)?
+        let _ = store.apply_webhook(event("e1", NOW), reported(answer.gateway_id, .Paid), NOW)?
+        let recorded = store.record_charge(attempt, answer, NOW)?
+        assert recorded.payment.status == .Paid
+        assert recorded.payment.customer_id == .Some(customer.gateway_id.clone())
+        assert rows("payments_payments")? == 1
+        assert published() == ["charged"]
+
+        let id = recorded.payment.id.clone()
+        let .Ask { attempt } = store.begin_refund("memory", id, .Some(brl(600)), "r", NOW)? else {
+            assert false
+            return
+        }
+        let refund = artery.payments.Gateway.refund("memory", answer.gateway_id, .Some(600), .Some("r"), NOW)?
+        let _ = store.apply_webhook(event("e2", NOW), refund_of(answer.gateway_id, refund.gateway_id, 600, .Succeeded), NOW)?
+        // Counted and still reserved: more is kept back, never less.
+        assert code(Op.Refund { payment: id.clone(), amount: .Some(brl(400)), key: "r2", now: NOW })? == "RefundExceedsPayment"
+        let _ = store.record_refund(attempt, refund, NOW)?
+        assert state_of(id)? == ("paid", 600)
+        assert reserved()? == 0
+        assert rows("payments_refunds")? == 1
+        assert store.refund("memory", id, .None, "r3", NOW)?.amount == brl(400)
+    }
+}
+
+test "refunds made at the gateway count against what is left" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let customer = ana()?
+        let payment = store.charge("memory", customer.id, brl(1000), keyed("k"), NOW)?
+        let pi = payment.gateway_id.clone()
+        let _ = store.apply_webhook(event("e1", NOW), refund_of(pi, "re_dash", 700, .Pending), NOW)?
+        assert state_of(pi)? == ("paid", 700)
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(301)), key: "r", now: NOW })? == "RefundExceedsPayment"
+        // It failed after all.
+        let _ = store.apply_webhook(event("e2", NOW), refund_of(pi, "re_dash", 700, .Failed), NOW)?
+        assert state_of(pi)? == ("paid", 0)
+        assert store.apply_webhook(event("e3", NOW), refund_of(pi, "re_dash", 700, .Succeeded), NOW)? == .Stale
+        assert state_of(pi)? == ("paid", 0)
+
+        // The answer to our own refund can be newer than a webhook that came first.
+        let .Ask { attempt } = store.begin_refund("memory", pi, .Some(brl(100)), "own", NOW)? else {
+            assert false
+            return
+        }
+        let answer = artery.payments.Gateway.refund("memory", pi, .Some(100), .Some("own"), NOW)?
+        let _ = store.apply_webhook(event("e3b", NOW), refund_of(pi, answer.gateway_id, 100, .Pending), NOW)?
+        assert store.record_refund(attempt, answer, NOW)?.status == .Succeeded
+        assert state_of(pi)? == ("paid", 100)
+        assert reserved()? == 0
+
+        // A total reported on the payment counts too.
+        let total = reported(pi, .Paid)
+        if total is .Payment { payment: p } {
+            let _ = store.apply_webhook(event("e4", NOW), WebhookEffect.Payment { payment: artery.payments.Payment { refunded_amount: 900, ..p.clone() } }, NOW)?
+        }
+        assert state_of(pi)? == ("paid", 900)
+        assert code(Op.Refund { payment: payment.id.clone(), amount: .Some(brl(101)), key: "r", now: NOW })? == "RefundExceedsPayment"
+    }
+}
+
+test "a won dispute brings a payment back and a late one does not" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        install()?
+        let store = SqlStore.new()
+        let _ = store.apply_webhook(event("e1", NOW), reported("pi_9", .Paid), NOW)?
+        let _ = store.apply_webhook(event("e2", NOW), dispute_of("pi_9", .Open), NOW)?
+        let _ = store.apply_webhook(event("e3", NOW), reported("pi_9", .Disputed), NOW)?
+        assert state_of("pi_9")?.0 == "disputed"
+        assert store.apply_webhook(event("e4", NOW), reported("pi_9", .Paid), NOW)? == .Stale
+        assert store.apply_webhook(event("e5", NOW), dispute_of("pi_9", .Won), NOW)? == .Applied
+        assert state_of("pi_9")?.0 == "paid"
+        assert store.apply_webhook(event("e6", NOW), dispute_of("pi_9", .Open), NOW)? == .Stale
+        assert store.apply_webhook(event("e7", NOW), reported("pi_9", .Disputed), NOW)? == .Stale
+        assert state_of("pi_9")?.0 == "paid"
+        let .Some(dispute) = store.dispute("dp_1")? else {
+            assert false
+            return
+        }
+        assert dispute.status == .Won
+    }
+}
+
+test "late subscription and invoice events are ignored" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        install()?
+        let store = SqlStore.new()
+        let base = artery.payments.Gateway.create_subscription("memory", monthly("cus_1", "x"), NOW)?
+        let canceled = artery.payments.Subscription { status: .Canceled, ..base.clone() }
+        let _ = store.apply_webhook(event("s1", NOW + 10), WebhookEffect.Subscription { subscription: canceled }, NOW)?
+        assert store.apply_webhook(event("s2", NOW + 20), WebhookEffect.Subscription { subscription: base.clone() }, NOW)? == .Stale
+        let .Some(stored) = store.subscription("gsub_1")? else {
+            assert false
+            return
+        }
+        assert stored.status == .Canceled
+
+        let invoice = artery.payments.Invoice {
+            id: "", gateway_id: "in_1", provider: "memory", customer_id: .Some("cus_1"), subscription_id: .None
+            status: .Paid, amount: brl(1000), number: .None, hosted_pdf_url: .None, created_at_ms: NOW
+        }
+        let _ = store.apply_webhook(event("i1", NOW + 10), WebhookEffect.Invoice { invoice: invoice.clone() }, NOW)?
+        assert store.apply_webhook(event("i2", NOW + 20), WebhookEffect.Invoice { invoice: artery.payments.Invoice { status: .Open, ..invoice.clone() } }, NOW)? == .Stale
+        let kept = store.invoices("cus_1", 10)?
+        assert kept.len() == 1 && kept[0].status == .Paid
+    }
+}
+
+test "a delivery is verified and known by its signed id" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory").with_webhook("topsecret", .Raw, 300)]) } {
+        install()?
+        let store = SqlStore.new()
+        let stamp = "${NOW / 1000}"
+        let signature = artery.payments.standard_webhook_signature("evt_1", stamp, "{}", std.bytes.of_str("topsecret"))
+        let headers = artery.payments.WebhookHeaders { id: "evt_1", timestamp: stamp.clone(), signature: .Some("v1,$signature") }
+        assert store.receive_webhook("memory", headers, "payment.paid", "{}", .Some(NOW), reported("pi_1", .Paid), NOW)? == .Applied
+        assert store.receive_webhook("memory", headers, "payment.paid", "{}", .Some(NOW), reported("pi_1", .Paid), NOW)? == .Duplicate
+        let forged = artery.payments.WebhookHeaders { id: "evt_2", ..headers.clone() }
+        let refused: bool = try {
+            let _ = store.receive_webhook("memory", forged, "payment.paid", "{}", .Some(NOW), reported("pi_1", .Paid), NOW)?
+            false
+        } catch {
+            artery.payments.PaymentError.WebhookInvalid => true
+            _ => ?
+        }
+        assert refused
+        assert rows("payments_events")? == 1
+    }
+}
