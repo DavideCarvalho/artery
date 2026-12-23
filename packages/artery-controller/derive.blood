@@ -1,0 +1,483 @@
+namespace artery.controller
+
+/// Marks an action on `GET`. Keys: `path`, `status`, `summary`, `deprecated`, `tag`.
+pub trait get {}
+/// Marks an action on `POST`. Same keys as `get`.
+pub trait post {}
+/// Marks an action on `PUT`. Same keys as `get`.
+pub trait put {}
+/// Marks an action on `PATCH`. Same keys as `get`.
+pub trait patch {}
+/// Marks an action on `DELETE`. Same keys as `get`.
+pub trait delete {}
+
+/// Derived on a service: its marked operations become the actions of a controller.
+///
+/// Writes `<Service>.endpoints() -> Vec<Endpoint>` and
+/// `<Service>.handle(ctx) -> Option<artery.http.HttpResponse>`.
+@deriver(
+    derive_controller,
+    outputs: ["fn {T}.endpoints", "fn {T}.handle"],
+    uses: [
+        get, post, put, patch, delete, Failure, Endpoint, Inputs, Shaping, DerivedRoute,
+        artery.http.HttpContext, artery.http.HttpResponse, std.Vec, std.Option,
+        derived_start, derived_route, derived_body, derived_params, derived_query, derived_headers, derived_cookies,
+        derived_ok, derived_refuse, derived_need, derived_answer, derived_maybe, derived_empty, derived_failed,
+        derived_some, derived_none,
+        derived_list, derived_endpoint, derived_input, derived_shaping, derived_property, derived_object,
+        derived_variant, derived_enum, derived_names, derived_plain, derived_unsigned, derived_array, derived_map,
+        derived_nullable, derived_ref, derived_answered,
+    ],
+)
+pub trait Controller {}
+
+priv fn refuse(at: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: at.clone(), reason: reason.clone() } }
+
+@budget(max_steps: 20000000)
+pub fn derive_controller(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn used(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } {
+    std.meta.declared_use(s, "artery.controller.$name")?
+}
+
+/// `AdminUsers` is `admin_users`.
+priv fn snake(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_upper(c) {
+            let after_lower = i > 0 && !std.text.is_ascii_upper(name.byte(i - 1)) && name.byte(i - 1) != 95
+            let ends_run = i > 0 && i + 1 < name.len() && std.text.is_ascii_upper(name.byte(i - 1)) && std.text.is_ascii_lower(name.byte(i + 1))
+            if after_lower || ends_run { out.push_byte(95) }
+            out.push_byte(std.text.ascii_lower(c))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+/// The names after `:` in a route.
+priv fn route_names(path: str, at: str) -> Vec<str> fails { std.meta.Refused } {
+    if !path.starts_with("/") { fail refuse(at, "a path starts with `/`, and `$path` does not") }
+    if path.contains("?#") || path.contains("#") || path.contains("*") { fail refuse(at, "`$path` has a `#` or a `*`: name each part with `:name`") }
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if !part.starts_with(":") { continue }
+        let end: u64 = 1
+        while end < part.len() && part.byte(end) != 63 && part.byte(end) != 46 { end += 1 }
+        let name: str = part[1..end].clone()
+        if name.is_empty() { fail refuse(at, "`$path` has a `:` without a name") }
+        if out.contains(name) { fail refuse(at, "`$path` names :$name twice") }
+        out.push(name)
+    }
+    out
+}
+
+/// A path with the names of its params taken out, to find two that match the same requests.
+priv fn path_shape(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        out.push(if part.starts_with(":") { ":" } else { part.clone() })
+    }
+    std.text.join(out, "/")
+}
+
+priv struct Marked { verb: str, args: Vec<std.meta.AttrArg>, count: u64 }
+
+priv fn marked(s: std.meta.Schema, attrs: Vec<std.meta.Attr>) -> Marked fails { std.meta.Refused } {
+    let get = used(s, "get")?
+    let post = used(s, "post")?
+    let put = used(s, "put")?
+    let patch = used(s, "patch")?
+    let delete = used(s, "delete")?
+    let verb = ""
+    let args: Vec<std.meta.AttrArg> = []
+    let count: u64 = 0
+    for a in attrs {
+        let found = if a.by.id == get.id { "GET" } else if a.by.id == post.id { "POST" } else if a.by.id == put.id { "PUT" }
+            else if a.by.id == patch.id { "PATCH" } else if a.by.id == delete.id { "DELETE" } else { "" }
+        if !found.is_empty() { verb = found; args = a.args.clone(); count += 1 }
+    }
+    Marked { verb, args, count }
+}
+
+priv fn is_type(s: std.meta.Schema, ty: std.meta.Ty, def: std.meta.Def) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Named { def: found, .. } => found.id == def.id
+        _ => false
+    }
+}
+
+/// The struct an input of the path, the query, the headers or the cookies is read into.
+priv fn text_fields(s: std.meta.Schema, ty: std.meta.Ty, source: str, at: str) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, ty) else { fail refuse(at, "`$source` is a struct") }
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { fail refuse(at, "`$source` is a struct") }
+    if std.meta.def_info(s, def).path.starts_with("std.") { fail refuse(at, "`$source` is a struct") }
+    for f in fields {
+        if !from_text(s, f.ty, source != "params" && source != "cookies", 0) {
+            let lists = if source == "params" || source == "cookies" { "" } else { ", or a list of those" }
+            fail refuse(at, "`$source.${f.name}` cannot be read from text: use text, a number, a boolean or an enum without fields, optional or not$lists")
+        }
+    }
+    fields
+}
+
+priv fn from_text(s: std.meta.Schema, ty: std.meta.Ty, list: bool, depth: u64) -> bool {
+    if depth > 4 { return false }
+    match std.meta.ty_node(s, ty) {
+        .Str | .Bool | .Scalar { .. } => true
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if info.path == "std.Option" && args.len() == 1 { return from_text(s, args[0], list, depth + 1) }
+            if info.path == "std.Vec" && args.len() == 1 { return list && from_text(s, args[0], false, depth + 1) }
+            match info.shape {
+                .Enum { variants, .. } => {
+                    for v in variants { if !v.fields.is_empty() { return false } }
+                    true
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// The definitions an answer's schema needs, as statements that run before its root.
+priv struct Shape {
+    seen: Vec<str> = []
+    steps: Vec<std.meta.Expr> = []
+}
+
+/// The node of a type, also of one made while a generic's fields are written out.
+priv fn node(s: std.meta.Schema, b: std.meta.Builder, ty: std.meta.Ty) -> std.meta.TyNode {
+    if ty.id < b.types.len() { b.types[ty.id].clone() } else { std.meta.ty_node(s, ty) }
+}
+
+/// The name a type has in `$$defs`: its full name, then its arguments.
+priv fn type_name(s: std.meta.Schema, b: std.meta.Builder, ty: std.meta.Ty, depth: u64) -> str {
+    if depth > 4 { return "T" }
+    match node(s, b, ty) {
+        .Str => "str"
+        .Bool => "bool"
+        .Scalar { .. } => "num"
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            let base: str = if info.generic_path.is_empty() { info.path.clone() } else { info.generic_path.clone() }
+            let cut: u64 = base.find("<") ?? base.len()
+            let out: str = base[0..cut].clone()
+            let given = if args.is_empty() { info.type_args.clone() } else { args.clone() }
+            for a in given {
+                let inner = type_name(s, b, a, depth + 1)
+                let parts = inner.split(".")
+                std.text.push(mut out, "_${parts[parts.len() - 1]}")
+            }
+            out
+        }
+        _ => "T"
+    }
+}
+
+priv fn kind_of(mut b: std.meta.Builder, plain: std.meta.Def, kind: str) -> std.meta.Expr {
+    quote { $(plain)($kind) }
+}
+
+/// An expression for the JSON Schema of `ty` as `std.json.encode` writes it.
+priv fn describe(s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty, sh: std.meta.Expr, mut shape: Shape, depth: u64) -> std.meta.Expr fails { std.meta.Refused } {
+    let plain = used(s, "derived_plain")?
+    let array = used(s, "derived_array")?
+    if depth > 24 { return kind_of(mut b, plain, "") }
+    match node(s, b, ty) {
+        .Str => kind_of(mut b, plain, "string")
+        .Bool => kind_of(mut b, plain, "boolean")
+        .Scalar { kind } => {
+            match kind {
+                .F32 | .F64 | .F16 => kind_of(mut b, plain, "number")
+                .Bool => kind_of(mut b, plain, "boolean")
+                .U8 | .U16 | .U32 | .U64 => { let unsigned = used(s, "derived_unsigned")?; quote { $(unsigned)() } }
+                .I8 | .I16 | .I32 | .I64 => kind_of(mut b, plain, "integer")
+            }
+        }
+        .Slice { elem } => { let items = describe(s, mut b, elem, sh, mut shape, depth + 1)?; quote { $(array)($items) } }
+        .Array { elem, .. } => { let items = describe(s, mut b, elem, sh, mut shape, depth + 1)?; quote { $(array)($items) } }
+        .Named { def, args } => describe_named(s, mut b, ty, def, args, sh, mut shape, depth)?
+        _ => kind_of(mut b, plain, "")
+    }
+}
+
+priv fn describe_named(
+    s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty, def: std.meta.Def, args: Vec<std.meta.Ty>,
+    sh: std.meta.Expr, mut shape: Shape, depth: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    let plain = used(s, "derived_plain")?
+    if info.path == "std.Option" && args.len() == 1 {
+        let inner = describe(s, mut b, args[0], sh, mut shape, depth + 1)?
+        let nullable = used(s, "derived_nullable")?
+        return quote { $(nullable)($inner) }
+    }
+    if info.path == "std.Vec" && args.len() == 1 {
+        let items = describe(s, mut b, args[0], sh, mut shape, depth + 1)?
+        let array = used(s, "derived_array")?
+        return quote { $(array)($items) }
+    }
+    if (info.path == "std.Map" || info.path == "std.OrderedMap") && args.len() == 2 {
+        let values = describe(s, mut b, args[1], sh, mut shape, depth + 1)?
+        let map = used(s, "derived_map")?
+        return quote { $(map)($values) }
+    }
+    if info.path == "std.Box" && args.len() == 1 { return describe(s, mut b, args[0], sh, mut shape, depth + 1)? }
+    if info.shape is .Refined { refined } { return describe(s, mut b, refined.base, sh, mut shape, depth + 1)? }
+    // Other types of the standard library write themselves in ways that cannot be seen here.
+    if info.path.starts_with("std.") { return kind_of(mut b, plain, "") }
+    let parts = std.meta.instantiated_shape(mut b, s, def, args)
+    let name = type_name(s, b, ty, 0)
+    let ref_to = used(s, "derived_ref")?
+    let property = used(s, "derived_property")?
+    match parts {
+        .Struct { fields, .. } => {
+            if !shape.seen.contains(name) {
+                shape.seen.push(name.clone())
+                let written: Vec<std.meta.Expr> = []
+                for f in fields {
+                    if node(s, b, f.ty) is .Unit { continue }
+                    let schema = describe(s, mut b, f.ty, sh, mut shape, depth + 1)?
+                    let key = f.name
+                    written.push(quote { $(property)(mut $sh, $key, $schema) })
+                }
+                for step in written { shape.steps.push(step) }
+                let object = used(s, "derived_object")?
+                shape.steps.push(quote { $(object)(mut $sh, $name) })
+            }
+            quote { $(ref_to)($name) }
+        }
+        .Enum { variants, .. } => {
+            let units: Vec<str> = []
+            let holding: Vec<u64> = []
+            for i in 0..variants.len() {
+                if variants[i].fields.is_empty() { units.push(variants[i].name.clone()) } else { holding.push(i) }
+            }
+            let listed = std.text.join(units, ",")
+            if holding.is_empty() {
+                let names = used(s, "derived_names")?
+                return quote { $(names)($listed) }
+            }
+            if !shape.seen.contains(name) {
+                shape.seen.push(name.clone())
+                // The fields of every variant first, since theirs may need definitions.
+                let schemas: Vec<std.meta.Expr> = []
+                for i in holding {
+                    for f in variants[i].fields { schemas.push(describe(s, mut b, f.ty, sh, mut shape, depth + 1)?) }
+                }
+                let next: u64 = 0
+                let variant_of = used(s, "derived_variant")?
+                for i in holding {
+                    for f in variants[i].fields {
+                        let key = f.name
+                        let schema = schemas[next]
+                        next += 1
+                        shape.steps.push(quote { $(property)(mut $sh, $key, $schema) })
+                    }
+                    let variant = variants[i].name
+                    shape.steps.push(quote { $(variant_of)(mut $sh, $variant) })
+                }
+                let finish = used(s, "derived_enum")?
+                shape.steps.push(quote { $(finish)(mut $sh, $name, $listed) })
+            }
+            quote { $(ref_to)($name) }
+        }
+        _ => kind_of(mut b, plain, "")
+    }
+}
+
+priv fn number(mut b: std.meta.Builder, n: u64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Lit { lit: .U64 { value: n } })
+}
+
+priv fn check_keys(args: Vec<std.meta.AttrArg>, at: str) -> () fails { std.meta.Refused } {
+    for a in args {
+        if a.key != "path" && a.key != "status" && a.key != "summary" && a.key != "deprecated" && a.key != "tag" {
+            fail refuse(at, "`${a.key}` is not a key of an action: they are path, status, summary, deprecated and tag")
+        }
+    }
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else { fail refuse("", "derive artery.controller.Controller on a service") }
+    if !std.meta.def_attrs(s, s.target).is_empty() { fail refuse("", "the service takes no attributes: write the whole path in each action") }
+    let failure = used(s, "Failure")?
+    let context_def = std.meta.declared_use(s, "artery.http.HttpContext")?
+    let response_def = std.meta.declared_use(s, "artery.http.HttpResponse")?
+    let vec_def = std.meta.declared_use(s, "std.Vec")?
+    let option_def = std.meta.declared_use(s, "std.Option")?
+    let endpoint_def = used(s, "Endpoint")?
+    let inputs_def = used(s, "Inputs")?
+    let shaping_def = used(s, "Shaping")?
+    let route_def = used(s, "DerivedRoute")?
+    let start = used(s, "derived_start")?
+    let route_of = used(s, "derived_route")?
+    let ok = used(s, "derived_ok")?
+    let refuse_with = used(s, "derived_refuse")?
+    let need = used(s, "derived_need")?
+    let answer = used(s, "derived_answer")?
+    let maybe = used(s, "derived_maybe")?
+    let empty = used(s, "derived_empty")?
+    let failed = used(s, "derived_failed")?
+    let some = used(s, "derived_some")?
+    let none = used(s, "derived_none")?
+    let list_of = used(s, "derived_list")?
+    let endpoint = used(s, "derived_endpoint")?
+    let input_of = used(s, "derived_input")?
+    let shaping = used(s, "derived_shaping")?
+    let answered_with = used(s, "derived_answered")?
+    let b = std.meta.builder(s)
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let context_ty = std.meta.push_ty(mut b, .Named { def: context_def, args: [] })
+    let response_ty = std.meta.push_ty(mut b, .Named { def: response_def, args: [] })
+    let option_response = std.meta.push_ty(mut b, .Named { def: option_def, args: [response_ty] })
+    let inputs_ty = std.meta.push_ty(mut b, .Named { def: inputs_def, args: [] })
+    let shaping_ty = std.meta.push_ty(mut b, .Named { def: shaping_def, args: [] })
+    let endpoint_ty = std.meta.push_ty(mut b, .Named { def: endpoint_def, args: [] })
+    let list_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [endpoint_ty] })
+    let service_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let service = s.target
+    let service_name = snake(info.name)
+    let ctx = std.meta.param(mut b, 0)
+    let inputs = std.meta.local(mut b, "inputs")
+    let route = std.meta.local(mut b, "route")
+    let list = std.meta.local(mut b, "list")
+    let sh = std.meta.local(mut b, "shaping")
+    let act = quote { $(none)() }
+    let steps: Vec<std.meta.Expr> = []
+    let taken: Map<str, str> = Map.new()
+    let needs: Vec<std.meta.Ty> = [service_ty]
+    let needed: Set<u64> = Set.new()
+    let _ = needed.insert(s.target.id)
+    for op in ops {
+        let name = op.sig.name
+        let mark = marked(s, op.attrs)?
+        if mark.count == 0 { continue }
+        if mark.count > 1 { fail refuse(name, "an action has one of get, post, put, patch and delete") }
+        let verb = mark.verb
+        check_keys(mark.args, name)?
+        let path = std.meta.attr_str(mark.args, "path", "")?
+        if path.is_empty() { fail refuse(name, "give the action a path, as (path: \"/posts\")") }
+        let left = route_names(path, name)?
+        let key = "$verb ${path_shape(path)}"
+        if taken.lookup(key) is .Some(other) { fail refuse(name, "`$other` already answers $verb $path") }
+        taken.insert(key, name.clone())
+
+        let ret = op.sig.return_type
+        let raw = is_type(s, ret, response_def)
+        let nothing = std.meta.ty_node(s, ret) is .Unit
+        let inner: Option<std.meta.Ty> = match std.meta.ty_node(s, ret) {
+            .Named { def, args } => if def.id == option_def.id && args.len() == 1 { .Some(args[0]) } else { .None }
+            _ => .None
+        }
+        if raw && std.meta.has_attr(mark.args, "status")? { fail refuse(name, "this action builds its own response: set the status on it") }
+        let status = std.meta.attr_int(mark.args, "status", if nothing { 204 } else { 200 })?
+        if status < 100 || status > 599 { fail refuse(name, "`status` is a number from 100 to 599") }
+        let wire_status: u64 = if raw { 0 } else { status.to_u64() }
+        for failing in op.sig.fails {
+            if failing.id != failure.id { fail refuse(name, "an action may fail only with artery.controller.Failure: turn other failures into it, for example with artery.controller.or_broken") }
+        }
+        for n in op.sig.needs {
+            if needed.insert(n.id) { needs.push(std.meta.push_ty(mut b, .Named { def: n, args: [] })) }
+        }
+
+        let names: Vec<str> = []
+        let types: Vec<std.meta.Ty> = []
+        let reads: Vec<std.meta.Expr> = []
+        let call_args: Vec<std.meta.CallArg> = []
+        let described: Vec<std.meta.Expr> = []
+        for p in op.sig.params {
+            let ty = p.ty
+            let source = p.name.clone()
+            if p.convention is .Inout { fail refuse(name, "`$source` cannot be `mut`") }
+            if is_type(s, ty, context_def) { call_args.push(std.meta.CallArg { convention: p.convention, value: quote { $ctx.clone() } }); continue }
+            if source != "params" && source != "query" && source != "body" && source != "headers" && source != "cookies" {
+                fail refuse(name, "`$source` says nothing about where it comes from: name it params, query, body, headers or cookies, or take an artery.http.HttpContext")
+            }
+            if source == "body" {
+                if verb == "GET" || verb == "DELETE" { fail refuse(name, "a $verb has no body: use query or params, or another method") }
+            } else {
+                let fields = text_fields(s, ty, source, name)?
+                if source == "params" {
+                    for f in fields {
+                        if !left.contains(f.name) { fail refuse(name, "`params` has a field `${f.name}` and the path $path has no :${f.name}") }
+                    }
+                    for n in left {
+                        let has = false
+                        for f in fields { if f.name == n { has = true } }
+                        if !has { fail refuse(name, "the path $path has :$n and `params` has no field for it") }
+                    }
+                    left = []
+                }
+            }
+            let reader = used(s, "derived_$source")?
+            let held_name = "in_$source"
+            names.push(held_name.clone())
+            types.push(std.meta.push_ty(mut b, .Named { def: option_def, args: [ty] }))
+            reads.push(quote { $(reader)::<$(ty)>(mut $inputs) })
+            let held = std.meta.local(mut b, held_name)
+            call_args.push(std.meta.CallArg { convention: p.convention, value: quote { $(need)::<$(ty)>(move $held) } })
+            described.push(quote { $(input_of)::<$(ty)>(mut $list, $source) })
+        }
+        if !left.is_empty() { fail refuse(name, "the path $path has :${left[0]}: take `params`, a struct with that field") }
+
+        let status_lit = number(mut b, wire_status)
+        let call = quote { $service.$(name)(..$call_args) }
+        if !op.sig.fails.is_empty() { call = quote { $call? } }
+        let reply = if raw { call }
+            else if nothing { quote { { $call; $(empty)($status_lit) } } }
+            else if inner is .Some(found) { quote { $(maybe)::<$(found)>($call, $status_lit) } }
+            else { quote { $(answer)::<$(ret)>($call, $status_lit) } }
+        if !op.sig.fails.is_empty() {
+            let caught = std.meta.local(mut b, "failure")
+            let on_failure = std.meta.arm(mut b, std.meta.bind_pat(mut b, "failure"), quote { $(failed)($caught) })
+            reply = std.meta.push_expr(mut b, .Try { body: reply, arms: [on_failure], pass_on: false })
+        }
+        let body = reply
+        if !names.is_empty() {
+            body = quote { if $(ok)($inputs) { $reply } else { $(refuse_with)($inputs) } }
+            for back in 0..names.len() {
+                let i = names.len() - 1 - back
+                body = std.meta.let_expr(mut b, names[i], types[i], reads[i], body)
+            }
+            body = std.meta.let_expr(mut b, "inputs", inputs_ty, quote { $(start)($ctx) }, body)
+        }
+        let id = "$service_name.$name"
+        act = quote { if $route == $id { $(some)($body) } else { $act } }
+
+        let doc = op.doc
+        let summary = std.meta.attr_str(mark.args, "summary", "")?
+        let tag = std.meta.attr_str(mark.args, "tag", service_name)?
+        let deprecated = std.meta.attr_bool(mark.args, "deprecated")?
+        let may_fail = !op.sig.fails.is_empty()
+        let may_miss = inner.is_some()
+        steps.push(quote { $(endpoint)(mut $list, $(route_def) { method: $verb, path: $path, action: $name, service: $service_name, doc: $doc, summary: $summary, status: $status_lit, deprecated: $deprecated, tag: $tag, fails: $may_fail, missing: $may_miss }) })
+        for one in described { steps.push(one) }
+        if !raw && !nothing {
+            let shape = Shape {}
+            let answered = inner ?? ret
+            let root = describe(s, mut b, answered, sh, mut shape, 0)?
+            let finish = quote { $(answered_with)(mut $list, move $sh, $root) }
+            shape.steps.push(finish)
+            let written = std.meta.block_stmts(mut b, shape.steps)
+            steps.push(std.meta.let_expr(mut b, "shaping", shaping_ty, quote { $(shaping)() }, written))
+        }
+    }
+    if steps.is_empty() { fail refuse("", "mark at least one operation, as @artery.controller.get(path: \"/\")") }
+    let all = std.meta.block_stmts(mut b, steps)
+    let build = std.meta.let_expr(mut b, "list", list_ty, quote { $(list_of)() }, quote { { $all; $list } })
+    let handle = std.meta.let_expr(mut b, "route", str_ty, quote { $(route_of)($ctx) }, act)
+    let context_param = std.meta.ParamSig { name: "ctx", ty: context_ty, convention: .Read, attrs: [], refined: .None }
+    std.meta.items(b, [
+        std.meta.Item.Fn { name: "${info.name}.endpoints", params: [], return_type: list_ty, needs: [], overflow: .Default, body: build },
+        std.meta.Item.Fn { name: "${info.name}.handle", params: [context_param], return_type: option_response, needs, overflow: .Default, body: handle },
+    ])
+}

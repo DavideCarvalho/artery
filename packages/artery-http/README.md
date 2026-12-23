@@ -168,6 +168,8 @@ duration because `dispatch` takes no clock. There is no `error` event: handlers 
 - `safe_decode_uri` splits the pathname/query at the first `?`, `#` or (when
   enabled) `;`, and decodes unreserved percent bytes while preserving reserved
   bytes that JavaScript `decodeURI` keeps encoded.
+- `QueryParams.parse` reads the first 1,000 values and ignores a key with more than 8
+  brackets. An index of more than 18 digits is a name.
 - Request `url()` includes the query string; `pathname()` is the decoded path.
 
 ## Deliberately omitted

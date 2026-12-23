@@ -1,0 +1,212 @@
+namespace artery.controller
+
+/// Why an action did not answer. The variant picks the status; `message` is told to the caller,
+/// so put nothing private in it.
+@derive(Eq, Show)
+pub enum Failure {
+    /// 404
+    NotFound { message: str }
+    /// 403
+    Forbidden { message: str }
+    /// 401
+    Unauthorized { message: str }
+    /// 409
+    Conflict { message: str }
+    /// 422
+    Unprocessable { message: str }
+    /// 429
+    TooMany { message: str }
+    /// 500. Something broke, and the caller hears only that.
+    Broken
+}
+
+/// Runs what fails in its own way, such as a database call written `{ => try Post.find(id) }`,
+/// and fails `Failure.Broken` for any failure of it. The cause is dropped: log it inside `run`
+/// if you need it.
+pub fn or_broken<T, E>(run: () -> Result<T, E>) -> T fails { Failure } {
+    match move run() {
+        .Ok(value) => value
+        .Err(_) => fail Failure.Broken
+    }
+}
+
+/// The most bytes of a body that is read. A longer one answers 413.
+pub const MAX_BODY_BYTES: u64 = 1_048_576
+
+/// What an action takes from the request.
+@derive(Eq)
+pub struct EndpointInput {
+    /// `params`, `query`, `body`, `headers` or `cookies`: the name of the parameter.
+    pub source: str
+    /// JSON Schema of what is read, with its rules. Header fields keep their Blood names.
+    pub schema: std.json.Value
+    /// The body and the path are always required; the others when one of their fields is.
+    pub required: bool
+}
+
+/// One named value of the path, the query string, the headers or the cookies.
+@derive(Eq)
+pub struct Parameter {
+    /// The name on the wire: a header field `x_request_id` is `x-request-id`.
+    pub name: str
+    /// `path`, `query`, `header` or `cookie`.
+    pub in: str
+    pub required: bool
+    pub schema: std.json.Value
+    pub description: str
+}
+
+/// One action and its route.
+@derive(Eq)
+pub struct Endpoint {
+    /// `GET`, `POST`, `PUT`, `PATCH` or `DELETE`.
+    pub method: str
+    /// As the router writes it: `/posts/:slug`.
+    pub path: str
+    /// The operation's name, `show`.
+    pub action: str
+    /// The service's name in lower snake case, `posts`.
+    pub service: str
+    /// The operation's doc comment.
+    pub doc: str
+    pub summary: str
+    /// The status of a good answer. 0 when the action builds its own response.
+    pub status: u16
+    pub deprecated: bool
+    /// The `tag` key, or the service's name.
+    pub tag: str
+    /// In the order of the operation's parameters.
+    pub inputs: Vec<EndpointInput> = []
+    /// JSON Schema of a good answer. `None` for `()` and for an `HttpResponse`.
+    pub answer: Option<std.json.Value> = .None
+    /// Whether it may fail with `Failure`.
+    pub fails: bool
+    /// Whether it returns an `Option`, whose `None` answers 404.
+    pub missing: bool
+}
+
+/// The route name, `posts.show`.
+pub fn Endpoint.id(e: Endpoint) -> str { "${e.service}.${e.action}" }
+
+/// The schema of the body, when the action takes one.
+pub fn Endpoint.body(e: Endpoint) -> Option<std.json.Value> {
+    for input in e.inputs { if input.source == "body" { return .Some(input.schema.clone()) } }
+    .None
+}
+
+/// The inputs other than the body, one entry for each field.
+pub fn Endpoint.parameters(e: Endpoint) -> Vec<Parameter> {
+    let out: Vec<Parameter> = []
+    for input in e.inputs {
+        let place = if input.source == "params" { "path" } else if input.source == "query" { "query" }
+            else if input.source == "headers" { "header" } else if input.source == "cookies" { "cookie" } else { continue }
+        add_parameters(input, place, mut out)
+    }
+    out
+}
+
+priv fn add_parameters(input: EndpointInput, place: str, mut out: Vec<Parameter>) {
+    let .Some(properties) = input.schema.get_view("properties") else { return }
+    let .Object { keys, values } = properties else { return }
+    let required: Vec<str> = []
+    if input.schema.get_view("required") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items.get(i) is .Str { value } { required.push(value.clone()) }
+        }
+    }
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        let schema = std.json.object()
+        let description = ""
+        if values.get(i) is .Object { keys: names, values: parts } {
+            for j in 0..names.len() {
+                if names.get(j) == "description" {
+                    if parts.get(j) is .Str { value } { description = value.clone() }
+                } else {
+                    schema.push(names.get(j), parts.get(j))
+                }
+            }
+        }
+        // A field that refers to `$$defs` takes them along.
+        if input.schema.get_view("$$defs") is .Some(defs) && std.json.encode(values.get(i)).contains("\"$$ref\"") {
+            schema.push("$$defs", defs)
+        }
+        out.push(Parameter {
+            name: if place == "header" { header_name(key) } else { key.clone() }
+            in: place.clone()
+            required: place == "path" || required.contains(key)
+            schema: schema.finish()
+            description
+        })
+    }
+}
+
+priv fn header_name(field: str) -> str { field.replace("_", "-") }
+
+/// The statuses the endpoint can answer besides `status`, lowest first. A `Broken` or a
+/// `Failure` is only listed for an action that may fail; 404 and 405 of the router are not.
+pub fn Endpoint.failures(e: Endpoint) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let body = e.body().is_some()
+    if body { out.push(400) }
+    if e.fails { out.push(401); out.push(403) }
+    if e.fails || e.missing { out.push(404) }
+    if e.fails { out.push(409) }
+    if body { out.push(413); out.push(415) }
+    if !e.inputs.is_empty() || e.fails { out.push(422) }
+    if e.fails { out.push(429); out.push(500) }
+    out
+}
+
+// ---- routes ----
+
+/// The routes of the endpoints, named `posts.index`, to put in a `RouteGroup` (for middleware)
+/// or a router. A `GET` also answers `HEAD`.
+pub fn routes(lists: Vec<Vec<Endpoint>>) -> Vec<artery.http.Route> {
+    let out: Vec<artery.http.Route> = []
+    for list in lists {
+        for e in list {
+            let methods: Vec<str> = if e.method == "GET" { ["GET", "HEAD"] } else { [e.method.clone()] }
+            out.push(artery.http.Route.new(e.path, methods, artery.http.by_name).as(e.id()))
+        }
+    }
+    out
+}
+
+/// Adds the endpoints to a router you already have. Call `commit` after.
+/// Fails when two endpoints have the same method and path, whatever their params are called.
+pub fn add_to(mut router: artery.http.Router, lists: Vec<Vec<Endpoint>>) -> () fails { artery.http.RouterError } {
+    let seen: Set<str> = Set.new()
+    for list in lists {
+        for e in list {
+            if !seen.insert("${e.method} ${shape_of_path(e.path)}") {
+                fail artery.http.RouterError.DuplicateRoute { method: e.method.clone(), pattern: e.path.clone() }
+            }
+        }
+    }
+    let all = routes(lists)
+    for i in 0..all.len() {
+        let route = all[i].clone()
+        router.add(move route)
+    }
+}
+
+/// A committed router of the endpoints.
+pub fn router(lists: Vec<Vec<Endpoint>>) -> artery.http.Router fails { artery.http.RouterError } {
+    let out = artery.http.Router.new()
+    add_to(mut out, lists)?
+    out.commit()?
+    out
+}
+
+priv fn shape_of_path(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        out.push(if part.starts_with(":") { ":" } else { part.clone() })
+    }
+    std.text.join(out, "/")
+}
+
+/// What to answer when no service took the request: 404.
+pub fn not_found() -> artery.http.HttpResponse { message_response(404, "not found") }
