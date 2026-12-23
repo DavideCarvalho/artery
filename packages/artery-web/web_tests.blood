@@ -1,0 +1,148 @@
+namespace artery.web
+
+fn request(method: str, url: str, headers: Vec<(str, str)>) -> artery.http.HttpRequest fails { artery.http.HttpError } {
+    let out = artery.http.HttpRequest.create(method, url)?.with_header("host", "app.example.com")
+    for (name, value) in headers { out = out.with_header(name, value) }
+    out
+}
+
+fn asked_of(web: Web, made: artery.http.HttpRequest) -> Option<artery.http.HttpResponse> {
+    provide { artery.http.Outlet.Whole } { web.before(made) }
+}
+
+fn status(web: Web, made: artery.http.HttpRequest) -> u16 {
+    match asked_of(web, made) {
+        .Some(answer) => answer.get_status()
+        .None => 0
+    }
+}
+
+fn answered(found: Option<artery.http.HttpResponse>) -> artery.http.HttpResponse {
+    match found {
+        .Some(response) => response.clone()
+        .None => artery.http.HttpResponse.new()
+    }
+}
+
+fn shared() -> Web fails { WebError } {
+    Web.new().cors(Cors.new(["https://app.example.net"])?.credentials()?)
+}
+
+test "settings that protect nothing are refused when made" {
+    let any = Cors.new(["*"])?
+    let got: str = try { let _ = any.credentials()?; "kept" } catch { WebError.CredentialsWithAnyOrigin => "refused", WebError.Origin { .. } => "origin" }
+    assert got == "refused"
+    for bad in ["example.com", "https://", "https://a.com/path", "https://a.com/", "null", "https://a@b.com", "https://*.a.com", "https://a.com b"] {
+        let taken: bool = try { let _ = Cors.new([bad.clone()])?; true } catch { WebError.Origin { .. } => false, WebError.CredentialsWithAnyOrigin => true }
+        assert !taken
+    }
+}
+
+test "only this site changes state" {
+    let web = Web.new()
+    assert status(web, request("GET", "/", [("origin", "https://evil.example")])?) == 0
+    assert status(web, request("POST", "/", [])?) == 0
+    assert status(web, request("POST", "/", [("origin", "https://app.example.com")])?) == 0
+    assert status(web, request("POST", "/", [("origin", "https://EVIL.example")])?) == 403
+    assert status(web, request("POST", "/", [("origin", "null")])?) == 403
+    assert status(web, request("POST", "/", [("origin", "https://app.example.com.evil.example")])?) == 403
+    assert status(web, request("POST", "/", [("origin", "https://app.example.com:8443")])?) == 403
+    for site in ["cross-site", "same-site"] {
+        assert status(web, request("DELETE", "/", [("sec-fetch-site", site.clone())])?) == 403
+        assert status(web, request("PUT", "/", [("sec-fetch-site", site.clone()), ("origin", "https://app.example.com")])?) == 403
+    }
+    assert status(web, request("POST", "/", [("sec-fetch-site", "same-origin"), ("origin", "https://proxied.example")])?) == 0
+    assert status(web, request("POST", "/", [("sec-fetch-site", "none")])?) == 0
+    // A form field cannot turn a POST into a method that is not checked.
+    let spoofed = request("POST", "/?_method=GET", [("origin", "https://evil.example")])?
+    assert status(web, spoofed) == 403
+}
+
+test "trusted and exempt" {
+    let web = Web.new().trust("https://pay.example")?.exempt("/hooks/*").exempt("/return")
+    let from: Vec<(str, str)> = [("origin", "https://pay.example"), ("sec-fetch-site", "cross-site")]
+    assert status(web, request("POST", "/x", from)?) == 0
+    let evil: Vec<(str, str)> = [("origin", "https://evil.example")]
+    assert status(web, request("POST", "/hooks/a", evil)?) == 0
+    assert status(web, request("POST", "/return", evil)?) == 0
+    assert status(web, request("POST", "/returned", evil)?) == 403
+    assert status(web, request("POST", "/hooks", evil)?) == 403
+    assert status(web, request("POST", "/hooks/../x", evil)?) == 403
+    assert status(web, request("POST", "/hooks/%2e%2e/x", evil)?) == 403
+}
+
+test "an allowed origin writes with its cookies only when it may read with them" {
+    let cross: Vec<(str, str)> = [("origin", "https://app.example.net"), ("sec-fetch-site", "cross-site"), ("cookie", "s=1")]
+    assert status(shared()?, request("POST", "/", cross)?) == 0
+    let plain = Web.new().cors(Cors.new(["https://app.example.net"])?)
+    assert status(plain, request("POST", "/", cross)?) == 403
+    let open = Web.new().cors(Cors.new(["*"])?)
+    assert status(open, request("POST", "/", cross)?) == 403
+    let bearer: Vec<(str, str)> = [("origin", "https://any.example"), ("sec-fetch-site", "cross-site"), ("authorization", "Bearer t")]
+    assert status(open, request("POST", "/", bearer)?) == 0
+    let basic: Vec<(str, str)> = [("origin", "https://any.example"), ("sec-fetch-site", "cross-site"), ("authorization", "Basic dXNlcjpwdw==")]
+    assert status(open, request("POST", "/", basic)?) == 403
+}
+
+test "preflights are answered, and refused from elsewhere" {
+    let web = shared()?
+    let asked: Vec<(str, str)> = [("origin", "https://app.example.net"), ("access-control-request-method", "PUT"), ("access-control-request-headers", "Content-Type, X-CSRF-Token")]
+    let answer = answered(asked_of(web, request("OPTIONS", "/posts/1", asked)?))
+    assert answer.get_status() == 204
+    assert answer.get_header("access-control-allow-origin") == .Some("https://app.example.net")
+    assert answer.get_header("access-control-allow-credentials") == .Some("true")
+    assert answer.get_header("access-control-max-age") == .Some("600")
+    assert (answer.get_header("vary") ?? "").contains("Origin")
+    let other: Vec<(str, str)> = [("origin", "https://evil.example"), ("access-control-request-method", "PUT")]
+    let refused = answered(asked_of(web, request("OPTIONS", "/", other)?))
+    assert refused.get_status() == 403
+    assert !refused.has_header("access-control-allow-origin")
+    let header: Vec<(str, str)> = [("origin", "https://app.example.net"), ("access-control-request-method", "PUT"), ("access-control-request-headers", "x-evil")]
+    assert status(web, request("OPTIONS", "/", header)?) == 403
+    // Not a preflight: the router's business.
+    assert status(web, request("OPTIONS", "/", [])?) == 0
+    assert status(Web.new(), request("OPTIONS", "/", other)?) == 0
+}
+
+test "answers carry the headers, and an answer's own win" {
+    let web = shared()?.header("x-frame-options", "SAMEORIGIN").header("referrer-policy", "").hsts(60)
+    let made = request("GET", "/", [("origin", "https://app.example.net")])?
+    let out = web.after(made, artery.http.HttpResponse.new().header("vary", "Accept").header("content-security-policy", "default-src 'self'").text("x"))
+    assert out.get_header("x-content-type-options") == .Some("nosniff")
+    assert out.get_header("x-frame-options") == .Some("SAMEORIGIN")
+    assert out.get_header("referrer-policy").is_none()
+    assert out.get_header("content-security-policy") == .Some("default-src 'self'")
+    assert out.get_header("strict-transport-security") == .Some("max-age=60; includeSubDomains")
+    assert out.get_header("vary") == .Some("Accept, Origin")
+    assert out.get_header("access-control-allow-origin") == .Some("https://app.example.net")
+    let stranger = web.after(request("GET", "/", [("origin", "https://evil.example")])?, artery.http.HttpResponse.new())
+    assert !stranger.has_header("access-control-allow-origin")
+    assert stranger.get_header("vary") == .Some("Origin")
+}
+
+test "a form needs the token of its cookie" {
+    let web = Web.new().forms()
+    let token = provide { std.sys.Random.Fixed } { form_token(request("GET", "/", [])?) }
+    assert token.value.len() == 64
+    let page = token.keep(artery.http.HttpResponse.new().html(token.input()))
+    let cookie = page.get_header("set-cookie") ?? ""
+    assert cookie.starts_with("__Host-csrf=${token.value};") && cookie.contains("; Secure") && cookie.contains("SameSite=Lax")
+    let form: Vec<(str, str)> = [("content-type", "application/x-www-form-urlencoded"), ("cookie", "__Host-csrf=${token.value}")]
+    let bare = request("POST", "/", form)?
+    assert status(web, bare) == 403
+    let fields: Map<str, artery.http.QueryValue> = Map.new()
+    fields.insert("_csrf", artery.http.QueryValue.Str(token.value.clone()))
+    let right = bare.clone().with_body(fields)
+    assert status(web, right) == 0
+    assert status(web, bare.clone().with_header("x-csrf-token", token.value)) == 0
+    assert status(web, bare.clone().with_header("x-csrf-token", "0000")) == 403
+    // Without the cookie the field alone says nothing, and a cookie with no `__Host-` neither.
+    assert status(web, right.clone().with_header("cookie", "csrf=${token.value}")) == 403
+    assert status(web, right.clone().with_header("cookie", "")) == 403
+    // JSON cannot be posted by another site's page without asking first.
+    assert status(web, request("POST", "/", [("content-type", "application/json")])?) == 0
+    assert status(web, request("POST", "/", [("content-type", "text/plain")])?) == 403
+    let local = artery.http.HttpRequest.get("/")?.with_header("host", "127.0.0.1:3000")
+    let near = provide { std.sys.Random.Fixed } { form_token(local) }
+    assert (near.keep(artery.http.HttpResponse.new()).get_header("set-cookie") ?? "").starts_with("csrf=")
+}

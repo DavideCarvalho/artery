@@ -1,0 +1,303 @@
+namespace artery.http
+
+// `multipart/form-data` (RFC 7578): the body of a form with files. Everything in it comes
+// from the client, so every part is bounded and no name is used as it arrives.
+
+/// How much of a form is read. The whole body is already bounded by the server's `max_body`.
+@derive(Copy)
+pub struct UploadLimits {
+    /// The whole body, in bytes.
+    pub max_total: u64 = 10_485_760
+    /// One file.
+    pub max_file: u64 = 5_242_880
+    pub max_files: u64 = 10
+    /// Fields that are not files.
+    pub max_fields: u64 = 100
+    /// One field that is not a file.
+    pub max_field: u64 = 65_536
+    /// The headers of one part.
+    pub max_headers: u64 = 8_192
+}
+
+/// One file of a form.
+pub struct Upload {
+    /// The name of the form's input.
+    pub field: str
+    /// The file's name with no folders, control characters or leading dot, at most 100
+    /// bytes, never empty. Safe to show and to use inside a folder of yours; it may still
+    /// be a name already taken, so do not overwrite with it.
+    pub name: str
+    /// What the client says the file is. Anybody can say anything: look at `data` when it
+    /// matters.
+    pub claimed_type: str
+    pub data: Vec<u8>
+}
+
+pub fn Upload.len(u: Upload) -> u64 { u.data.len() }
+
+/// The text fields and files of a form, in the order they were sent.
+pub struct Multipart {
+    pub fields: Vec<(str, str)> = []
+    pub files: Vec<Upload> = []
+}
+
+/// The first text field called `name`.
+pub fn Multipart.field(m: Multipart, name: str) -> Option<str> {
+    for (key, value) in m.fields {
+        if key == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+/// Why a form was refused.
+@derive(Eq, Show)
+pub enum MultipartError {
+    /// The request is not `multipart/form-data`.
+    NotMultipart
+    Malformed { why: str }
+    /// A limit of `UploadLimits` was passed: `what` is its field name.
+    TooLarge { what: str, limit: u64 }
+}
+
+pub fn MultipartError.status(e: MultipartError) -> u16 {
+    match e {
+        .NotMultipart => 415
+        .Malformed { .. } => 400
+        .TooLarge { .. } => 413
+    }
+}
+
+/// Read the request's form. Fails on the first thing wrong, having kept nothing.
+pub fn HttpRequest.multipart(r: HttpRequest, limits: UploadLimits) -> Multipart fails { MultipartError } {
+    let boundary = boundary_of(r)?
+    if r.raw_body is .Some(text) {
+        let bytes = std.bytes.of_str(text)
+        return read_parts(bytes[0..bytes.len()], boundary, limits, true)?
+    }
+    read_parts(r.raw_bytes[0..r.raw_bytes.len()], boundary, limits, true)?
+}
+
+/// The text fields alone, without copying any file. The limits on files do not apply: no
+/// file is kept.
+pub fn HttpRequest.multipart_fields(r: HttpRequest, limits: UploadLimits) -> Vec<(str, str)> fails { MultipartError } {
+    let boundary = boundary_of(r)?
+    let read: Multipart = if r.raw_body is .Some(text) {
+        let bytes = std.bytes.of_str(text)
+        read_parts(bytes[0..bytes.len()], boundary, limits, false)?
+    } else {
+        read_parts(r.raw_bytes[0..r.raw_bytes.len()], boundary, limits, false)?
+    }
+    let Multipart { fields, files: _ } = move read
+    fields
+}
+
+/// For a server: put the text fields of a form where `input` looks, as for an urlencoded
+/// form. A form that cannot be read leaves `input` empty; `multipart` says why.
+pub fn HttpRequest.read_form_fields(mut r: HttpRequest) {
+    let limits = UploadLimits { max_total: std.u64.MAX, max_fields: MAX_QUERY_VALUES, max_field: std.u64.MAX }
+    let read: Option<Vec<(str, str)>> = try { r.multipart_fields(limits)? }
+    let .Some(fields) = move read else { return }
+    let out = std.bytes.Bytes.new()
+    for (name, value) in fields {
+        if !out.is_empty() { out.push_byte(38) }
+        out.push_str(encode_component(name))
+        out.push_byte(61)
+        out.push_str(encode_component(value))
+    }
+    let encoded: str = out.view_of().to_str() ?? ""
+    r.body_data = QueryParams.parse(encoded).root.clone()
+}
+
+priv fn bad(why: str) -> MultipartError { .Malformed { why: why.clone() } }
+
+/// `multipart/form-data; boundary=x`, quoted or not.
+priv fn boundary_of(r: HttpRequest) -> str fails { MultipartError } {
+    let header: str = r.header("content-type") ?? ""
+    if (r.content_type() ?? "") != "multipart/form-data" { fail MultipartError.NotMultipart }
+    let found = param_of(header, "boundary") ?? ""
+    if found.is_empty() || found.len() > 70 { fail bad("the boundary is missing or too long") }
+    for i in 0..found.len() {
+        let c = found.byte(i)
+        if c < 32 || c > 126 { fail bad("the boundary has a character that may not be in one") }
+    }
+    found
+}
+
+/// A parameter of a header such as `form-data; name="a"; filename="b.txt"`. Inside quotes
+/// `\"` and `\\` stand for the character; a `;` there is part of the value.
+priv fn param_of(header: str, wanted: str) -> Option<str> {
+    let n = header.len()
+    let i: u64 = 0
+    // The value before the first `;` has no name.
+    while i < n && header.byte(i) != 59 { i += 1 }
+    while i < n {
+        i += 1
+        while i < n && (header.byte(i) == 32 || header.byte(i) == 9) { i += 1 }
+        let start = i
+        while i < n && header.byte(i) != 61 && header.byte(i) != 59 { i += 1 }
+        if i >= n || header.byte(i) == 59 { continue }
+        let named = header[start..i].trim().eq_ignore_ascii_case(wanted)
+        i += 1
+        let value = std.bytes.Bytes.new()
+        if i < n && header.byte(i) == 34 {
+            i += 1
+            while i < n && header.byte(i) != 34 {
+                if header.byte(i) == 92 && i + 1 < n && (header.byte(i + 1) == 34 || header.byte(i + 1) == 92) { i += 1 }
+                value.push_byte(header.byte(i))
+                i += 1
+            }
+            // No closing quote: the header is cut.
+            if i >= n { return .None }
+            while i < n && header.byte(i) != 59 { i += 1 }
+        } else {
+            while i < n && header.byte(i) != 59 {
+                value.push_byte(header.byte(i))
+                i += 1
+            }
+        }
+        if named {
+            let text: str = value.view_of().to_str() ?? ""
+            return .Some(text.trim().clone())
+        }
+    }
+    .None
+}
+
+/// Whether `needle` is in `body` at `at`.
+priv fn at_is(body: [u8], at: u64, needle: [u8]) -> bool {
+    if at > body.len() || body.len() - at < needle.len() { return false }
+    for i in 0..needle.len() {
+        if body[at + i] != needle[i] { return false }
+    }
+    true
+}
+
+/// Where `needle` first is, from `from` on. `needle` is not empty.
+priv fn find_from(body: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if body.len() < needle.len() { return .None }
+    let first = needle[0]
+    let last = body.len() - needle.len()
+    let at = from
+    while at <= last {
+        if body[at] == first && at_is(body, at, needle) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn read_parts(body: [u8], boundary: str, limits: UploadLimits, keep_files: bool) -> Multipart fails { MultipartError } {
+    if body.len() > limits.max_total { fail MultipartError.TooLarge { what: "max_total", limit: limits.max_total } }
+    let dash = std.bytes.of_str("--$boundary")
+    let between = std.bytes.of_str("\r\n--$boundary")
+    let blank = std.bytes.of_str("\r\n\r\n")
+    let line_end = std.bytes.of_str("\r\n")
+    let two_dashes = std.bytes.of_str("--")
+    let fields: Vec<(str, str)> = []
+    let files: Vec<Upload> = []
+    let file_count: u64 = 0
+    // The first boundary opens the body, or follows a preamble.
+    let at: u64 = if at_is(body, 0, dash[0..dash.len()]) {
+        dash.len()
+    } else {
+        let .Some(found) = find_from(body, between[0..between.len()], 0) else { fail bad("no boundary in the body") }
+        found + between.len()
+    }
+    loop {
+        // `--` closes the form; a line end opens a part.
+        if at_is(body, at, two_dashes[0..2]) { break }
+        while at < body.len() && (body[at] == 32 || body[at] == 9) { at += 1 }
+        if !at_is(body, at, line_end[0..2]) { fail bad("a boundary is not followed by a line end") }
+        at += 2
+        // A part without headers has no name, so this also refuses it.
+        let room = std.num.min<u64>(body.len(), std.u64.saturating_add(at, std.u64.saturating_add(limits.max_headers, 4)))
+        let .Some(head_end) = find_from(body[0..room], blank[0..blank.len()], at) else {
+            if room < body.len() { fail MultipartError.TooLarge { what: "max_headers", limit: limits.max_headers } }
+            fail bad("the headers of a part do not end")
+        }
+        let head = std.text.from_utf8_lossy(body[at..head_end])
+        let start = head_end + 4
+        let .Some(end) = find_from(body, between[0..between.len()], start) else { fail bad("the last boundary is missing") }
+        at = end + between.len()
+
+        let disposition = ""
+        let kind = ""
+        let seen: u64 = 0
+        for line in head.split("\r\n") {
+            let colon: u64 = line.find(":") ?? 0
+            if colon == 0 { fail bad("a header of a part has no name") }
+            let name: str = line[0..colon].trim().clone()
+            let value: str = line[colon + 1..line.len()].trim().clone()
+            if name.eq_ignore_ascii_case("content-disposition") {
+                seen += 1
+                disposition = value
+            } else if name.eq_ignore_ascii_case("content-type") {
+                kind = value
+            }
+        }
+        if seen != 1 { fail bad("a part needs one content-disposition") }
+        let .Some(field) = param_of(disposition, "name") else { fail bad("a part has no name") }
+        let size = end - start
+        match param_of(disposition, "filename") {
+            .Some(sent) => {
+                // What a browser sends for a file input left empty.
+                if sent.is_empty() && size == 0 { continue }
+                if !keep_files { continue }
+                file_count += 1
+                if file_count > limits.max_files { fail MultipartError.TooLarge { what: "max_files", limit: limits.max_files } }
+                if size > limits.max_file { fail MultipartError.TooLarge { what: "max_file", limit: limits.max_file } }
+                let data = std.bytes.Bytes.with_capacity(size)
+                data.push_bytes(body[start..end])
+                files.push(Upload {
+                    field, name: safe_file_name(sent)
+                    claimed_type: if kind.is_empty() { "application/octet-stream" } else { kind }
+                    data: std.bytes.Bytes.into_vec(move data)
+                })
+            }
+            .None => {
+                if fields.len() >= limits.max_fields { fail MultipartError.TooLarge { what: "max_fields", limit: limits.max_fields } }
+                if size > limits.max_field { fail MultipartError.TooLarge { what: "max_field", limit: limits.max_field } }
+                let text: Option<str> = try { std.bytes.to_str(body[start..end])? }
+                let .Some(value) = move text else { fail bad("a field that is not a file is not UTF-8") }
+                fields.push((field, value))
+            }
+        }
+    }
+    Multipart { fields, files }
+}
+
+priv const MAX_NAME_BYTES: u64 = 100
+
+/// A name a client gave a file, made harmless: the last part of a path, without control,
+/// direction or reserved characters, not starting with a dot, at most 100 bytes.
+pub fn safe_file_name(sent: str) -> str {
+    let from: u64 = 0
+    for i in 0..sent.len() {
+        if sent.byte(i) == 47 || sent.byte(i) == 92 { from = i + 1 }
+    }
+    let kept = ""
+    for c in sent[from..sent.len()].chars() {
+        // Controls, then the characters that reorder or hide text on screen, then those no
+        // file system or shell takes kindly.
+        if c < 32 || (c >= 127 && c < 160) { continue }
+        if (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF { continue }
+        if c == 34 || c == 42 || c == 58 || c == 60 || c == 62 || c == 63 || c == 124 { continue }
+        std.text.push_char(mut kept, c)
+    }
+    let start: u64 = 0
+    while start < kept.len() && (kept.byte(start) == 46 || kept.byte(start) == 32) { start += 1 }
+    let end = kept.len()
+    while end > start && (kept.byte(end - 1) == 46 || kept.byte(end - 1) == 32) { end -= 1 }
+    let name: str = kept[start..end].clone()
+    if name.len() <= MAX_NAME_BYTES {
+        return if name.is_empty() { "file" } else { name }
+    }
+    // Keep the extension, which says what opens it.
+    let dot = name.len()
+    for i in 0..name.len() { if name.byte(i) == 46 { dot = i } }
+    let ending: str = if name.len() - dot <= 16 { name[dot..name.len()].clone() } else { "" }
+    let cut = MAX_NAME_BYTES - ending.len()
+    // Never in the middle of a character.
+    while cut > 0 && name.byte(cut) >= 128 && name.byte(cut) < 192 { cut -= 1 }
+    let stem: str = name[0..cut].clone()
+    "$stem$ending"
+}

@@ -61,7 +61,8 @@ packages/
   artery-login/              artery.login               accounts: sign up, sign in, password reset
   artery-login-sql/          artery.login.sql           accounts in SQLite or PostgreSQL
   artery-session/            artery.session             session store, flash, cookies
-  artery-server/             artery.server              serves the router over HTTP
+  artery-server/             artery.server              serves the router over HTTP, and static files
+  artery-web/                artery.web                 CORS, CSRF and security headers
   artery-config-sql/         artery.config.sql          config versions in a database
   artery-flags-sql/          artery.flags.sql           flags with versions in a database
   artery-authz-sql/          artery.authz.sql           roles and permissions in a database
@@ -152,7 +153,7 @@ which includes every test that records events.
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
-| HTTP | `artery.http` | 54 | 44, 10 refused | 0 | kernel/server runtime, body parsers/uploads, signed cookies, Lucid, IoC |
+| HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
 | Inertia | `artery.inertia` | 27 | 26, 1 refused | 0 | SSR runtime, Vite, page types, browser helpers |
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
@@ -182,15 +183,16 @@ which includes every test that records events.
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| Server | `artery.server` | 24 | 3, 21 refused | 0 | TLS, HTTP/2, uploads, sockets answered by other threads |
+| Server | `artery.server` | 28 | 3, 25 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
 | ORM | `artery.orm` | 94 | 6, 88 refused | 0 | pivot extras, grouped counts, row locks, down migrations |
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
 | Durable in SQL | `artery.durable.sql` | 34 | 1, 33 refused | 0 | MySQL, a scheduler, renewing a lease during a step |
-| Controller | `artery.controller` | 22 | 22 | 0 | path prefix, uploads, form bodies, CSRF |
+| Controller | `artery.controller` | 27 | 26, 1 refused | 0 | path prefix, streamed uploads |
 | Validation | `artery.validate` | 21 | 21 | 0 | regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
+| Web | `artery.web` | 7 | 7 | 0 | per-path CORS, tokens tied to a session |
 | Payments in SQL | `artery.payments.sql` | 52 | 0, 52 refused | 0 | MySQL, pruning |
 | Stripe | `artery.payments.stripe` | 20 | 7, 13 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
 | Claude | `artery.ai.anthropic` | 27 | 22, 5 refused | 0 | images, server tools, Bedrock, batches |
@@ -210,7 +212,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 49 built-in modules.
+is, the event bus, and a reference page for each of the 50 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md

@@ -100,6 +100,8 @@ struct Room {
     queued: Vec<Waiting>
     flights: Map<u64, Flight>
     places: Vec<Place>
+    /// One per thread: what the head of the request it has must carry.
+    covers: Vec<artery.http.Headers>
     /// Threads that found nothing to do and have not been called since, the last one at the end.
     idle: Vec<u64> = []
     /// Requests a thread has now.
@@ -135,12 +137,14 @@ fn Desk.new(crew: Crew, live: bool) -> Desk {
     let bells: Vec<std.sync.Semaphore> = []
     let space: Vec<std.sync.Semaphore> = []
     let places: Vec<Place> = []
+    let covers: Vec<artery.http.Headers> = []
     for _ in 0..crew.threads {
         bells.push(std.sync.Semaphore.new(0))
         space.push(std.sync.Semaphore.new(0))
         places.push(Place {})
+        covers.push(artery.http.Headers.new())
     }
-    let room = Room { wake: .None, done: [], asked: [], piped: [], queued: [], flights: Map.new(), places, crew: crew.threads }
+    let room = Room { wake: .None, done: [], asked: [], piped: [], queued: [], flights: Map.new(), places, covers, crew: crew.threads }
     Desk {
         inner: std.sync.Shared.new(DeskInner {
             bells, space, threads: crew.threads, waiting: crew.waiting, live, room: std.sync.Mutex.new(room)
@@ -237,6 +241,8 @@ fn Desk.take(d: Desk, seat: u64) -> Option<(u64, Job)> {
         let .Some(Waiting { id, job }) = move next else { return .None }
         r.running += 1
         r.places[seat] = Place { id }
+        // Never the headers of the request before.
+        r.covers[seat] = artery.http.Headers.new()
         if r.flights.remove(id) is .Some(f) {
             f.seat = seat
             r.flights.insert(id, f)
@@ -284,7 +290,7 @@ fn Desk.finish(d: Desk, seat: u64, id: u64, mut reply: Option<Answer>) {
 /// `finish` for a `Job.Odd`, whose answer is always whole.
 fn Desk.finish_odd(d: Desk, seat: u64, id: u64, meta: http.RequestMeta, flight: http.FlightId, minor: u8, response: artery.http.HttpResponse) {
     let status = response.get_status()
-    let body = response.body_text()
+    let body = response.body_bytes()
     d.room(|mut r: Room| {
         if r.release(seat, id) is .Some(f) && !f.gone {
             let has_body = !body.is_empty() && status >= 200 && status != 204 && status != 304
@@ -294,8 +300,7 @@ fn Desk.finish_odd(d: Desk, seat: u64, id: u64, meta: http.RequestMeta, flight: 
                 conn: f.conn, meta, status: code, headers: move headers, head_only: f.head, minor, has_body
             })
             if has_body && !f.head {
-                let chunk: Vec<u8> = []
-                for byte in std.bytes.of_str(body) { chunk.push(byte) }
+                let chunk = std.mem.replace<Vec<u8>>(mut body, [])
                 r.piped.push(http.PipeAction.Chunk { conn: f.conn, meta, flight, chunk: move chunk, done: true, minor })
             }
         }
@@ -435,7 +440,7 @@ fn Seat.turns(s: Seat, mark: () -> Option<u64>) needs { Site } {
                     let answer: Answer = match read_request(req) {
                         .Ok(request) => {
                             let response = Site.answer(request)
-                            if live { live_answer(request, response, mark) } else { Answer.Whole { outcome: .Reply(write_response(response)) } }
+                            if live { live_answer(request, move response, mark) } else { Answer.Whole { outcome: .Reply(write_response(move response)) } }
                         }
                         .Err(status) => Answer.Whole { outcome: .Reply(http.Response.status(status)) }
                     }
@@ -474,13 +479,13 @@ fn refused(status: u16, reason: str) -> artery.http.HttpResponse {
 }
 
 /// What a thread of `serve_live_many` does with what its `Site` said.
-fn live_answer(request: artery.http.HttpRequest, response: artery.http.HttpResponse, mark: () -> Option<u64>) -> Answer {
+fn live_answer(request: artery.http.HttpRequest, move response: artery.http.HttpResponse, mark: () -> Option<u64>) -> Answer {
     if asks_socket(response) {
         return .Whole { outcome: status_reply(500, socket_advice(request)) }
     }
     let wanted = artery.sse.requested(response)
     let .Some(stream) = move wanted else {
-        return .Whole { outcome: .Reply(write_response(response)) }
+        return .Whole { outcome: .Reply(write_response(move response)) }
     }
     let .Some(last) = mark() else {
         return .Whole { outcome: status_reply(500, "call Seat.attend_live, not Seat.attend, to open event streams") }
@@ -493,6 +498,10 @@ fn live_answer(request: artery.http.HttpRequest, response: artery.http.HttpRespo
     let text: str = start.view_of().to_str() ?? ""
     let parting = write_response(response.clone().remove_header(artery.sse.MARKER).send(text))
     .Stream { ask: StreamAsk { get, stream: move stream, head: move head, resume, mark: last, parting: move parting } }
+}
+
+fn Desk.cover(d: Desk, seat: u64, headers: artery.http.Headers) {
+    d.room(|mut r: Room| { r.covers[seat] = headers.clone() })
 }
 
 /// Send `head` now. False when this answer cannot go in pieces.
@@ -508,7 +517,8 @@ fn Desk.open(d: Desk, seat: u64, head: artery.http.HttpResponse) -> bool {
         if !f.gone {
             let status = head.get_status()
             f.mute = f.head || status < 200 || status == 204 || status == 304
-            r.hand(f.conn, http.Outcome.Pull { head: carried_head(status, head, false), flight: http.FlightId.new(id) })
+            let full = artery.http.covered(head.clone(), r.covers[seat])
+            r.hand(f.conn, http.Outcome.Pull { head: carried_head(status, full, false), flight: http.FlightId.new(id) })
         }
         r.flights.insert(id, f)
         true
@@ -585,6 +595,7 @@ pub layer Outlet.At(seat: Seat): artery.http.Outlet {
     fn write(text: str) -> bool { seat.desk.write(seat.number, text) }
     fn gone() -> bool { seat.desk.gone(seat.number) }
     fn close(complete: bool) -> () { seat.desk.close(seat.number, complete) }
+    fn cover(headers: artery.http.Headers) -> () { seat.desk.cover(seat.number, headers) }
 }
 
 /// Provides `Broadcast` to a thread of `serve_live_many`: it forwards to the one around

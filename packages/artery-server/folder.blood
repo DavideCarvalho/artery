@@ -1,0 +1,376 @@
+namespace artery.server
+
+// A folder of files under a path. Everything about a request's path is hostile: it may
+// only name an ordinary file below the folder, reached without a symbolic link, with no
+// part that starts with a dot.
+
+/// Files of a folder, served under a path. Ask it from your `Site`, before the router:
+///
+/// ```
+/// if assets.answer(request) is .Some(found) { return found }
+/// ```
+pub struct Folder {
+    priv prefix: str
+    priv root: str
+    priv cache: str = "no-cache"
+    priv forever: Vec<str> = []
+    priv fallback: str = ""
+    priv kept_out: Vec<str> = []
+    priv most: u64 = 33_554_432
+}
+
+/// The files of `root`, a directory, under `prefix`, such as `/assets` or `/`. A relative
+/// `root` is from where the program was started.
+pub fn Folder.at(prefix: str, root: str) -> Folder {
+    let cut: str = if prefix.ends_with("/") { prefix[0..prefix.len() - 1].clone() } else { prefix.clone() }
+    Folder { prefix: cut, root: root.clone() }
+}
+
+/// Files below `under`, such as `assets/`, never change once published, because their names
+/// hold a hash: browsers keep them a year without asking. Say it only of such names.
+pub fn Folder.immutable(move f: Folder, under: str) -> Folder {
+    f.forever.push(if under.starts_with("/") { under[1..under.len()].clone() } else { under.clone() })
+    f
+}
+
+/// The `Cache-Control` of the other files. Without it, `no-cache`: kept, and asked about.
+pub fn Folder.cache(move f: Folder, value: str) -> Folder {
+    f.cache = value.clone()
+    f
+}
+
+/// For a single-page app: a browser asking for a page that is no file here gets `file`,
+/// a path inside the folder. Only requests that accept `text/html` do, so a missing
+/// picture or script is still not found.
+pub fn Folder.fallback(move f: Folder, file: str) -> Folder {
+    f.fallback = file.clone()
+    f
+}
+
+/// Leave the paths under `prefix`, such as `/api`, to others, fallback included.
+pub fn Folder.except(move f: Folder, prefix: str) -> Folder {
+    f.kept_out.push(prefix.clone())
+    f
+}
+
+/// The most bytes read for one answer, 32 MiB without it. A file is read whole into memory,
+/// by each request that asks for it; a range of a larger one is still served.
+pub fn Folder.max_file(move f: Folder, bytes: u64) -> Folder {
+    f.most = bytes
+    f
+}
+
+/// Fails when the folder is not there to be served. Call it when the app starts.
+pub fn Folder.check(f: Folder) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(f.root)?
+    let found = std.sys.Fs.stat(real)?
+    if found.kind != .Dir { fail std.sys.io(std.sys.IoKind.Invalid, f.root) }
+}
+
+/// What the folder says to `request`, or `None` when it has nothing for it: another path,
+/// a method that does not read, or no such file.
+pub fn Folder.answer(f: Folder, request: artery.http.HttpRequest) -> Option<artery.http.HttpResponse> needs { std.sys.Fs } {
+    let method: str = request.intended()
+    if method != "GET" && method != "HEAD" { return .None }
+    let path: str = request.pathname()
+    if !under(path, f.prefix) { return .None }
+    for other in f.kept_out {
+        if under(path, other) { return .None }
+    }
+    let rest: str = path[f.prefix.len()..path.len()].clone()
+    let slashed = rest.ends_with("/")
+    let .Some(parts) = parts_of(rest) else { return .None }
+    let .Some(root) = real_path(f.root) else { return .None }
+    let below = std.text.join(parts, "/")
+
+    let kind = if parts.is_empty() { Option<std.sys.FileKind>.Some(.Dir) } else { kind_of(root, below) }
+    if kind is .Some(.Dir) {
+        let index: str = if below.is_empty() { "index.html" } else { "$below/index.html" }
+        if kind_of(root, index) is .Some(.File) {
+            // Relative links of the page only work below a path that ends with `/`.
+            if !slashed && !path.is_empty() { return .Some(to_folder(f, parts, request)) }
+            return send_file(f, root, index, request)
+        }
+    } else if kind is .Some(.File) && !slashed {
+        return send_file(f, root, below, request)
+    }
+    if f.fallback.is_empty() || !(request.header("accept") ?? "").contains("text/html") { return .None }
+    send_file(f, root, f.fallback, request)
+}
+
+fn under(path: str, prefix: str) -> bool {
+    path.starts_with(prefix) && (prefix.is_empty() || path.len() == prefix.len() || path.byte(prefix.len()) == 47)
+}
+
+/// The names of the path below the prefix, or `None` when one may not be looked up.
+fn parts_of(rest: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if rest.is_empty() || rest == "/" { return .Some(out) }
+    if !rest.starts_with("/") { return .None }
+    let end = if rest.ends_with("/") { rest.len() - 1 } else { rest.len() }
+    let inside: str = rest[1..end].clone()
+    for sent in inside.split("/") {
+        let name = decode_reserved(sent)
+        // An empty name, `.`, `..` and dotfiles.
+        if name.is_empty() || name.starts_with(".") { return .None }
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if c < 32 || c == 127 || c == 47 || c == 92 { return .None }
+        }
+        out.push(name)
+    }
+    .Some(out)
+}
+
+/// The path arrives decoded but for the characters that mean something in a URL. Decode
+/// those, and only those: `%2F` becomes a `/`, which the caller refuses.
+fn decode_reserved(part: str) -> str {
+    if !part.contains("%") { return part.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < part.len() {
+        let c = part.byte(i)
+        if c == 37 && i + 2 < part.len() {
+            let found = (hex(part.byte(i + 1)), hex(part.byte(i + 2)))
+            if found.0 is .Some(high) && found.1 is .Some(low) {
+                let value = high * 16 + low
+                if "#$&+,/:;=?@".contains(one_char(value)) && value != 0 {
+                    out.push_byte(value)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.view_of().to_str() ?? ""
+}
+
+fn one_char(byte: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if byte < 128 { byte } else { 0 })
+    out.view_of().to_str() ?? ""
+}
+
+fn hex(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { .Some(c - 48) }
+    else if c >= 65 && c <= 70 { .Some(c - 55) }
+    else if c >= 97 && c <= 102 { .Some(c - 87) }
+    else { .None }
+}
+
+fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn joined(root: str, below: str) -> str {
+    if root == "/" { "/$below" } else { "$root/$below" }
+}
+
+/// What `below` is, when no part of the way to it is a symbolic link.
+fn kind_of(root: str, below: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let full = joined(root, below)
+    let .Some(real) = real_path(full) else { return .None }
+    if real != full { return .None }
+    try { .Some(std.sys.Fs.stat(full)?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn to_folder(f: Folder, parts: Vec<str>, request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+    // Built from the names that were checked, each encoded, so that it can only be a path
+    // of this server.
+    let to: str = f.prefix.clone()
+    for part in parts { std.text.push(mut to, "/${artery.http.encode_component(part)}") }
+    std.text.push(mut to, "/")
+    let query: str = request.query_string()
+    if !query.is_empty() && !query.contains("\r") && !query.contains("\n") { std.text.push(mut to, "?$query") }
+    artery.http.HttpResponse.new().redirect_with(to, 301)
+}
+
+/// The open file, what it is, and how much of it to send.
+fn send_file(f: Folder, root: str, below: str, request: artery.http.HttpRequest) -> Option<artery.http.HttpResponse> needs { std.sys.Fs } {
+    if kind_of(root, below) != .Some(std.sys.FileKind.File) { return .None }
+    let full = joined(root, below)
+    try {
+        // Non-blocking and not through a link, in case the name changed since it was looked at.
+        let found = std.sys.Fs.open(full, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        let (fd, at) = where_is(move found)
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let open = std.sys.Fs.stat_fd(fd)?
+        if open.kind != .File { return .None }
+        // A folder on the way may have been swapped for a link between the look and the
+        // open. The system knows where the open file really is; where it cannot say, look
+        // again and compare.
+        match at {
+            .Some(real) => if real != full { return .None }
+            .None => {
+                if kind_of(root, below) != .Some(std.sys.FileKind.File) { return .None }
+                if std.sys.Fs.stat(full)?.file_id() != open.file_id() { return .None }
+            }
+        }
+        .Some(reply(f, fd, open, below, request)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// The path of an open file as Linux tells it, or `None` where there is no `/proc`.
+fn where_is(move fd: std.os.Fd) -> (std.os.Fd, Option<str>) needs { std.sys.Fs } {
+    let number = std.os.into_raw(move fd)
+    let asked = "/proc/self/fd/$number"
+    // A path that names nothing comes back as it was asked: that says nothing about the file.
+    let at: Option<str> = match real_path(asked) {
+        .Some(real) => if real == asked { .None } else { .Some(real.clone()) }
+        .None => .None
+    }
+    (std.os.from_raw(number), at)
+}
+
+/// Which bytes a `Range` header asks for.
+@derive(Copy)
+enum Wanted {
+    All
+    Part { from: u64, to: u64 }
+    Beyond
+}
+
+/// One range of `bytes`. Anything else, several ranges among it, is answered whole.
+fn range_of(header: str, size: u64) -> Wanted {
+    if !header.starts_with("bytes=") { return .All }
+    let spec: str = header[6..header.len()].trim().clone()
+    let dash: u64 = spec.find("-") ?? spec.len()
+    if dash == spec.len() || spec.contains(",") { return .All }
+    let first: str = spec[0..dash].clone()
+    let last: str = spec[dash + 1..spec.len()].clone()
+    if first.is_empty() {
+        let .Some(tail) = count(last) else { return .All }
+        if tail == 0 || size == 0 { return .Beyond }
+        return .Part { from: size - std.num.min<u64>(tail, size), to: size - 1 }
+    }
+    let .Some(from) = count(first) else { return .All }
+    let asked: Option<u64> = if last.is_empty() { .Some(std.u64.MAX) } else { count(last) }
+    let .Some(to) = asked else { return .All }
+    if to < from { return .All }
+    if from >= size { return .Beyond }
+    .Part { from, to: std.num.min<u64>(to, size - 1) }
+}
+
+/// Digits and nothing else; a number too large to hold is as large as one can be.
+fn count(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let out: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { return .None }
+        out = std.u64.saturating_add(std.u64.saturating_mul(out, 10), (c - 48).to_u64())
+    }
+    .Some(out)
+}
+
+/// Whether `header`, an `If-None-Match`, names the file as it is.
+fn names_tag(header: str, tag: str) -> bool {
+    for one in header.split(",") {
+        let sent: str = one.trim().clone()
+        if sent == "*" { return true }
+        let strong: str = if sent.starts_with("W/") { sent[2..sent.len()].clone() } else { sent }
+        if strong == tag { return true }
+    }
+    false
+}
+
+fn unchanged(request: artery.http.HttpRequest, tag: str, seconds: u64) -> bool {
+    // With a tag, the date says nothing more (RFC 9110).
+    if request.header("if-none-match") is .Some(sent) { return names_tag(sent, tag) }
+    let .Some(since) = request.header("if-modified-since") else { return false }
+    let .Some(at) = http.parse_date(since) else { return false }
+    at.ns >= 0 && seconds <= (at.ns / 1_000_000_000).to_u64()
+}
+
+fn reply(f: Folder, fd: std.os.Fd, open: std.sys.Stat, below: str, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ns: u64 = if open.modified.ns > 0 { open.modified.ns.to_u64() } else { 0 }
+    let seconds = ns / 1_000_000_000
+    let tag = "\"${open.len}-$ns\""
+    let changed = artery.http.http_date(seconds)
+    let keep = false
+    for under_it in f.forever {
+        if below.starts_with(under_it) { keep = true }
+    }
+    let cache: str = if keep { "public, max-age=31536000, immutable" } else { f.cache.clone() }
+    let out = artery.http.HttpResponse.new()
+        .header("etag", tag)
+        .header("last-modified", changed)
+        .header("cache-control", cache)
+        .header("accept-ranges", "bytes")
+        .header("x-content-type-options", "nosniff")
+    if unchanged(request, tag, seconds) { return out.status(304) }
+    let out = out.header("content-type", content_type_of(below))
+
+    let get = request.intended() == "GET"
+    let wanted: Wanted = if !get { .All } else {
+        match request.header("range") {
+            // A range of a file that changed since the client saw it would be spliced wrong.
+            .Some(sent) => if (request.header("if-range") ?? tag) == tag || request.header("if-range") == .Some(changed.clone()) {
+                range_of(sent, open.len)
+            } else { .All }
+            .None => .All
+        }
+    }
+    let (from, length, status): (u64, u64, u64) = match wanted {
+        .All => (0, open.len, 200)
+        .Part { from, to } => (from, to - from + 1, 206)
+        .Beyond => return out.status(416).header("content-range", "bytes */${open.len}").text("range not satisfiable")
+    }
+    if length > f.most { return out.remove_header("etag").remove_header("cache-control").status(500).text("this file is too large to serve") }
+    let body = std.bytes.Bytes.with_capacity(length)
+    while body.len() < length {
+        if std.sys.Fs.read_at(fd, from + body.len(), length - body.len(), mut body)? == 0 {
+            // It was cut while being read.
+            fail std.sys.io(std.sys.IoKind.Invalid, below)
+        }
+    }
+    let out = if status == 206 { out.header("content-range", "bytes $from-${from + length - 1}/${open.len}") } else { out }
+    out.status(status.to_u16()).bytes(std.bytes.Bytes.into_vec(move body))
+}
+
+/// The `Content-Type` a file is sent with, from its extension.
+pub fn content_type_of(name: str) -> str {
+    let dot = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == 46 { dot = i }
+        if name.byte(i) == 47 { dot = name.len() }
+    }
+    let ending = std.bytes.Bytes.new()
+    for i in dot..name.len() { ending.push_byte(std.text.ascii_lower(name.byte(i))) }
+    let found: str = ending.view_of().to_str() ?? ""
+    let kind = match found {
+        ".html" | ".htm" => "text/html; charset=utf-8"
+        ".css" => "text/css; charset=utf-8"
+        ".js" | ".mjs" => "text/javascript; charset=utf-8"
+        ".json" | ".map" => "application/json; charset=utf-8"
+        ".webmanifest" => "application/manifest+json; charset=utf-8"
+        ".txt" | ".md" => "text/plain; charset=utf-8"
+        ".csv" => "text/csv; charset=utf-8"
+        ".xml" => "application/xml; charset=utf-8"
+        ".svg" => "image/svg+xml"
+        ".png" => "image/png"
+        ".jpg" | ".jpeg" => "image/jpeg"
+        ".gif" => "image/gif"
+        ".webp" => "image/webp"
+        ".avif" => "image/avif"
+        ".ico" => "image/x-icon"
+        ".woff" => "font/woff"
+        ".woff2" => "font/woff2"
+        ".ttf" => "font/ttf"
+        ".otf" => "font/otf"
+        ".pdf" => "application/pdf"
+        ".wasm" => "application/wasm"
+        ".mp4" => "video/mp4"
+        ".webm" => "video/webm"
+        ".mp3" => "audio/mpeg"
+        ".ogg" => "audio/ogg"
+        ".zip" => "application/zip"
+        _ => "application/octet-stream"
+    }
+    kind
+}

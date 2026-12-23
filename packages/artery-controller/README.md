@@ -120,6 +120,37 @@ is turned into numbers and booleans there, and never in the body.
 - Cookies are read as sent, apart from percent escapes. They are neither signed nor verified,
   so treat them as anything else a caller wrote.
 
+## Forms and uploads
+
+A parameter called `form` reads the text fields of an HTML form, urlencoded or multipart, into
+a struct with `artery.validate.Input`, as `query` does. One called `files` reads the files of a
+multipart form into a struct whose fields are `artery.http.Upload`, `Option<Upload>` or
+`Vec<Upload>`. The field name is the input's name in the form.
+
+```blood
+@derive(artery.validate.Input)
+struct NewPhoto { @artery.validate.Input(trim: true, min: 2) title: str }
+
+struct PhotoFiles { photo: artery.http.Upload, others: Vec<artery.http.Upload> }
+
+@derive(artery.controller.Controller)
+service Photos {
+    @artery.controller.post(path: "/photos", status: 201, max_file: 5000000, max_files: 4)
+    fn store(form: NewPhoto, files: PhotoFiles) -> str
+}
+```
+
+An `Upload` has `field`, `name`, `claimed_type`, `data` and `len()`. `name` is safe to use as a
+file name (no folders, no leading dot, at most 100 bytes) but may repeat: do not overwrite with
+it. `claimed_type` is what the client says, so check `data` when it matters.
+
+A file over `max_file` (5 MiB) or more than `max_files` (10) answers 413, a missing file 422
+(`in: files`), a form that cannot be read 400, another content type 415. The server's
+`max_body` (1 MiB) bounds the whole request, so raise it. The OpenAPI document describes
+`multipart/form-data` with binary files. Do not take `body` in the same action.
+
+A browser form needs protection from other sites: see [`artery.web`](../artery-web/README.md).
+
 ## Answers
 
 | The action returns | Answer |
@@ -220,8 +251,8 @@ of an answer is read from the type, so no derive is needed for it, with enums, `
 
 ## What it does not do
 
-No path prefix, wildcards, file uploads, form bodies, streaming, content negotiation or CSRF
-protection. An API that trusts cookies needs its own CSRF defence: put it in a middleware.
+No path prefix, wildcards, streaming uploads, content negotiation or CSRF protection of its
+own. An app that trusts cookies uses [`artery.web`](../artery-web/README.md).
 Attributes on parameters are ignored by Blood.
 
 A query string is read up to 1,000 values, and a body up to 1 MiB.

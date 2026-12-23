@@ -23,6 +23,7 @@ Package {
         Grant { via: ["artery", "artery.login"], caps: [.Random] }
         Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery", "artery.web"], caps: [.Random] }
         Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
         Grant { via: ["artery", "artery.orm", "sql"], caps: [.Clock] }
     ]

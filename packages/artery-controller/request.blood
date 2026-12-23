@@ -133,6 +133,149 @@ pub fn derived_cookies<T: artery.validate.Input>(mut inputs: Inputs) -> Option<T
     read<T>(mut inputs, "cookies", out.finish(), true)
 }
 
+/// The text fields of an HTML form, urlencoded or multipart, read like a query string.
+pub fn derived_form<T: artery.validate.Input>(mut inputs: Inputs) -> Option<T> {
+    let kind: str = inputs.ctx.request.content_type() ?? ""
+    let wanted = artery.validate.fields<T>()
+    let found: Map<str, Vec<str>> = Map.new()
+    if kind == "multipart/form-data" {
+        let read: Result<Vec<(str, str)>, artery.http.MultipartError> = try {
+            .Ok(inputs.ctx.request.multipart_fields(artery.http.UploadLimits { max_total: std.u64.MAX, max_fields: MAX_QUERY_VALUES, max_field: MAX_BODY_BYTES })?)
+        } catch {
+            artery.http.MultipartError.NotMultipart => .Err(.NotMultipart)
+            artery.http.MultipartError.Malformed { why } => .Err(.Malformed { why })
+            artery.http.MultipartError.TooLarge { what, limit } => .Err(.TooLarge { what, limit })
+        }
+        match move read {
+            .Err(problem) => {
+                refuse_form(mut inputs, "form", problem)
+                return .None
+            }
+            .Ok(fields) => {
+                for (key, value) in fields { keep_field(mut found, wanted, key, value) }
+            }
+        }
+    } else if kind == "application/x-www-form-urlencoded" || (kind.is_empty() && inputs.ctx.request.raw().is_none()) {
+        let raw: str = inputs.ctx.request.raw() ?? ""
+        if raw.len() > MAX_BODY_BYTES {
+            refuse_body(mut inputs, 413, "size", "is too large")
+            return .None
+        }
+        let kept: u64 = 0
+        for pair in raw.split("&") {
+            let cut: u64 = pair.find("=") ?? pair.len()
+            let key: str = artery.http.percent_decode(pair[0..cut], true)
+            let value: str = if cut < pair.len() { artery.http.percent_decode(pair[cut + 1..pair.len()], true) } else { "" }
+            kept += 1
+            if kept > MAX_QUERY_VALUES {
+                refuse_body(mut inputs, 413, "size", "has too many fields")
+                return .None
+            }
+            keep_field(mut found, wanted, key, value)
+        }
+    } else {
+        refuse_body(mut inputs, 415, "content_type", "must be a form")
+        return .None
+    }
+    read<T>(mut inputs, "form", object_of(found), true)
+}
+
+priv fn keep_field(mut found: Map<str, Vec<str>>, wanted: Vec<str>, key: str, value: str) {
+    let name: str = if key.ends_with("[]") { key[0..key.len() - 2].clone() } else { key.clone() }
+    if !wanted.contains(name) { return }
+    let held: Vec<str> = found.remove(name) ?? []
+    held.push(value.clone())
+    found.insert(name, held)
+}
+
+priv fn refuse_form(mut inputs: Inputs, source: str, problem: artery.http.MultipartError) {
+    inputs.status = problem.status()
+    let (rule, message) = match problem {
+        .NotMultipart => ("content_type", "must be multipart/form-data")
+        .Malformed { why } => ("multipart", why.clone())
+        .TooLarge { what, limit } => (what.clone(), "is over the limit of $limit")
+    }
+    note(mut inputs, source, artery.validate.Problem { field: "", rule, message })
+}
+
+/// The files of a multipart form, for the action's `files` struct. `max_file` and
+/// `max_files` of 0 take the defaults of `artery.http.UploadLimits`.
+pub fn derived_uploads(mut inputs: Inputs, max_file: u64, max_files: u64) -> Option<artery.http.Multipart> {
+    let defaults = artery.http.UploadLimits {}
+    let limits = artery.http.UploadLimits {
+        max_total: std.u64.MAX
+        max_file: if max_file == 0 { defaults.max_file } else { max_file }
+        max_files: if max_files == 0 { defaults.max_files } else { max_files }
+        max_fields: MAX_QUERY_VALUES
+        max_field: std.u64.MAX
+    }
+    let read: Result<artery.http.Multipart, artery.http.MultipartError> = try {
+        .Ok(inputs.ctx.request.multipart(limits)?)
+    } catch {
+        artery.http.MultipartError.NotMultipart => .Err(.NotMultipart)
+        artery.http.MultipartError.Malformed { why } => .Err(.Malformed { why })
+        artery.http.MultipartError.TooLarge { what, limit } => .Err(.TooLarge { what, limit })
+    }
+    match move read {
+        .Ok(found) => .Some(move found)
+        .Err(problem) => {
+            refuse_form(mut inputs, "files", problem)
+            .None
+        }
+    }
+}
+
+priv fn take_named(mut found: artery.http.Multipart, name: str) -> Vec<artery.http.Upload> {
+    let mine: Vec<artery.http.Upload> = []
+    let rest: Vec<artery.http.Upload> = []
+    for file in move std.mem.replace<Vec<artery.http.Upload>>(mut found.files, []) {
+        if file.field == name || file.field == "${name}[]" { mine.push(move file) } else { rest.push(move file) }
+    }
+    found.files = rest
+    mine
+}
+
+priv fn file_problem(mut inputs: Inputs, name: str, rule: str, message: str) {
+    note(mut inputs, "files", artery.validate.Problem { field: name.clone(), rule: rule.clone(), message: message.clone() })
+}
+
+/// A field that is one `Upload`, which must be there.
+pub fn derived_file(mut inputs: Inputs, mut found: Option<artery.http.Multipart>, name: str) -> Option<artery.http.Upload> {
+    if found.is_none() { return .None }
+    let one = derived_file_maybe(mut inputs, mut found, name)
+    match move one {
+        .Some(.Some(file)) => .Some(move file)
+        .Some(.None) => {
+            file_problem(mut inputs, name, "required", "is required")
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// An `Option<Upload>` field.
+pub fn derived_file_maybe(mut inputs: Inputs, mut found: Option<artery.http.Multipart>, name: str) -> Option<Option<artery.http.Upload>> {
+    let .Some(form) = move std.mem.replace<Option<artery.http.Multipart>>(mut found, .None) else { return .None }
+    let mine = take_named(mut form, name)
+    found = .Some(move form)
+    if mine.len() > 1 {
+        file_problem(mut inputs, name, "max_items", "takes one file")
+        return .None
+    }
+    let one: Option<artery.http.Upload> = try { mine.pop()? }
+    .Some(move one)
+}
+
+/// A `Vec<Upload>` field, empty when nothing was chosen.
+pub fn derived_file_list(mut found: Option<artery.http.Multipart>, name: str) -> Option<Vec<artery.http.Upload>> {
+    let .Some(form) = move std.mem.replace<Option<artery.http.Multipart>>(mut found, .None) else { return .None }
+    let mine = take_named(mut form, name)
+    found = .Some(move form)
+    .Some(move mine)
+}
+
+pub fn derived_there<T>(value: Option<T>) -> bool { value.is_some() }
+
 pub fn derived_ok(inputs: Inputs) -> bool { inputs.found.is_empty() }
 
 pub fn derived_refuse(inputs: Inputs) -> artery.http.HttpResponse {
