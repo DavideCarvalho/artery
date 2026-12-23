@@ -189,7 +189,7 @@ ${film}
   <div class="wrap">
     <div class="lead-in">
       <h2 id="tour-title">Call a module. <em>Read what happened.</em></h2>
-      <p>Inside a controller you write ordinary calls, and the modules publish the events. Nothing here is a mock-up: this code ran, and these are the events it published.</p>
+      <p>Your controllers make ordinary calls, and the modules publish the events. Nothing here is a mock-up: this code ran, and these are the events it published.</p>
     </div>
     <div class="tour-tabs" role="tablist" aria-label="Modules" data-tabs>${tabs}</div>
     ${panels}
