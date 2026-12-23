@@ -61,7 +61,7 @@ const modules = [
   // Observability
   { id: 'events',    folder: 'artery-diagnostics',     title: 'Events & diagnostics', group: 'Observability',     ns: 'artery.diagnostics',     blurb: 'The built-in event bus every module publishes to.' },
   { id: 'telescope', folder: 'artery-telescope',       title: 'Telescope',        group: 'Observability',         ns: 'artery.telescope',       blurb: 'Entry store, sampling, redaction, fingerprints and alerts.' },
-  { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Dashboard', group: 'Observability', ns: 'artery.telescope.ui', blurb: 'A page with every request, what it asked the database, and what failed.' },
+  { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Dashboard', group: 'Observability', ns: 'artery.telescope.ui', blurb: 'Every request on a page, with its queries and what failed.' },
   { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', group: 'Observability', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
   // Product
   { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Money, customers, subscriptions, invoices and webhooks.' },

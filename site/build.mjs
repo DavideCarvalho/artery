@@ -896,6 +896,9 @@ ${body}
 rmSync(OUT, { recursive: true, force: true })
 mkdirSync(join(OUT, 'assets'), { recursive: true })
 cpSync(join(ROOT, 'assets'), join(OUT, 'assets'), { recursive: true })
+// `curl .../install.sh | sh` is the installer of the repository.
+const installer = join(ROOT, '../tools/install.sh')
+if (existsSync(installer)) cpSync(installer, join(OUT, 'install.sh'))
 
 const searchIndex = []
 const pageMakers = {
