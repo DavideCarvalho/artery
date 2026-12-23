@@ -39,6 +39,8 @@ sees them.
 | `artery make:model <Name> field:type ...` | `models/<name>.blood` and a migration |
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood` |
+| `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
+
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
 | `artery help`, `artery version` | |
 
@@ -125,7 +127,8 @@ Run `make:*` in the app's folder. They insert above these comments, wherever the
 | `// artery:endpoints` | `Posts.endpoints(),` |
 | `// artery:layers` | `PostsController,` |
 | `// artery:handlers` | `?? Posts.handle(ctx)` |
-| `// artery:migrations` | `artery.orm.create_table<Post>(2, "create_posts", .Sqlite),` |
+| `// artery:migrations` | `artery.orm.create_table<Post>(4, "create_posts", .Sqlite),` |
+| `// artery:jobs` | `claim.on({ job => try send_welcome(job) })` |
 
 A migration gets one more than the highest number in the file with the marker. It is
 `.Postgres` when that file already says so.

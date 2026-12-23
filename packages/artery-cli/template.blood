@@ -61,7 +61,9 @@ RUN curl -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomal
 ENV PATH=/root/.blood/bin:$PATH
 WORKDIR /src
 COPY . .
-RUN blood pkg fetch && blood build starter.main --release -o /out/server
+RUN blood pkg fetch && blood build starter.main --release -o /out/server \
+    # Files kept private to you would not be readable by the user below.
+    && chmod -R a+rX public
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
@@ -105,6 +107,7 @@ blood test
 | `models/` | Your tables, as structs |
 | `migrations.blood` | The tables, in order |
 | `database.blood` | Which database, and how it is opened |
+| `jobs/` | Work done after the answer has gone |
 | `routes.blood` | The list of controllers |
 | `settings.blood` | Port, database, address, proxies, who sees the dashboard |
 | `server.blood` | What the app uses, put together |
@@ -125,7 +128,34 @@ let user = artery.login.require(ctx)?
 ```
 
 E-mails are printed in the terminal. To send them, put `artery.mail.smtp.Smtp` in place of
-`artery.mail.terminal.Terminal` in `server.blood`.
+`artery.mail.terminal.Terminal` in `workers.blood`, add the package to `package.blood` as its
+README says, and add what it `needs` to the functions of `workers.blood`.
+
+## Jobs
+
+`artery make:job SendWelcome email:str` writes `jobs/send_welcome.blood` and a test, and adds its
+line to `jobs/run.blood`. Ask for one where there is a `sql.Db`:
+
+```blood
+let _ = artery.queue.sql.push(SendWelcome { email: user.email.clone() })?
+```
+
+The workers run beside the server, two jobs at once (`WORKERS`, up to 64). `WORKERS=0` runs the
+server alone; `starter work` runs the workers alone, as a second process on the same database,
+once the server has made the tables. A job runs at least once: one cut off by a crash runs again,
+after up to 30 seconds. A failure is printed in the terminal and tried again; one given up is in
+the Jobs tab of `/telescope`, to try again or delete.
+
+The e-mails of sign up and passwords are jobs (`jobs/send_email.blood`), so a request does not
+wait for the mail server:
+
+- The request queues the message before it answers. If the database refuses, the e-mail is lost,
+  the terminal says so, and the person asks for another with "forgot password". The same if the
+  process dies between saving an account and queuing its e-mail.
+- **The row holds the whole message, and its link is a secret.** It is deleted when sent. One
+  given up, after ten tries in about 40 minutes, is kept for a day. With no workers running,
+  rows stay until some do. Treat the database and its backups accordingly. The dashboard never
+  shows a job's data.
 "#
         },
         TemplateFile {
@@ -233,6 +263,28 @@ fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.
     let options = sql.sqlite.OpenOptions { trusted: true }
     provide { sql.sqlite.Open(config.database, options) } { serve(seat, app, hashing, config) }
 }
+
+/// One thread of the workers, with a database connection of its own. One that cannot open
+/// it returns, and is run again.
+fn work_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ended: Result<(), sql.Error> = try attend_jobs(seat, app, config)
+    let _ = ended.is_ok()
+}
+
+fn attend_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { trusted: true }) } { serve_jobs(seat, app) }
+}
+
+fn tables_made(database: str) -> bool needs { std.sys.Host } {
+    let looked: Result<artery.queue.sql.Counts, sql.Error> = try count_jobs(database)
+    looked.is_ok()
+}
+
+fn count_jobs(database: str) -> artery.queue.sql.Counts needs { std.sys.Host } fails { sql.Error } {
+    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions {}) } { artery.queue.sql.counts()? }
+}
 "#
         },
         TemplateFile {
@@ -249,12 +301,86 @@ test "health says whether the database answers" {
 }
 
 test "behind a proxy nobody counts as this machine, and login reads the address the proxy wrote" {
-    let config = Settings { port: 3333, database: "", origin: "http://localhost:3333", public: false, telescope: .None, proxies: 0 }
+    let config = Settings { port: 3333, database: "", origin: "http://localhost:3333", public: false, telescope: .None, proxies: 0, workers: 0 }
     assert telescope(config).access is .Local
     assert accounts(config).proxies == 0
     config.proxies = 1
     assert telescope(config).access is .Denied
     assert accounts(config).proxies == 1
+}
+"#
+        },
+        TemplateFile {
+            path: "jobs/run.blood"
+            text: r#"namespace starter
+
+/// One line for each kind of job. `artery make:job` adds yours.
+fn run_job(mut claim: artery.queue.Claim)
+    needs { sql.Db, artery.mail.Mailer, std.sys.Clock } {
+    claim.on({ job => try send_email(job) })
+    claim.on({ job => try forget_old_email(job) })
+    // artery:jobs
+}
+
+/// A job that failed is said in the terminal. The dashboard keeps the ones given up.
+fn report(claim: artery.queue.Claim) needs { std.sys.Stdio } {
+    let why: str = match claim.outcome {
+        .Done => return
+        .Error { message } => message.clone()
+        .Unreadable { message } => message.clone()
+        .Unhandled => "nothing handles it: add it to run_job"
+    }
+    let next: str = if claim.attempt >= claim.tries { "given up" } else { "will be tried again" }
+    std.sys.Stdio.eprintln("job ${claim.name} #${claim.id} failed, try ${claim.attempt} of ${claim.tries}, $next: $why")
+}
+"#
+        },
+        TemplateFile {
+            path: "jobs/send_email.blood"
+            text: r#"namespace starter
+
+// The e-mails of sign up and passwords are sent by a job, so that a request does not wait
+// for the mail server, and one that fails is tried again.
+//
+// The row of a waiting job holds the whole message, with its link, which is a secret until
+// it expires. It is deleted once sent. One that was given up is deleted after a day.
+
+@derive(std.Json)
+struct SendEmail {
+    message: artery.mail.Message
+}
+
+impl artery.queue.Job for SendEmail {
+    fn name() -> str { "send_email" }
+}
+
+fn send_email(job: SendEmail) -> () needs { artery.mail.Mailer } fails { artery.queue.Failed } {
+    let _ = artery.queue.check(try artery.mail.Mailer.send(job.message))?
+}
+
+/// While a request runs, `artery.mail.Mailer.Memory` only holds what it sends; when it
+/// ends, this puts each message in the queue, before the response leaves.
+fn queue_mail() -> () needs { sql.Db, artery.mail.Outbox, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let messages = artery.mail.Outbox.sent()
+    artery.mail.Outbox.clear()
+    for message in messages {
+        // Ten tries, the waits doubling from 5 seconds: about 40 minutes in all.
+        let _ = artery.queue.sql.push_with(SendEmail { message: message.clone() }, artery.queue.Options { tries: 10 })?
+    }
+}
+
+/// Run every hour.
+@derive(Copy, std.Json)
+struct ForgetOldEmail {
+    after_ms: u64 = 86_400_000
+}
+
+impl artery.queue.Job for ForgetOldEmail {
+    fn name() -> str { "forget_old_email" }
+}
+
+fn forget_old_email(job: ForgetOldEmail) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = artery.queue.sql.forget_failed("send_email", job.after_ms)?
 }
 "#
         },
@@ -270,6 +396,9 @@ test "somebody signs up, confirms with the link in the e-mail, and is signed in"
         // Not before the address is confirmed.
         assert ask("POST", "/auth/login", who, "")?.0 == 401
 
+        // The request only queued it: the workers send it.
+        assert artery.mail.Outbox.sent().len() == 0
+        assert artery.queue.sql.run_all_now({ mut claim => run_job(mut claim) })?.done == 1
         let sent = artery.mail.Outbox.sent()
         assert sent.len() == 1
         let token = token_in(sent[0].text)
@@ -287,28 +416,59 @@ test "somebody signs up, confirms with the link in the e-mail, and is signed in"
             path: "main.blood"
             text: r#"namespace starter
 
-pub fn main() -> u8 fails { sql.Error, std.sys.IoError } {
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError, artery.queue.sql.RunError } {
     let app = artery.app.AppState.new(artery.app.AppConfig {})
     defer app.release()
     // Checking a password takes memory on purpose: at most four at once.
     let hashing = std.sync.Semaphore.new(4)
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let config = settings()
+        // `starter work` runs the jobs and no server.
+        if std.sys.Env.arg(0) == .Some("work") { return work_only(app, config)? }
         prepare(config.database)?
-        let options = artery.server.Options { public: config.public }
-        try {
-            artery.server.serve_many(config.port, options, artery.server.Crew {}, { _ => greet(config) }, { seat => work(seat, app, hashing, config) })?
-            0
-        } catch {
-            artery.server.CrewError.Threads { limit, .. } => { std.sys.Stdio.eprintln("this machine runs $limit threads at most"); 1 }
-            artery.server.CrewError.Deserted => 1
-            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EADDRINUSE => {
-                std.sys.Stdio.eprintln("port ${config.port} is taken by another program; stop it, or set PORT"); 1
-            }
-            // The runtime prints any other failure and exits with 1.
-            _ => ?
+        let failed = std.sync.Atomic.new(false)
+        if config.workers == 0 {
+            listen(app, hashing, config, failed)
+        } else {
+            // Until Ctrl+C or SIGTERM: the server and the jobs stop together.
+            artery.queue.sql.run_beside(worker_settings(config), { seat => work_jobs(seat, app, config) }, { over => listen_until(app, hashing, config, failed, over) })?
         }
+        if failed.load(.Acquire) { 1 } else { 0 }
     }
+}
+
+/// The server alone, until Ctrl+C or SIGTERM.
+fn listen(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    try {
+        artery.server.serve_many(config.port, artery.server.Options { public: config.public }, artery.server.Crew {}, { _ => greet(config) }, { seat => work(seat, app, hashing, config) })?
+    } catch {
+        artery.server.CrewError.Threads { limit, .. } => no_server("this machine runs $limit threads at most", failed)
+        artery.server.CrewError.Deserted => failed.store(true, .Release)
+        std.sys.IoError { kind, .. } => no_server(cannot_listen(config.port, kind), failed)
+    }
+}
+
+/// The server beside the workers, which watch the signals and say when with `over`.
+fn listen_until(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        artery.server.serve_many_until(config.port, artery.server.Options { public: config.public }, artery.server.Crew {}, { _ => greet(config) }, { seat => work(seat, app, hashing, config) }, { => over.load(.Acquire) })?
+    } catch {
+        artery.server.CrewError.Threads { limit, .. } => no_server("this machine runs $limit threads at most", failed)
+        artery.server.CrewError.Deserted => failed.store(true, .Release)
+        std.sys.IoError { kind, .. } => no_server(cannot_listen(config.port, kind), failed)
+    }
+}
+
+fn cannot_listen(port: u16, kind: std.sys.IoKind) -> str {
+    if kind is .Other { code } && code == std.os.EADDRINUSE { return "port $port is taken by another program; stop it, or set PORT" }
+    "cannot listen on port $port: $kind"
+}
+
+fn no_server(why: str, failed: std.sync.Atomic<bool>) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    failed.store(true, .Release)
 }
 
 fn greet(config: Settings) needs { std.sys.Stdio } {
@@ -325,8 +485,9 @@ fn greet(config: Settings) needs { std.sys.Stdio } {
 /// The tables, in order. Never change one that has run: add another.
 fn migrations() -> Vec<sql.Migration> {
     let accounts = artery.login.sql.migrations(1, .Sqlite)
+    for jobs in artery.queue.sql.migrations(2, .Sqlite) { accounts.push(jobs.clone()) }
     let tables: Vec<sql.Migration> = [
-        artery.orm.create_table<Note>(2, "create_notes", .Sqlite),
+        artery.orm.create_table<Note>(3, "create_notes", .Sqlite),
         // artery:migrations
     ]
     for table in tables { accounts.push(table.clone()) }
@@ -392,6 +553,8 @@ test "a note without a title is refused" {
         Dep { name: "artery.mail.terminal", caps: [.Stdio] }
         Dep { name: "artery.openapi" }
         Dep { name: "artery.orm", caps: [.Clock] }
+        Dep { name: "artery.queue" }
+        Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.telescope" }
         Dep { name: "artery.telescope.ui", caps: [.Clock] }
@@ -588,8 +751,8 @@ fn serve(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.S
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     provide { artery.diagnostics.Events.Silent, artery.server.Outlet.At(seat) } {
         provide { artery.app.App.Over(app) } {
-            // E-mails are printed here. `artery.mail.smtp.Smtp` sends them.
-            provide { artery.login.sql.SqlLogins, artery.mail.terminal.Terminal(artery.mail.terminal.Config {}) } {
+            // E-mails go in the queue: see jobs/send_email.blood.
+            provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
                 provide { artery.login.Login.With(accounts(config), hashing) } {
                     provide { Site(telescope(config)) } { seat.attend() }
                 }
@@ -599,7 +762,7 @@ fn serve(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.S
 }
 
 layer Site(dashboard: artery.telescope.ui.Config): artery.server.Site
-    needs { sql.Db, artery.login.Login, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs } {
+    needs { sql.Db, artery.login.Login, artery.mail.Outbox, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let docs: artery.Docs = documentation()
     let table: artery.http.RouteTable = routes(documentation())
     let web: artery.web.Web = policy()
@@ -608,7 +771,7 @@ layer Site(dashboard: artery.telescope.ui.Config): artery.server.Site
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
         if request.pathname() == "/health" { return health() }
         let context = artery.server.context_of(request, std.sys.Clock.now())
-        artery.telescope.ui.watch(request, context.trace_id, dashboard) { =>
+        artery.telescope.ui.watch_jobs(request, context.trace_id, dashboard, { action => artery.queue.sql.board(action) }) { =>
             if web.before(request) is .Some(refused) { return refused }
             let response = public.answer(request) ?? respond(table, docs, request, context)
             web.after(request, response)
@@ -627,11 +790,14 @@ fn health() -> artery.http.HttpResponse needs { sql.Db } {
 
 /// What the modules record in here belongs to this request.
 fn respond(table: artery.http.RouteTable, docs: artery.Docs, request: artery.http.HttpRequest, context: artery.context.Context) -> artery.http.HttpResponse
-    needs { sql.Db, artery.login.Login, artery.diagnostics.Events, std.sys.Clock } {
+    needs { sql.Db, artery.login.Login, artery.mail.Outbox, artery.diagnostics.Events, std.sys.Clock, std.sys.Stdio } {
     provide { artery.context.Scope.With(context.clone()) } {
         // Each query, shown in Telescope under its request.
         provide { artery.orm.Watched } {
-            table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            // E-mails go in the queue: see jobs/send_email.blood.
+            if (try queue_mail()).is_err() { std.sys.Stdio.eprintln("an e-mail could not be queued, and is lost") }
+            response
         }
     }
 }
@@ -655,6 +821,8 @@ struct Settings {
     telescope: Option<str>
     /// PROXIES: how many proxies of yours are in front of the app, 1 behind Caddy.
     proxies: u64
+    /// WORKERS: jobs run at once beside the server. 0 runs none here.
+    workers: u64
 }
 
 fn settings() -> Settings needs { std.sys.Env } {
@@ -667,6 +835,7 @@ fn settings() -> Settings needs { std.sys.Env } {
         public: std.sys.Env.var("PUBLIC") == .Some("yes")
         telescope: std.sys.Env.var("TELESCOPE_PASSWORD")
         proxies: std.num.parse_u64(std.sys.Env.var("PROXIES") ?? "0") ?? 0
+        workers: std.num.min<u64>(std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "2") ?? 2, 64)
     }
 }
 
@@ -702,13 +871,14 @@ fn files() -> artery.server.Folder { artery.server.Folder.at("/", "public") }
 
 /// The status and body of a request to the whole app, over the database that is provided.
 fn ask(method: str, path: str, body: str, cookie: str) -> (u16, str, Option<str>)
-    needs { sql.Db, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.http.HttpError } {
+    needs { sql.Db, artery.mail.Mailer, artery.mail.Outbox, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.http.HttpError } {
     let docs = documentation()
     let request = artery.http.HttpRequest.create(method, path)?.with_header("content-type", "application/json").with_header("cookie", cookie).with_raw_body(body)
     let login = artery.login.Config.new("http://localhost:3333")
     provide { artery.login.sql.SqlLogins } {
         provide { artery.login.Login.With(login, std.sync.Semaphore.new(1)) } {
             let response = routes(docs).dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            assert (try queue_mail()).is_ok()
             (response.get_status(), response.body_text(), response.get_headers().get("set-cookie"))
         }
     }
@@ -722,6 +892,51 @@ fn token_in(text: str) -> str {
     rest[0..end].clone()
 }
 "##
+        },
+        TemplateFile {
+            path: "workers.blood"
+            text: r#"namespace starter
+
+// The workers run the jobs. They share a process with the server, or have their own with
+// `work`; see main.blood.
+
+fn worker_settings(config: Settings) -> artery.queue.sql.Config {
+    artery.queue.sql.Config {
+        threads: config.workers
+        every: [artery.queue.every(3_600_000, ForgetOldEmail {})]
+    }
+}
+
+/// What a thread of the workers does with its database connection. `database.blood` calls it.
+fn serve_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState)
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    provide { artery.diagnostics.Events.Silent } {
+        provide { artery.app.App.Over(app) } {
+            // E-mails are printed here. `artery.mail.smtp.Smtp` sends them.
+            provide { artery.mail.terminal.Terminal(artery.mail.terminal.Config {}) } {
+                seat.work({ mut claim =>
+                    run_job(mut claim)
+                    report(claim)
+                })
+            }
+        }
+    }
+}
+
+/// `starter work`: the workers alone, for a server started with `WORKERS=0`.
+fn work_only(app: artery.app.AppState, config: Settings) -> u8
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    if !tables_made(config.database) {
+        std.sys.Stdio.eprintln("the database has no tables yet, or does not answer: start the server once first")
+        return 1
+    }
+    let settings = worker_settings(config)
+    if settings.threads == 0 { settings.threads = 1 }
+    std.sys.Stdio.eprintln("working")
+    artery.queue.sql.run(move settings, { seat => work_jobs(seat, app, config) })?
+    0
+}
+"#
         },
     ]
 }
@@ -756,7 +971,9 @@ RUN curl -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomal
 ENV PATH=/root/.blood/bin:$PATH
 WORKDIR /src
 COPY . .
-RUN blood pkg fetch && blood build starter.main --release -o /out/server
+RUN blood pkg fetch && blood build starter.main --release -o /out/server \
+    # Files kept private to you would not be readable by the user below.
+    && chmod -R a+rX public
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
@@ -885,6 +1102,28 @@ fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.
     fails { sql.Error } {
     provide { sql.pg.Open(pooled(config.database, 4)?) } { serve(seat, app, hashing, config) }
 }
+
+/// One thread of the workers, with connections of its own. One that cannot open them
+/// returns, and is run again.
+fn work_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let ended: Result<(), sql.Error> = try attend_jobs(seat, app, config)
+    let _ = ended.is_ok()
+}
+
+fn attend_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    provide { sql.pg.Open(pooled(config.database, 4)?) } { serve_jobs(seat, app) }
+}
+
+fn tables_made(database: str) -> bool needs { std.sys.Host } {
+    let looked: Result<artery.queue.sql.Counts, sql.Error> = try count_jobs(database)
+    looked.is_ok()
+}
+
+fn count_jobs(database: str) -> artery.queue.sql.Counts needs { std.sys.Host } fails { sql.Error } {
+    provide { sql.pg.Open(pooled(database, 1)?) } { artery.queue.sql.counts()? }
+}
 "#
         },
         TemplateFile {
@@ -928,6 +1167,8 @@ fn migrate_scratch(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { 
         Dep { name: "artery.mail.terminal", caps: [.Stdio] }
         Dep { name: "artery.openapi" }
         Dep { name: "artery.orm", caps: [.Clock] }
+        Dep { name: "artery.queue" }
+        Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.telescope" }
         Dep { name: "artery.telescope.ui", caps: [.Clock] }

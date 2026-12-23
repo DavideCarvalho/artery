@@ -10,7 +10,9 @@ RUN curl -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomal
 ENV PATH=/root/.blood/bin:$PATH
 WORKDIR /src
 COPY . .
-RUN blood pkg fetch && blood build starter.main --release -o /out/server
+RUN blood pkg fetch && blood build starter.main --release -o /out/server \
+    # Files kept private to you would not be readable by the user below.
+    && chmod -R a+rX public
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

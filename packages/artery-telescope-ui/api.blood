@@ -71,6 +71,11 @@ struct Summary {
     pub kinds: Vec<Kind>
     pub slow_ms: u64
     pub clear: bool
+    /// There is a Jobs tab. The counts are 0 when the queue did not answer.
+    pub jobs: bool = false
+    pub jobs_waiting: u64 = 0
+    pub jobs_running: u64 = 0
+    pub jobs_failed: u64 = 0
 }
 
 @derive(std.Json)
@@ -80,6 +85,24 @@ struct Problem { pub message: str }
 /// requests some other way.
 pub fn serve(request: artery.http.HttpRequest, config: Config) -> artery.http.HttpResponse
     needs { artery.telescope.Recorder, std.sys.Clock } {
+    route(request, config, false, { _ => Option<artery.queue.Board>.None })
+}
+
+/// `serve`, with the Jobs tab. See `watch_jobs`.
+pub fn serve_jobs(
+    request: artery.http.HttpRequest,
+    config: Config,
+    jobs: artery.queue.BoardAction -> Option<artery.queue.Board>,
+) -> artery.http.HttpResponse needs { artery.telescope.Recorder, std.sys.Clock } {
+    route(request, config, true, jobs)
+}
+
+priv fn route(
+    request: artery.http.HttpRequest,
+    config: Config,
+    queued: bool,
+    jobs: artery.queue.BoardAction -> Option<artery.queue.Board>,
+) -> artery.http.HttpResponse needs { artery.telescope.Recorder, std.sys.Clock } {
     if refusal(request, config.access) is .Some(no) { return no.clone() }
     let path = request.pathname()
     let method = request.intended_method.clone()
@@ -87,12 +110,39 @@ pub fn serve(request: artery.http.HttpRequest, config: Config) -> artery.http.Ht
         if method != "POST" { return problem(405, "send POST").header("allow", "POST") }
         return forget(request, config)
     }
+    if queued && (path == "/telescope/api/jobs/retry" || path == "/telescope/api/jobs/delete") {
+        if method != "POST" { return problem(405, "send POST").header("allow", "POST") }
+        if !own_page(request) { return problem(403, "only the dashboard itself may change a job") }
+        let id: Option<u64> = try std.num.parse_u64(request.qs().get_str("id") ?? "")
+        let .Some(id) = id else { return problem(400, "which job?") }
+        // Larger than a database holds.
+        if id > std.i64.MAX.to_u64() { return problem(400, "which job?") }
+        let action: artery.queue.BoardAction = if path == "/telescope/api/jobs/retry" { .Retry { id } } else { .Delete { id } }
+        let .Some(board) = jobs(action) else { return problem(503, "the queue did not answer") }
+        if !board.changed { return problem(404, "there is no failed job with that number: it may be gone or running") }
+        return answer(std.json.encode(board))
+    }
     if method != "GET" && method != "HEAD" {
         return problem(405, "the dashboard only reads").header("allow", "GET, HEAD")
     }
     let query = request.qs()
     if path == PATH || path == "/telescope/" { return page() }
-    if path == "/telescope/api/summary" { return answer(std.json.encode(summary(config))) }
+    if path == "/telescope/api/summary" {
+        let out = summary(config)
+        if queued {
+            out.jobs = true
+            if jobs(.Count) is .Some(board) {
+                out.jobs_waiting = board.waiting
+                out.jobs_running = board.running
+                out.jobs_failed = board.failed
+            }
+        }
+        return answer(std.json.encode(out))
+    }
+    if queued && path == "/telescope/api/jobs" {
+        let .Some(board) = jobs(.List) else { return problem(503, "the queue did not answer") }
+        return answer(std.json.encode(board))
+    }
     if path == "/telescope/api/entries" {
         let wanted = Wanted {
             kind: query.get_str("type") ?? ""
@@ -129,13 +179,26 @@ fn problem(status: u16, message: str) -> artery.http.HttpResponse {
     guarded(artery.http.HttpResponse.new().status(status).json(Problem { message: message.clone() }))
 }
 
-/// Forgetting is the one thing that writes, so it asks for more: the header `x-telescope`, which
-/// a form of another site cannot send and a script of another site may not without asking first.
+/// Whether a request that changes something comes from the dashboard's own page. The header
+/// `x-telescope` cannot be sent by a form of another site, and a script of another site may
+/// not send it without asking first, which the dashboard never grants. A browser also says
+/// where the request is from: another site, or another host of the same one, is refused.
+fn own_page(request: artery.http.HttpRequest) -> bool {
+    if request.header("x-telescope").is_none() { return false }
+    if request.header("sec-fetch-site") is .Some(site) { return site == "same-origin" || site == "none" }
+    // A browser too old to say: then its `Origin`, when sent, must name this host.
+    let .Some(origin) = request.header("origin") else { return true }
+    let at: u64 = origin.find("://") ?? origin.len()
+    if at == origin.len() { return false }
+    let host: str = origin[at + 3..origin.len()].clone()
+    host.eq_ignore_ascii_case(request.header("host") ?? "")
+}
+
+/// Forgetting writes, so it asks for more than reading: see `own_page`.
 fn forget(request: artery.http.HttpRequest, config: Config) -> artery.http.HttpResponse
     needs { artery.telescope.Recorder } {
     if !config.clear { return problem(403, "clearing is off: set clear in the dashboard's Config") }
-    let site = request.header("sec-fetch-site") ?? "same-origin"
-    if request.header("x-telescope").is_none() || (site != "same-origin" && site != "none") {
+    if !own_page(request) {
         return problem(403, "only the dashboard itself may clear")
     }
     let gone = artery.telescope.Recorder.prune(std.u64.MAX, .None)
