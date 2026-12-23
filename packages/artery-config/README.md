@@ -126,16 +126,16 @@ pub fn dotenv_value(value: str) -> str fails { ConfigError }
 
 ## Events
 
-`MemoryStore.write`, `put`, `delete`, `rollback` and `record_reveal` need
-`artery.diagnostics.Events`. Events are published under `config`. Every one
-carries `app`, `environment`, `label`, `version`, `actor` and `at`, plus:
+`MemoryStore.write`, `put`, `delete`, `rollback`, `record_reveal`, `read`,
+`read_version` and `resolve` need `artery.diagnostics.Events`. Events are published under `config`. Unless
+noted, each carries `app`, `environment`, `label`, `version`, `actor` and `at`, plus:
 
 | Event | When it fires | Fields |
 | --- | --- | --- |
 | `entry_changed` | Once per key that differs in a newly stored version | `key`, `change` (`added`, `changed` or `removed`), `secret` |
 | `published` | A new version was stored, by a write or a rollback; follows its `entry_changed` events | `entries` |
 | `rolled_back` | A rollback stored a new version; follows `published` | `to_version` |
-| `secret_read` | `record_reveal` recorded that a secret was read | `key` |
+| `secret_read` | A secret value left the store: once per secret returned by `read`, `read_version` or `resolve` with `can_read_secrets`, and once per `record_reveal` | `key`, `via` (`read`, `read_version`, `resolve` or `reveal`). Only `reveal` has `actor` and `at` |
 
 `secret` is true when the entry is or was secret, vault-backed or sealed.
 Values, vault references and commit messages are never published, and neither is
