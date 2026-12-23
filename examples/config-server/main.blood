@@ -50,6 +50,9 @@ fn routes() -> artery.http.Router {
     router.add(artery.http.Route.get("/traces/:id", artery.http.by_name).as("traces.show"))
     // Every method, so the MCP rules say what `GET` and `DELETE` get.
     router.add(artery.http.Route.any("/mcp", artery.http.by_name).as("mcp"))
+    router.add(artery.http.Route.any("/api/*", artery.http.by_name).as("library"))
+    router.add(artery.http.Route.get("/graphql", artery.http.by_name).as("playground"))
+    router.add(artery.http.Route.post("/graphql", artery.http.by_name).as("graphql"))
     let committed = try router.commit()
     assert committed.is_ok()
     router
@@ -105,14 +108,55 @@ fn show_trace(id: str) -> artery.http.HttpResponse needs { artery.telescope.Reco
     artery.http.HttpResponse.new().json(seen)
 }
 
-/// The server of `/mcp`: the config tools and nothing else.
+/// What `/mcp`, `/api` and `/graphql` offer. One list for the three.
+fn exposed() -> Vec<artery.mcp.Toolset> {
+    [artery.config.config_tools()]
+}
+
+/// Whoever has the token may read the configuration.
+fn token_holder() -> artery.mcp.Caller {
+    artery.mcp.Caller { id: "api", roles: [artery.config.CONFIG_READ.clone()] }
+}
+
+fn graph() -> artery.graphql.Api {
+    let api = artery.graphql.Api.new()
+    artery.api.add_to_graphql(mut api, exposed())
+    api
+}
+
+fn serve_rest(store: artery.config.sql.SqlStore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Stdio, artery.diagnostics.Events } {
+    let gate = artery.mcp.ToolGate.new(exposed())
+    let answer = artery.api.answer_rest(gate, exposed(), "/api", request, token_holder(), { asked => config_tool(store, asked) })
+    match answer {
+        .Some(response) => response
+        .None => problem(404, "no such route")
+    }
+}
+
+fn serve_graphql(api: artery.graphql.Api, store: artery.config.sql.SqlStore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Stdio, artery.diagnostics.Events } {
+    let asked = try { artery.graphql.Request.from_json(request.raw() ?? "")? } catch {
+        artery.graphql.GraphqlError { message, .. } => return problem(400, message)
+    }
+    let caller = token_holder()
+    let gate = artery.mcp.ToolGate.new(exposed())
+    let options = artery.graphql.ExecuteOptions { viewer: artery.graphql.Viewer { id: .Some(caller.id.clone()), roles: caller.roles.clone() } }
+    let answer = api.execute(asked, options) { op, input =>
+        artery.api.resolve(gate, op, input, caller, { tool => config_tool(store, tool) })
+            ?? .Err(artery.graphql.Failure.new("there is no such operation"))
+    }
+    artery.http.HttpResponse.new().json(answer)
+}
+
+/// The server of `/mcp`.
 fn mcp_server() -> artery.mcp.McpServer fails { artery.mcp.ToolError } {
     let info = artery.mcp.McpServerInfo {
         name: "config-server",
-        version: "0.4.0",
+        version: "0.5.0",
         instructions: "Read-only view of the stored configuration. Secret values are masked.",
     }
-    artery.mcp.McpServer.new(info, [artery.config.config_tools()])?
+    artery.mcp.McpServer.new(info, exposed())?
 }
 
 /// How often `/mcp` may be called in a minute. There is one token, so everybody shares it.
@@ -151,8 +195,7 @@ fn serve_mcp(
         mcp_method: request.header("mcp-method"),
         mcp_name: request.header("mcp-name"),
     }
-    let caller = artery.mcp.Caller { id: "api", roles: [artery.config.CONFIG_READ.clone()] }
-    let reply = mcp.handle_http(call, settings.origins, caller, { asked => config_tool(store, asked) })
+    let reply = mcp.handle_http(call, settings.origins, token_holder(), { asked => config_tool(store, asked) })
     let response = artery.http.HttpResponse.new().status(reply.status)
     if !reply.allow.is_empty() {
         response = response.header("allow", reply.allow)
@@ -173,6 +216,7 @@ fn broken(cause: str) -> artery.http.HttpResponse needs { std.sys.Stdio } {
 fn handle(
     settings: Settings,
     mcp: artery.mcp.McpServer,
+    api: artery.graphql.Api,
     limiter: std.sync.Mutex<artery.limiter.MemoryStore>,
     store: artery.config.sql.SqlStore,
     ctx: artery.http.HttpContext,
@@ -181,6 +225,12 @@ fn handle(
     needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
     if ctx.route_name() == "health" {
         return artery.http.HttpResponse.new().ok("ok")
+    }
+    // The page holds nothing. What it asks for needs the token.
+    if ctx.route_name() == "playground" {
+        return artery.http.HttpResponse.new()
+            .header("content-type", "text/html; charset=utf-8")
+            .send(artery.graphql.playground("/graphql"))
     }
     // Before the token, so a page on another origin learns nothing at all.
     if ctx.route_name() == "mcp" && !artery.mcp.is_allowed_origin(ctx.request.header("origin"), settings.origins) {
@@ -199,6 +249,8 @@ fn handle(
                 }
                 serve_mcp(settings, mcp, store, ctx.request)
             }
+            "library" => serve_rest(store, ctx.request)
+            "graphql" => serve_graphql(api, store, ctx.request)
             "config.show" => show_config(store, ctx)?
             "config.put" => put_config(store, ctx, now)?
             "traces.show" => show_trace(ctx.param_or("id", ""))
@@ -233,6 +285,7 @@ fn open_store(settings: Settings) -> artery.config.sql.SqlStore {
 layer ConfigSite(settings: Settings, mcp: artery.mcp.McpServer): artery.server.Site
     needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
     let limiter: std.sync.Mutex<artery.limiter.MemoryStore> = mcp_limiter()
+    let api: artery.graphql.Api = graph()
     let router: artery.http.Router = routes()
     let store: artery.config.sql.SqlStore = open_store(settings)
 
@@ -241,7 +294,7 @@ layer ConfigSite(settings: Settings, mcp: artery.mcp.McpServer): artery.server.S
         let context = artery.server.context_of(request, std.sys.Clock.now())
         let trace_id = context.trace_id.clone()
         let result = provide { artery.context.Scope.With(context) } {
-            router.dispatch_with(request) { ctx => handle(settings, mcp, limiter, store, ctx, now) }
+            router.dispatch_with(request) { ctx => handle(settings, mcp, api, limiter, store, ctx, now) }
         }
         result.response.header("x-trace-id", trace_id)
     }

@@ -31,6 +31,15 @@ curl -H "$auth" -H 'Content-Type: application/json' localhost:3333/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"config_list_scopes"}}'
 ```
 
+The stored configuration can be read in three more ways, all from one list in `main.blood`
+(`exposed`), with the same token and the same masking:
+
+| | |
+| --- | --- |
+| `GET /api/config/list_entries?app=shop` | REST. `/api/openapi.json` describes it |
+| `POST /graphql` | `{ config { listEntries(app: "shop") { items { key value } } } }`. Open it in a browser for a playground |
+| `POST /mcp` | For agents |
+
 `DATABASE` (default `config.db`) and `PORT` (default `3333`) can be set too.
 `./try.sh` builds it, calls every route, restarts it and checks what stayed.
 

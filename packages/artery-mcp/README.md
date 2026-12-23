@@ -177,7 +177,9 @@ ignore notifications. A request is not refused for arriving before `initialize`.
 | A revision not served | `-32022`, with `supported` and `requested` |
 | Arguments that fail the schema, `ToolFailure`, oversized output | a result with `isError: true` |
 
-A result is one text block holding what the tool returned. Only the `tools` capability is
+A result is one text block holding what the tool returned. A tool that declares its output
+(`ToolDef.with_output`) also sends it as `structuredContent`, checked against that schema: an
+answer that does not fit becomes an error. Only the `tools` capability is
 declared, without `listChanged`.
 
 ### Not supported
@@ -186,7 +188,7 @@ declared, without `listChanged`.
 - Sessions (`Mcp-Session-Id`), which the handshake revisions make optional.
 - The stdio transport, and the HTTP+SSE transport of 2024-11-05.
 - Resources, prompts, completion, tasks, extensions, input requests from the server.
-- `structuredContent`, `outputSchema` and `x-mcp-header`.
+- `x-mcp-header`.
 - MCP's OAuth authorization. The host authenticates however it likes.
 - Rate limiting, which MCP requires of servers: do it in the route.
 

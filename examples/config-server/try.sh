@@ -84,6 +84,25 @@ ping=$(rpc ping '')
 expect "mcp: needs the token" 401 "$(status "${json[@]}" -d "$ping" "$url/mcp")"
 expect "mcp: a wrong token" 401 "$(status -H 'Authorization: Bearer nope' "${json[@]}" -d "$ping" "$url/mcp")"
 expect "mcp: another origin" 403 "$(status "${auth[@]}" "${json[@]}" -H 'Origin: http://evil.example' -d "$ping" "$url/mcp")"
+entry='key secret masked value'
+has "rest: one entry" '{"key":"site.name","value":"Shop","secret":false' "$(get '/api/config/get_entry?app=shop&key=site.name')"
+secret=$(get '/api/config/get_entry?app=shop&key=db.password')
+has "rest: a secret is masked" '"masked":true' "$secret"
+expect "rest: a wrong argument" 400 "$(status "${auth[@]}" "$url/api/config/list_entries?app=shop&limit=many")"
+expect "rest: an entry that is not there" 422 "$(status "${auth[@]}" "$url/api/config/get_entry?app=shop&key=nope")"
+expect "rest: an unknown resource" 404 "$(status "${auth[@]}" "$url/api/config/nope")"
+expect "rest: only GET" 405 "$(status "${auth[@]}" -X POST -d '{}' "$url/api/config/list_scopes")"
+expect "rest: needs the token" 401 "$(status "$url/api/config/list_scopes")"
+has "rest: describes itself" '"/api/config/list_entries"' "$(get /api/openapi.json)"
+gql() { curl -s -m 5 "${auth[@]}" -d "{\"query\":\"$1\"}" "$url/graphql"; }
+graph=$(gql "{ config { listEntries(app: \\\"shop\\\") { total items { ${entry} } } } }")
+has "graphql: the entries" '{"key":"site.name","secret":false,"masked":false,"value":"Shop"}' "$graph"
+has "graphql: a secret is masked" '{"key":"db.password","secret":true,"masked":true,"value":null}' "$graph"
+has "graphql: a wrong field" 'Cannot query field' "$(gql '{ config { nope } }')"
+expect "graphql: needs the token" 401 "$(status -d '{"query":"{ config { listScopes { scopes { app } } } }"}' "$url/graphql")"
+has "graphql: the playground opens" 'GraphiQL' "$(curl -s -m 5 "$url/graphql")"
+case "$secret$graph" in *hunter2*) leaked=leaked ;; *) leaked=masked ;; esac
+expect "neither gives the secret" masked "$leaked"
 expect "mcp: no GET" 405 "$(status "${auth[@]}" -H 'Accept: text/event-stream' "$url/mcp")"
 expect "mcp: no DELETE" 405 "$(status "${auth[@]}" -X DELETE "$url/mcp")"
 many=
