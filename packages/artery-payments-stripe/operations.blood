@@ -1,0 +1,649 @@
+namespace artery.payments.stripe
+
+// The operations of the gateway. Every one of them fails `Unavailable` when it cannot tell what
+// happened or what exists.
+
+const INTENTS: str = "/v1/payment_intents"
+const REFUNDS: str = "/v1/refunds"
+const CUSTOMERS: str = "/v1/customers"
+const SUBSCRIPTIONS: str = "/v1/subscriptions"
+const WITH_CHARGE: str = "?expand%5B%5D=latest_charge"
+
+/// Stripe's limit for one metadata value.
+const METADATA_BYTES: u64 = 500
+
+fn unavailable() -> artery.payments.PaymentError {
+    .Unavailable
+}
+
+/// Send a request, and publish a refusal: its code is what tells an operator what to fix. The
+/// message is left out, since it can quote an address or an id.
+fn ask(config: Config, operation: str, call: Call, deadline: u64, now_ms: u64) -> Answer
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events } {
+    let answer = send(config, call, deadline)
+    if answer is .Refused { refusal } && call.method != http.Method.Get {
+        artery.diagnostics.emit("payments", "gateway_refused", .Some(now_ms)) { => [
+            artery.diagnostics.text("provider", PROVIDER),
+            artery.diagnostics.text("operation", operation),
+            artery.diagnostics.uint("status", refusal.status.to_u64()),
+            artery.diagnostics.text("type", refusal.kind),
+            artery.diagnostics.text("code", refusal.code),
+            artery.diagnostics.text("param", refusal.param),
+        ] }
+    }
+    answer
+}
+
+enum Got {
+    Found { body: str }
+    /// Stripe said there is no such object.
+    Missing
+    Unsaid
+}
+
+fn read_object(config: Config, path: str, deadline: u64) -> Got needs { http.Client, std.sys.Clock } {
+    match send(config, get_call(path), deadline) {
+        .Success { body, .. } => Got.Found { body: body.clone() }
+        .Refused { refusal } => if refusal.status == 404 && refusal.code == "resource_missing" { Got.Missing } else { Got.Unsaid }
+        .Unknown => Got.Unsaid
+    }
+}
+
+/// The error a definite refusal stands for. `artery.payments.sql` closes a key on one, on the
+/// first ask only, so each of them has to mean that nothing happened.
+fn refused(r: Refusal) -> artery.payments.PaymentError {
+    if r.kind == "card_error" { return .Declined }
+    if r.code == "resource_missing" { return .NotFound }
+    if r.code == "amount_too_small" || r.code == "amount_too_large" { return .InvalidAmount }
+    if r.code == "charge_already_refunded" { return .RefundExceedsPayment }
+    if r.code == "charge_disputed" { return .NotActive }
+    if r.param == "amount" || r.param == "currency" { return .InvalidAmount }
+    .NotConfigured
+}
+
+/// A key for a request that changes state but moves no money, or that the caller gave no key:
+/// it covers the retries of this call, and a later call asks again.
+fn one_off_key(config: Config, operation: str, call_path: str, form: str) -> str needs { std.sys.Clock } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    stripe_idempotency_key(config, operation, "$call_path\n$form\n${now.ns}\n${std.sys.Clock.now()}")
+}
+
+/// The caller's key, which money needs: without one a repeat after `Unavailable` would charge
+/// again.
+fn required_key(key: Option<str>) -> str fails { artery.payments.PaymentError } {
+    let text: str = key.clone() ?? ""
+    if text.is_empty() {
+        fail artery.payments.PaymentError.CapabilityUnsupported
+    }
+    text
+}
+
+fn check_method(method: Option<str>) -> () fails { artery.payments.PaymentError } {
+    if method is .Some(m) && !(m.is_empty() || m == "credit_card" || m == "card") {
+        fail artery.payments.PaymentError.CapabilityUnsupported
+    }
+}
+
+fn check_metadata(value: Option<str>) -> () fails { artery.payments.PaymentError } {
+    if value is .Some(v) && v.len() > METADATA_BYTES {
+        fail artery.payments.PaymentError.CapabilityUnsupported
+    }
+}
+
+/// An id the caller passes to Stripe. One that cannot be an id names nothing.
+fn checked_id(id: str) -> () fails { artery.payments.PaymentError } {
+    if !is_stripe_id(id) {
+        fail artery.payments.PaymentError.NotFound
+    }
+}
+
+// ---------------------------------------------------------------- customers
+
+fn create_customer(config: Config, input: artery.payments.CreateCustomerInput, now_ms: u64) -> artery.payments.Customer
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.payments.PaymentError } {
+    let form = Form {}
+    form.add_some("email", input.email)
+    form.add_some("name", input.name)
+    check_metadata(input.owner_type)?
+    check_metadata(input.owner_id)?
+    form.add_some("metadata[artery_owner_type]", input.owner_type)
+    form.add_some("metadata[artery_owner_id]", input.owner_id)
+    let given: str = input.idempotency_key.clone() ?? ""
+    let key: str = if given.is_empty() {
+        one_off_key(config, "customer", CUSTOMERS, form.text)
+    } else {
+        stripe_idempotency_key(config, "customer", given)
+    }
+    let call = post_call(CUSTOMERS, form.text, key)
+    match ask(config, "create_customer", call, deadline_of(config), now_ms) {
+        .Success { body, .. } => {
+            let read: Option<artery.payments.Customer> = try {
+                customer_at(std.json.Cursor.new(body))?
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            let .Some(made) = read else { fail unavailable() }
+            artery.payments.Customer {
+                tax_id: input.tax_id.clone(),
+                created_at_ms: if made.created_at_ms > 0 { made.created_at_ms } else { now_ms },
+                ..made.clone()
+            }
+        }
+        .Refused { refusal } => fail refused(refusal)
+        .Unknown => fail unavailable()
+    }
+}
+
+fn find_customer(config: Config, id: str) -> Option<artery.payments.Customer>
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    if !is_stripe_id(id) { return .None }
+    match read_object(config, "$CUSTOMERS/$id", deadline_of(config)) {
+        .Found { body } => {
+            try {
+                let root = std.json.Cursor.new(body)
+                if root.bool_or("deleted", false)? {
+                    return Option<artery.payments.Customer>.None
+                }
+                let .Some(found) = customer_at(root)? else { fail unavailable() }
+                Option.Some(found)
+            } catch {
+                std.json.Bad { .. } => fail unavailable(),
+                _ => ?
+            }
+        }
+        .Missing => .None
+        .Unsaid => fail unavailable()
+    }
+}
+
+// ---------------------------------------------------------------- charges
+
+fn charge_form(req: artery.payments.ChargeRequest, amount: i64, key: str) -> Form {
+    let form = Form {}
+    form.add("amount", "$amount")
+    form.add("currency", currency_code(req.money.currency) ?? "")
+    form.add_some("customer", req.customer_id)
+    form.add_some("payment_method", req.payment_method_id)
+    form.add("allowed_payment_method_types[0]", "card")
+    form.add("confirm", if req.confirm { "true" } else { "false" })
+    if req.confirm && req.off_session { form.add("off_session", "true") }
+    if req.customer_id.is_some() { form.add_some("setup_future_usage", req.setup_future_usage) }
+    form.add_some("description", req.description)
+    form.add("metadata[artery_key]", key)
+    form.add_some("metadata[artery_reference]", req.external_reference)
+    form.add_some("metadata[artery_subscription]", req.subscription_id)
+    form.add("expand[0]", "latest_charge")
+    form
+}
+
+fn charge(config: Config, req: artery.payments.ChargeRequest, now_ms: u64) -> artery.payments.Payment
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.payments.PaymentError } {
+    let given: str = required_key(req.idempotency_key)?
+    check_method(req.method)?
+    let amount: i64 = to_stripe_amount(req.money.amount, req.money.currency)?
+    let cycle: bool = req.subscription_id.is_some()
+    // A cycle that waits for a later step would be taken for a paid one.
+    if cycle && !req.confirm { fail artery.payments.PaymentError.CapabilityUnsupported }
+    if req.customer_id is .Some(id) { checked_id(id)? }
+    if req.payment_method_id is .Some(id) { checked_id(id)? }
+    // Stripe does not fall back to a default method: nothing to charge.
+    if req.confirm && req.payment_method_id.is_none() { fail artery.payments.PaymentError.NotConfigured }
+    check_metadata(req.external_reference)?
+    check_metadata(req.subscription_id)?
+
+    let key: str = stripe_idempotency_key(config, "charge", given)
+    let form = charge_form(req, amount, key)
+    let deadline = deadline_of(config)
+    let asked = artery.payments.Money.new(req.money.amount, req.money.currency)
+    match ask(config, "charge", post_call(INTENTS, form.text, key), deadline, now_ms) {
+        .Success { body, replayed } => {
+            let .Some(made) = read_intent(body) else { fail unavailable() }
+            // A saved answer says how things were: the intent says how they are.
+            let intent: Intent = if replayed { reread(config, made.id, deadline)? } else { made }
+            conclude(config, intent, asked, cycle, deadline, now_ms)?
+        }
+        .Refused { refusal } => {
+            if refusal.kind != "card_error" { fail refused(refusal) }
+            let .Some(made) = declined_intent(refusal.body) else { fail artery.payments.PaymentError.Declined }
+            let intent: Intent = if refusal.replayed { reread(config, made.id, deadline)? } else { made }
+            if intent.status == "requires_payment_method" { intent.failed_before = true }
+            conclude(config, intent, asked, cycle, deadline, now_ms)?
+        }
+        .Unknown => fail unavailable()
+    }
+}
+
+/// The intent inside a card error.
+fn declined_intent(body: str) -> Option<Intent> {
+    try {
+        let error = std.json.Cursor.new(body).field("error")?
+        let .Some(inner) = error.opt_field("payment_intent")? else { return .None }
+        intent_at(inner)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn reread(config: Config, id: str, deadline: u64) -> Intent
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    if !is_stripe_id(id) { fail unavailable() }
+    let .Found { body } = read_object(config, "$INTENTS/$id$WITH_CHARGE", deadline) else { fail unavailable() }
+    let .Some(intent) = read_intent(body) else { fail unavailable() }
+    if intent.id != id { fail unavailable() }
+    intent
+}
+
+/// The payment a charge came to.
+fn conclude(
+    config: Config,
+    intent: Intent,
+    asked: artery.payments.Money,
+    cycle: bool,
+    deadline: u64,
+    now_ms: u64,
+) -> artery.payments.Payment
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.payments.PaymentError } {
+    if intent.money.amount != asked.amount || intent.money.currency != asked.currency { fail unavailable() }
+    // Whatever Stripe answered, the record is the one the caller asked for.
+    if cycle && intent.subscription_id.is_none() { fail unavailable() }
+    if status_of(intent, cycle) is .Some(status) {
+        return payment_of(intent, status, now_ms)
+    }
+    // The cycle waits for the person, or for a capture nobody will make. End it, so that it can
+    // never be paid after being called a decline. One that is processing cannot be ended.
+    let waits = intent.status == "requires_action" || intent.status == "requires_payment_method"
+        || intent.status == "requires_confirmation" || intent.status == "requires_capture"
+    if !cycle || !waits { fail unavailable() }
+    if !is_stripe_id(intent.id) { fail unavailable() }
+    let path: str = "$INTENTS/${intent.id}/cancel"
+    let answer = ask(config, "cancel_charge", post_call(path, "", one_off_key(config, "cancel_charge", path, "")), deadline, now_ms)
+    if answer is .Success { body, .. } {
+        if read_intent(body) is .Some(ended) && ended.status == "canceled" && ended.id == intent.id {
+            return payment_of(intent, artery.payments.BillingStatus.Failed, now_ms)
+        }
+    }
+    // Refused or unanswered: what the intent is now decides.
+    let now_intent: Intent = reread(config, intent.id, deadline)?
+    if status_of(now_intent, true) is .Some(status) {
+        return payment_of(now_intent, status, now_ms)
+    }
+    fail unavailable()
+}
+
+/// Whether a dispute of the payment is open or lost. A won one leaves the charge `disputed`.
+fn still_disputed(config: Config, id: str, deadline: u64) -> bool
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    let .Found { body } = read_object(config, "/v1/disputes?limit=100&payment_intent=$id", deadline) else { fail unavailable() }
+    try {
+        let root = std.json.Cursor.new(body)
+        if root.field("has_more")?.as_bool()? { return true }
+        let list = root.field("data")?
+        while list.next_elem()? is .Some(one) {
+            let status: str = one.field("status")?.as_str()?
+            if !(status == "won" || status == "warning_closed" || status == "prevented") { return true }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => fail unavailable(),
+    }
+}
+
+/// What a stored intent is as a payment.
+fn current_payment(config: Config, intent: Intent, deadline: u64) -> artery.payments.Payment
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    let .Some(found) = status_of(intent, intent.subscription_id.is_some()) else { fail unavailable() }
+    let status: artery.payments.BillingStatus = if found is .Paid && intent.disputed && still_disputed(config, intent.id, deadline)? {
+        .Disputed
+    } else {
+        found
+    }
+    payment_of(intent, status, 0)
+}
+
+fn find_payment(config: Config, id: str) -> Option<artery.payments.Payment>
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    if !is_stripe_id(id) { return .None }
+    let deadline = deadline_of(config)
+    match read_object(config, "$INTENTS/$id$WITH_CHARGE", deadline) {
+        .Found { body } => {
+            let .Some(intent) = read_intent(body) else { fail unavailable() }
+            if intent.id != id { fail unavailable() }
+            .Some(current_payment(config, intent, deadline)?)
+        }
+        .Missing => .None
+        .Unsaid => fail unavailable()
+    }
+}
+
+// ---------------------------------------------------------------- refunds
+
+fn reread_refund(config: Config, id: str, deadline: u64) -> RefundObject
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    if !is_stripe_id(id) { fail unavailable() }
+    let .Found { body } = read_object(config, "$REFUNDS/$id", deadline) else { fail unavailable() }
+    let .Some(found) = read_refund(body) else { fail unavailable() }
+    if found.refund.id != id { fail unavailable() }
+    found
+}
+
+fn refund(config: Config, payment_id: str, amount: Option<i64>, idempotency_key: Option<str>, now_ms: u64) -> artery.payments.Refund
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.payments.PaymentError } {
+    let given: str = required_key(idempotency_key)?
+    checked_id(payment_id)?
+    if amount is .Some(a) && a <= 0 { fail artery.payments.PaymentError.InvalidAmount }
+    let deadline = deadline_of(config)
+    let key: str = stripe_idempotency_key(config, "refund", given)
+    let form = Form {}
+    form.add("payment_intent", payment_id)
+    let sent: Option<i64> = .None
+    if amount is .Some(a) {
+        // How the amount is written depends on the currency of the payment.
+        let intent: Intent = match read_object(config, "$INTENTS/$payment_id", deadline) {
+            .Found { body } => read_intent(body) ?? fail unavailable()
+            .Missing => fail artery.payments.PaymentError.NotFound
+            .Unsaid => fail unavailable()
+        }
+        form.add("amount", "${to_stripe_amount(a, intent.money.currency)?}")
+        sent = .Some(a)
+    }
+    form.add("metadata[artery_key]", key)
+    match ask(config, "refund", post_call(REFUNDS, form.text, key), deadline, now_ms) {
+        .Success { body, replayed } => {
+            let .Some(made) = read_refund(body) else { fail unavailable() }
+            let found: RefundObject = if replayed { reread_refund(config, made.refund.id, deadline)? } else { made }
+            if found.refund.payment_id != payment_id { fail unavailable() }
+            if sent is .Some(a) && found.refund.amount.amount != a { fail unavailable() }
+            artery.payments.Refund {
+                idempotency_key: .Some(given.clone()),
+                created_at_ms: if found.refund.created_at_ms > 0 { found.refund.created_at_ms } else { now_ms },
+                ..found.refund.clone()
+            }
+        }
+        .Refused { refusal } => {
+            // With a positive amount that reached Stripe, what it says of the amount is that it
+            // is more than what is left.
+            if refusal.param == "amount" && refusal.code != "amount_too_small" {
+                fail artery.payments.PaymentError.RefundExceedsPayment
+            }
+            fail refused(refusal)
+        }
+        .Unknown => fail unavailable()
+    }
+}
+
+// ---------------------------------------------------------------- subscriptions
+
+fn interval_of(cycle: str) -> (str, u64) fails { artery.payments.PaymentError } {
+    let b = std.bytes.Bytes.new()
+    for i in 0..cycle.len() {
+        let c = cycle.byte(i)
+        if c >= 'a' && c <= 'z' { b.push_byte(c - 32u8) } else { b.push_byte(c) }
+    }
+    let .Some(name) = utf8(b.view_of()) else { fail artery.payments.PaymentError.InvalidPeriod }
+    match name {
+        "" => ("month", 1)
+        "MONTHLY" => ("month", 1)
+        "WEEKLY" => ("week", 1)
+        "BIWEEKLY" => ("week", 2)
+        "QUARTERLY" => ("month", 3)
+        "SEMIANNUAL" => ("month", 6)
+        "SEMIANNUALLY" => ("month", 6)
+        "YEARLY" => ("year", 1)
+        _ => fail artery.payments.PaymentError.InvalidPeriod
+    }
+}
+
+fn add_price(mut form: Form, currency: str, product: str, amount: i64, interval: str, count: u64) {
+    form.add("items[0][price_data][currency]", currency)
+    form.add("items[0][price_data][product]", product)
+    form.add("items[0][price_data][recurring][interval]", interval)
+    form.add("items[0][price_data][recurring][interval_count]", "$count")
+    form.add("items[0][price_data][unit_amount]", "$amount")
+    // The amount is what a cycle costs, as in the managed subscriptions of `artery.payments`.
+    form.add("items[0][quantity]", "1")
+}
+
+fn create_subscription(config: Config, req: artery.payments.SubscriptionRequest, now_ms: u64) -> artery.payments.Subscription
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.payments.PaymentError } {
+    let given: str = required_key(req.idempotency_key)?
+    check_method(req.method)?
+    // Stripe starts a subscription now; a later start would need a subscription schedule.
+    if req.start_ms is .Some(_) { fail artery.payments.PaymentError.CapabilityUnsupported }
+    let amount: i64 = to_stripe_amount(req.amount.amount, req.amount.currency)?
+    let (interval, count) = interval_of(req.cycle)?
+    checked_id(req.customer_id)?
+    // The plan is a Stripe product id.
+    checked_id(req.plan_id)?
+    if req.payment_method_id is .Some(id) { checked_id(id)? }
+    check_metadata(req.external_reference)?
+    let key: str = stripe_idempotency_key(config, "subscription", given)
+    let currency: str = currency_code(req.amount.currency) ?? ""
+    let form = Form {}
+    form.add("customer", req.customer_id)
+    add_price(mut form, currency, req.plan_id, amount, interval, count)
+    form.add_some("default_payment_method", req.payment_method_id)
+    form.add("payment_behavior", "allow_incomplete")
+    if req.trial_days is .Some(days) && days > 0 { form.add("trial_period_days", "$days") }
+    form.add_some("description", req.description)
+    form.add("metadata[artery_key]", key)
+    form.add("metadata[artery_quantity]", "${req.quantity}")
+    form.add_some("metadata[artery_reference]", req.external_reference)
+    let deadline = deadline_of(config)
+    match ask(config, "create_subscription", post_call(SUBSCRIPTIONS, form.text, key), deadline, now_ms) {
+        .Success { body, replayed } => {
+            let .Some(made) = read_plan(body, now_ms) else { fail unavailable() }
+            let plan: Plan = if replayed { reread_plan(config, made.subscription.id, deadline, now_ms)? } else { made }
+            plan.subscription.clone()
+        }
+        .Refused { refusal } => fail refused(refusal)
+        .Unknown => fail unavailable()
+    }
+}
+
+fn load_plan(config: Config, id: str, deadline: u64, now_ms: u64) -> Option<Plan>
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    if !is_stripe_id(id) { return .None }
+    match read_object(config, "$SUBSCRIPTIONS/$id", deadline) {
+        .Found { body } => {
+            let .Some(plan) = read_plan(body, now_ms) else { fail unavailable() }
+            if plan.subscription.id != id { fail unavailable() }
+            .Some(plan)
+        }
+        .Missing => .None
+        .Unsaid => fail unavailable()
+    }
+}
+
+fn reread_plan(config: Config, id: str, deadline: u64, now_ms: u64) -> Plan
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    let .Some(plan) = load_plan(config, id, deadline, now_ms)? else { fail unavailable() }
+    plan
+}
+
+fn ended(sub: artery.payments.Subscription) -> bool {
+    sub.status is .Canceled || sub.status is .Ended
+}
+
+fn find_subscription(config: Config, id: str) -> Option<artery.payments.Subscription>
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    match load_plan(config, id, deadline_of(config), 0)? {
+        .Some(plan) => .Some(plan.subscription.clone())
+        .None => .None
+    }
+}
+
+/// Post a change to a subscription and read what it became.
+fn change(config: Config, operation: str, id: str, form: str, deadline: u64, now_ms: u64) -> Plan
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.payments.PaymentError } {
+    let path: str = "$SUBSCRIPTIONS/$id"
+    let call = post_call(path, form, one_off_key(config, operation, path, form))
+    match ask(config, operation, call, deadline, now_ms) {
+        .Success { body, replayed } => {
+            let .Some(made) = read_plan(body, now_ms) else { fail unavailable() }
+            if made.subscription.id != id { fail unavailable() }
+            if replayed { reread_plan(config, id, deadline, now_ms)? } else { made }
+        }
+        .Refused { refusal } => fail refused(refusal)
+        .Unknown => fail unavailable()
+    }
+}
+
+fn cancel_subscription(config: Config, id: str, at_period_end: bool, now_ms: u64) -> artery.payments.Subscription
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.payments.PaymentError } {
+    checked_id(id)?
+    let deadline = deadline_of(config)
+    let path: str = "$SUBSCRIPTIONS/$id"
+    let call: Call = if at_period_end {
+        let form = Form {}
+        form.add("cancel_at_period_end", "true")
+        post_call(path, form.text, one_off_key(config, "cancel_subscription", path, form.text))
+    } else {
+        Call { method: http.Method.Delete, path: path.clone() }
+    }
+    let answer = ask(config, "cancel_subscription", call, deadline, now_ms)
+    if answer is .Success { body, replayed } && !replayed {
+        if read_plan(body, now_ms) is .Some(plan) && plan.subscription.id == id {
+            return plan.subscription.clone()
+        }
+    }
+    // Refused, unanswered or saved: what the subscription is now may already be what was asked.
+    if load_plan(config, id, deadline, now_ms)? is .Some(plan) {
+        let sub = plan.subscription.clone()
+        if ended(sub) || (at_period_end && sub.cancel_at_period_end) {
+            return sub
+        }
+        if answer is .Refused { .. } { fail artery.payments.PaymentError.NotActive }
+        fail unavailable()
+    }
+    fail artery.payments.PaymentError.NotFound
+}
+
+/// Undo a scheduled cancellation. One that is not scheduled and has not ended is answered as it
+/// is, so that the call can be repeated after a crash.
+fn resume_subscription(config: Config, id: str, now_ms: u64) -> artery.payments.Subscription
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.payments.PaymentError } {
+    checked_id(id)?
+    let deadline = deadline_of(config)
+    let .Some(plan) = load_plan(config, id, deadline, now_ms)? else { fail artery.payments.PaymentError.NotFound }
+    if ended(plan.subscription) || plan.subscription.status is .Paused {
+        fail artery.payments.PaymentError.NotResumable
+    }
+    if !plan.subscription.cancel_at_period_end { return plan.subscription.clone() }
+    let form = Form {}
+    if plan.cancel_at_period_end {
+        form.add("cancel_at_period_end", "false")
+    } else {
+        // Scheduled for a date: an empty value clears it.
+        form.add("cancel_at", "")
+    }
+    let after: Plan = change(config, "resume_subscription", id, form.text, deadline, now_ms)?
+    if after.subscription.cancel_at_period_end { fail unavailable() }
+    after.subscription.clone()
+}
+
+/// A new amount or description. The amount applies from the next cycle, without proration.
+fn update_subscription(config: Config, id: str, amount: Option<i64>, description: Option<str>, now_ms: u64) -> artery.payments.Subscription
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.payments.PaymentError } {
+    checked_id(id)?
+    if amount is .Some(a) && a <= 0 { fail artery.payments.PaymentError.InvalidAmount }
+    let deadline = deadline_of(config)
+    let .Some(plan) = load_plan(config, id, deadline, now_ms)? else { fail artery.payments.PaymentError.NotFound }
+    if amount.is_none() && description.is_none() { return plan.subscription.clone() }
+    if ended(plan.subscription) { fail artery.payments.PaymentError.NotActive }
+    let form = Form {}
+    form.add_some("description", description)
+    if amount is .Some(a) {
+        // Replacing one item of several would not give the amount asked for.
+        if plan.items.len() != 1 || plan.product.is_empty() || plan.interval.is_empty() {
+            fail artery.payments.PaymentError.CapabilityUnsupported
+        }
+        form.add("items[0][id]", plan.items[0])
+        add_price(mut form, plan.currency, plan.product, to_stripe_amount(a, plan.currency)?, plan.interval, plan.interval_count)
+        form.add("proration_behavior", "none")
+        form.add("metadata[artery_quantity]", "${plan.subscription.quantity}")
+    }
+    change(config, "update_subscription", id, form.text, deadline, now_ms)?.subscription.clone()
+}
+
+// ---------------------------------------------------------------- listings
+
+struct Page {
+    rows: Vec<str>
+    more: bool
+    last: str
+}
+
+fn read_page(body: str) -> Option<Page> {
+    try {
+        let root = std.json.Cursor.new(body)
+        let rows: Vec<str> = []
+        let last: str = ""
+        let list = root.field("data")?
+        while list.next_elem()? is .Some(one) {
+            let .Some(text) = utf8(one.raw()?) else { return .None }
+            last = one.field("id")?.as_str()?
+            rows.push(text)
+        }
+        .Some(Page { rows, more: root.field("has_more")?.as_bool()?, last })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Every object of a listing, newest first. `.None` when there are more than `max_pages` pages.
+fn list_all(config: Config, path: str, deadline: u64) -> Option<Vec<str>>
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    let out: Vec<str> = []
+    let next: str = path.clone()
+    for _ in 0..config.max_pages {
+        let .Found { body } = read_object(config, next, deadline) else { fail unavailable() }
+        let .Some(page) = read_page(body) else { fail unavailable() }
+        for row in page.rows {
+            out.push(row.clone())
+        }
+        if !page.more { return .Some(out) }
+        if !is_stripe_id(page.last) { fail unavailable() }
+        next = "$path&starting_after=${page.last}"
+    }
+    .None
+}
+
+fn list_invoices(config: Config, customer_id: str) -> Vec<artery.payments.Invoice>
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    let out: Vec<artery.payments.Invoice> = []
+    if !customer_id.is_empty() && !is_stripe_id(customer_id) { return out }
+    let filter: str = if customer_id.is_empty() { "" } else { "&customer=$customer_id" }
+    let listed: Option<Vec<str>> = list_all(config, "/v1/invoices?limit=100$filter", deadline_of(config))?
+    // Part of a list would look like all of it.
+    let .Some(rows) = listed else { fail artery.payments.PaymentError.CapabilityUnsupported }
+    for row in rows {
+        let read: Option<artery.payments.Invoice> = try {
+            invoice_at(std.json.Cursor.new(row))?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(invoice) = read else { fail unavailable() }
+        out.push(invoice)
+    }
+    out
+}

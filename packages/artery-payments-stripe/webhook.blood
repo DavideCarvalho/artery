@@ -1,0 +1,196 @@
+namespace artery.payments.stripe
+
+/// The longest `Stripe-Signature` header read, and the most signatures tried.
+const SIGNATURE_BYTES: u64 = 4_096
+const MOST_SIGNATURES: u64 = 16
+const BODY_BYTES: u64 = 1_048_576
+
+/// Whether `signature`, the `Stripe-Signature` header, signs `raw_body` with one of `secrets`
+/// within `tolerance_seconds` of `now_ms` (0 does not check the time). `raw_body` is the body
+/// exactly as it arrived. Each comparison takes constant time.
+pub fn verify_signature(raw_body: str, signature: str, secrets: [WebhookSecret], tolerance_seconds: u64, now_ms: u64) -> bool {
+    if secrets.len == 0 || raw_body.len() > BODY_BYTES || signature.len() > SIGNATURE_BYTES { return false }
+    let timestamp: str = ""
+    let signatures: Vec<str> = []
+    for part in signature.split(",") {
+        if part.starts_with("t=") {
+            if !timestamp.is_empty() { return false }
+            timestamp = part[2..].clone()
+        } else if part.starts_with("v1=") && signatures.len() < MOST_SIGNATURES {
+            signatures.push(part[3..].clone())
+        }
+    }
+    if timestamp.is_empty() || timestamp.len() > 12 || signatures.is_empty() { return false }
+    let sent: u64 = std.num.parse_u64(timestamp) ?? return false
+    if tolerance_seconds > 0 {
+        let now = now_ms / 1000
+        let apart = if now >= sent { now - sent } else { sent - now }
+        if apart > tolerance_seconds { return false }
+    }
+    let payload: str = "$timestamp.$raw_body"
+    let signed = false
+    for secret in secrets {
+        // The secret is the key as it is written, prefix included.
+        if secret.value.is_empty() { continue }
+        let tag: [u8; 32] = std.crypto.hmac_sha256(secret.value, payload)
+        let expected: str = std.enc.hex_str(tag)
+        for candidate in signatures {
+            if std.crypto.ct_eq(candidate, expected) { signed = true }
+        }
+    }
+    signed
+}
+
+/// What a delivery says, in the records of `artery.payments`.
+pub enum Effect {
+    Payment { payment: artery.payments.Payment }
+    Refund { refund: artery.payments.Refund }
+    Dispute { dispute: artery.payments.Dispute }
+    Invoice { invoice: artery.payments.Invoice }
+    /// A subscription Stripe owns.
+    Subscription { subscription: artery.payments.Subscription }
+    /// An event this package does not use. Answer it with success all the same.
+    Ignored
+}
+
+/// A verified delivery.
+pub struct Delivery {
+    /// Stripe's event id, the same for every delivery of the event.
+    pub id: str
+    /// The event type, such as `payment_intent.succeeded`.
+    pub kind: str
+    pub occurred_at_ms: u64
+    pub effect: Effect
+}
+
+/// The record `artery.payments.sql.apply_webhook` takes.
+pub fn Delivery.event(delivery: Delivery) -> artery.payments.WebhookEvent {
+    artery.payments.WebhookEvent {
+        id: delivery.id.clone()
+        provider: PROVIDER
+        kind: delivery.kind.clone()
+        raw_body: ""
+        created_at_ms: .Some(delivery.occurred_at_ms)
+    }
+}
+
+/// Verify a delivery and read it. Fails `WebhookSecretMissing` without a secret and
+/// `WebhookInvalid` on a bad signature, on an event of live mode without `allow_live`, and on a
+/// known event that cannot be read: answer those with an error, so that Stripe delivers again.
+///
+/// Stripe delivers events more than once and out of order. Apply each id once.
+pub fn read_webhook(config: Config, raw_body: str, signature: str, now_ms: u64) -> Delivery
+    fails { artery.payments.PaymentError } {
+    if config.webhook_secrets.is_empty() { fail artery.payments.PaymentError.WebhookSecretMissing }
+    if !verify_signature(raw_body, signature, config.webhook_secrets, config.webhook_tolerance_seconds, now_ms) {
+        fail artery.payments.PaymentError.WebhookInvalid
+    }
+    let read: Option<Delivery> = try {
+        let root = std.json.Cursor.new(raw_body)
+        if root.bool_or("livemode", false)? && !config.allow_live { fail artery.payments.PaymentError.WebhookInvalid }
+        let id: str = root.field("id")?.as_str()?
+        let kind: str = root.field("type")?.as_str()?
+        let occurred: u64 = millis_of(root, "created")? ?? fail artery.payments.PaymentError.WebhookInvalid
+        let object = root.field("data")?.field("object")?
+        match effect_of(kind, object, now_ms)? {
+            .Some(effect) => .Some(Delivery { id, kind, occurred_at_ms: occurred, effect })
+            .None => .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+        _ => ?
+    }
+    let .Some(delivery) = read else { fail artery.payments.PaymentError.WebhookInvalid }
+    delivery
+}
+
+/// `.None` when a known event cannot be read.
+fn effect_of(kind: str, object: std.json.Cursor, now_ms: u64) -> Option<Effect> fails { std.json.Bad } {
+    match kind {
+        "payment_intent.succeeded" => intent_effect(object, now_ms)?
+        "payment_intent.payment_failed" => intent_effect(object, now_ms)?
+        "payment_intent.canceled" => intent_effect(object, now_ms)?
+        "payment_intent.processing" => intent_effect(object, now_ms)?
+        "payment_intent.requires_action" => intent_effect(object, now_ms)?
+        "payment_intent.amount_capturable_updated" => intent_effect(object, now_ms)?
+        "charge.refunded" => charge_effect(object, now_ms)?
+        "refund.created" => refund_effect(object)?
+        "refund.updated" => refund_effect(object)?
+        "refund.failed" => refund_effect(object)?
+        "charge.refund.updated" => refund_effect(object)?
+        "charge.dispute.created" => dispute_effect(object)?
+        "charge.dispute.updated" => dispute_effect(object)?
+        "charge.dispute.closed" => dispute_effect(object)?
+        "charge.dispute.funds_withdrawn" => dispute_effect(object)?
+        "charge.dispute.funds_reinstated" => dispute_effect(object)?
+        "invoice.created" => invoice_effect(object)?
+        "invoice.finalized" => invoice_effect(object)?
+        "invoice.updated" => invoice_effect(object)?
+        "invoice.paid" => invoice_effect(object)?
+        "invoice.payment_failed" => invoice_effect(object)?
+        "invoice.voided" => invoice_effect(object)?
+        "invoice.marked_uncollectible" => invoice_effect(object)?
+        "customer.subscription.created" => subscription_effect(object, now_ms)?
+        "customer.subscription.updated" => subscription_effect(object, now_ms)?
+        "customer.subscription.deleted" => subscription_effect(object, now_ms)?
+        "customer.subscription.paused" => subscription_effect(object, now_ms)?
+        "customer.subscription.resumed" => subscription_effect(object, now_ms)?
+        "customer.subscription.trial_will_end" => subscription_effect(object, now_ms)?
+        _ => .Some(Effect.Ignored)
+    }
+}
+
+fn intent_effect(object: std.json.Cursor, now_ms: u64) -> Option<Effect> fails { std.json.Bad } {
+    let .Some(intent) = intent_at(object)? else { return .None }
+    // The charge of a managed subscription that is not final says nothing to record: any status
+    // but `failed` would count as a paid cycle.
+    let cycle = intent.subscription_id.is_some()
+    let .Some(status) = status_of(intent, cycle) else { return .Some(Effect.Ignored) }
+    .Some(Effect.Payment { payment: payment_of(intent, status, now_ms) })
+}
+
+/// A charge after a refund: how much of the payment has come back.
+fn charge_effect(object: std.json.Cursor, now_ms: u64) -> Option<Effect> fails { std.json.Bad } {
+    let .Some(intent_id) = id_of(object, "payment_intent")? else { return .Some(Effect.Ignored) }
+    let .Some(money) = money_of(object, "amount")? else { return .None }
+    let .Some(raw) = object.opt_i64("amount_refunded")? else { return .None }
+    let .Some(refunded) = from_stripe_amount(raw, money.currency) else { return .None }
+    let status: artery.payments.BillingStatus = if object.bool_or("refunded", false)? { .Refunded } else { .Paid }
+    .Some(Effect.Payment { payment: artery.payments.Payment {
+        id: intent_id.clone(),
+        gateway_id: intent_id.clone(),
+        provider: PROVIDER,
+        amount: money,
+        status,
+        customer_id: id_of(object, "customer")?,
+        subscription_id: metadata_of(object, "artery_subscription")?,
+        external_reference: metadata_of(object, "artery_reference")?,
+        refunded_amount: refunded,
+        method: .Some(artery.payments.PaymentMethod.Card),
+        description: .None,
+        created_at_ms: millis_of(object, "created")? ?? now_ms,
+        paid_at_ms: .None,
+    } })
+}
+
+fn refund_effect(object: std.json.Cursor) -> Option<Effect> fails { std.json.Bad } {
+    let .Some(found) = refund_at(object)? else { return .None }
+    if found.refund.payment_id.is_empty() { return .Some(Effect.Ignored) }
+    .Some(Effect.Refund { refund: found.refund.clone() })
+}
+
+fn dispute_effect(object: std.json.Cursor) -> Option<Effect> fails { std.json.Bad } {
+    let .Some(dispute) = dispute_at(object)? else { return .None }
+    if dispute.payment_id.is_empty() { return .Some(Effect.Ignored) }
+    .Some(Effect.Dispute { dispute })
+}
+
+fn invoice_effect(object: std.json.Cursor) -> Option<Effect> fails { std.json.Bad } {
+    let .Some(invoice) = invoice_at(object)? else { return .None }
+    .Some(Effect.Invoice { invoice })
+}
+
+fn subscription_effect(object: std.json.Cursor, now_ms: u64) -> Option<Effect> fails { std.json.Bad } {
+    let .Some(plan) = plan_at(object, now_ms)? else { return .None }
+    .Some(Effect.Subscription { subscription: plan.subscription.clone() })
+}

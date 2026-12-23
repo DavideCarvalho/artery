@@ -5,8 +5,8 @@ webhook event ids) in a SQL database, on `artery.orm` and Blood's `sql`. For an 
 loads the rows into the library's `BillingStore`, runs the library's own rules and writes
 back what changed.
 
-Tested on SQLite and PostgreSQL. **No gateway for a real provider is shipped**, and it has not run
-against a real payment gateway.
+Tested on SQLite and PostgreSQL. It has not run against a real payment gateway. The gateway for
+Stripe is [`artery.payments.stripe`](../artery-payments-stripe/README.md).
 
 ## Install
 

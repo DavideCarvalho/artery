@@ -5,8 +5,9 @@ money arithmetic, billing domain records, an in-memory billing store, a provider
 service with a deterministic in-memory gateway, managed subscription lifecycles, metered billing and
 Standard Webhooks signature verification.
 
-**No gateway for a real provider is shipped**, and nothing here has run against one. You write it:
-see [Writing a gateway](#writing-a-gateway).
+This package ships no gateway for a real provider.
+[`artery.payments.stripe`](../artery-payments-stripe/README.md) is one for Stripe, not yet run
+against Stripe itself. For another provider, see [Writing a gateway](#writing-a-gateway).
 
 Package: `artery.payments` (`0.9.0`). Namespace: `artery.payments`. No external Blood dependencies
 beyond `std` (time formatting, crypto HMAC-SHA256, hex/base64 encoding).

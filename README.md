@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-48 modules, written in Blood, released together and made to work together.
+49 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.controller.Controller)
@@ -65,6 +65,7 @@ packages/
   artery-authz-sql/          artery.authz.sql           roles and permissions in a database
   artery-durable-sql/        artery.durable.sql         workflows that survive their process
   artery-payments-sql/       artery.payments.sql        charges, refunds and renewals that survive a crash
+  artery-payments-stripe/    artery.payments.stripe     Stripe, tested only against a fake
   artery-orm/                artery.orm                 models, relations and transactions on SQL
   artery-broadcast/          artery.broadcast           topics, permissions and replay
   artery-sse/                artery.sse                 server-sent events
@@ -163,7 +164,7 @@ which includes every test that records events.
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 48 | 44, 4 refused | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
-| Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for real gateways, IoC |
+| Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for other gateways, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Broadcast | `artery.broadcast` | 17 | 14, 3 refused | 0 | sharing between processes, presence |
@@ -184,12 +185,13 @@ which includes every test that records events.
 | Controller | `artery.controller` | 22 | 22 | 0 | path prefix, uploads, form bodies, CSRF |
 | Validation | `artery.validate` | 21 | 21 | 0 | regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
-| Payments in SQL | `artery.payments.sql` | 51 | 0, 51 refused | 0 | MySQL, real gateways, pruning |
+| Payments in SQL | `artery.payments.sql` | 52 | 0, 52 refused | 0 | MySQL, pruning |
+| Stripe | `artery.payments.stripe` | 20 | 7, 13 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
 | Claude | `artery.ai.anthropic` | 27 | 22, 5 refused | 0 | images, server tools, Bedrock, batches |
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
-| **Total** | **48 modules** | **1,915** | **1,337, 578 refused** | **0** | |
+| **Total** | **49 modules** | **1,936** | **1,344, 592 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
