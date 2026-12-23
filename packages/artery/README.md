@@ -3,6 +3,8 @@
 Every Artery module in one package, except the one that opens a port, `artery.server`,
 and the ones that bring their own tables: `artery.config.sql`, `artery.flags.sql`, `artery.login.sql`,
 `artery.authz.sql`, `artery.durable.sql` and `artery.payments.sql`. It adds no API of its own besides
+and the six that bring their own tables: `artery.config.sql`, `artery.flags.sql`,
+`artery.authz.sql`, `artery.durable.sql`, `artery.payments.sql` and `artery.queue.sql`. It adds no API of its own besides
 `artery.VERSION`; use the modules by their own names, such as `artery.lock`.
 
 Put this in your `package.blood` and run `blood pkg lock`:

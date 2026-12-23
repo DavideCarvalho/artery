@@ -1,0 +1,209 @@
+namespace artery.queue.sql
+
+// What the store does, on SQLite in memory and, with `PG_URL`, on PostgreSQL.
+
+fn check_transactions() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let undone: Option<()> = try push_and_undo()
+    assert undone.is_none()
+    assert counts()?.waiting == 0
+    push_and_keep()?
+    assert counts()?.waiting == 1
+    assert take_and_finish()? == 2
+    assert counts()? == Counts { waiting: 0, running: 0, failed: 0 }
+}
+
+fn check_order() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let _ = push(Note { n: 1 })?
+    let _ = push_with(Note { n: 2 }, artery.queue.Options { priority: 10 })?
+    let _ = push_with(Note { n: 3 }, artery.queue.Options { priority: -1 })?
+    let _ = push(Note { n: 4 })?
+    let _ = push_with(Note { n: 5 }, artery.queue.Options { queue: "mail", priority: -5 })?
+    // Named queues come first in the order given, whatever the priority.
+    let found = take(["mail", "default"], "test", 60_000, false)?
+    let .Some(first) = move found else { assert false; return }
+    assert first.claim.queue == "mail"
+    assert settle(first.claim, first.fence, .Remove)?
+    for want in [2u64, 1, 4, 3] {
+        assert take_and_finish()? == want
+    }
+    assert take_and_finish()? == 0
+    let _ = push_with(Note { n: 6 }, artery.queue.Options { queue: "mail" })?
+    assert take(["default"], "test", 60_000, false)?.is_none()
+    assert take_and_finish()? == 6
+}
+
+fn check_delays() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let _ = push_in(3_600_000, Note { n: 1 })?
+    let _ = push_at(now_ms() + 3_600_000, Note { n: 2 })?
+    let _ = push_at(now_ms() - 1000, Note { n: 3 })?
+    let _ = push_in(100, Note { n: 4 })?
+    assert take_and_finish()? == 3
+    assert take_and_finish()? == 0
+    pause(130)
+    assert take_and_finish()? == 4
+    assert counts()?.waiting == 2
+    assert run_all_now({ mut claim => record_notes(mut claim) })? == Ran { done: 2 }
+    assert recorded()? == 2
+}
+
+fn check_unique() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let once = artery.queue.Options { unique: "welcome:1" }
+    assert push_with(Note { n: 1 }, once)?.is_some()
+    assert push_with(Note { n: 2 }, once)?.is_none()
+    // Also while it runs.
+    let found = next(60_000)?
+    let .Some(taken) = move found else { assert false; return }
+    assert push_with(Note { n: 3 }, once)?.is_none()
+    assert settle(taken.claim, taken.fence, .Remove)?
+    assert push_with(Note { n: 4 }, once)?.is_some()
+    // A failed job lets go of its key.
+    let again = next(60_000)?
+    let .Some(dead) = move again else { assert false; return }
+    assert settle(dead.claim, dead.fence, .Give { message: "no" })?
+    assert push_with(Note { n: 5 }, once)?.is_some()
+    let id = failed(10, .None)?[0].id
+    assert retry(id)?
+    assert counts()? == Counts { waiting: 2, running: 0, failed: 0 }
+}
+
+fn check_failures() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let _ = push_with(Note { n: 7 }, artery.queue.Options { tries: 3 })?
+    for attempt in 1u32..4 {
+        let found = next(60_000)?
+        let .Some(taken) = move found else { assert false; return }
+        assert taken.claim.attempt == attempt
+        assert taken.stalls == 1
+        handle_and_settle(move taken, 40)?
+        if attempt < 3 {
+            // Not before the backoff: 40 ms, then 80.
+            assert next(60_000)?.is_none()
+            pause(40 * attempt.to_u64() + 20)
+        }
+    }
+    assert counts()? == Counts { waiting: 0, running: 0, failed: 1 }
+    let list = failed(10, .None)?
+    assert list[0].name == "note"
+    assert list[0].payload == "{\"n\":7}"
+    assert list[0].failures == 3
+    assert list[0].error.contains("the server is away")
+    assert !delete(list[0].id + 1)?
+    assert retry(list[0].id)?
+    assert !retry(list[0].id)?
+    assert run_all_now({ mut claim => fail_notes(mut claim) })? == Ran { failed: 1 }
+    let _ = push(Note { n: 8 })?
+    // Waiting jobs are not removed by `delete`.
+    assert run_all_now({ mut claim => fail_notes(mut claim) })? == Ran { failed: 1 }
+    let both = failed(1, .None)?
+    let older = failed(10, .Some(both[0].id))?
+    assert older.len() == 1
+    assert older[0].id < both[0].id
+    assert retry_all()? == 2
+    assert run_all_now({ mut claim => record_notes(mut claim) })? == Ran { done: 2 }
+    let _ = push_with(Note { n: 9 }, artery.queue.Options { tries: 1 })?
+    assert run_all_now({ mut claim => fail_notes(mut claim) })? == Ran { failed: 1 }
+    assert delete(failed(10, .None)?[0].id)?
+    assert counts()? == Counts { waiting: 0, running: 0, failed: 0 }
+}
+
+fn handle_and_settle(move taken: Taken, backoff: u64) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let Taken { claim, fence, stalls: _ } = move taken
+    fail_notes(mut claim)
+    assert settle(claim, fence, verdict(claim, backoff, 60_000))?
+}
+
+fn check_unreadable_and_unhandled() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let _ = push(Note { n: 1 })?
+    let _ = sql"UPDATE artery_jobs SET payload = '{}'".exec()?
+    let _ = push_with(Other { n: 2 }, artery.queue.Options { tries: 2 })?
+    assert run_all_now({ mut claim => record_notes(mut claim) })? == Ran { failed: 2 }
+    let list = failed(10, .None)?
+    assert list[0].name == "other"
+    assert list[0].failures == 2
+    assert list[0].error.contains("nothing handles")
+    assert list[1].failures == 1
+    assert list[1].error.contains("cannot be read")
+    assert recorded()? == 0
+}
+
+fn check_leases() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let _ = push(Note { n: 1 })?
+    let found = next(50)?
+    let .Some(first) = move found else { assert false; return }
+    assert next(60_000)?.is_none()
+    assert counts()?.running == 1
+    assert renew(first.claim.id, first.fence, 50)?
+    pause(80)
+    // The lease ended: the job is somebody else's to take.
+    let again = next(60_000)?
+    let .Some(second) = move again else { assert false; return }
+    assert second.claim.id == first.claim.id
+    assert second.fence == first.fence + 1
+    assert second.stalls == 2
+    // The first holder writes nothing any more.
+    assert !renew(first.claim.id, first.fence, 60_000)?
+    assert !settle(first.claim, first.fence, .Remove)?
+    assert !settle(first.claim, first.fence, .Give { message: "late" })?
+    assert counts()? == Counts { waiting: 0, running: 1, failed: 0 }
+    assert settle(second.claim, second.fence, .Again { message: "later", wait_ms: 0 })?
+    // A job given back is not renewed: that would delay its retry by a lease.
+    assert !renew(second.claim.id, second.fence, 60_000)?
+    assert take_and_finish()? == 1
+    // Ids are not used twice.
+    let _ = push(Note { n: 2 })?
+    let third = next(60_000)?
+    let .Some(t) = move third else { assert false; return }
+    assert t.claim.id > first.claim.id
+    assert settle(t.claim, t.fence, .Remove)?
+}
+
+fn check_periods() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let hourly = artery.queue.every(3_600_000, Note { n: 1 })
+    assert fire(hourly)?.is_some()
+    assert fire(hourly)?.is_none()
+    assert take_and_finish()? == 1
+    assert fire(hourly)?.is_none()
+    // A short period, waited for.
+    let often = artery.queue.every(200, Note { n: 2 }).named("often")
+    assert fire(often)?.is_some()
+    pause(250)
+    // The last one still waits: this period is skipped, not piled up.
+    assert fire(often)?.is_none()
+    assert counts()?.waiting == 1
+    assert take_and_finish()? == 2
+    pause(250)
+    assert fire(often)?.is_some()
+    assert take_and_finish()? == 2
+    // A shorter period does not wait out the old hour.
+    let changed = artery.queue.every(100, Note { n: 3 })
+    let _ = fire(changed)?
+    pause(120)
+    assert fire(changed)?.is_some()
+}
+
+fn check_all() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    check_transactions()?
+    clean()?
+    check_order()?
+    clean()?
+    check_delays()?
+    clean()?
+    check_unique()?
+    clean()?
+    check_failures()?
+    clean()?
+    check_unreadable_and_unhandled()?
+    clean()?
+    check_leases()?
+    clean()?
+    check_periods()?
+}
+
+test "SQLite: the store" {
+    provide { std.sys.Host } {
+        provide { artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
+            check_all()?
+        }
+    }
+}
+

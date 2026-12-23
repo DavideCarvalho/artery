@@ -1,0 +1,182 @@
+namespace artery.queue
+
+// What a job is, and how one is handed to its handler. Where jobs are kept is the store's
+// business: `artery.queue.Memory` here, `artery.queue.sql` for a database.
+
+/// Implemented by a struct that is also `std.Json`: the job's data.
+pub trait Job {
+    /// The name stored with each job. Changing it leaves jobs already queued without a
+    /// handler, so it is written by hand and not taken from the type.
+    fn name() -> str
+}
+
+pub const DEFAULT_QUEUE: str = "default"
+pub const DEFAULT_TRIES: u32 = 5
+
+/// The longest error message a store keeps.
+pub const MAX_ERROR_BYTES: u64 = 2000
+
+/// How a job is pushed.
+pub struct Options {
+    pub queue: str = "default"
+    /// Jobs with a higher priority are taken first.
+    pub priority: i64 = 0
+    /// While a job with this key is waiting or running, another push of it does nothing.
+    /// A job that finished or failed no longer holds its key. Empty: no key.
+    pub unique: str = ""
+    /// Not before this long from the push.
+    pub delay_ms: u64 = 0
+    /// Not before this time, in epoch milliseconds. `delay_ms` is ignored when it is given.
+    pub at_ms: Option<i64> = .None
+    /// Times the handler may fail before the job goes to the failed list.
+    pub tries: u32 = 5
+}
+
+/// A job ready to be stored.
+pub struct NewJob {
+    pub name: str
+    pub payload: str
+    pub queue: str
+    pub priority: i64
+    pub unique: str
+    pub delay_ms: u64
+    pub at_ms: Option<i64>
+    pub tries: u32
+}
+
+pub fn NewJob.of<T: std.Json + Job>(job: T, options: Options) -> NewJob {
+    NewJob {
+        name: Job.name<T>()
+        payload: std.json.encode(job)
+        queue: if options.queue.is_empty() { "default" } else { options.queue.clone() }
+        priority: options.priority
+        unique: options.unique.clone()
+        delay_ms: options.delay_ms
+        at_ms: options.at_ms
+        tries: if options.tries == 0 { 1 } else { options.tries }
+    }
+}
+
+/// The time a job pushed at `now_ms` becomes due.
+pub fn NewJob.run_at(job: NewJob, now_ms: i64) -> i64 {
+    match job.at_ms {
+        .Some(at) => at
+        .None => now_ms + job.delay_ms.to_i64()
+    }
+}
+
+/// Why a handler gave up on a job. The message is stored with the job, never put in an event.
+@derive(Eq)
+pub struct Failed {
+    pub message: str
+}
+
+/// The message alone: it is what the failed list shows.
+impl std.Show for Failed {
+    fn show(failed: Failed, mut s: str) { s.push(failed.message) }
+}
+
+/// The value of a result, or `Failed` with its error. For a handler that can fail in more
+/// than one way: `let _ = artery.queue.check(try http.Client.execute(request))?`.
+pub fn check<T, E: Show>(move result: Result<T, E>) -> T fails { Failed } {
+    match move result {
+        .Ok(value) => value
+        .Err(error) => fail Failed { message: "$error" }
+    }
+}
+
+/// What became of a claim.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// No `on` took it: nothing here handles its name.
+    Unhandled
+    Done
+    /// The handler failed. The job is tried again while it has tries left.
+    Error { message: str }
+    /// The stored data is not the job's type. It will not get better: no more tries.
+    Unreadable { message: str }
+}
+
+/// A job handed to one worker, and what its handler made of it.
+pub struct Claim {
+    pub id: u64
+    pub queue: str
+    pub name: str
+    pub payload: str
+    /// 1 the first time, one more after each failure.
+    pub attempt: u32
+    pub tries: u32
+    pub outcome: Outcome = .Unhandled
+}
+
+/// Run `handle` when the claim is of a `T`; otherwise do nothing. Call it once for each
+/// kind of job:
+///
+/// ```blood
+/// claim.on({ job => try send_welcome(job) })
+/// claim.on({ job => try make_report(job) })
+/// ```
+pub fn Claim.on<T: std.Json + Job, R, E: Show>(mut claim: Claim, handle: T -> Result<R, E>) {
+    let wanted: str = Job.name<T>()
+    if claim.name != wanted || claim.outcome != .Unhandled { return }
+    let decoded: Result<T, std.json.Bad> = try std.json.decode<T>(claim.payload)
+    match move decoded {
+        .Ok(job) => {
+            claim.outcome = match handle(job) {
+                .Ok(_) => .Done
+                .Err(error) => .Error { message: clip("$error") }
+            }
+        }
+        .Err(bad) => { claim.outcome = .Unreadable { message: clip("the stored job cannot be read: $bad") } }
+    }
+}
+
+/// `text`, cut at a character so that it fits what a store keeps.
+pub fn clip(text: str) -> str {
+    if text.len() <= MAX_ERROR_BYTES { return text.clone() }
+    let end = text.floor_char_boundary(MAX_ERROR_BYTES)
+    text[0..end].clone()
+}
+
+/// How long to wait before the next try, after `failures` of them: `first_ms`, then
+/// twice as long each time, never more than `max_ms`.
+pub fn backoff_ms(failures: u32, first_ms: u64, max_ms: u64) -> u64 {
+    let wait = first_ms
+    let left = failures
+    while left > 1 && wait < max_ms {
+        wait = std.u64.saturating_add(wait, wait)
+        left -= 1
+    }
+    std.num.min<u64>(wait, max_ms)
+}
+
+/// A job that is pushed once each period.
+pub struct Every {
+    /// Tells one periodic job from another. The job's name unless `named` says otherwise.
+    pub key: str
+    pub period_ms: u64
+    pub job: NewJob
+}
+
+/// `job`, once each `period_ms`, however many workers there are. Periods are counted from
+/// 1970 in UTC: an hour starts on the hour.
+pub fn every<T: std.Json + Job>(period_ms: u64, job: T) -> Every {
+    every_with(period_ms, job, Options {})
+}
+
+pub fn every_with<T: std.Json + Job>(period_ms: u64, job: T, options: Options) -> Every {
+    let made = NewJob.of(job, options)
+    Every { key: made.name.clone(), period_ms: std.num.max<u64>(1, period_ms), job: made }
+}
+
+/// For two periodic jobs of one type.
+pub fn Every.named(move e: Every, key: str) -> Every {
+    e.key = key.clone()
+    e
+}
+
+/// The start of the next period after `now_ms`.
+pub fn next_period(now_ms: i64, period_ms: u64) -> i64 {
+    let period = period_ms.to_i64()
+    (now_ms / period + 1) * period
+}

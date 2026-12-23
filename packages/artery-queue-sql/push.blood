@@ -1,0 +1,87 @@
+namespace artery.queue.sql
+
+// Pushing. One statement on the caller's `sql.Db`, so inside a transaction the job is
+// part of it: no commit, no job. These are functions and not a service on purpose: a
+// layer keeps the connection it was made with, and would push outside the transaction.
+
+/// Epoch milliseconds, as the store reads them.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+/// Add a job, due at once. Answers its id.
+///
+/// Call it where `sql.Db` is the one of your transaction: inside `artery.orm.Atomic`, or
+/// with `sql.InTx`.
+pub fn push<T: std.Json + artery.queue.Job>(job: T) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    push_new(artery.queue.NewJob.of(job, artery.queue.Options {}))?
+}
+
+/// `push`, due `delay_ms` from now.
+pub fn push_in<T: std.Json + artery.queue.Job>(delay_ms: u64, job: T) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    push_new(artery.queue.NewJob.of(job, artery.queue.Options { delay_ms }))?
+}
+
+/// `push`, due at `at_ms`, in epoch milliseconds.
+pub fn push_at<T: std.Json + artery.queue.Job>(at_ms: i64, job: T) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    push_new(artery.queue.NewJob.of(job, artery.queue.Options { at_ms: .Some(at_ms) }))?
+}
+
+/// `push` with a queue, a priority, a unique key or a number of tries. `.None` when the
+/// unique key is held by a job already there, and nothing was added.
+pub fn push_with<T: std.Json + artery.queue.Job>(job: T, options: artery.queue.Options) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    push_new(artery.queue.NewJob.of(job, options))?
+}
+
+fn push_new(job: artery.queue.NewJob) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let now = now_ms()
+    let due = job.run_at(now)
+    let key: Option<str> = if job.unique.is_empty() { .None } else { .Some(job.unique.clone()) }
+    let name = job.name
+    let payload = job.payload
+    let queue = job.queue
+    let priority = job.priority
+    let tries = job.tries.to_u64()
+    let made = sql"INSERT INTO artery_jobs (queue, name, payload, priority, due_at, created_at, unique_key, failures, tries, stalls, fence, owner, failed_at, error) VALUES ($queue, $name, $payload, $priority, $due, $now, $key, 0, $tries, 0, 0, '', NULL, '') ON CONFLICT (unique_key) DO NOTHING RETURNING id".scalar_opt<u64>()?
+    if made is .Some(id) {
+        artery.diagnostics.emit("queue", "pushed", .Some(now.to_u64())) { =>
+            [artery.diagnostics.uint("id", id), artery.diagnostics.text("name", job.name), artery.diagnostics.text("queue", job.queue)]
+        }
+    }
+    made
+}
+
+/// Push `every.job` when its period has come and no worker has done it for this period.
+fn fire(every: artery.queue.Every) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let now = now_ms()
+    let next = artery.queue.next_period(now, every.period_ms)
+    let period = every.period_ms
+    let key = every.key
+    provide { artery.orm.Atomic() } {
+        // A period that was changed: do not wait out the old, longer one.
+        let _ = sql"UPDATE artery_periods SET every_ms = $period, next_at = CASE WHEN next_at > $next THEN $next ELSE next_at END WHERE name = $key AND every_ms <> $period".exec()?
+        let mine = sql"INSERT INTO artery_periods (name, every_ms, next_at) VALUES ($key, $period, $next) ON CONFLICT (name) DO UPDATE SET next_at = excluded.next_at WHERE artery_periods.next_at <= $now".exec()?
+        if mine == 1 {
+            let job = every.job
+            // One waiting at a time: a period that finds the last job still there is skipped.
+            push_new(artery.queue.NewJob {
+                name: job.name.clone()
+                payload: job.payload.clone()
+                queue: job.queue.clone()
+                priority: job.priority
+                unique: "every:${every.key}"
+                delay_ms: 0
+                at_ms: .None
+                tries: job.tries
+            })?
+        } else {
+            .None
+        }
+    }
+}
