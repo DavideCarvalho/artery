@@ -47,7 +47,7 @@ const stops = [...events].map(([title, list]) => {
   const id = title.toLowerCase().replace(/[^a-z]+/g, '-')
   // Milliseconds since the first event of the stop.
   for (const e of list.toReversed()) e.ts -= list[0].ts
-  return { id, title, module: list[0].lib, code: blocks.get(title), events: list }
+  return { id, title, module: (list.find((e) => e.lib !== 'http') ?? list[0]).lib, code: blocks.get(title), events: list }
 }).filter(Boolean)
 writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, controller: blocks.get('controller'), ai: blocks.get('ai'), chat: blocks.get('chat'), refusal, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
 console.log(`tour: ${stops.map((s) => `${s.title} (${s.events.length})`).join(', ')}`)
