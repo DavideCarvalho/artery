@@ -1,6 +1,6 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.4.0 --name artery.lock --path packages/artery-lock'
+const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.5.0 --name artery.lock --path packages/artery-lock'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 // What an app needs, and the modules that are the answer.
