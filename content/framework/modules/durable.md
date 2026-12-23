@@ -1,0 +1,242 @@
+> **Built into the framework.** `agora.durable` is not a separate library to install or version: it ships inside Blood's framework. Replayable steps, signals, timers and scheduled runs.
+
+Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
+
+## Module layout
+
+Package `agora-durable` (implementation in `durable.blood`; tests in `durable_tests.blood`).
+
+## Module layout
+
+Package `agora-durable` (implementation in `durable.blood`; tests in `durable_tests.blood`).
+
+## Public API
+
+### Records and errors
+
+- `WorkflowError` — `StepFailed { step, message }`, `Fatal { message }`,
+  `Suspended { wake_at }`, `NonDeterministic { seq, expected, actual }`,
+  `Cancelled`, `NotFound { what }`, `Conflict { run_id }`,
+  `InvalidInput { message }`, `InvalidDuration { value }`.
+  `WorkflowError.message(e) -> str`.
+- `RunStatus` — `Pending | Running | Waiting | Completed | Failed | Cancelled`.
+- `StepKind` — `Step | Sleep | WaitSignal | Now`.
+- `StepStatus` — `Pending | Running | Completed | Failed | Waiting | Cancelled`.
+- `SignalOutcome` — `Delivered | Buffered | Duplicate | Stale`.
+- `TickKind` — `RunReady | SleepDue | RetryDue`.
+- `EventKind` — `RunStarted | RunResumed | RunSuspended | RunCompleted |
+  RunFailed | RunCancelled | StepStarted | StepCompleted | StepFailed |
+  SignalDelivered | SignalBuffered`.
+- `RunRecord` — `id`, `workflow`, `status`, `input_json`, `output_json`,
+  `error`, `current_step`, `steps: Vec<StepRecord>`, `created_at`,
+  `updated_at`, `wake_at: Option<i64>`, `attempts`, `version`,
+  `idempotency_key`.
+- `StepRecord` — `seq`, `name`, `kind`, `status`, `attempt`, `max_attempts`,
+  `retryable`, `backoff_ms`, `backoff_max_ms`, `jitter`, `input_json`,
+  `output_json`, `error`, `started_at`, `finished_at`, `wake_at`.
+- `StepPolicy` — `max_attempts`, `backoff_ms`, `backoff_max_ms`, `jitter`,
+  `retryable`; constructors `default()`, `retrying(max_attempts, backoff_ms)`,
+  `exponential(max_attempts, backoff_ms, backoff_max_ms, jitter)`,
+  `permanent(policy)`.
+- `RunResult`, `TickAction`, `EngineEvent`, `SignalRecord`, `RunFilter`
+  (`all()`, `with_status`, `with_workflow`), `MemoryRunStore`.
+
+All record types derive `Eq`, `Show`, `std.Json`, so they round-trip through
+`std.json.encode` / `std.json.decode`. `decode_json<T>(text) -> Option<T>` is a
+non-failing helper.
+
+### Store contract — `MemoryRunStore`
+
+```blood
+MemoryRunStore.new() -> MemoryRunStore
+MemoryRunStore.create(mut s, workflow, input_json, now_ms, idempotency_key) -> RunRecord
+MemoryRunStore.insert(mut s, run) -> RunRecord fails { WorkflowError }
+MemoryRunStore.find(s, id) -> Option<RunRecord>
+MemoryRunStore.load(s, id) -> RunRecord fails { WorkflowError }
+MemoryRunStore.save(mut s, run, expected_version) -> RunRecord fails { WorkflowError }
+MemoryRunStore.list(s, filter) -> Vec<RunRecord>
+MemoryRunStore.delete(mut s, id) -> bool
+MemoryRunStore.prune(mut s, before_ms) -> u64
+MemoryRunStore.buffer_signal(mut s, run_id, name, payload_json, now_ms) -> bool
+MemoryRunStore.has_buffered_signal(s, run_id, name) -> bool
+MemoryRunStore.signals_for_run(s, run_id) -> Vec<SignalRecord>
+MemoryRunStore.consume_signal(mut s, id) -> bool
+MemoryRunStore.push_event(mut s, event)
+MemoryRunStore.events_for_run(s, run_id) -> Vec<EngineEvent>
+```
+
+`save` is compare-and-set: it fails `WorkflowError.Conflict` when the stored
+version differs from `expected_version`, then increments the version. This is
+the in-process fencing mechanism preventing lost updates. `create` honours a
+non-empty idempotency key by returning the existing run.
+
+### Workflow authoring
+
+Implement the `Workflow` trait on a struct and pass it to `Engine.run` /
+`Engine.resume`:
+
+```blood
+struct MyWf { pub calls: u64 }
+
+impl Workflow<u64, u64> for MyWf {
+    fn run(mut wf: MyWf, mut ctx: WorkflowCtx, input: u64) -> u64 fails { WorkflowError } {
+        wf.calls += 1u64
+        let a = ctx.step<u64, WorkflowError>("a", { => input + 1u64 })?;
+        let sig = ctx.wait_for_signal<u64>("go")?;
+        let b = ctx.step_with<u64, WorkflowError>(
+            "b",
+            StepPolicy.retrying(3u32, 100),
+            { => a + sig },
+        )?;
+        ctx.sleep_until(2000)?
+        b
+    }
+}
+```
+
+`WorkflowCtx` primitives (each consumes one positional `seq`):
+
+```blood
+WorkflowCtx.step<T: std.Json, E>(mut ctx, name, f: () -> T fails E) -> T fails { WorkflowError, E }
+WorkflowCtx.step_with<T: std.Json, E>(mut ctx, name, policy, f: () -> T fails E) -> T fails { WorkflowError, E }
+WorkflowCtx.sleep(mut ctx, duration_ms: i64) -> () fails { WorkflowError }
+WorkflowCtx.sleep_until(mut ctx, timestamp_ms: i64) -> () fails { WorkflowError }
+WorkflowCtx.wait_for_signal<T: std.Json>(mut ctx, name) -> T fails { WorkflowError }
+WorkflowCtx.now_ms(mut ctx) -> i64 fails { WorkflowError }
+```
+
+Semantics:
+
+- **Positional checkpoints**: sequence numbers start at 0 per execution turn
+  and advance once per primitive. Completed checkpoints short-circuit without
+  invoking the closure (the output is decoded from JSON). Failed/running
+  checkpoints re-execute, preserving the TypeScript `localStep` behaviour.
+- **Non-determinism**: reusing a `seq` with a different name (or primitive
+  kind) fails with `WorkflowError.NonDeterministic { seq, expected, actual }`
+  and marks the run failed. Same-name steps are distinguished by `seq` only.
+- **Steps**: a failed closure records the failed checkpoint and propagates the
+  typed failure. `Fatal` (and policy `retryable: false`) fails the run
+  immediately. Otherwise, if `attempt < max_attempts`, the run becomes
+  `waiting` with `wake_at = now_ms + backoff_delay(...)`; otherwise it fails.
+  Retries re-enter the workflow from the top through `tick` + `resume`.
+- **Backoff**: `base * 2^(attempt-1)`, capped by `backoff_max_ms` and
+  `MAX_BACKOFF_MS` (2^31-1). Jitter is deterministic over
+  `(run_id, seq, attempt)` producing 50%–100% of the capped delay, rather than
+  TS `Math.random`, so replays are reproducible.
+- **Sleep / timers**: `sleep`/`sleep_until` record a `Sleep` checkpoint with
+  `wake_at` and suspend with `WorkflowError.Suspended`. Replay before
+  `now_ms >= wake_at` re-suspends without running the body; at/after `wake_at`
+  the checkpoint completes and the body continues. `sleep(0)` completes
+  immediately.
+- **Signals**: `wait_for_signal` checks a recorded checkpoint first (replay),
+  then consumes a buffered signal for `(run_id, name)` if present, otherwise
+  records a `Waiting` checkpoint and suspends. `Engine.signal` completes a
+  matching waiting checkpoint and moves the run to `pending` (`Delivered`), or
+  buffers the payload (`Buffered`); a duplicate buffered name returns
+  `Duplicate` and a terminal run returns `Stale`.
+- **Deterministic time**: `ctx.now_ms()` is a checkpointed `Now` step. Its
+  first execution records `clock_ms`; replays return the recorded value even
+  when the resumed wall time is later.
+
+### Engine
+
+```blood
+Engine.new() -> Engine
+Engine.with_store(store) -> Engine
+Engine.start<In: std.Json>(mut e, workflow, input, now_ms) -> str
+Engine.start_with_key<In: std.Json>(mut e, workflow, input, now_ms, idempotency_key) -> str
+Engine.get_run(e, run_id) -> Option<RunRecord>
+Engine.load_run(e, run_id) -> RunRecord fails { WorkflowError }
+Engine.list_runs(e, filter) -> Vec<RunRecord>
+Engine.history(e, run_id) -> Vec<StepRecord> fails { WorkflowError }
+Engine.events(e, run_id) -> Vec<EngineEvent>
+Engine.all_events(e) -> Vec<EngineEvent>
+Engine.delete_run(mut e, run_id) -> bool
+Engine.prune(mut e, before_ms) -> u64
+Engine.run<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
+    mut e, run_id, now_ms, mut workflow,
+) -> RunResult fails { WorkflowError }
+Engine.resume<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
+    mut e, run_id, now_ms, mut workflow,
+) -> RunResult fails { WorkflowError }
+Engine.signal<P: std.Json>(mut e, run_id, name, payload, now_ms) -> SignalOutcome fails { WorkflowError }
+Engine.cancel(mut e, run_id, now_ms) -> RunResult fails { WorkflowError }
+Engine.tick(mut e, now_ms) -> Vec<TickAction>
+```
+
+`run` and `resume` do not throw workflow failures: they settle the run as
+`failed` (or `waiting` for retry/suspension) and return the `RunResult`. The
+`fails { WorkflowError }` row on engine methods covers infrastructure errors
+(`NotFound`, input decode failure stored as failed run, CAS `Conflict`).
+Terminal runs (`completed`/`cancelled`) are returned unchanged; a `waiting`
+run whose timer is not due (or whose signal has not arrived) is returned
+unchanged without executing the body; `failed` runs may be resumed manually.
+
+`tick(now_ms)` is the scheduler. It reports `pending` runs as `RunReady`,
+promotes `waiting` runs with `wake_at <= now_ms` to `pending`, and reports them
+as `SleepDue` or `RetryDue`. It does not execute workflow bodies itself; the
+caller invokes `resume` for each returned action. `now_ms` is always supplied
+by the caller.
+
+`cancel(run_id, now_ms)` moves non-terminal/non-completed runs to `cancelled`
+with error `"cancelled"`, marks running/waiting checkpoints `cancelled`, and is
+idempotent for completed/cancelled runs. `cancel` does not depend on a clock
+value beyond recording `updated_at`.
+
+Events are stored in `MemoryRunStore.events`: run started/resumed/suspended/
+completed/failed/cancelled, step started/completed/failed, and signal
+delivered/buffered.
+
+## Notable differences from TypeScript
+
+- **No stored callables / async**: Blood closures are second-class, so the
+  workflow body is implemented with the `Workflow` trait and passed on each
+  `run`/`resume`; the engine stores no closures. Steps are synchronous closures
+  and are replayed positionally.
+- **Explicit scheduler**: TypeScript timers wake runs in the background. Here
+  `tick(now_ms)` only reports/promotes due runs; the caller then calls
+  `resume`.
+- **Suspension as control flow**: `WorkflowError.Suspended` is the Blood
+  equivalent of the internal `WorkflowSuspended` exception; the engine catches
+  it and settles the run as `waiting`.
+- **Explicit `now_ms`** everywhere instead of `Date`/clock reads, and
+  deterministic seeded jitter instead of `Math.random`.
+- **Store**: only the in-memory run store with version CAS is provided; there
+  is no transactional step wrapper (`ctx.transaction`), event triggers /
+  `publishEvent`, child workflows, saga compensation, `all`/`race`, bound
+  signal timeouts, retries on remote dispatch, or step event/log streaming.
+- **Step timeout**: not implemented (synchronous in-process closures cannot be
+  preempted).
+- **Error messages**: step failures are surfaced as
+  `step '<name>' failed: <message>` and fatal failures as `fatal: <message>`;
+  stack traces are not modelled.
+
+## Deliberately left out
+
+Lucid/Postgres/Redis adapters and queues, BullMQ/transports, distributed
+workers and leases, admission/singleton gates and queue backpressure, the
+control plane/run gateway/HTTP endpoints, dashboards and React UI, the Adonis
+IoC provider, OpenTelemetry/Telescope/diagnostics bridges, event triggers and
+fan-out subscribers, child workflows/entities/webhooks, the ESLint plugin and
+Python/JS SDKs.
+
+## Tests
+
+From `/home/dudousxd/personal/oss/adonis-blood`:
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood test packages/agora-durable
+blood test --engine vm packages/agora-durable
+blood check
+blood lint packages/agora-durable
+```
+
+The suite has 42 tests covering store create/load/versioned save, CAS
+conflicts, idempotency keys, list/filter, delete/prune, JSON round-trip,
+duration parsing, backoff caps/jitter, linear workflows, replay memoization
+across suspensions, same-name steps, non-determinism, deterministic
+`now_ms`, failure checkpoints, retries/backoff via `tick`, max-attempt and
+permanent/fatal failures, manual retry, sleep/timer scheduling, signal
+wait/buffer/duplicate/stale/multi-wait ordering, cancellation, run isolation,
+events, pruning and invalid stored input.

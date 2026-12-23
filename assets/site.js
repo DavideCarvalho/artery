@@ -77,6 +77,7 @@
     session: { created: 'id=s_9c1f ttl_ms=120000', loaded: 'id=s_9c1f', rotated: 'reason=login', destroyed: 'reason=logout', invalid: 'id=s_0000' },
     flags: { evaluated: 'key=new_checkout variant=on reason=rule', changed: 'key=new_checkout version=7', error: 'key=new_checkout fallback=off' },
     authz: { decided: 'subject=user:7 action=invoice:write allow=true', denied: 'subject=user:7 action=invoice:write', cache_hit: 'key=user:7|invoice:read', cache_invalidated: 'count=12' },
+    filter: { query_parsed: 'fields=status,created_at sort=-created_at', invalid: 'field=status reason=not_in_allowlist', sorted: 'by=created_at desc=true' },
     config: { published: 'app=shop env=production label=latest version=14', entry_changed: 'key=db.host kind=changed secret=true', rolled_back: 'from=14 to=13', secret_read: 'key=db.password by=admin' },
     resilience: { retry: 'op=payments.charge attempt=2 delay_ms=200', breaker_opened: 'breaker=stripe failures=5', breaker_half_open: 'breaker=stripe', breaker_closed: 'breaker=stripe', timeout: 'op=payments.charge after_ms=2000', fallback: 'op=payments.charge' },
     durable: { run_started: 'run=ord_218 workflow=fulfil', step_completed: 'run=ord_218 step=reserve seq=1', step_failed: 'run=ord_219 step=charge attempt=1 retry=true', run_waiting: 'run=ord_219 signal=payment_confirmed', signal_received: 'run=ord_219 signal=payment_confirmed', run_completed: 'run=ord_218 dur_ms=412', run_failed: 'run=ord_220 error=card_declined' },
@@ -91,6 +92,7 @@
     agent: { run_started: 'run=ag_4 steps_max=8 tools=5', tool_called: 'tool=search args={"q":"blood"}', tool_denied: 'tool=refund reason=requires_confirmation', proposal_pending: 'proposal=p_7 tool=refund', proposal_decided: 'proposal=p_7 approved=true', run_completed: 'run=ag_4 steps=3 tokens=812', run_failed: 'run=ag_5 reason=max_steps' },
     sail: { compose_generated: 'services=app,db,redis', port_resolved: 'service=db port=5433 collision=true', config_merged: 'files=.env,.env.local' },
     telescope: { entry_recorded: 'type=request trace=tr_f3a1', entry_dropped: 'reason=sampled type=query', alert_triggered: 'rule=exceptions_new window_ms=60000 count=4', alert_resolved: 'rule=exceptions_new' },
+    'telescope-server': { entry_ingested: 'app=shop count=24 trace=tr_f3a1', entry_deduplicated: 'app=shop id=ev_128', auth_rejected: 'app=shop reason=token_expired', retention_pruned: 'app=shop removed=1120' },
   }
 
   const SNIPPETS = {

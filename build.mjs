@@ -909,7 +909,7 @@ function landingHtml() {
         <span class="panel-kicker">read the stream</span>
         <h3>Pick a module. Watch it talk.</h3>
       </div>
-      <div class="fw-explorer-stat"><strong>${totalEvents}</strong><span>events across ${catalog.modules.length} modules</span></div>
+      <div class="fw-explorer-stat"><strong>${totalEvents}</strong><span>events across ${catalog.modules.length} event namespaces</span></div>
     </div>
     <div class="fw-explorer-grid">
       <div class="fw-module-list" data-explorer-list role="tablist" aria-label="Framework modules"></div>
