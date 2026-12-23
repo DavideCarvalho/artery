@@ -1,0 +1,349 @@
+namespace artery.ai.openai
+
+/// The most read of one answer to `complete`.
+const MAX_ANSWER_BYTES: u64 = 16_777_216
+/// The most read of an error answer.
+const MAX_ERROR_BYTES: u64 = 65_536
+
+/// `artery.ai.Model` over OpenAI's Responses API, or over Chat Completions.
+///
+/// A stream is as live as the `http.Client` under it: `http.Client.Live` and
+/// `http.Client.Reactor` give bytes as they arrive; `http.ClientFetch` reads the whole answer
+/// before the first piece.
+pub layer OpenAI(config: Config): artery.ai.Model needs { http.Client, std.sys.Clock } {
+    let turns: std.sync.Mutex<Turns> = turns_new()
+    defer turns_shutdown(move turns)
+
+    fn name() -> str {
+        "openai/${config.model}"
+    }
+    fn complete(request: artery.ai.ModelRequest) -> artery.ai.ModelTurn fails { artery.ai.AiError } {
+        ask(config, request)?
+    }
+    fn begin(request: artery.ai.ModelRequest) -> u64 fails { artery.ai.AiError } {
+        let body = open_stream(config, request)?
+        let reader = StreamReader.new(config.api, request)
+        let id = turns.with({ mut t =>
+            t.started += 1
+            t.started
+        })
+        let open = OpenTurn { id, body, reader }
+        turns.with({ mut t => t.open.push_linear(move open) })
+        id
+    }
+    fn next(turn: u64) -> artery.ai.ModelDelta fails { artery.ai.AiError } {
+        // Taken out while it reads, so that the lock is not held while the network is waited for.
+        let taken = turns.with({ mut t => t.take(turn) })
+        match move taken {
+            .Some(open) => {
+                let (piece, rest) = read_piece(move open)
+                if move rest is .Some(open) {
+                    turns.with({ mut t => t.open.push_linear(move open) })
+                }
+                match piece {
+                    .Ok(delta) => delta.clone()
+                    .Err(error) => fail error
+                }
+            }
+            .None => fail artery.ai.AiError.Model
+        }
+    }
+    fn cancel(turn: u64) {
+        let taken = turns.with({ mut t => t.take(turn) })
+        if move taken is .Some(open) {
+            close_turn(move open)
+        }
+    }
+}
+
+/// A turn being read. The connection is open until `body` is closed.
+linear struct OpenTurn {
+    id: u64
+    body: http.BodyHandle
+    reader: StreamReader
+}
+
+struct Turns {
+    open: Vec<OpenTurn>
+    started: u64
+}
+
+fn turns_new() -> std.sync.Mutex<Turns> {
+    std.sync.Mutex.new(Turns { open: Vec.new_linear<OpenTurn>(), started: 0 })
+}
+
+/// Close whatever was still being read when the layer's scope ends.
+fn turns_shutdown(move turns: std.sync.Mutex<Turns>) needs { http.Client } {
+    let inner = turns.into_inner()
+    let Turns { open, .. } = move inner
+    open.drain_with({ move turn => close_turn(move turn) })
+}
+
+fn Turns.take(mut t: Turns, id: u64) -> Option<OpenTurn> {
+    let passed = Vec.new_linear<OpenTurn>()
+    let found: Option<OpenTurn> = loop {
+        match (try t.open.pop_linear<OpenTurn>()) {
+            .Ok(turn) => {
+                if turn.id == id {
+                    break .Some(move turn)
+                }
+                passed.push_linear(move turn)
+            }
+            .Err(_) => break .None
+        }
+    }
+    passed.drain_with({ move turn => t.open.push_linear(move turn) })
+    move found
+}
+
+fn close_turn(move turn: OpenTurn) needs { http.Client } {
+    let OpenTurn { body, .. } = move turn
+    let _ = close_quietly(move body)
+}
+
+/// Closing can only fail for a connection that is gone already, so no caller has anything to do
+/// about it. Answers whether it closed.
+fn close_quietly(move body: http.BodyHandle) -> bool needs { http.Client } {
+    (try http.Client.close_body(move body)).is_ok()
+}
+
+/// The next piece, and the turn when there is more to read of it.
+fn read_piece(move turn: OpenTurn) -> (Result<artery.ai.ModelDelta, artery.ai.AiError>, Option<OpenTurn>)
+    needs { http.Client } {
+    loop {
+        if turn.reader.take_piece() is .Some(piece) {
+            if piece is .Finished { .. } {
+                close_turn(move turn)
+                return (.Ok(move piece), .None)
+            }
+            return (.Ok(move piece), .Some(move turn))
+        }
+        if turn.reader.failed is .Some(error) {
+            close_turn(move turn)
+            return (.Err(error), .None)
+        }
+        try {
+            let chunk = http.Client.read_body(mut turn.body, 16_384)?
+            turn.reader.feed(chunk.data.view_of())
+            if chunk.done {
+                turn.reader.end()
+            }
+        } catch {
+            e => turn.reader.failed = .Some(transport_failure(e).error)
+        }
+    }
+}
+
+/// One failed attempt.
+@derive(Copy)
+struct Failure {
+    error: artery.ai.AiError
+    /// Worth asking again.
+    again: bool = false
+    /// How long the server said to wait.
+    wait_ms: Option<u64> = .None
+    /// The API could not read a replayed item. Ask again without replays.
+    bad_replay: bool = false
+}
+
+/// A `ClientError` holds the URL, the headers and maybe the body, so it stops here.
+fn transport_failure(error: http.ClientError) -> Failure {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            // Only a connection that was never made is repeated: after that the model may be
+            // working, and a second request would be paid for too.
+            http.RequestError.Timeout { phase } => Failure {
+                error: .Timeout,
+                again: phase == http.TimeoutPhase.Connect,
+            },
+            http.RequestError.Connect { .. } | http.RequestError.Dns { .. } | http.RequestError.Transport { .. }
+                | http.RequestError.BodyRead { .. } => Failure { error: .Unreachable, again: true }
+            http.RequestError.Tls { .. } => Failure { error: .Unreachable }
+            _ => Failure { error: .Model }
+        },
+        http.ClientError.Response { .. } => Failure { error: .BadAnswer },
+    }
+}
+
+fn status_failure(status: u16, headers: http.ClientHeaders, body: str, now: std.time.Timestamp) -> Failure {
+    let detail = member(parsed(body) ?? std.json.Value.Null, "error")
+    let code = text_at(detail, "code")
+    let kind = text_at(detail, "type")
+    let wait_ms = retry_after_ms(headers, now)
+    if status == 429 && is_billing(code, kind) {
+        return Failure { error: .Status { status } }
+    }
+    let again = (status == 408 || status == 409 || status == 429 || status >= 500)
+        && (headers.get("x-should-retry") ?? "") != "false"
+    let error: artery.ai.AiError = if status == 429 || status == 503 || status == 529 {
+        .Busy { retry_after_s: ((wait_ms ?? 0) + 999) / 1000 }
+    } else {
+        .Status { status }
+    }
+    let bad_replay = (status == 400 || status == 404)
+        && (code == "invalid_encrypted_content" || text_at(detail, "message").contains("'reasoning'"))
+    Failure { error, again, wait_ms, bad_replay }
+}
+
+/// `retry-after-ms`, or `retry-after` in seconds or as a date.
+fn retry_after_ms(headers: http.ClientHeaders, now: std.time.Timestamp) -> Option<u64> {
+    if headers.get("retry-after-ms") is .Some(text) {
+        if digits(text) is .Some(ms) {
+            return .Some(ms)
+        }
+    }
+    let text = headers.get("retry-after") ?? return .None
+    if digits(text) is .Some(seconds) {
+        return .Some(seconds * 1000)
+    }
+    let at = http.parse_date(text) ?? return .None
+    // Compared first: a date centuries back would overflow the difference.
+    .Some(if at.ns > now.ns { (at.ns - now.ns).to_u64() / 1_000_000 } else { 0 })
+}
+
+/// A count of at most nine digits, or `None`.
+fn digits(text: str) -> Option<u64> {
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() || trimmed.len() > 9 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Where the attempts of one request stand.
+@derive(Copy)
+struct Attempts {
+    started_ns: u64
+    made: u64 = 0
+    drop_replay: bool = false
+}
+
+/// Wait before the next attempt, or fail with what the last one failed with.
+fn again_or_fail(config: Config, mut attempts: Attempts, failure: Failure) needs { std.sys.Clock }
+    fails { artery.ai.AiError } {
+    if failure.bad_replay && !attempts.drop_replay {
+        attempts.drop_replay = true
+        return
+    }
+    if !failure.again || attempts.made >= config.max_retries {
+        fail failure.error
+    }
+    let backoff = 500 * (1 << (if attempts.made < 6 { attempts.made } else { 6 }))
+    let wait_ms = failure.wait_ms ?? backoff + std.sys.Clock.now() % 250
+    let spent_ms = (std.sys.Clock.now() - attempts.started_ns) / 1_000_000
+    if wait_ms > config.retry_deadline_ms || spent_ms > config.retry_deadline_ms - wait_ms {
+        fail failure.error
+    }
+    attempts.made += 1
+    std.sys.Clock.sleep(std.time.nanos(wait_ms * 1_000_000))
+}
+
+fn post(config: Config, body: str, streamed: bool) -> http.ClientRequest fails { artery.ai.AiError } {
+    let timeout = http.ClientTimeout {
+        connect_ms: config.connect_timeout_ms,
+        headers_ms: config.timeout_ms,
+        total_ms: if streamed { 0 } else { config.timeout_ms },
+        idle_ms: config.idle_timeout_ms,
+    }
+    let request = http.ClientRequest.post(endpoint(config))
+        .with_json_body(body)
+        .with_timeout(timeout)
+        .with_max_response_bytes(MAX_ANSWER_BYTES)
+    if config.key.is_empty() {
+        return request
+    }
+    try {
+        request.with_bearer(config.key.secret)?
+    } catch {
+        // A key with a byte no header takes. The error names the byte, so it stops here.
+        _ => fail artery.ai.AiError.Model,
+    }
+}
+
+fn body_for(config: Config, request: artery.ai.ModelRequest, how: Sending) -> str
+    fails { artery.ai.AiError } {
+    if !config.usable() {
+        fail artery.ai.AiError.Model
+    }
+    try {
+        body_of(config, request, how)?
+    } catch {
+        // A message of the history holds arguments or a replay that are not JSON.
+        std.json.Bad { .. } => fail artery.ai.AiError.Model,
+    }
+}
+
+fn ask(config: Config, request: artery.ai.ModelRequest) -> artery.ai.ModelTurn
+    needs { http.Client, std.sys.Clock } fails { artery.ai.AiError } {
+    let attempts = Attempts { started_ns: std.sys.Clock.now() }
+    loop {
+        let body = body_for(config, request, Sending { streamed: false, drop_replay: attempts.drop_replay })?
+        let sent = post(config, body, false)?
+        let failure = match (try http.Client.execute(sent)) {
+            .Ok(response) => {
+                if response.status >= 200 && response.status < 300 {
+                    let text = std.text.from_utf8(response.body.clone()) ?? fail artery.ai.AiError.BadAnswer
+                    return read_body_of(config.api, request, text)?
+                }
+                let text = std.text.from_utf8(response.body.clone()) ?? ""
+                status_failure(response.status, response.headers, text, std.sys.Clock.wall())
+            }
+            .Err(error) => transport_failure(error)
+        }
+        again_or_fail(config, mut attempts, failure)?
+    }
+}
+
+/// Send a streamed request until one is answered with a stream. Nothing was given out yet, so it
+/// may be repeated.
+fn open_stream(config: Config, request: artery.ai.ModelRequest) -> http.BodyHandle
+    needs { http.Client, std.sys.Clock } fails { artery.ai.AiError } {
+    let attempts = Attempts { started_ns: std.sys.Clock.now() }
+    loop {
+        let body = body_for(config, request, Sending { streamed: true, drop_replay: attempts.drop_replay })?
+        let sent = post(config, body, true)?
+        let failure = match move (try http.Client.open(sent)) {
+            .Ok(opened) => {
+                let (status, headers, handle) = opened.into_parts()
+                if status >= 200 && status < 300 {
+                    if (headers.get("content-type") ?? "").contains("text/event-stream") {
+                        return move handle
+                    }
+                    let _ = close_quietly(move handle)
+                    Failure { error: .BadAnswer }
+                } else {
+                    let text = error_body(mut handle)
+                    let _ = close_quietly(move handle)
+                    status_failure(status, headers, text, std.sys.Clock.wall())
+                }
+            }
+            .Err(error) => transport_failure(error)
+        }
+        again_or_fail(config, mut attempts, failure)?
+    }
+}
+
+/// The start of an error answer, or nothing when it cannot be read.
+fn error_body(mut handle: http.BodyHandle) -> str needs { http.Client } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < MAX_ERROR_BYTES {
+        match (try http.Client.read_body(mut handle, 8192)) {
+            .Ok(chunk) => {
+                out.push_bytes(chunk.data.view_of())
+                if chunk.done || chunk.data.is_empty() {
+                    break
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    out.to_str() ?? ""
+}

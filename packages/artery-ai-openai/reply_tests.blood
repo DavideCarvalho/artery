@@ -1,0 +1,193 @@
+namespace artery.ai.openai
+
+fn read(api: Api, request: artery.ai.ModelRequest, body: str) -> Result<artery.ai.ModelTurn, artery.ai.AiError> {
+    try read_body_of(api, request, body)
+}
+
+fn plain() -> artery.ai.ModelRequest {
+    artery.ai.ModelRequest.chat("", [artery.ai.Message.user("hi")], [])
+}
+
+fn response(status: str, extra: str, output: str) -> str {
+    "{\"id\":\"resp_1\",\"status\":\"$status\",\"output\":$output$extra}"
+}
+
+fn message(part: str) -> str {
+    "[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[$part]}]"
+}
+
+const HELLO: str = "{\"type\":\"output_text\",\"text\":\"hello\",\"annotations\":[]}"
+
+test "an answer with reasoning, text and two calls" {
+    let output = "[{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[],\"encrypted_content\":\"E\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"a\",\"arguments\":\"{\\\"n\\\":1}\"},{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"a\",\"arguments\":\"oops\"}, {\"type\":\"new_kind\"}]"
+    let usage = ",\"usage\":{\"input_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":8},\"output_tokens\":7,\"total_tokens\":57}"
+    let turn = read_body_of(.Responses, plain(), response("completed", usage, output))?
+    assert turn.stop == .ToolUse
+    assert turn.text == "hello"
+    assert turn.tool_calls.len() == 2
+    assert turn.tool_calls[0] == artery.ai.ToolCall.new("c1", "a", "{\"n\":1}")
+    assert turn.tool_calls[1].arguments == "\"oops\""
+    assert turn.usage.input_tokens == 50 && turn.usage.output_tokens == 7
+    assert turn.usage.cache_read_tokens == 40 && turn.usage.cache_write_tokens == 8
+    assert turn.replay == .Some(artery.ai.Replay { provider: "openai", content: output })
+}
+
+test "every way of stopping" {
+    let cases: Vec<(str, artery.ai.StopReason)> = [
+        (response("completed", "", message(HELLO)), .Done),
+        (response("completed", "", message("{\"type\":\"refusal\",\"refusal\":\"no\"}")), .Refused),
+        (response("incomplete", ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}", message(HELLO)), .MaxTokens),
+        (response("incomplete", ",\"incomplete_details\":{\"reason\":\"content_filter\"}", message(HELLO)), .Refused),
+        (response("incomplete", ",\"incomplete_details\":{\"reason\":\"max_messages\"}", message(HELLO)), .Other),
+        (response("incomplete", ",\"incomplete_details\":{\"reason\":\"something_new\"}", message(HELLO)), .Other),
+        (response("failed", ",\"error\":{\"code\":\"bio_policy\",\"message\":\"x\"}", "[]"), .Refused),
+    ]
+    for (body, stop) in cases {
+        assert read_body_of(.Responses, plain(), body)?.stop == stop
+    }
+    assert read_body_of(.Responses, plain(), cases[1].0)?.text == "no"
+    assert read_body_of(.Responses, plain(), cases[2].0)?.replay == .None
+}
+
+test "a cut or stopped turn gives no call a tool can trust" {
+    let call = "[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"a\",\"arguments\":\"{\\\"n\\\":\",\"status\":\"incomplete\"}]"
+    let cut = read_body_of(.Responses, plain(), response("incomplete", ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}", call))?
+    assert cut.stop == .MaxTokens
+    assert cut.tool_calls[0].arguments == "{}"
+    let filtered = read_body_of(.Responses, plain(), response("incomplete", ",\"incomplete_details\":{\"reason\":\"content_filter\"}", call))?
+    assert filtered.tool_calls.is_empty()
+}
+
+fn failed(code: str) -> str {
+    response("failed", ",\"error\":{\"code\":\"$code\",\"message\":\"m\"}", "[]")
+}
+
+test "failed and unreadable answers" {
+    let cases: Vec<(str, artery.ai.AiError)> = [
+        (failed("server_error"), .Status { status: 500 }),
+        (failed("rate_limit_exceeded"), .Busy { retry_after_s: 0 }),
+        (failed("invalid_prompt"), .Status { status: 400 }),
+        (response("in_progress", "", "[]"), .BadAnswer),
+        ("{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"name\":\"a\"}]}", .BadAnswer),
+        ("{}", .BadAnswer),
+        ("<html>", .BadAnswer),
+        ("", .BadAnswer),
+    ]
+    for (body, error) in cases {
+        assert read(.Responses, plain(), body) == .Err(error)
+    }
+}
+
+fn answer(text: str) -> str {
+    response("completed", "", message("{\"type\":\"output_text\",\"text\":\"$text\"}"))
+}
+
+test "structured answers are unwrapped, checked and cleared of stand-in nulls" {
+    let map: Map<str, artery.mcp.Schema> = Map.new()
+    map.insert("n", artery.mcp.Schema.integer())
+    map.insert("note", artery.mcp.Schema.string())
+    let schema = artery.mcp.Schema.closed_object(map, ["n"])
+    let request = artery.ai.ModelRequest.structured("", [], schema)
+    let good = read_body_of(.Responses, request, answer("{\\\"n\\\":3,\\\"note\\\":null}"))?
+    assert good.stop == .Done
+    assert (good.structured ?? std.json.Value.Null).encode() == "{\"n\":3}"
+    for bad in ["{\\\"n\\\":\\\"x\\\"}", "three"] {
+        let turn = read_body_of(.Responses, request, answer(bad))?
+        assert turn.stop == .SchemaFailed
+        assert turn.structured.is_none() && turn.replay == .None
+    }
+}
+
+test "arguments of a strict tool lose the stand-in nulls, under the tool's own name" {
+    let map: Map<str, artery.mcp.Schema> = Map.new()
+    map.insert("q", artery.mcp.Schema.string())
+    map.insert("limit", artery.mcp.Schema.integer())
+    let tool = artery.mcp.ToolDef.read("db.find", "Find", artery.mcp.Schema.closed_object(map, ["q"]))
+    let request = artery.ai.ModelRequest.chat("", [], [tool])
+    let output = "[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"${wire_name("db.find")}\",\"arguments\":\"{\\\"q\\\":\\\"a\\\",\\\"limit\\\":null}\"}]"
+    let turn = read_body_of(.Responses, request, response("completed", "", output))?
+    assert turn.tool_calls[0] == artery.ai.ToolCall.new("c1", "db.find", "{\"q\":\"a\"}")
+}
+
+fn choice(message: str, finish: str) -> str {
+    "{\"choices\":[{\"index\":0,\"message\":$message,\"finish_reason\":\"$finish\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":5}}}"
+}
+
+test "Chat Completions answers" {
+    let text = read_body_of(.Chat, plain(), choice("{\"content\":\"hi\"}", "stop"))?
+    assert text.stop == .Done && text.text == "hi" && text.replay == .None
+    assert text.usage.input_tokens == 9 && text.usage.cache_read_tokens == 5
+    let calls = read_body_of(.Chat, plain(), choice("{\"content\":null,\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}", "stop"))?
+    assert calls.stop == .ToolUse && calls.tool_calls[0].id == "call_0"
+    assert read_body_of(.Chat, plain(), choice("{\"content\":\"h\"}", "length"))?.stop == .MaxTokens
+    assert read_body_of(.Chat, plain(), choice("{\"content\":\"h\"}", "content_filter"))?.stop == .Refused
+    assert read_body_of(.Chat, plain(), choice("{\"content\":\"h\"}", "weird"))?.stop == .Other
+    let refused = read_body_of(.Chat, plain(), choice("{\"content\":null,\"refusal\":\"no\"}", "stop"))?
+    assert refused.stop == .Refused && refused.text == "no"
+    assert read(.Chat, plain(), "{\"choices\":[]}") == .Err(.BadAnswer)
+    assert read(.Chat, plain(), "{\"error\":{\"type\":\"insufficient_quota\"}}") == .Err(.Status { status: 429 })
+}
+
+test "429 is Busy only when asking again can help" {
+    let headers = http.ClientHeaders.new()
+    let now = std.time.Timestamp { ns: 0 }
+    let limited = status_failure(429, headers, "{\"error\":{\"code\":\"rate_limit_exceeded\",\"type\":\"requests\"}}", now)
+    assert limited.again && limited.error == .Busy { retry_after_s: 0 }
+    for code in [
+        "insufficient_quota",
+        "credit_balance_exhausted",
+        "project_spend_limit_exceeded",
+        "organization_usage_limit_exceeded",
+    ] {
+        let broke = status_failure(429, headers, "{\"error\":{\"code\":\"$code\"}}", now)
+        assert !broke.again && broke.error == .Status { status: 429 }
+    }
+    assert !status_failure(429, headers, "{\"error\":{\"type\":\"insufficient_quota\"}}", now).again
+    assert status_failure(503, headers, "", now).error == .Busy { retry_after_s: 0 }
+    assert status_failure(500, headers, "", now).again
+    assert !status_failure(401, headers, "", now).again
+    let lost = status_failure(400, headers, "{\"error\":{\"code\":\"invalid_encrypted_content\"}}", now)
+    assert lost.bad_replay && !lost.again
+}
+
+fn wait_for(name: str, value: str) -> Option<u64> {
+    let headers = http.ClientHeaders.new()
+    assert (try headers.append(name, value)).is_ok()
+    retry_after_ms(headers, std.time.Timestamp { ns: 1_445_412_480_000_000_000 })
+}
+
+test "how long the server says to wait" {
+    assert wait_for("retry-after", "2") == .Some(2000)
+    assert wait_for("retry-after-ms", "150") == .Some(150)
+    assert wait_for("retry-after", "Wed, 21 Oct 2015 07:28:05 GMT") == .Some(5000)
+    assert wait_for("retry-after", "Wed, 21 Oct 2015 07:00:00 GMT") == .Some(0)
+    assert wait_for("retry-after", "soon") == .None
+    assert wait_for("x-other", "1") == .None
+}
+
+test "hostile answers end in an error, not in a trap" {
+    let deep = "["
+    for _ in 0..17 {
+        deep = "$deep$deep"
+    }
+    for api in [Api.Responses, Api.Chat] {
+        assert read(api, plain(), deep) == .Err(.BadAnswer)
+        assert read(api, plain(), "{\"status\":\"completed\",\"output\":$deep}") == .Err(.BadAnswer)
+    }
+    let r = StreamReader.new(.Responses, plain())
+    r.feed("data: $deep\n\n")
+    assert r.failed == .Some(.BadAnswer)
+    let huge = ",\"usage\":{\"input_tokens\":18446744073709551615,\"output_tokens\":-1}"
+    let turn = read_body_of(.Responses, plain(), response("completed", huge, message(HELLO)))?
+    assert turn.usage.input_tokens == 1_000_000_000_000 && turn.usage.output_tokens == 0
+}
+
+test "a date far back does not overflow" {
+    assert wait_for("retry-after", "Sat, 01 Jan 1678 00:00:00 GMT") == .Some(0)
+}
+
+test "JSON in a code fence is still read" {
+    let schema = artery.mcp.Schema.array(artery.mcp.Schema.integer())
+    let value = structured_of(schema, "```json\n{\"value\":[1]}\n```") ?? std.json.Value.Null
+    assert value.encode() == "[1]"
+}
