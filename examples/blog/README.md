@@ -1,7 +1,7 @@
 # blog
 
 A small blog API: users, posts, comments and tags in a SQLite file. One controller on
-`artery.controller`, with `artery.orm` behind it.
+`artery`, with `artery.orm` behind it.
 
 ```sh
 export BLOG_TOKEN=pat_$(openssl rand -hex 24) BLOG_GUEST_TOKEN=pat_$(openssl rand -hex 24)
@@ -125,7 +125,7 @@ with `retry-after`, and 500 with the cause on stderr only.
   `has_many`, `belongs_to` and `many_to_many`, pagination, schema helpers, a
   seeder and a factory. The list takes six queries whatever the page holds.
 - `artery.graphql`: the GraphQL API, with one query for each relation of a whole list.
-- `artery.controller` and `artery.validate`: the routes, and the rules of what they take.
+- `artery`: the routes, and the rules of what they take.
 - `artery.authkit`: personal access tokens.
 - `artery.cache`: the list of posts, dropped by tag on every write.
 - `artery.limiter`: comments.

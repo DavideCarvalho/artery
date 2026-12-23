@@ -153,7 +153,7 @@ pub fn serve(request: artery.http.HttpRequest, config: Config) -> artery.http.Ht
 ```
 
 `serve` answers the dashboard without recording anything, for an app that records requests its
-own way. It is not a `artery.controller` service: the dashboard has to answer before the router
+own way. It is not a controller: the dashboard has to answer before the router
 so that its own requests publish no events and are not recorded.
 
 ## Fonts

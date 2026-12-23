@@ -131,12 +131,12 @@ layer Api: artery.server.Site needs { Users, artery.diagnostics.Events } {
     let routes: artery.http.RouteTable = routes()
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
-        routes.dispatch_with(request) { ctx => Users.handle(ctx) ?? artery.controller.not_found() }.response.clone()
+        routes.dispatch_with(request) { ctx => Users.handle(ctx) ?? artery.not_found() }.response.clone()
     }
 }
 
 fn routes() -> artery.http.RouteTable {
-    let made: Option<artery.http.RouteTable> = try artery.controller.table([Users.endpoints()])
+    let made: Option<artery.http.RouteTable> = try artery.table([Users.endpoints()])
     // Two actions with one route: a mistake in the program.
     assert made.is_some()
     made ?? artery.http.RouteTable.new()

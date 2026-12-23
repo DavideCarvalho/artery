@@ -139,7 +139,7 @@ holds no key.
 ## With the server, in one process
 
 `run_beside` runs something else on a thread of its own and tells it when to stop. With
-`artery.controller` and `artery.server`, using `Welcome`, `handle` and `attend` as above:
+`artery` and `artery.server`, using `Welcome`, `handle` and `attend` as above:
 
 ```blood
 layer Api: artery.server.Site needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
@@ -148,7 +148,7 @@ layer Api: artery.server.Site needs { sql.Db, std.sys.Clock, artery.diagnostics.
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
         provide { SignupsLive } {
-            routes.dispatch_with(request) { ctx => Signups.handle(ctx) ?? artery.controller.not_found() }.response.clone()
+            routes.dispatch_with(request) { ctx => Signups.handle(ctx) ?? artery.not_found() }.response.clone()
         }
     }
 }

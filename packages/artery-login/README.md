@@ -32,7 +32,7 @@ session. A route of yours that **changes** something must also refuse other site
 
 ```blood
 if !artery.login.Login.config().allows(ctx.request) {
-    fail artery.controller.Failure.Forbidden { message: "send application/json from this app" }
+    fail artery.Failure.Forbidden { message: "send application/json from this app" }
 }
 ```
 
@@ -139,7 +139,7 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.controller", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-controller" } }
+        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery" } }
         Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-diagnostics" } }
         Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-http" } }
         Dep { name: "artery.login", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-login" }, caps: [.Random] }
@@ -171,15 +171,15 @@ namespace app
 struct Hello { message: str }
 
 /// The app's own routes.
-@derive(artery.controller.Controller)
+@derive(artery.Controller)
 service Home {
     /// For who is signed in.
-    @artery.controller.get(path: "/")
-    fn index(ctx: artery.http.HttpContext) -> Hello fails { artery.controller.Failure }
+    @artery.get(path: "/")
+    fn index(ctx: artery.http.HttpContext) -> Hello fails { artery.Failure }
 }
 
 layer HomeLive: Home needs { artery.login.Login } {
-    fn index(ctx: artery.http.HttpContext) -> Hello fails { artery.controller.Failure } {
+    fn index(ctx: artery.http.HttpContext) -> Hello fails { artery.Failure } {
         let user = artery.login.require(ctx)?
         Hello { message: "hello ${user.email}" }
     }
@@ -195,7 +195,7 @@ layer Printed: artery.mail.Mailer needs { std.sys.Stdio } {
 }
 
 fn routes() -> artery.http.RouteTable {
-    let made: Option<artery.http.RouteTable> = try artery.controller.table([artery.login.Accounts.endpoints(), Home.endpoints()])
+    let made: Option<artery.http.RouteTable> = try artery.table([artery.login.Accounts.endpoints(), Home.endpoints()])
     // Two actions with one route: a mistake in the program.
     assert made.is_some()
     made ?? artery.http.RouteTable.new()
@@ -206,7 +206,7 @@ layer App: artery.server.Site needs { artery.login.Accounts, Home, artery.diagno
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
         routes.dispatch_with(request) { ctx =>
-            artery.login.Accounts.handle(ctx) ?? Home.handle(ctx) ?? artery.controller.not_found()
+            artery.login.Accounts.handle(ctx) ?? Home.handle(ctx) ?? artery.not_found()
         }.response.clone()
     }
 }

@@ -23,12 +23,12 @@ service Blog {
 Implement the service with a layer, as any other, and put it next to your controllers:
 
 ```blood
-let router = artery.controller.router([Users.endpoints(), artery.graphql.endpoints()])?
+let router = artery.router([Users.endpoints(), artery.graphql.endpoints()])?
 
 router.dispatch_with(request) { ctx =>
     Users.handle(ctx)
         ?? artery.graphql.handle(ctx, Blog.graphql()) { op, input => try Blog.resolve(op, input) }
-        ?? artery.controller.not_found()
+        ?? artery.not_found()
 }
 ```
 

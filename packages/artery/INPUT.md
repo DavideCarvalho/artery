@@ -1,4 +1,4 @@
-# artery.validate
+# artery: inputs
 
 Check what comes from outside against your own types. Write a struct, put the rules on its
 fields, and read JSON into it: you get the value, or every problem with where it is. The same
@@ -7,24 +7,24 @@ struct gives its JSON Schema.
 ## Usage
 
 ```blood
-@derive(Copy, Eq, Show, artery.validate.Input)
+@derive(Copy, Eq, Show, artery.Input)
 enum Stage { Draft, InReview }
 
-@derive(artery.validate.Input)
-struct Link { @artery.validate.Input(url: true) href: str }
+@derive(artery.Input)
+struct Link { @artery.Input(url: true) href: str }
 
-@derive(artery.validate.Input)
+@derive(artery.Input)
 struct NewPost {
     /// What readers see first.
-    @artery.validate.Input(trim: true, min: 3, max: 120) title: str
-    @artery.validate.Input(email: true) contact: Option<str> = .None
-    @artery.validate.Input(max_items: 5) links: Vec<Link> = []
+    @artery.Input(trim: true, min: 3, max: 120) title: str
+    @artery.Input(email: true) contact: Option<str> = .None
+    @artery.Input(max_items: 5) links: Vec<Link> = []
     stage: Stage = .Draft
 }
 
-fn problems_of(body: str) -> Vec<artery.validate.Problem> {
-    try { let _ = artery.validate.read_json<NewPost>(body)?; [] } catch {
-        artery.validate.Invalid { problems } => problems.clone()
+fn problems_of(body: str) -> Vec<artery.Problem> {
+    try { let _ = artery.read_json<NewPost>(body)?; [] } catch {
+        artery.Invalid { problems } => problems.clone()
     }
 }
 ```
@@ -47,13 +47,13 @@ one, and a list where one value goes is refused.
 | `Option<T>` | `T`, `null` or nothing |
 | `Vec<T>` | a list |
 | `Map<str, T>` | an object |
-| a struct with `@derive(artery.validate.Input)` | an object |
+| a struct with `@derive(artery.Input)` | an object |
 | an enum without fields, derived the same way | its variant's name, `"InReview"`, as `std.Json` writes it |
 
 A field with a default, or an `Option` field, may be left out. `null` for a field that is not
 an `Option` is `required`.
 
-For `"in_review"`, put `@artery.validate.Input(rename_all: "snake_case")` on the enum. If you
+For `"in_review"`, put `@artery.Input(rename_all: "snake_case")` on the enum. If you
 also answer with it, put `@std.Json(rename_all: "snake_case")` there too: neither sees the
 other's.
 
@@ -86,14 +86,14 @@ problem, and adds what it finds with `into.add(field, rule, message)`. `field` i
 struct; `""` means the struct itself.
 
 ```blood
-fn passwords_match(value: Passwords, mut into: artery.validate.Reading) {
+fn passwords_match(value: Passwords, mut into: artery.Reading) {
     if value.password != value.again { into.add("again", "match", "must be the same as the password") }
 }
 
-@derive(artery.validate.Input)
-@artery.validate.Input(check: passwords_match)
+@derive(artery.Input)
+@artery.Input(check: passwords_match)
 struct Passwords {
-    @artery.validate.Input(min: 8) password: str
+    @artery.Input(min: 8) password: str
     again: str
 }
 ```
@@ -130,9 +130,9 @@ hash, and the map limit is what bounds colliding keys.
 ## The type from outside
 
 ```blood
-fn names() -> Vec<str> { artery.validate.fields<NewPost>() }
+fn names() -> Vec<str> { artery.fields<NewPost>() }
 
-fn schema() -> std.json.Value { artery.validate.json_schema<NewPost>() }
+fn schema() -> std.json.Value { artery.json_schema<NewPost>() }
 ```
 
 `fields<T>()` gives the field names in order. `json_schema<T>()` gives JSON Schema 2020-12 with
@@ -155,7 +155,7 @@ No custom messages or translations, no conditional rules, no unions, no tuples, 
 ## Tests
 
 ```sh
-blood test packages/artery-validate
-blood test --engine vm packages/artery-validate
-blood lint packages/artery-validate
+blood test packages/artery
+blood test --engine vm packages/artery
+blood lint packages/artery
 ```

@@ -30,19 +30,19 @@ Forms with a token, a file upload, and static files from `public/`:
 ```blood
 namespace app
 
-@derive(artery.validate.Input)
+@derive(artery.Input)
 struct NewPhoto {
-    @artery.validate.Input(trim: true, min: 2) title: str
+    @artery.Input(trim: true, min: 2) title: str
 }
 
 struct PhotoFiles {
     photo: artery.http.Upload
 }
 
-@derive(artery.controller.Controller)
+@derive(artery.Controller)
 service Photos {
-    @artery.controller.get(path: "/") fn page(request: artery.http.HttpContext) -> artery.http.HttpResponse
-    @artery.controller.post(path: "/photos", max_file: 5000000) fn upload(form: NewPhoto, files: PhotoFiles) -> str
+    @artery.get(path: "/") fn page(request: artery.http.HttpContext) -> artery.http.HttpResponse
+    @artery.post(path: "/photos", max_file: 5000000) fn upload(form: NewPhoto, files: PhotoFiles) -> str
 }
 
 layer PhotosLive: Photos needs { std.sys.Random } {
@@ -55,7 +55,7 @@ layer PhotosLive: Photos needs { std.sys.Random } {
 }
 
 fn routes() -> artery.http.RouteTable {
-    let made: Option<artery.http.RouteTable> = try { artery.controller.table([Photos.endpoints()])? }
+    let made: Option<artery.http.RouteTable> = try { artery.table([Photos.endpoints()])? }
     match move made {
         .Some(table) => move table
         .None => artery.http.RouteTable.new()
@@ -73,7 +73,7 @@ layer Site: artery.server.Site needs { Photos, std.sys.Fs, artery.http.Outlet, a
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
         if web.before(request) is .Some(early) { return early }
-        let response = files.answer(request) ?? table.dispatch_with(request) { ctx => Photos.handle(ctx) ?? artery.controller.not_found() }.into_response()
+        let response = files.answer(request) ?? table.dispatch_with(request) { ctx => Photos.handle(ctx) ?? artery.not_found() }.into_response()
         web.after(request, response)
     }
 }
@@ -93,11 +93,10 @@ It needs these dependencies (add the Git `source` as in
 ```blood
 deps: [
     Dep { name: "artery.broadcast" }
-    Dep { name: "artery.controller" }
+    Dep { name: "artery" }
     Dep { name: "artery.diagnostics" }
     Dep { name: "artery.http" }
     Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Dep { name: "artery.validate" }
     Dep { name: "artery.web", caps: [.Random] }
 ]
 ```

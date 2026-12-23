@@ -3,19 +3,18 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-50 modules, written in Blood, released together and made to work together.
 51 modules, written in Blood, released together and made to work together.
 
 ```blood
-@derive(artery.controller.Controller)
+@derive(artery.Controller)
 service Posts {
     /// Published posts, newest first.
-    @artery.controller.get(path: "/posts")
-    fn index(query: Page) -> Vec<Post> fails { artery.controller.Failure }
+    @artery.get(path: "/posts")
+    fn list_posts(query: Page) -> Vec<Post> fails { artery.Failure }
 
     /// Write a post.
-    @artery.controller.post(path: "/posts", status: 201)
-    fn store(body: NewPost) -> Post fails { artery.controller.Failure }
+    @artery.post(path: "/posts", status: 201)
+    fn create_post(body: NewPost) -> Post fails { artery.Failure }
 }
 ```
 
@@ -54,7 +53,8 @@ For the whole framework, see
 workspace.blood              Workspace { members: ["packages/*"] }
 PORTING.md                   Playbook + Blood 0.0.19 rules and pitfalls
 packages/
-  artery/                    artery                     every module in one package
+  artery/                    artery                     controllers and inputs: routes, rules, answers and /docs
+  artery-all/                artery.all                 every module in one package
   artery-app/                artery.app                 one configuration that links the modules
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
@@ -78,8 +78,6 @@ packages/
   artery-websocket/          artery.websocket           WebSocket
   artery-api/                artery.api                 the libraries over REST and GraphQL
   artery-graphql/            artery.graphql             a GraphQL API from structs and services
-  artery-controller/         artery.controller          controllers: routes, inputs, answers and /docs
-  artery-validate/           artery.validate            rules on structs, every problem at once
   artery-openapi/            artery.openapi             OpenAPI 3.1, with Scalar, Swagger, Redoc or Elements
   artery-http/               artery.http                router, request/response, middleware
   artery-inertia/            artery.inertia             Inertia.js pages, partial reloads, deferred props
@@ -193,8 +191,7 @@ which includes every test that records events.
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
 | Durable in SQL | `artery.durable.sql` | 34 | 1, 33 refused | 0 | MySQL, a scheduler, renewing a lease during a step |
-| Controller | `artery.controller` | 27 | 26, 1 refused | 0 | path prefix, streamed uploads |
-| Validation | `artery.validate` | 21 | 21 | 0 | regular expressions, async rules |
+| Controllers and inputs | `artery` | 48 | 47, 1 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 7 | 7 | 0 | per-path CORS, tokens tied to a session |
 | Jobs in SQL | `artery.queue.sql` | 5 | 0, 5 refused | 0 | MySQL, cron expressions, a history of done jobs |

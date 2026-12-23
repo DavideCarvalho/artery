@@ -29,9 +29,9 @@ service Blog {
 Implement the service with a layer, as any other, and put it next to your controllers:
 
 ```blood
-let router = artery.controller.router([Users.endpoints(), Blog.endpoints()])?
+let router = artery.router([Users.endpoints(), Blog.endpoints()])?
 
-router.dispatch_with(request) { ctx => Users.handle(ctx) ?? Blog.handle(ctx) ?? artery.controller.not_found() }
+router.dispatch_with(request) { ctx => Users.handle(ctx) ?? Blog.handle(ctx) ?? artery.not_found() }
 ```
 
 It answers `POST /graphql`. `Blog.handle_as(ctx, viewer)` takes the `Viewer` your app signed in. Only a body that

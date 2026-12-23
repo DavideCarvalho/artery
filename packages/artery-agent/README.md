@@ -38,7 +38,7 @@ permissions, approvals and events, over tools such as those of a service that de
 [`artery.mcp.Tools`](../artery-mcp/README.md#tools-from-a-service).
 
 ```blood
-@derive(artery.validate.Input)
+@derive(artery.Input)
 struct City { name: str }
 
 @derive(std.Json)

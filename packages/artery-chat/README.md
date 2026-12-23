@@ -21,12 +21,11 @@ Package {
         Dep { name: "artery.ai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-ai" } }
         Dep { name: "artery.ai.anthropic", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-ai-anthropic" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.chat", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-chat" }, caps: [.Random] }
-        Dep { name: "artery.controller", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-controller" } }
+        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery" } }
         Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-diagnostics" } }
         Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-http" } }
         Dep { name: "artery.mcp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-mcp" } }
         Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "artery.validate", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-validate" } }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -44,8 +43,8 @@ The server:
 ```blood
 namespace app
 
-@derive(artery.validate.Input)
-struct City { @artery.validate.Input(min: 2) name: str }
+@derive(artery.Input)
+struct City { @artery.Input(min: 2) name: str }
 
 @derive(std.Json)
 struct Forecast { city: str, rain: bool }
@@ -73,18 +72,18 @@ priv fn signed_in(request: artery.http.HttpRequest) -> str {
 }
 
 /// The chat API. An app has its other controllers next to it.
-@derive(artery.controller.Controller)
+@derive(artery.Controller)
 service Chats {
     /// Say something in a chat and read the answer as it is written.
-    @artery.controller.post(path: "/api/chat")
+    @artery.post(path: "/api/chat")
     fn say(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
 
     /// The messages of a chat, for a page that opens it again.
-    @artery.controller.get(path: "/api/chat/:id")
+    @artery.get(path: "/api/chat/:id")
     fn show(params: ChatId, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
 }
 
-@derive(artery.validate.Input)
+@derive(artery.Input)
 struct ChatId { id: str }
 
 layer ChatsLive: Chats
@@ -103,7 +102,7 @@ layer ChatsLive: Chats
 fn now_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }
 
 fn routes() -> artery.http.RouteTable {
-    let made: Option<artery.http.RouteTable> = try artery.controller.table([Chats.endpoints()])
+    let made: Option<artery.http.RouteTable> = try artery.table([Chats.endpoints()])
     // Two actions with one route: a mistake in the program.
     assert made.is_some()
     made ?? artery.http.RouteTable.new()
@@ -113,7 +112,7 @@ layer Site: artery.server.Site needs { Chats, artery.diagnostics.Events } {
     let routes: artery.http.RouteTable = routes()
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
-        routes.dispatch_with(request) { ctx => Chats.handle(ctx) ?? artery.controller.not_found() }.response.clone()
+        routes.dispatch_with(request) { ctx => Chats.handle(ctx) ?? artery.not_found() }.response.clone()
     }
 }
 
