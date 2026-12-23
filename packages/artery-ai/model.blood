@@ -10,7 +10,10 @@ pub enum AiError {
     Unreachable
     /// The answer took longer than the layer allows.
     Timeout
-    /// The provider answered with a status that is not a success.
+    /// Too many requests, or the provider has no room. Wait `retry_after_s` before asking again,
+    /// or as long as you like when it is 0.
+    Busy { retry_after_s: u64 }
+    /// The provider answered with another status that is not a success.
     Status { status: u16 }
     /// The answer arrived and could not be read as a turn.
     BadAnswer
@@ -22,6 +25,7 @@ pub fn error_message(err: AiError) -> str {
         .Model => "the model provider failed to answer"
         .Unreachable => "the model provider could not be reached"
         .Timeout => "the model provider did not answer in time"
+        .Busy { .. } => "the model provider is busy"
         .Status { status } => "the model provider answered with status $status"
         .BadAnswer => "the model provider sent an answer that could not be read"
     }
@@ -61,6 +65,23 @@ pub fn ModelRequest.structured(
     }
 }
 
+/// Why the model stopped.
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    /// It said what it had to say.
+    Done
+    /// It waits for the results of `tool_calls`.
+    ToolUse
+    /// It ran out of tokens. The text is cut, and so may be the arguments of a tool call: run none.
+    MaxTokens
+    /// The provider or the model declined. Run no tool call of this turn.
+    Refused
+    /// The output did not fit the schema it was asked for. Discard the turn.
+    SchemaFailed
+    /// Any other reason.
+    Other
+}
+
 /// One model turn: final text, any requested tool calls, usage and an optional provider-parsed
 /// structured object.
 @derive(Eq)
@@ -69,6 +90,9 @@ pub struct ModelTurn {
     pub tool_calls: Vec<ToolCall> = []
     pub usage: MessageUsage = MessageUsage { input_tokens: 0, output_tokens: 0 }
     pub structured: Option<std.json.Value> = .None
+    pub stop: StopReason = .Done
+    /// What the provider needs back with the next request. Put it on the assistant message.
+    pub replay: Option<Replay> = .None
 }
 
 pub fn ModelTurn.new(text: str) -> ModelTurn {
@@ -88,11 +112,28 @@ pub fn ModelTurn.with_usage(t: ModelTurn, input_tokens: u64, output_tokens: u64)
 }
 
 pub fn ModelTurn.with_calls(t: ModelTurn, calls: Vec<ToolCall>) -> ModelTurn {
-    ModelTurn { tool_calls: calls.clone(), ..t.clone() }
+    ModelTurn { tool_calls: calls.clone(), stop: if calls.is_empty() { t.stop } else { .ToolUse }, ..t.clone() }
 }
 
 pub fn ModelTurn.with_structured(t: ModelTurn, value: std.json.Value) -> ModelTurn {
     ModelTurn { structured: .Some(value.clone()), ..t.clone() }
+}
+
+/// The turn as the message that goes on with the conversation.
+pub fn ModelTurn.message(t: ModelTurn) -> Message {
+    let calls: Option<Vec<ToolCall>> = if t.tool_calls.is_empty() { .None } else { .Some(t.tool_calls.clone()) }
+    Message { role: .Assistant, content: t.text.clone(), tool_calls: calls, usage: .Some(t.usage), replay: t.replay.clone() }
+}
+
+/// A piece of a turn that is being written.
+pub enum ModelDelta {
+    Text { text: str }
+    /// A readable summary of the reasoning, from providers that give one.
+    Thinking { text: str }
+    /// The model started to write a tool call. Its arguments come with `Finished`.
+    ToolCall { id: str, name: str }
+    /// The whole turn, as `complete` answers it. Always the last piece.
+    Finished { turn: ModelTurn }
 }
 
 /// The model that answers. A layer for a real provider declares what it needs, such as an
@@ -102,6 +143,30 @@ pub service Model {
     fn name() -> str
     /// Answer one request with one turn.
     fn complete(request: ModelRequest) -> ModelTurn fails { AiError }
+    /// Start a turn that is read as it is written. Answers a number for `next` and `cancel`.
+    fn begin(request: ModelRequest) -> u64 fails { AiError }
+    /// The next piece of a turn, waiting for it. After `Finished` or a failure the number is no
+    /// longer good.
+    fn next(turn: u64) -> ModelDelta fails { AiError }
+    /// Stop reading a turn and close its connection. Does nothing for a turn that is over.
+    fn cancel(turn: u64)
+}
+
+/// Read a turn as it is written: `on` gets every piece but the last, which is answered whole.
+/// `on` answers whether to go on; when it says no, the turn is canceled and the answer is `None`.
+pub fn stream(request: ModelRequest, on: ModelDelta -> bool) -> Option<ModelTurn> needs { Model } fails { AiError } {
+    let turn = Model.begin(request)?
+    loop {
+        match Model.next(turn)? {
+            .Finished { turn: whole } => return .Some(whole.clone())
+            piece => {
+                if !on(piece) {
+                    Model.cancel(turn)
+                    return .None
+                }
+            }
+        }
+    }
 }
 
 /// What `Model.Scripted` holds, for a test to read and add to.
@@ -129,6 +194,18 @@ pub layer Model.Scripted(turns: Vec<ModelTurn>): Model, ModelScript {
             .None => fail AiError.Model
         }
     }
+    /// Text comes word by word, then the tool calls, then the turn.
+    fn begin(request: ModelRequest) -> u64 fails { AiError } {
+        let started: Option<u64> = script.with({ mut s => s.begin(request) })
+        started ?? fail AiError.Model
+    }
+    fn next(turn: u64) -> ModelDelta fails { AiError } {
+        let piece: Option<ModelDelta> = script.with({ mut s => s.next(turn) })
+        piece ?? fail AiError.Model
+    }
+    fn cancel(turn: u64) {
+        script.with({ mut s => { let _ = s.open.remove(turn) } })
+    }
     fn push(turn: ModelTurn) {
         script.with({ mut s => s.turns.push(turn.clone()) })
     }
@@ -143,10 +220,13 @@ pub layer Model.Scripted(turns: Vec<ModelTurn>): Model, ModelScript {
 struct Script {
     turns: Vec<ModelTurn>
     requests: Vec<ModelRequest>
+    /// Pieces still to come of the turns being read.
+    open: Map<u64, Vec<ModelDelta>>
+    started: u64
 }
 
 fn script_cell(turns: Vec<ModelTurn>) -> std.sync.Mutex<Script> {
-    std.sync.Mutex.new(Script { turns: turns.clone(), requests: [] })
+    std.sync.Mutex.new(Script { turns: turns.clone(), requests: [], open: Map.new(), started: 0 })
 }
 
 fn Script.answer(mut s: Script, request: ModelRequest) -> Option<ModelTurn> {
@@ -155,4 +235,28 @@ fn Script.answer(mut s: Script, request: ModelRequest) -> Option<ModelTurn> {
         return .None
     }
     .Some(s.turns.remove(0) ?? ModelTurn { text: "" })
+}
+
+fn Script.begin(mut s: Script, request: ModelRequest) -> Option<u64> {
+    let .Some(turn) = s.answer(request) else { return .None }
+    let pieces: Vec<ModelDelta> = []
+    let words = turn.text.split(" ")
+    if !turn.text.is_empty() {
+        for i in 0..words.len() {
+            pieces.push(.Text { text: if i == 0 { words[i].clone() } else { " ${words[i]}" } })
+        }
+    }
+    for call in turn.tool_calls { pieces.push(.ToolCall { id: call.id.clone(), name: call.name.clone() }) }
+    pieces.push(.Finished { turn })
+    s.started += 1
+    s.open.insert(s.started, pieces)
+    .Some(s.started)
+}
+
+fn Script.next(mut s: Script, turn: u64) -> Option<ModelDelta> {
+    let pieces: Vec<ModelDelta> = s.open.remove(turn) ?? []
+    if pieces.is_empty() { return .None }
+    let piece = pieces.remove(0) ?? return .None
+    if !pieces.is_empty() { s.open.insert(turn, pieces) }
+    .Some(piece)
 }
