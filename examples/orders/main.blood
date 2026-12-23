@@ -76,27 +76,79 @@ fn express(on: bool) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Eve
     let _ = flags.set_enabled(shop(), "express", on, flags.latest_version(shop())?, author)?
 }
 
-/// Serve the API until asked to stop.
-fn serve(port: u16) -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, artery.diagnostics.Events, artery.durable.sql.Stop }
-    fails { std.sys.IoError } {
-    provide { Shop } {
-        artery.server.serve_until(port, artery.server.Options {}, { bound => say("listening on $bound") }, { => artery.durable.sql.Stop.requested() })?
+/// One thread of the API: it has a connection to the database of its own, for as long
+/// as the server runs.
+fn attend(seat: artery.server.Seat, database: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    provide { artery.diagnostics.Events.Silent } {
+        // Opening fails `Busy` while another connection is opening the same file.
+        let attempts: u64 = 0
+        while attempts < 100 {
+            let opened: bool = try {
+                // `trusted`: `main` already had the whole file checked. Otherwise each write by
+                // another thread makes this connection check it all again.
+                provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true }) } {
+                    provide { Shop } { seat.attend() }
+                }
+                true
+            } catch {
+                sql.Error.Busy => false
+                problem => {
+                    say("a thread of the API could not use the database: $problem")
+                    return
+                }
+            }
+            if opened { return }
+            attempts += 1
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        say("a thread of the API found the database busy")
+    }
+}
+
+/// Raise `over` when the process is asked to stop. The server asks `over` from a thread
+/// of its own, which `Stop` cannot be shared with.
+fn watch(over: std.sync.Atomic<bool>) -> () needs { std.sys.Clock, artery.durable.sql.Stop } {
+    while !over.load(std.sync.Ordering.SeqCst) {
+        if artery.durable.sql.Stop.requested() { over.store(true, std.sync.Ordering.SeqCst) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Serve the API until asked to stop, a few requests at once.
+fn serve(database: str, port: u16) -> ()
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, artery.durable.sql.Stop }
+    fails { std.sys.IoError, Refused } {
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let watcher = fork { watch(over) }
+        // The watcher must end however the server does.
+        defer std.tasks.Task.join_ok(move watcher)
+        defer over.store(true, std.sync.Ordering.SeqCst)
+        try {
+            artery.server.serve_many_until(
+                port, artery.server.Options {}, artery.server.Crew { threads: 4 }, { bound => say("listening on $bound") },
+                { seat => attend(seat, database) }, { => over.load(std.sync.Ordering.SeqCst) },
+            )?
+        } catch {
+            artery.server.CrewError.Threads { requested, limit } => fail Refused { message: "$requested threads, but this machine runs $limit" }
+            artery.server.CrewError.Deserted => fail Refused { message: "no thread of the API could use the database" }
+            _ => ?
+        }
     }
 }
 
 /// What each role runs. `Standalone` is the API with the worker in a task of its own, so
 /// that a slow step holds up no answer.
 fn run(settings: Settings) -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, artery.diagnostics.Events, artery.durable.sql.Stop }
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, artery.diagnostics.Events, artery.durable.sql.Stop }
     fails { std.sys.IoError, Refused } {
     match settings.role {
-        .Api => serve(settings.port)?
+        .Api => serve(settings.database, settings.port)?
         .Worker => work(settings.name, settings.pack_ms)
         .Standalone => {
             scope {
                 let worker = fork { work(settings.name, settings.pack_ms) }
-                let served: Option<()> = try serve(settings.port)
+                let served: Option<()> = try serve(settings.database, settings.port)
                 // A server that could not start must stop the worker too.
                 artery.durable.sql.Stop.request()
                 std.tasks.Task.join_ok(move worker)

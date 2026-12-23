@@ -1,0 +1,791 @@
+namespace artery.server
+
+/// How many requests `serve_many` answers at once, and how many it holds back.
+@derive(Copy)
+pub struct Crew {
+    /// Threads answering requests. Each runs the worker function once, with a `Site` of
+    /// its own. An answer in pieces keeps its thread until it ends, so a chat server needs
+    /// more than it has chats being answered: a thread that waits costs little.
+    pub threads: u64 = 16
+    /// Requests that may wait for a free thread. One more is answered 503.
+    pub waiting: u64 = 64
+    /// How long a client may take nothing of an answer before it counts as gone.
+    pub stall_ms: u64 = 30_000
+}
+
+/// Why `serve_many` could not serve.
+@derive(Copy, Eq, Show)
+pub enum CrewError {
+    /// `Crew.threads` is 0 or more than this process can run. Nothing was started.
+    Threads { requested: u64, limit: u64 }
+    /// Every worker function returned while the server was still running, so nobody was
+    /// left to answer. The server stopped.
+    Deserted
+}
+
+/// The most bytes of an answer kept for one client that is behind.
+const HELD_BYTES: u64 = 65_536
+
+/// How a request reached the desk.
+enum Job {
+    /// As it came, for the thread to read.
+    Wire { req: http.Request }
+    /// A target no catch-all route takes, such as `/a%20` or `/a/..`: it was read by the
+    /// loop, and its answer goes back through the pipe lane.
+    Odd { request: artery.http.HttpRequest, meta: http.RequestMeta, flight: http.FlightId, minor: u8 }
+}
+
+struct Waiting {
+    id: u64
+    job: Job
+}
+
+/// What is known of one admitted request.
+struct Flight {
+    /// Written and not yet taken by the server.
+    pending: std.bytes.Bytes
+    conn: http.ConnId
+    /// The thread that has it, once one does.
+    seat: u64 = 0
+    /// HTTP/1.0 cannot tell a cut answer from a whole one, so it gets no pieces.
+    old: bool
+    head: bool
+    opened: bool = false
+    ended: bool = false
+    cut: bool = false
+    gone: bool = false
+    /// The answer has no body to send: a HEAD request, or a status without one.
+    mute: bool = false
+}
+
+/// One thread's side of the desk.
+@derive(Copy)
+struct Place {
+    /// The request it has, 0 when it has none.
+    id: u64 = 0
+    /// Set while its writer waits for the client to take something.
+    waiting: bool = false
+}
+
+struct Room {
+    wake: Option<http.OffloadWake>
+    done: Vec<http.OffloadResult<http.Outcome>>
+    /// Answers to `Job.Odd`.
+    piped: Vec<http.PipeAction>
+    /// In the order they came: the oldest is served first.
+    queued: Vec<Waiting>
+    flights: Map<u64, Flight>
+    places: Vec<Place>
+    /// Threads that found nothing to do and have not been called since.
+    idle: u64 = 0
+    /// Requests a thread has now.
+    running: u64 = 0
+    /// Threads whose worker function has not returned.
+    crew: u64
+    closing: bool = false
+}
+
+struct DeskInner {
+    /// Keeps the channel open: it closes with its last sink.
+    anchor: std.sync.Sink<u8>
+    /// Wakes a thread. The requests themselves are in `Room.queued`, where one whose
+    /// client leaves can be taken back.
+    calls: std.sync.Channel<u8>
+    /// One per thread, released when its client takes something or leaves.
+    space: Vec<std.sync.Semaphore>
+    threads: u64
+    waiting: u64
+    room: std.sync.Mutex<Room>
+}
+
+/// What the server and its threads share.
+struct Desk {
+    inner: std.sync.Shared<DeskInner>
+}
+
+fn Desk.new(crew: Crew) -> Desk {
+    let calls = std.sync.Channel.new<u8>(crew.threads)
+    let anchor = calls.sink()
+    let space: Vec<std.sync.Semaphore> = []
+    let places: Vec<Place> = []
+    for _ in 0..crew.threads {
+        space.push(std.sync.Semaphore.new(0))
+        places.push(Place {})
+    }
+    let room = Room { wake: .None, done: [], piped: [], queued: [], flights: Map.new(), places, crew: crew.threads }
+    Desk {
+        inner: std.sync.Shared.new(DeskInner {
+            anchor, calls, space, threads: crew.threads, waiting: crew.waiting, room: std.sync.Mutex.new(room)
+        })
+    }
+}
+
+fn Desk.share(d: Desk) -> Desk { Desk { inner: d.inner.share() } }
+
+fn Desk.release(move d: Desk) {
+    let Desk { inner } = move d
+    std.sync.Shared.release_with<DeskInner>(move inner, |move i: DeskInner| {
+        let DeskInner { anchor, calls, space: _, threads: _, waiting: _, room } = move i
+        anchor.release()
+        calls.release()
+        let Room { wake, .. } = room.into_inner()
+        if move wake is .Some(w) { w.release() }
+    })
+}
+
+/// Do something with the shared state. Never wait in `f`.
+fn Desk.room<R: ?Discard>(d: Desk, f: |mut Room| -> R) -> R {
+    std.sync.Shared.with<DeskInner, R>(d.inner, |i: DeskInner| -> R { std.sync.Mutex.with<Room, R>(i.room, f) })
+}
+
+/// Queue a finished outcome for the reactor.
+fn Room.hand(mut r: Room, conn: http.ConnId, move value: http.Outcome) {
+    r.done.push(http.OffloadResult<http.Outcome> { conn, value: move value })
+    // The reactor takes the whole list at once, so one call covers all that follow.
+    if r.done.len() == 1 { r.signal() }
+}
+
+/// End the reactor's wait, so that it looks at what a thread left for it.
+fn Room.signal(mut r: Room) {
+    if r.wake is .Some(w) { w.signal() }
+}
+
+/// Call a thread. There is room: no more calls go out than threads are idle.
+fn DeskInner.call(i: DeskInner) {
+    let sink = i.calls.sink()
+    let _ = sink.try_send(1)
+    sink.release()
+}
+
+fn Desk.call(d: Desk) { std.sync.Shared.with<DeskInner, ()>(d.inner, |i: DeskInner| { i.call() }) }
+
+/// Let thread `seat` go on writing.
+fn Desk.free_space(d: Desk, seat: Option<u64>) {
+    let .Some(at) = seat else { return }
+    std.sync.Shared.with<DeskInner, ()>(d.inner, |i: DeskInner| { i.space[at].release(1) })
+}
+
+/// Admit a request, calling a thread for it if one is idle, or answer false when too many wait.
+fn Desk.submit(d: Desk, id: u64, move flight: Flight, mut job: Option<Job>) -> bool {
+    let entry: Option<Flight> = .Some(move flight)
+    let waiting = std.sync.Shared.with<DeskInner, u64>(d.inner, |i: DeskInner| -> u64 { i.waiting })
+    let (admitted, call) = d.room(|mut r: Room| -> (bool, bool) {
+        let room_for = std.u64.saturating_add(r.crew, waiting)
+        if r.closing || r.queued.len() + r.running >= room_for { return (false, false) }
+        let .Some(next) = std.mem.replace<Option<Job>>(mut job, .None) else { return (false, false) }
+        let .Some(f) = std.mem.replace<Option<Flight>>(mut entry, .None) else { return (false, false) }
+        r.flights.insert(id, move f)
+        r.queued.push(Waiting { id, job: move next })
+        let call = r.idle > 0
+        if call { r.idle -= 1 }
+        (true, call)
+    })
+    if call { d.call() }
+    admitted
+}
+
+/// Wait to be called. False when the server has stopped.
+fn Desk.await_call(d: Desk) -> bool {
+    std.sync.Shared.with<DeskInner, bool>(d.inner, |i: DeskInner| -> bool {
+        try {
+            let _ = i.calls.recv()?
+            true
+        } catch {
+            std.sync.ChannelClosed { .. } => false
+        }
+    })
+}
+
+/// The oldest waiting request, now held by thread `seat`. When none waits, the thread
+/// counts as idle, and must `await_call`.
+fn Desk.take(d: Desk, seat: u64) -> Option<(u64, Job)> {
+    d.room(|mut r: Room| -> Option<(u64, Job)> {
+        if r.queued.is_empty() {
+            r.idle += 1
+            return .None
+        }
+        let next: Option<Waiting> = try r.queued.remove(0)
+        let .Some(Waiting { id, job }) = move next else { return .None }
+        r.running += 1
+        r.places[seat] = Place { id }
+        if r.flights.remove(id) is .Some(f) {
+            f.seat = seat
+            r.flights.insert(id, f)
+        }
+        .Some((id, move job))
+    })
+}
+
+/// Free the thread and hand back what was known of its request.
+fn Room.release(mut r: Room, seat: u64, id: u64) -> Option<Flight> {
+    r.running -= 1
+    r.places[seat] = Place {}
+    r.flights.remove(id)
+}
+
+/// The thread is done with its request: send `reply`, or end the answer it opened.
+fn Desk.finish(d: Desk, seat: u64, id: u64, mut reply: Option<http.Outcome>) {
+    d.room(|mut r: Room| {
+        let .Some(f) = r.release(seat, id) else { return }
+        if !f.opened {
+            if !f.gone && std.mem.replace<Option<http.Outcome>>(mut reply, .None) is .Some(value) {
+                r.hand(f.conn, move value)
+            }
+            return
+        }
+        // Opened and never closed: the client must not take it for a whole answer.
+        if !f.ended {
+            f.ended = true
+            f.cut = true
+        }
+        if !f.gone && !f.mute {
+            r.flights.insert(id, f)
+            // Its last words are still to be pulled.
+            r.signal()
+        }
+    })
+}
+
+/// `finish` for a `Job.Odd`, whose answer is always whole.
+fn Desk.finish_odd(d: Desk, seat: u64, id: u64, meta: http.RequestMeta, flight: http.FlightId, minor: u8, response: artery.http.HttpResponse) {
+    let status = response.get_status()
+    let body = response.body_text()
+    d.room(|mut r: Room| {
+        if r.release(seat, id) is .Some(f) && !f.gone {
+            let has_body = !body.is_empty() && status >= 200 && status != 204 && status != 304
+            let head = carried_head(status, response, false)
+            let http.ResponseHead { status: code, headers } = move head
+            r.piped.push(http.PipeAction.OpenedHead {
+                conn: f.conn, meta, status: code, headers: move headers, head_only: f.head, minor, has_body
+            })
+            if has_body && !f.head {
+                let chunk: Vec<u8> = []
+                for byte in std.bytes.of_str(body) { chunk.push(byte) }
+                r.piped.push(http.PipeAction.Chunk { conn: f.conn, meta, flight, chunk: move chunk, done: true, minor })
+            }
+        }
+        r.signal()
+    })
+}
+
+/// The writer waiting on `seat`, if one is, which the caller must then free.
+fn Room.waiter(mut r: Room, seat: u64) -> Option<u64> {
+    if !r.places[seat].waiting { return .None }
+    r.places[seat].waiting = false
+    .Some(seat)
+}
+
+/// The client of `id` is gone, or its answer is over.
+fn Desk.forget(d: Desk, id: u64) {
+    let freed = d.room(|mut r: Room| -> Option<u64> {
+        for at in 0..r.queued.len() {
+            if r.queued[at].id == id {
+                let _left: Option<Waiting> = try r.queued.remove(at)
+                let _ = r.flights.remove(id)
+                return .None
+            }
+        }
+        let .Some(f) = r.flights.remove(id) else { return .None }
+        let seat = f.seat
+        if f.ended || r.places[seat].id != id { return .None }
+        // Its thread is still at work: keep the entry, so that it learns of this.
+        f.gone = true
+        f.pending = std.bytes.Bytes.new()
+        r.flights.insert(id, f)
+        r.waiter(seat)
+    })
+    d.free_space(freed)
+}
+
+/// Take what was written for `id` into `out`.
+fn Desk.pull(d: Desk, id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let (step, freed) = d.room(|mut r: Room| -> (http.PullStep, Option<u64>) {
+        // Only a request whose client left has no entry: never report a clean end.
+        let .Some(f) = r.flights.remove(id) else { return (.Abort, .None) }
+        let took = !f.pending.is_empty()
+        let freed: Option<u64> = .None
+        if took {
+            out.push_bytes(f.pending.view_of())
+            f.pending.clear()
+            if r.places[f.seat].id == id { freed = r.waiter(f.seat) }
+        }
+        if !f.ended {
+            r.flights.insert(id, f)
+            return (.Wait, freed)
+        }
+        if !f.cut { return (.Done, freed) }
+        // What was written before the cut goes out first.
+        if !took { return (.Abort, freed) }
+        r.flights.insert(id, f)
+        (.More, freed)
+    })
+    d.free_space(freed)
+    step
+}
+
+/// The server is over: nobody is reading any more, and no thread is to start anything.
+fn Desk.shut(d: Desk) {
+    let freed = d.room(|mut r: Room| -> Vec<u64> {
+        r.closing = true
+        r.queued = []
+        let kept: Map<u64, Flight> = Map.new()
+        let freed: Vec<u64> = []
+        for seat in 0..r.places.len() {
+            let id = r.places[seat].id
+            if id == 0 { continue }
+            if r.flights.remove(id) is .Some(f) {
+                f.gone = true
+                f.pending = std.bytes.Bytes.new()
+                kept.insert(id, f)
+            }
+            r.places[seat].waiting = false
+            freed.push(seat)
+        }
+        r.flights = move kept
+        freed
+    })
+    for seat in freed { d.free_space(.Some(seat)) }
+    std.sync.Shared.with<DeskInner, ()>(d.inner, |i: DeskInner| { i.calls.close() })
+}
+
+/// A worker function returned. True when it was the last one and the server still runs.
+fn Desk.leave(d: Desk) -> bool {
+    d.room(|mut r: Room| -> bool {
+        r.crew -= 1
+        r.crew == 0 && !r.closing
+    })
+}
+
+/// One thread's place in `serve_many`: what its worker function is given.
+pub struct Seat {
+    desk: Desk
+    number: u64
+}
+
+/// Which thread this is, from 0 up to `Crew.threads`. Use it to pick what belongs to
+/// one thread alone, such as its database connection.
+pub fn Seat.number(s: Seat) -> u64 { s.number }
+
+/// Answer requests with the provided `Site` until the server stops.
+///
+/// Provide `Outlet.At(seat)` around it, together with the `Site`, so that
+/// `artery.http.stream` sends each piece at once.
+pub fn Seat.attend(s: Seat) needs { Site } {
+    loop {
+        if s.desk.take(s.number) is .Some((id, job)) {
+            match move job {
+                .Wire { req } => {
+                    let reply: http.Outcome = match read_request(req) {
+                        .Ok(request) => .Reply(write_response(Site.answer(request)))
+                        .Err(status) => .Reply(http.Response.status(status))
+                    }
+                    let held: Option<http.Outcome> = .Some(move reply)
+                    s.desk.finish(s.number, id, mut held)
+                }
+                .Odd { request, meta, flight, minor } => {
+                    let response = Site.answer(request)
+                    s.desk.finish_odd(s.number, id, meta, flight, minor, response)
+                }
+            }
+        } else if !s.desk.await_call() {
+            break
+        }
+    }
+}
+
+/// Send `head` now. False when this answer cannot go in pieces.
+fn Desk.open(d: Desk, seat: u64, head: artery.http.HttpResponse) -> bool {
+    d.room(|mut r: Room| -> bool {
+        let id = r.places[seat].id
+        let .Some(f) = r.flights.remove(id) else { return false }
+        if f.opened || f.old {
+            r.flights.insert(id, f)
+            return false
+        }
+        f.opened = true
+        if !f.gone {
+            let status = head.get_status()
+            f.mute = f.head || status < 200 || status == 204 || status == 304
+            r.hand(f.conn, http.Outcome.Pull { head: carried_head(status, head, false), flight: http.FlightId.new(id) })
+        }
+        r.flights.insert(id, f)
+        true
+    })
+}
+
+/// Queue `text` for the client, waiting while it is behind. False once it is gone.
+fn Desk.write(d: Desk, seat: u64, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let sent: u64 = 0
+    loop {
+        // 0: gone. 1: all queued. 2: the client is behind.
+        let state = d.room(|mut r: Room| -> u8 {
+            let id = r.places[seat].id
+            let .Some(f) = r.flights.remove(id) else { return 0 }
+            if !f.opened || f.gone || f.ended || f.mute {
+                r.flights.insert(id, f)
+                return 0
+            }
+            let free = HELD_BYTES - f.pending.len()
+            let n = std.num.min<u64>(free, bytes.len() - sent)
+            if n > 0 {
+                f.pending.push_bytes(bytes[sent..sent + n])
+                sent += n
+                r.signal()
+            }
+            r.flights.insert(id, f)
+            if sent == bytes.len() { return 1 }
+            r.places[seat].waiting = true
+            2
+        })
+        if state != 2 { return state == 1 }
+        d.wait_space(seat)
+    }
+}
+
+fn Desk.wait_space(d: Desk, seat: u64) {
+    std.sync.Shared.with<DeskInner, ()>(d.inner, |i: DeskInner| {
+        // The limit is only a guard: whoever makes room or sees the client leave releases.
+        let _ = i.space[seat].acquire_timeout(1, std.time.seconds(1))
+    })
+}
+
+fn Desk.gone(d: Desk, seat: u64) -> bool {
+    d.room(|mut r: Room| -> bool {
+        let id = r.places[seat].id
+        let .Some(f) = r.flights.remove(id) else { return true }
+        let gone = f.gone || f.mute
+        r.flights.insert(id, f)
+        gone
+    })
+}
+
+fn Desk.close(d: Desk, seat: u64, complete: bool) {
+    d.room(|mut r: Room| {
+        let id = r.places[seat].id
+        let .Some(f) = r.flights.remove(id) else { return }
+        if f.opened && !f.ended {
+            f.ended = true
+            f.cut = !complete
+            r.signal()
+        }
+        r.flights.insert(id, f)
+    })
+}
+
+/// Sends the pieces of `artery.http.stream` at once, under `serve_many`. Provide it in
+/// the worker function, around the `Site` and `Seat.attend`.
+///
+/// An HTTP/1.0 client gets the whole answer at the end instead, since a cut answer would
+/// look complete to it. A HEAD request gets the headers, and `write` answers false.
+pub layer Outlet.At(seat: Seat): artery.http.Outlet {
+    fn open(head: artery.http.HttpResponse) -> bool { seat.desk.open(seat.number, head) }
+    fn write(text: str) -> bool { seat.desk.write(seat.number, text) }
+    fn gone() -> bool { seat.desk.gone(seat.number) }
+    fn close(complete: bool) -> () { seat.desk.close(seat.number, complete) }
+}
+
+/// Puts each request in the hands of the desk.
+layer Lane(desk: Desk): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { false }
+    /// `serve` sets no limit on an answer, so neither does this.
+    fn max_response_bytes() -> u64 { 4_611_686_018_427_387_904 }
+
+    fn claim_reactor(_reactor: u64, move wake: http.OffloadWake) -> bool {
+        let given: Option<http.OffloadWake> = .Some(move wake)
+        let old = desk.room(|mut r: Room| -> Option<http.OffloadWake> {
+            std.mem.replace<Option<http.OffloadWake>>(mut r.wake, std.mem.replace<Option<http.OffloadWake>>(mut given, .None))
+        })
+        if move old is .Some(w) { w.release() }
+        if move given is .Some(w) { w.release() }
+        true
+    }
+
+    fn release_reactor(_reactor: u64) {
+        let old = desk.room(|mut r: Room| -> Option<http.OffloadWake> { std.mem.replace<Option<http.OffloadWake>>(mut r.wake, .None) })
+        if move old is .Some(w) { w.release() }
+    }
+
+    fn try_submit(_reactor: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let old = req.head().minor == 0
+        let head = req.head().method is .Head
+        let held: Option<Job> = .Some(.Wire { req: move req })
+        let flight = Flight { pending: std.bytes.Bytes.new(), conn, old, head }
+        if desk.submit(meta.request_id, move flight, mut held) { return .Ok(()) }
+        let .Some(.Wire { req: back }) = move held else { return .Ok(()) }
+        .Err((busy(), move back))
+    }
+
+    fn drain_into(_reactor: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let items = desk.room(|mut r: Room| -> Vec<http.OffloadResult<http.Outcome>> { std.mem.replace(mut r.done, []) })
+        let n = items.len()
+        for item in move items { out.push(move item) }
+        n
+    }
+
+    fn in_flight() -> u64 { desk.room(|mut r: Room| -> u64 { r.queued.len() + r.running }) }
+}
+
+/// What a request beyond `Crew.waiting` is told.
+fn busy() -> http.Overloaded {
+    http.Overloaded { in_flight: 0, max_in_flight: 0, retry_after_secs: .Some(1) }
+}
+
+/// Carries the answers to `Job.Odd`: the one way the server takes an answer late for a
+/// request that no worker route took. Nothing is piped anywhere.
+layer Late(desk: Desk): http.PipeLane {
+    fn is_active() -> bool { true }
+    fn claim_reactor(_reactor: u64) -> bool { true }
+    fn release_reactor(_reactor: u64, mut _poll: std.sys.Poller) {}
+    fn next_deadline_ns(_reactor: u64) -> Option<u64> { .None }
+    fn enqueue(_reactor: u64, _conn: http.ConnId, _meta: http.RequestMeta, move _upstream: http.ClientRequest, _flight: http.FlightId, _head_only: bool, _minor: u8) -> bool { true }
+    fn cancel(_reactor: u64, _conn: http.ConnId) {}
+    fn step(_reactor: u64, mut _poll: std.sys.Poller, _ready: [std.sys.PollEvent], _now_ns: u64, mut out: Vec<http.PipeAction>) -> bool {
+        let items = desk.room(|mut r: Room| -> Vec<http.PipeAction> { std.mem.replace(mut r.piped, []) })
+        for item in move items { out.push(move item) }
+        false
+    }
+    fn refill(_reactor: u64, mut _poll: std.sys.Poller, _ready: [http.ConnId], _now_ns: u64, mut _aborts: Vec<http.ConnId>) -> bool { false }
+    fn finish_conn(_reactor: u64, mut _poll: std.sys.Poller, _conn: http.ConnId, _abort: bool, _now_ns: u64) {}
+}
+
+fn every_method() -> [http.Method; 9] {
+    [.Get, .Head, .Post, .Put, .Delete, .Patch, .Options, .Trace, .Query]
+}
+
+/// The reactor's side: every request goes to the lane, and pieces come from the desk.
+layer Front(desk: Desk): http.Exchange {
+    /// Catch-alls, so that every request takes the lane. The site does the matching.
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        for method in every_method() {
+            b.add_with_plan(method, "/", id + 1, http.BodyPlan.Worker {})?
+            b.add_with_plan(method, "/*rest", id + 2, http.BodyPlan.Worker {})?
+            id += 2
+        }
+    }
+
+    /// Only a target no route takes gets here, and it goes to a thread all the same.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match read_request(req) {
+            .Err(status) => .Reply(http.Response.status(status))
+            .Ok(request) => {
+                let flight = http.FlightId.new(meta.request_id)
+                let job: Option<Job> = .Some(.Odd { request: request.clone(), meta, flight, minor: req.head().minor })
+                let head = req.head().method is .Head
+                // `old`: a late answer is whole, never in pieces.
+                let entry = Flight { pending: std.bytes.Bytes.new(), conn: meta.conn_id, old: true, head }
+                if !desk.submit(meta.request_id, move entry, mut job) {
+                    return .Reply(busy().to_response())
+                }
+                .Pipe { upstream: http.ClientRequest.get(""), flight }
+            }
+        }
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        desk.pull(meta.request_id, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { desk.forget(meta.request_id) }
+}
+
+fn server_config(port: u16, options: Options, crew: Crew) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: if options.public { http.ANY_ADDR } else { http.LOOPBACK }
+        port
+        config: http.Config { max_body: options.max_body, idle_ms: options.read_ms, write_ms: std.num.max<u64>(1, crew.stall_ms) }
+        drain_ms: options.drain_ms
+    }
+}
+
+fn check_crew(crew: Crew) needs { std.tasks.Tasks } fails { CrewError } {
+    let limit = http.WorkerPool.max_workers()
+    if crew.threads == 0 || crew.threads > limit {
+        fail CrewError.Threads { requested: crew.threads, limit }
+    }
+}
+
+/// One thread: run the worker function, and stop the server when nobody is left.
+fn sit(move desk: Desk, number: u64, move handle: http.ServerHandle, work: Seat -> ()) {
+    let seat = Seat { desk, number }
+    work(seat)
+    if seat.desk.leave() { handle.shutdown() }
+    handle.release()
+    let Seat { desk: held, number: _ } = move seat
+    held.release()
+}
+
+/// What runs on the calling thread: Blood's reactor, with requests going to the desk.
+/// Answers why it failed, if it did. It watches `signals` when there are any.
+fn front(move server: http.BoundServer, desk: Desk, signals: std.sys.SignalWatcher) -> Option<std.sys.IoError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    provide { http.Ticker.None, http.SseHub.None, Late(desk), Lane(desk), Front(desk) } {
+        try {
+            http.BoundServer.run_on_signals(move server, signals)?
+            Option<std.sys.IoError>.None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some(route_failure())
+        }
+    }
+}
+
+/// `front` for a server that leaves the signals alone.
+fn front_unsignalled(move server: http.BoundServer, desk: Desk) -> Option<std.sys.IoError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { http.Ticker.None, http.SseHub.None, Late(desk), Lane(desk), Front(desk) } {
+        try {
+            http.BoundServer.run(move server)?
+            Option<std.sys.IoError>.None
+        } catch {
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some(route_failure())
+        }
+    }
+}
+
+/// The catch-all routes do not conflict, so this is not reached.
+fn route_failure() -> std.sys.IoError { std.sys.io(std.sys.IoKind.Invalid, "routes") }
+
+/// Ask `stop` every 50 ms, and shut the server down when it says so.
+fn watch_stop(move handle: http.ServerHandle, stop: () -> bool) {
+    // True once the server is over, which ends this task too.
+    while !handle.wait_timeout(50_000_000) {
+        if stop() {
+            handle.shutdown()
+            break
+        }
+    }
+    handle.release()
+}
+
+/// Start the threads, serve, and join them. Answers why the reactor failed, if it did,
+/// and whether every thread had left on its own.
+fn staff(move server: http.BoundServer, desk: Desk, handle: http.ServerHandle, move signals: std.sys.SignalWatcher, count: u64, work: Seat -> ()) -> (Option<std.sys.IoError>, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    let failed: Option<std.sys.IoError> = .None
+    let deserted = false
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for number in 0..count {
+            threads.push_linear(fork { sit(desk.share(), number, handle.share(), work) })
+        }
+        failed = front(move server, desk, signals)
+        deserted = desk.room(|mut r: Room| -> bool { r.crew == 0 })
+        desk.shut()
+        // Given back before waiting for the threads, so that a second Ctrl+C can still
+        // end a process whose handler does not return.
+        std.sys.Signals.close(move signals) ?? ()
+        for t in move threads { t.join_ok() }
+    }
+    (move failed, deserted)
+}
+
+/// `staff` for `serve_many_until`.
+fn staff_until(move server: http.BoundServer, desk: Desk, handle: http.ServerHandle, count: u64, work: Seat -> (), stop: () -> bool) -> (Option<std.sys.IoError>, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let failed: Option<std.sys.IoError> = .None
+    let deserted = false
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Forked before the threads: the compiler loses `stop` when it comes after them.
+        threads.push_linear(fork { watch_stop(handle.share(), stop) })
+        for number in 0..count {
+            threads.push_linear(fork { sit(desk.share(), number, handle.share(), work) })
+        }
+        failed = front_unsignalled(move server, desk)
+        deserted = desk.room(|mut r: Room| -> bool { r.crew == 0 })
+        desk.shut()
+        // The reactor can fail without the server having said it is over.
+        handle.shutdown()
+        for t in move threads { t.join_ok() }
+    }
+    (move failed, deserted)
+}
+
+/// `serve`, answering many requests at once: `crew.threads` of them, each in a thread of
+/// its own.
+///
+/// `work` runs once on each thread. It provides that thread's layers and calls
+/// `Seat.attend`, which returns when the server stops:
+///
+/// ```
+/// fn attend(seat: artery.server.Seat) needs { std.sys.Stdio } {
+///     provide { artery.server.Outlet.At(seat) } {
+///         provide { Shop } { seat.attend() }
+///     }
+/// }
+///
+/// artery.server.serve_many(3000, artery.server.Options {}, artery.server.Crew {}, { _ => () }) { seat =>
+///     attend(seat)
+/// }?
+/// ```
+///
+/// Each thread makes its own `Site`, so state that all requests must see is made before
+/// this call and passed to the worker function. Layers cannot be provided in a closure
+/// that runs in a thread, hence the named function. `work` can use only services that
+/// are safe to share between threads.
+///
+/// Fails with `CrewError.Threads` before anything starts when the machine cannot run that
+/// many threads. A worker function that returns early leaves one thread fewer; when all
+/// have, the server stops and this fails with `CrewError.Deserted`.
+///
+/// Stopping: no new requests are read, open ones get `options.drain_ms`, then their
+/// clients are cut and `Out.write` answers false. This returns once every thread is done,
+/// so a handler that blocks forever and never writes blocks the stop.
+pub fn serve_many(port: u16, options: Options, crew: Crew, ready: u16 -> (), work: Seat -> ()) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, CrewError } {
+    check_crew(crew)?
+    // Before the threads start, or a signal would kill the process.
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let (server, handle) = try {
+        http.BoundServer.bind(server_config(port, options, crew))?
+    } catch {
+        err => {
+            std.sys.Signals.close(move signals) ?? ()
+            fail err
+        }
+    }
+    defer handle.release()
+    let desk = Desk.new(crew)
+    defer desk.release()
+    // Connections wait in the listener until the loop starts.
+    ready(handle.port())
+    let (failed, deserted) = staff(move server, desk, handle, move signals, crew.threads, work)
+    if failed is .Some(e) { fail e.clone() }
+    if deserted { fail CrewError.Deserted }
+}
+
+/// `serve_many` for a program that watches its own signals: serves until `stop` answers
+/// true, asked every 50 ms, then stops as `serve_many` does.
+///
+/// `stop` runs on a thread of its own, and `work` on others, so both may use only what
+/// is safe to share: an atomic flag, not a service such as `artery.durable.sql.Stop`.
+/// Open the signals you watch before calling this, or a signal that reaches one of its
+/// threads ends the process.
+pub fn serve_many_until(port: u16, options: Options, crew: Crew, ready: u16 -> (), work: Seat -> (), stop: () -> bool) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, CrewError } {
+    check_crew(crew)?
+    let (server, handle) = http.BoundServer.bind(server_config(port, options, crew))?
+    defer handle.release()
+    let desk = Desk.new(crew)
+    defer desk.release()
+    ready(handle.port())
+    let (failed, deserted) = staff_until(move server, desk, handle, crew.threads, work, stop)
+    if failed is .Some(e) { fail e.clone() }
+    if deserted { fail CrewError.Deserted }
+}

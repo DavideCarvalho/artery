@@ -1,0 +1,220 @@
+namespace artery.server
+
+// These open real sockets, so they need the native engine.
+
+/// Answers by path. `hits` is shared by every thread.
+layer CrewSite(hits: std.sync.Mutex<u64>): Site needs { artery.http.Outlet, std.sys.Clock } {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let url = request.url()
+        let count = hits.with { mut h =>
+            h += 1
+            h
+        }
+        if url == "/pieces" {
+            return artery.http.stream(artery.http.HttpResponse.new()) { mut out =>
+                let _ = out.write("one ")
+                let _ = out.write("two")
+            }
+        }
+        if url == "/cut" {
+            return artery.http.stream(artery.http.HttpResponse.new()) { mut out =>
+                let _ = out.write("part")
+                out.cut()
+            }
+        }
+        if url == "/left-open" {
+            if artery.http.Outlet.open(artery.http.HttpResponse.new()) {
+                let _ = artery.http.Outlet.write("half")
+                let again = artery.http.Outlet.open(artery.http.HttpResponse.new())
+                let _ = artery.http.Outlet.write(" $again")
+            }
+            return artery.http.HttpResponse.new().send("ignored")
+        }
+        if url.starts_with("/large") {
+            return artery.http.stream(artery.http.HttpResponse.new()) { mut out =>
+                let part = "0123456789abcdef"
+                let big = ""
+                for _ in 0..20_000 { big.push(part) }
+                let _ = out.write(big)
+            }
+        }
+        if url == "/wait" { std.time.sleep(std.time.millis(200)) }
+        artery.http.HttpResponse.new().send("${request.method()} $url $count")
+    }
+}
+
+fn crew_attend(seat: Seat, hits: std.sync.Mutex<u64>) needs { std.sys.Clock } {
+    provide { Outlet.At(seat) } {
+        provide { CrewSite(hits) } { seat.attend() }
+    }
+}
+
+/// Serve on a free port, told in `port`, until `done`.
+fn crew_serve(crew: Crew, port: std.sync.Atomic<u64>, done: std.sync.Atomic<bool>, hits: std.sync.Mutex<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        serve_many_until(0, Options { drain_ms: 200 }, crew, { p => port.store(p.to_u64(), std.sync.Ordering.SeqCst) }, { seat =>
+            crew_attend(seat, hits)
+        }, { => done.load(std.sync.Ordering.SeqCst) })?
+    } catch {
+        std.sys.IoError { .. } => port.store(1, std.sync.Ordering.SeqCst)
+        CrewError.Threads { .. } => port.store(1, std.sync.Ordering.SeqCst)
+        CrewError.Deserted => port.store(1, std.sync.Ordering.SeqCst)
+    }
+}
+
+fn crew_port(port: std.sync.Atomic<u64>) -> u16 needs { std.sys.Clock } {
+    while port.load(std.sync.Ordering.SeqCst) == 0 { pause(2) }
+    port.load(std.sync.Ordering.SeqCst).to_u16()
+}
+
+/// Give the server time to read what was just sent. There is nothing to wait on.
+fn pause(ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+}
+
+// These fail the test instead of failing: a test cannot leave a task or a socket
+// behind it.
+
+fn crew_connect(port: u16, lines: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    errdefer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, "$lines\r\n\r\n")?
+    move fd
+}
+
+/// Connect and send `lines`, which end the request head.
+fn crew_open(port: u16, lines: str) -> std.os.Fd needs { std.sys.Net } {
+    try {
+        crew_connect(port, lines)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            std.os.from_raw(-1)
+        }
+    }
+}
+
+fn crew_drain(fd: std.os.Fd, mut into: std.bytes.Bytes) needs { std.sys.Net } {
+    try {
+        while std.sys.Net.recv(fd, mut into)? > 0 {}
+    } catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+/// Everything the server sends before it closes.
+fn crew_read(move fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    crew_drain(fd, mut into)
+    std.sys.Net.close_quiet(move fd)
+    text_of(into.view_of()) ?? ""
+}
+
+fn crew_ask(port: u16, target: str) -> str needs { std.sys.Net } {
+    let fd = crew_open(port, "GET $target HTTP/1.1\r\nHost: x\r\nConnection: close")
+    crew_read(move fd)
+}
+
+test "serve_many answers in threads, in pieces, and sheds what cannot wait" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let port = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(false)
+        let hits = std.sync.Mutex.new(0u64)
+        scope {
+            let server = fork { crew_serve(Crew { threads: 2, waiting: 1 }, port, done, hits) }
+            let at = crew_port(port)
+            assert at > 1
+
+            assert crew_ask(at, "/a").ends_with("GET /a 1")
+            let pieces = crew_ask(at, "/pieces")
+            assert pieces.contains("Transfer-Encoding: chunked")
+            assert pieces.ends_with("4\r\none \r\n3\r\ntwo\r\n0\r\n\r\n") || pieces.ends_with("7\r\none two\r\n0\r\n\r\n")
+            // A cut answer never gets the chunk that ends it.
+            let cut = crew_ask(at, "/cut")
+            assert cut.contains("part") && !cut.ends_with("0\r\n\r\n")
+            let open = crew_ask(at, "/left-open")
+            assert open.contains("half") && open.contains(" false") && !open.ends_with("0\r\n\r\n")
+            assert !open.contains("ignored")
+            // More than is held for one client, in one write.
+            let large = crew_ask(at, "/large")
+            assert large.len() > 320_000 && large.ends_with("0\r\n\r\n")
+
+            // Targets no catch-all route takes still reach the site.
+            assert crew_ask(at, "/a%20").contains("GET /a  ")
+            assert crew_ask(at, "/x/..").contains("GET /x/.. ")
+
+            let held: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            for _ in 0..3 {
+                held.push_linear(crew_open(at, "GET /wait HTTP/1.1\r\nHost: x\r\nConnection: close"))
+            }
+            pause(50)
+            let shed = crew_ask(at, "/a")
+            assert shed.starts_with("HTTP/1.1 503") && shed.contains("Retry-After: 1")
+            for fd in move held {
+                assert crew_read(move fd).starts_with("HTTP/1.1 200")
+            }
+
+            done.store(true, std.sync.Ordering.SeqCst)
+            server.join_ok()
+        }
+        // Seven answered and three that waited; the one shed never reached the site.
+        assert hits.with { h => h } == 10
+        let _ = hits.into_inner()
+    }
+}
+
+test "a client that leaves while waiting is skipped and gives up its place" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let port = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(false)
+        let hits = std.sync.Mutex.new(0u64)
+        scope {
+            let server = fork { crew_serve(Crew { threads: 1, waiting: 1 }, port, done, hits) }
+            let at = crew_port(port)
+            let busy = crew_open(at, "GET /wait HTTP/1.1\r\nHost: x\r\nConnection: close")
+            pause(40)
+            let leaver = crew_open(at, "GET /wait HTTP/1.1\r\nHost: x\r\nConnection: close")
+            pause(40)
+            std.sys.Net.close_quiet(move leaver)
+            pause(40)
+            assert crew_ask(at, "/a").ends_with("GET /a 2")
+            assert crew_read(move busy).starts_with("HTTP/1.1 200")
+            done.store(true, std.sync.Ordering.SeqCst)
+            server.join_ok()
+        }
+        assert hits.with { h => h } == 2
+        let _ = hits.into_inner()
+    }
+}
+
+test "a crew the machine cannot run is refused before anything starts" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        for threads in [0u64, 100_000] {
+            let ready = false
+            let refused = try {
+                serve_many_until(0, Options {}, Crew { threads }, { _ => ready = true }, { _ => () }, { => true })?
+                false
+            } catch {
+                CrewError.Threads { requested, limit } => requested == threads && limit > 0
+                CrewError.Deserted => false
+                std.sys.IoError { .. } => false
+            }
+            assert refused && !ready
+        }
+    }
+}
+
+test "the server stops when every worker function has returned" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let deserted = try {
+            serve_many_until(0, Options { drain_ms: 100 }, Crew { threads: 3 }, { _ => () }, { _ => () }, { => false })?
+            false
+        } catch {
+            CrewError.Deserted => true
+            CrewError.Threads { .. } => false
+            std.sys.IoError { .. } => false
+        }
+        assert deserted
+    }
+}

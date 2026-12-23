@@ -1,0 +1,158 @@
+namespace artery.examples.chat
+
+@derive(artery.validate.Input)
+struct City { @artery.validate.Input(min: 2, max: 60) name: str }
+
+@derive(std.Json)
+struct Forecast { city: str, rain: bool }
+
+@derive(std.Json)
+struct Sent { umbrella_to: str }
+
+/// What the assistant can do.
+@derive(artery.mcp.Tools)
+service Weather {
+    /// Whether it rains in a city today.
+    @artery.mcp.read fn forecast(input: City) -> Forecast
+    /// Send an umbrella to a city. The person has to allow it.
+    @artery.mcp.action fn send_umbrella(input: City) -> Sent
+}
+
+layer Weather.Made: Weather needs { std.sys.Stdio } {
+    /// It rains where the name is long.
+    fn forecast(input: City) -> Forecast { Forecast { city: input.name.clone(), rain: input.name.len() > 5 } }
+    fn send_umbrella(input: City) -> Sent {
+        std.sys.Stdio.eprintln("chat: an umbrella goes to ${input.name}")
+        Sent { umbrella_to: input.name.clone() }
+    }
+}
+
+const VISITOR: str = "visitor"
+
+/// Who is chatting: here, whoever holds the random cookie that the page set. An app with
+/// accounts asks its session instead.
+fn visitor(request: artery.http.HttpRequest) -> str {
+    let id = request.plain_cookie(VISITOR, false) ?? ""
+    if id.len() == 36 { id } else { "" }
+}
+
+/// The page, and a cookie for a new visitor.
+fn page(html: str, request: artery.http.HttpRequest) -> artery.http.HttpResponse needs { std.sys.Random } {
+    let response = artery.http.HttpResponse.new().html(html).header("cache-control", "no-store")
+    if !visitor(request).is_empty() { return response }
+    let id: Option<std.Uuid> = try { std.Uuid.v4()? }
+    let .Some(made) = id else { return artery.http.HttpResponse.new().status(503) }
+    response.header("set-cookie", "$VISITOR=${made.text()}; Path=/; HttpOnly; SameSite=Strict")
+}
+
+layer Site(html: str, script: str): artery.server.Site
+    needs { Weather, artery.chat.ChatStore, artery.ai.Model, artery.http.Outlet, artery.diagnostics.Events, std.sys.Random, std.sys.Clock } {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let path = request.pathname()
+        let chat = artery.chat.Chat.new(visitor(request), (std.time.wall_ns() / 1_000_000).to_u64())
+        chat.system = "You are brief and friendly."
+        try {
+            if request.method() == "GET" && path == "/" {
+                page(html, request)
+            } else if request.method() == "GET" && path == "/chat.js" {
+                artery.http.HttpResponse.new().header("content-type", "text/javascript; charset=utf-8").send(script)
+            } else if request.method() == "POST" && path == "/api/chat" {
+                // A form on another site cannot send this type, so it cannot speak for the visitor.
+                if (request.header("content-type") ?? "") != "application/json" {
+                    artery.http.HttpResponse.new().status(415)
+                } else {
+                    let asked = artery.chat.read_request(request.raw() ?? "")?
+                    artery.chat.respond(asked, chat, Weather.tools(), { call => Weather.call(call) })?
+                }
+            } else if request.method() == "GET" && path.starts_with("/api/chat/") {
+                let shown: str = match artery.chat.load_chat(chat, path[10..path.len()])? {
+                    .Some(conversation) => artery.chat.messages_json(conversation)
+                    .None => "[]"
+                }
+                artery.http.HttpResponse.new().json_raw(shown)
+            } else {
+                artery.http.HttpResponse.new().status(404)
+            }
+        } catch {
+            error => error.response()
+        }
+    }
+}
+
+struct Settings { port: u16, database: str, html: str, script: str, key: str }
+
+/// One thread of the server.
+fn work(seat: artery.server.Seat, settings: Settings) -> ()
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+    // Opening fails `Busy` while another thread is opening the same file.
+    for _ in 0..100 {
+        let ended: Result<(), sql.Error> = try attend(seat, settings)
+        match ended {
+            .Ok(_) => return
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(_) => break
+        }
+    }
+    std.sys.Stdio.eprintln("chat: a thread could not open ${settings.database}")
+}
+
+/// Answer requests over a database connection and a model layer of this thread.
+fn attend(seat: artery.server.Seat, settings: Settings) -> ()
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } fails { sql.Error } {
+    // `trusted`: `set_up` already had the whole file checked. Otherwise each write by another
+    // thread makes this connection check it all again.
+    provide { sql.sqlite.Open(settings.database, sql.sqlite.OpenOptions { trusted: true }), artery.diagnostics.Events.Silent } {
+        provide { artery.chat.sql.SqlChats, artery.http.Outlet = artery.server.Outlet.At(seat), Weather.Made } {
+            if settings.key.is_empty() {
+                provide { Demo } { provide { Site(settings.html, settings.script) } { seat.attend() } }
+            } else {
+                provide { artery.ai.anthropic.Claude(artery.ai.anthropic.Config.new(settings.key)) } {
+                    provide { Site(settings.html, settings.script) } { seat.attend() }
+                }
+            }
+        }
+    }
+}
+
+struct Refused { message: str }
+
+fn read_settings() -> Settings needs { std.sys.Host } fails { Refused } {
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "3333") ?? 65_536
+    if port > 65_535 { fail Refused { message: "PORT is not a port number" } }
+    let page = std.sys.Env.var("CHAT_PAGE") ?? "examples/chat/page/dist"
+    let html: Option<str> = try std.sys.Fs.read_text("$page/index.html")
+    let script: Option<str> = try std.sys.Fs.read_text("$page/chat.js")
+    Settings {
+        port: port.to_u16()
+        database: std.sys.Env.var("CHAT_DB") ?? "chat.db"
+        html: html ?? fail Refused { message: "no page in $page: run `npm install && npm run build` in examples/chat/page" }
+        script: script ?? fail Refused { message: "no chat.js in $page" }
+        key: std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") ?? ""
+    }
+}
+
+fn set_up(database: str) -> () needs { std.sys.Host } fails { sql.Error } {
+    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(artery.chat.sql.migrations(1, .Sqlite))?
+    }
+}
+
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+        try {
+            let settings = read_settings()?
+            set_up(settings.database)?
+            artery.server.serve_many(settings.port, artery.server.Options {}, artery.server.Crew { threads: 64 }, { port =>
+                let model = if settings.key.is_empty() { "the demo model" } else { "Claude" }
+                std.sys.Stdio.eprintln("chat: http://127.0.0.1:$port, answered by $model")
+            }, { seat => work(seat, settings) })?
+            0
+        } catch {
+            Refused { message } => { std.sys.Stdio.eprintln("chat: $message"); 2 }
+            artery.server.CrewError.Threads { limit, .. } => { std.sys.Stdio.eprintln("chat: this machine runs $limit threads at most"); 1 }
+            artery.server.CrewError.Deserted => { std.sys.Stdio.eprintln("chat: no thread is left"); 1 }
+            // The runtime prints any other failure and exits with 1.
+            _ => ?
+        }
+    }
+}

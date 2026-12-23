@@ -76,25 +76,33 @@ layer Site: artery.server.Site
     }
 }
 
+/// One thread of the server, with its own model and site. A named function, because layers
+/// cannot be provided in a closure that runs in a thread.
+fn work(seat: artery.server.Seat, chats: artery.chat.MemoryChats, key: str)
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    provide {
+        artery.ai.anthropic.Claude(artery.ai.anthropic.Config.new(key)), artery.diagnostics.Events.Silent,
+        artery.chat.ChatStore.Over(chats), artery.http.Outlet = artery.server.Outlet.At(seat), Weather.Fixed,
+    } {
+        provide { Site } { seat.attend() }
+    }
+}
+
 pub fn main() -> u8 {
+    let chats = artery.chat.MemoryChats.new()
+    defer chats.close()
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
         let key = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") ?? ""
-        provide {
-            artery.ai.anthropic.Claude(artery.ai.anthropic.Config.new(key)),
-            artery.diagnostics.Events.Silent, artery.chat.ChatStore.Memory, artery.http.Outlet.Whole, Weather.Fixed,
-        } {
-            provide { Site } {
-                try {
-                    artery.server.serve(3000, artery.server.Options {}, { port =>
-                        std.sys.Stdio.eprintln("listening on $port")
-                    })?
-                    0
-                } catch {
-                    std.sys.IoError { kind, path } => {
-                        std.sys.Stdio.eprintln("cannot serve: $kind $path")
-                        1
-                    }
-                }
+        try {
+            artery.server.serve_many(3000, artery.server.Options {}, artery.server.Crew { threads: 64 }, { port =>
+                std.sys.Stdio.eprintln("listening on $port")
+            }, { seat => work(seat, chats, key) })?
+            0
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("cannot serve")
+                1
             }
         }
     }
@@ -191,12 +199,13 @@ function Messages({ id, stored }: { id: string; stored: UIMessage[] }) {
 }
 ```
 
-With `artery.server.serve` the answer arrives all at once when it is complete. To have it arrive
-as it is written, and to notice a client that left, serve with `artery.server.serve_many` and
-provide its `Outlet` in place of `artery.http.Outlet.Whole` (see
-[artery.server](../artery-server/README.md)). Make the chats before the server starts, with
-`MemoryChats.new()`, and give each thread `ChatStore.Over(chats)`, or use
-[artery.chat.sql](../artery-chat-sql/README.md). `ChatStore.Memory` belongs to one thread.
+Each chat being answered keeps one thread, so `threads` is how many people can be answered at the
+same time. `MemoryChats` is shared by all of them and lost when the program stops: to keep chats,
+use [artery.chat.sql](../artery-chat-sql/README.md). [`examples/chat`](../../examples/chat) is a
+program with a page, chats in SQLite and a demo model that needs no key.
+
+Under `artery.server.serve`, provide `artery.http.Outlet.Whole` and `ChatStore.Memory`: it all
+works, but the answer arrives at once when it is complete.
 
 ## What a request can do
 
