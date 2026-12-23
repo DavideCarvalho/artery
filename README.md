@@ -132,34 +132,34 @@ which includes every test that records events.
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |
-| Config | `artery.config` | 60 | 53, 7 refused | 0 | HTTP routes/admin, vault resolvers, SQL stores |
-| Flags | `artery.flags` | 71 | 67, 4 refused | 0 | stats module, storage/queues, HTTP/dashboard |
-| Authorization | `artery.authz` | 66 | 60, 6 refused | 0 | HTTP middleware/admin, SQL/Redis stores, Cerbos transport |
+| Config | `artery.config` | 62 | 55, 7 refused | 0 | HTTP routes/admin, vault resolvers, SQL stores |
+| Flags | `artery.flags` | 73 | 69, 4 refused | 0 | stats module, storage/queues, HTTP/dashboard |
+| Authorization | `artery.authz` | 68 | 62, 6 refused | 0 | HTTP middleware/admin, SQL/Redis stores, Cerbos transport |
 | Filter | `artery.filter` | 63 | 59, 4 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
 | Events & diagnostics | `artery.diagnostics` | 36 | 32, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
-| Telescope | `artery.telescope` | 52 | 42, 10 refused | 0 | HTTP/SSE server, watchers, non-memory stores, UI |
+| Telescope | `artery.telescope` | 55 | 45, 10 refused | 0 | HTTP/SSE server, watchers, non-memory stores, UI |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
-| Durable workflows | `artery.durable` | 51 | 45, 6 refused | 0 | external scheduler/queue drivers, IoC |
-| Crypto | `artery.crypto` | 60 | 55, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
+| Durable workflows | `artery.durable` | 54 | 47, 7 refused | 0 | external scheduler/queue drivers, IoC |
+| Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
-| Media | `artery.media` | 45 | 41, 4 refused | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
-| Payments | `artery.payments` | 79 | 70, 9 refused | 0 | vendor drivers (HTTP), persistence, IoC |
+| Media | `artery.media` | 48 | 44, 4 refused | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
+| Payments | `artery.payments` | 82 | 73, 9 refused | 0 | vendor drivers (HTTP), persistence, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Broadcast | `artery.broadcast` | 17 | 14, 3 refused | 0 | sharing between processes, presence |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
 | GraphQL | `artery.graphql` | 86 | 83, 3 refused | 0 | subscriptions, interfaces and unions from derives, uploads |
-| Library API | `artery.api` | 5 | 0 | 0 | writes, CORS, an OpenAPI page |
-| MCP | `artery.mcp` | 43 | 41, 2 refused | 0 | resources, prompts, sessions, streaming |
+| Library API | `artery.api` | 14 | 13, 1 refused | 0 | writes, CORS, an OpenAPI page |
+| MCP | `artery.mcp` | 47 | 45, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 14 | 14 | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 52 | 48, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 12 | 1, 11 refused | 0 | TLS, HTTP/2, WebSockets, streaming, parallel requests |
 | ORM | `artery.orm` | 94 | 6, 88 refused | 0 | pivot extras, grouped counts, row locks, down migrations, PostgreSQL untested |
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys, PostgreSQL untested |
-| **Total** | **36 modules** | **1,526** | **1,195, 331 refused** | **0** | |
+| **Total** | **37 modules** | **1,564** | **1,231, 333 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

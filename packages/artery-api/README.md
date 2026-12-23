@@ -11,7 +11,7 @@ Nothing is exposed until you list it. The lists can differ: what an agent may re
 be in your REST API.
 
 ```blood
-let exposed = [artery.payments.payments_tools(), artery.flags.flags_tools()]
+let exposed: Vec<artery.mcp.Toolset> = [artery.payments.payments_tools(), artery.flags.flags_tools()]
 let gate = artery.mcp.ToolGate.new(exposed)
 ```
 
