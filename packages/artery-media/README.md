@@ -9,7 +9,7 @@ processing dependency.
 
 | File | Purpose |
 | --- | --- |
-| `package.blood` | Package manifest (`artery.media`, `0.8.0`). |
+| `package.blood` | Package manifest (`artery.media`, `0.9.0`). |
 | `media.blood` | Full implementation: errors, MIME/content tables, magic-byte verification, sanitizer, layouts, collections, disks, store, library, manager, attachments. |
 | `media_tests.blood` | 38 tests covering policies, storage, conversions and attachments. |
 | `events_tests.blood` | 4 tests covering the published events (native engine only). |

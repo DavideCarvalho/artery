@@ -174,4 +174,4 @@ duration because `dispatch` takes no clock. There is no `error` event: handlers 
 
 ## Module layout
 
-Package `artery-http` (implementation in `http.blood`; tests in `events_dispatch_tests.blood`, `http_tests.blood`, `query_limits_tests.blood`).
+Package `artery-http` (implementation in `http.blood`, `outlet.blood`; tests in `events_dispatch_tests.blood`, `http_tests.blood`, `outlet_tests.blood`, `query_limits_tests.blood`).

@@ -46,5 +46,5 @@ const stops = [...events].map(([title, list]) => {
   for (const e of list.toReversed()) e.ts -= list[0].ts
   return { id, title, module: list[0].lib, code: blocks.get(title), events: list }
 }).filter(Boolean)
-writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, controller: blocks.get('controller'), ai: blocks.get('ai'), refusal, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
+writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, controller: blocks.get('controller'), ai: blocks.get('ai'), chat: blocks.get('chat'), refusal, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
 console.log(`tour: ${stops.map((s) => `${s.title} (${s.events.length})`).join(', ')}`)

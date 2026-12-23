@@ -22,6 +22,31 @@ provide {
 Replace `Events.Silent` with a reader of your own to get the events too. List
 `App.Standalone` before the context, so events arrive stamped.
 
+## With many threads
+
+`App.Standalone` keeps its cache and recording inside the layer. Under
+`artery.server.serve_many` each thread provides its own layers, so make the state once and
+give each thread an `App.Over` it:
+
+```blood
+fn attend(seat: artery.server.Seat, state: artery.app.AppState) {
+    provide { artery.diagnostics.Events.Silent } {
+        provide { artery.app.App.Over(state), artery.server.Outlet.At(seat) } {
+            provide { Shop } { seat.attend() }
+        }
+    }
+}
+
+// In main:
+let state = artery.app.AppState.new(config)
+defer state.release()
+artery.server.serve_many(3333, artery.server.Options {}, artery.server.Crew {}, { _ => () }) { seat =>
+    attend(seat, state)
+}?
+```
+
+The layer borrows the state from a parameter of the function that provides it.
+
 ## Configuration
 
 | Field | Default | What it does |

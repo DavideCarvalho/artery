@@ -1,8 +1,10 @@
 # artery.chat
 
 The server side of [`useChat`](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot) of the Vercel AI SDK:
-the UI message stream protocol (v1), a stored conversation, and tools that wait for the person's
-approval. Checked against `ai@7.1.18` and `@ai-sdk/react@4.0.214`.
+streamed answers, stored chats, and tools that ask the person first.
+
+It speaks the UI message stream protocol (v1), checked against `ai@7.1.18` and
+`@ai-sdk/react@4.0.214`.
 
 The browser is not trusted. It chooses the chat id and the text of its message; the history, the
 tool results and what an approval runs all come from the server's store.
@@ -10,7 +12,7 @@ tool results and what an approval runs all come from the server's store.
 ## A complete program
 
 The server. It needs `artery.agent`, `artery.ai`, `artery.ai.anthropic`, `artery.chat`,
-`artery.diagnostics`, `artery.http`, `artery.mcp`, `artery.server` and `http` (see
+`artery.controller`, `artery.diagnostics`, `artery.http`, `artery.mcp`, `artery.server` and `http` (see
 [artery.ai.anthropic](../artery-ai-anthropic/README.md) for the capabilities they ask for).
 
 ```blood
@@ -44,35 +46,46 @@ priv fn signed_in(request: artery.http.HttpRequest) -> str {
     request.header("x-forwarded-user") ?? ""
 }
 
-layer Site: artery.server.Site
-    needs { Weather, artery.chat.ChatStore, artery.ai.Model, artery.http.Outlet, artery.diagnostics.Events, std.sys.Random, std.sys.Clock }
-{
+/// The chat API. An app has its other controllers next to it.
+@derive(artery.controller.Controller)
+service Chats {
+    /// Say something in a chat and read the answer as it is written.
+    @artery.controller.post(path: "/api/chat")
+    fn say(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+
+    /// The messages of a chat, for a page that opens it again.
+    @artery.controller.get(path: "/api/chat/:id")
+    fn show(params: ChatId, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+}
+
+@derive(artery.validate.Input)
+struct ChatId { id: str }
+
+layer ChatsLive: Chats
+    needs { Weather, artery.chat.ChatStore, artery.ai.Model, artery.http.Outlet, artery.diagnostics.Events, std.sys.Random, std.sys.Clock } {
+    fn say(ctx: artery.http.HttpContext) -> artery.http.HttpResponse {
+        let chat = artery.chat.Chat.new(signed_in(ctx.request), now_ms())
+        chat.system = "You are brief and friendly."
+        artery.chat.handle(ctx.request, chat, Weather.tools(), { call => Weather.call(call) })
+    }
+
+    fn show(params: ChatId, ctx: artery.http.HttpContext) -> artery.http.HttpResponse {
+        artery.chat.history(artery.chat.Chat.new(signed_in(ctx.request), now_ms()), params.id)
+    }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }
+
+fn routes() -> artery.http.Router {
+    let router: Option<artery.http.Router> = try artery.controller.router([Chats.endpoints()])
+    router ?? artery.http.Router.new()
+}
+
+layer Site: artery.server.Site needs { Chats, artery.diagnostics.Events } {
+    let router: artery.http.Router = routes()
+
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
-        let chat = artery.chat.Chat.new(signed_in(request), (std.time.wall_ns() / 1_000_000).to_u64())
-        chat.system = "Be brief."
-        let path = request.pathname()
-        try {
-            if request.method() == "POST" && path == "/api/chat" {
-                // A form on another site cannot send this type, so it cannot speak for the person.
-                if (request.header("content-type") ?? "") != "application/json" {
-                    artery.http.HttpResponse.new().status(415)
-                } else {
-                    let asked = artery.chat.read_request(request.raw() ?? "")?
-                    artery.chat.respond(asked, chat, Weather.tools(), { call => Weather.call(call) })?
-                }
-            } else if request.method() == "GET" && path.starts_with("/api/chat/") {
-                let found = artery.chat.load_chat(chat, path[10..path.len()])?
-                let shown: str = match found {
-                    .Some(conversation) => artery.chat.messages_json(conversation)
-                    .None => "[]"
-                }
-                artery.http.HttpResponse.new().json_raw(shown)
-            } else {
-                artery.http.HttpResponse.new().status(404)
-            }
-        } catch {
-            error => error.response()
-        }
+        router.dispatch_with(request) { ctx => Chats.handle(ctx) ?? artery.controller.not_found() }.response.clone()
     }
 }
 
@@ -85,7 +98,7 @@ fn work(seat: artery.server.Seat, chats: artery.chat.MemoryChats, key: str)
         artery.ai.anthropic.Claude(artery.ai.anthropic.Config.new(key)), artery.diagnostics.Events.Silent,
         artery.chat.ChatStore.Over(chats), artery.http.Outlet = artery.server.Outlet.At(seat), Weather.Fixed,
     } {
-        provide { Site } { seat.attend() }
+        provide { ChatsLive } { provide { Site } { seat.attend() } }
     }
 }
 
@@ -209,7 +222,7 @@ works, but the answer arrives at once when it is complete.
 
 ## What a request can do
 
-Of the body, `read_request` reads `id`, `trigger`, `messageId` and the last message:
+Of the body, `handle` (through `read_request`) reads `id`, `trigger`, `messageId` and the last message:
 
 | The last message | What happens |
 | --- | --- |
@@ -269,6 +282,8 @@ There is no limit on how many chats a person starts or how often they ask: use
 ## API
 
 ```text
+handle(request: HttpRequest, chat: Chat, tools: Vec<ToolDef>, exec) -> HttpResponse
+history(chat: Chat, id: str) -> HttpResponse
 read_request(body: str) -> ChatRequest fails { ChatError }
 respond(request, chat: Chat, tools: Vec<ToolDef>, exec) -> HttpResponse fails { ChatError }
     needs { ChatStore, artery.ai.Model, artery.http.Outlet, artery.diagnostics.Events, std.sys.Random }

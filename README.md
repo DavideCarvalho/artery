@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-46 modules, written in Blood, released together and made to work together.
+48 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.controller.Controller)
@@ -41,7 +41,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.8.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.9.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see
@@ -104,6 +104,7 @@ packages/
   artery-sail/               artery.sail                local envs, ports, compose
 examples/blog/               a blog API: a controller, its docs, ORM, tokens, cache and traces
 examples/live/               a chat over WebSocket and server-sent events
+examples/chat/               a chat page with useChat, streamed, with approvals
 examples/orders/             an API and its workers: orders that survive kill -9
 examples/config-server/      a configuration service over HTTP and SQLite
 examples/tour/               the code shown on the landing page
@@ -140,12 +141,12 @@ which includes every test that records events.
 
 | Module | Package | Tests (native) | VM | Lint | Deliberately left out (see README) |
 | --- | --- | --- | --- | --- | --- |
-| App | `artery.app` | 14 | 0, 14 refused | 0 | tenant and control-plane layers (need a network) |
+| App | `artery.app` | 15 | 0, 15 refused | 0 | tenant and control-plane layers (need a network) |
 | Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
-| HTTP | `artery.http` | 46 | 41, 5 refused | 0 | kernel/server runtime, body parsers/uploads, signed cookies, Lucid, IoC |
+| HTTP | `artery.http` | 51 | 42, 9 refused | 0 | kernel/server runtime, body parsers/uploads, signed cookies, Lucid, IoC |
 | Inertia | `artery.inertia` | 27 | 26, 1 refused | 0 | SSR runtime, Vite, page types, browser helpers |
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
@@ -156,7 +157,7 @@ which includes every test that records events.
 | Filter | `artery.filter` | 64 | 59, 5 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
 | Events & diagnostics | `artery.diagnostics` | 36 | 32, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
-| Telescope | `artery.telescope` | 55 | 45, 10 refused | 0 | HTTP/SSE server, watchers, non-memory stores, UI |
+| Telescope | `artery.telescope` | 56 | 45, 11 refused | 0 | HTTP/SSE server, watchers, non-memory stores, UI |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
@@ -172,9 +173,9 @@ which includes every test that records events.
 | Library API | `artery.api` | 18 | 17, 1 refused | 0 | writes, CORS, an OpenAPI page |
 | MCP | `artery.mcp` | 55 | 53, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
-| Agent | `artery.agent` | 62 | 35, 27 refused | 0 | provider SDKs (network), HTTP routes, UI |
+| Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| Server | `artery.server` | 13 | 1, 12 refused | 0 | TLS, HTTP/2, WebSockets, streaming, parallel requests |
+| Server | `artery.server` | 17 | 1, 16 refused | 0 | TLS, HTTP/2, sockets and event streams on many threads |
 | ORM | `artery.orm` | 94 | 6, 88 refused | 0 | pivot extras, grouped counts, row locks, down migrations |
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
@@ -186,7 +187,9 @@ which includes every test that records events.
 | Payments in SQL | `artery.payments.sql` | 51 | 0, 51 refused | 0 | MySQL, real gateways, pruning |
 | Claude | `artery.ai.anthropic` | 27 | 22, 5 refused | 0 | images, server tools, Bedrock, batches |
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
-| **Total** | **46 modules** | **1,868** | **1,328, 540 refused** | **0** | |
+| Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
+| Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
+| **Total** | **48 modules** | **1,912** | **1,335, 577 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
@@ -195,7 +198,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 46 built-in modules.
+is, the event bus, and a reference page for each of the 48 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md

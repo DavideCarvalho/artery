@@ -16,10 +16,10 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.app", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery-app" } }
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.flags", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery-flags" } }
-        Dep { name: "artery.flags.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery-flags-sql" }, caps: [.Clock] }
+        Dep { name: "artery.app", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-app" } }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.flags", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-flags" } }
+        Dep { name: "artery.flags.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-flags-sql" }, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
