@@ -1,0 +1,336 @@
+/// The conversation of RFC 5321 for one message.
+namespace artery.mail.smtp
+
+/// Sends each message to an SMTP server, over its own connection. Threads can share it.
+///
+/// `Rejected` is a 5xx. Everything else that goes wrong is `Unavailable`. **A message whose
+/// `send` failed `Unavailable` may have been sent**: when the server's answer to it is lost,
+/// nobody knows. The `mail:failed` event says so with `maybe_sent`.
+///
+/// A recipient the server refuses stops the whole message: it goes to all of them or to none.
+pub layer Smtp(config: Config): artery.mail.Mailer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    fn send(message: artery.mail.Message) -> str fails { artery.mail.MailError } {
+        deliver(config, message)?
+    }
+}
+
+/// Where and why a message stopped. Nothing in it comes from the server but the code.
+struct Stop {
+    stage: str
+    reason: str
+    /// The server's answer, or 0 without one.
+    code: u16 = 0
+    /// The server may have the message.
+    maybe_sent: bool = false
+}
+
+fn deliver(config: Config, message: artery.mail.Message) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    fails { artery.mail.MailError } {
+    if config.problem().is_some() { fail artery.mail.MailError.Invalid { field: "config" } }
+    artery.mail.check(message)?
+    let from: artery.mail.Address = message.from ?? config.from.clone()
+    check_carried(config, message, from)?
+
+    let id_random = random_hex()
+    let boundary_random = random_hex()
+    // Without randomness two messages could share an identifier, so nothing is sent.
+    let .Some(random) = id_random else { fail artery.mail.MailError.Unavailable }
+    let .Some(mark) = boundary_random else { fail artery.mail.MailError.Unavailable }
+    let at: u64 = 0
+    while at < from.email.len() && from.email.byte(at) != '@' { at += 1 }
+    let message_id = "<$random@${from.email[at + 1..from.email.len()]}>"
+    let date = std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(), 0), "%a, %d %b %Y %H:%M:%S +0000")
+    // `=_` cannot appear in quoted-printable or base64, so the boundary is never in a body.
+    let content = compose(message, from, message_id, date, "=_artery_$mark")
+    let data = dot_stuffed(content)
+    if data.len() > config.max_message_bytes { fail artery.mail.MailError.Invalid { field: "size" } }
+
+    let recipients = envelope(message)
+    let started = std.sys.Clock.now()
+    let mail = Mail { sender: from.email.clone(), recipients: recipients.clone(), data }
+    match (try converse(config, .Some(mail), started + config.timeout_ms * 1_000_000)) {
+        .Ok(_) => message_id
+        .Err(stop) => {
+            if config.log_failures { log_failure(message_id, stop) }
+            if stop.code >= 500 && stop.code < 600 { fail artery.mail.MailError.Rejected { code: stop.code } }
+            fail artery.mail.MailError.Unavailable
+        }
+    }
+}
+
+/// One line on stderr. It holds no address, no subject and nothing the server wrote, and it is the
+/// only place that says why, and whether the message may have gone anyway.
+fn log_failure(message_id: str, stop: Stop) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "artery.mail.smtp: failed message_id=$message_id stage=${stop.stage} reason=${stop.reason} code=${stop.code} maybe_sent=${stop.maybe_sent}",
+    )
+}
+
+/// Connect, say hello, log in and leave, sending nothing: for a program to find a wrong password or
+/// a certificate problem when it starts. The text says at which step it stopped.
+pub fn Config.check_connection(config: Config) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    if config.problem() is .Some(problem) { return .Some(problem) }
+    let deadline = std.sys.Clock.now() + config.timeout_ms * 1_000_000
+    let outcome: Result<(), Stop> = try converse(config, .None, deadline)
+    match outcome {
+        .Ok(_) => .None
+        .Err(stop) => .Some("stage=${stop.stage} reason=${stop.reason} code=${stop.code}")
+    }
+}
+
+/// What `artery.mail.check` lets through and SMTP as spoken here cannot carry.
+fn check_carried(config: Config, message: artery.mail.Message, from: artery.mail.Address) -> () fails { artery.mail.MailError } {
+    let count = message.to.len() + message.cc.len() + message.bcc.len()
+    if count > config.max_recipients { fail artery.mail.MailError.Invalid { field: "recipients" } }
+    // Before anything is encoded, so that a huge body costs nothing.
+    let html: u64 = match message.html { .Some(h) => h.len(), .None => 0 }
+    if message.text.len() + html + message.subject.len() > config.max_message_bytes {
+        fail artery.mail.MailError.Invalid { field: "size" }
+    }
+    if !is_address(from.email) { fail artery.mail.MailError.Invalid { field: "from" } }
+    if message.reply_to is .Some(reply) {
+        if !is_address(reply.email) { fail artery.mail.MailError.Invalid { field: "reply_to" } }
+    }
+    for one in message.to {
+        if !is_address(one.email) { fail artery.mail.MailError.Invalid { field: "to" } }
+    }
+    for one in message.cc {
+        if !is_address(one.email) { fail artery.mail.MailError.Invalid { field: "cc" } }
+    }
+    for one in message.bcc {
+        if !is_address(one.email) { fail artery.mail.MailError.Invalid { field: "bcc" } }
+    }
+}
+
+/// Who gets it, each once.
+fn envelope(message: artery.mail.Message) -> Vec<str> {
+    let out: Vec<str> = []
+    add_emails(mut out, message.to)
+    add_emails(mut out, message.cc)
+    add_emails(mut out, message.bcc)
+    out
+}
+
+fn add_emails(mut out: Vec<str>, addresses: Vec<artery.mail.Address>) -> () {
+    for one in addresses {
+        if !out.contains(one.email) { out.push(one.email.clone()) }
+    }
+}
+
+fn random_hex() -> Option<str> needs { std.sys.Random } {
+    let bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(16)?) } catch { std.os.Errno { .. } => Option.None }
+    let .Some(got) = bytes else { return .None }
+    .Some(std.enc.hex_str(got.view_of()))
+}
+
+/// The envelope and the message, ready to send.
+struct Mail {
+    sender: str
+    recipients: Vec<str>
+    /// Dot-stuffed, ending in CRLF.
+    data: str
+}
+
+/// Open a session and hand over `mail`, when there is one.
+fn converse(config: Config, mail: Option<Mail>, deadline: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    fails { Stop } {
+    // Loaded before connecting, so that a server does not wait while the certificates are read.
+    let roots = trust(config)?
+    let plain = config.security == Security.Plain
+    let link: Link = try { link_to(config.host, config.port, plain, deadline)? } catch {
+        lost => fail Stop { stage: "connect", reason: lost.name() }
+    }
+    let outcome: Result<(), Stop> = try {
+        greet(mut link, config, roots)?
+        if mail is .Some(one) { transmit(mut link, one)? }
+    }
+    if outcome.is_ok() { quit(mut link) }
+    link.close()
+    outcome?
+}
+
+fn trust(config: Config) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Stop } {
+    if config.security == Security.Plain { return tls.TrustStore.new() }
+    try {
+        if config.ca_pem.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(config.ca_pem)? }
+    } catch {
+        _ => fail Stop { stage: "tls", reason: "no_trust_store" }
+    }
+}
+
+fn start_tls(mut link: Link, config: Config, roots: tls.TrustStore)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let name: tls.ServerName = try { tls.ServerName.parse(config.host)? } catch {
+        tls.BadServerName {} => fail Stop { stage: "tls", reason: "host" }
+    }
+    let client = tls.ClientConfig { server_name: name, roots: roots.clone() }
+    try { link.secure(client)? } catch { lost => fail Stop { stage: "tls", reason: lost.name() } }
+}
+
+/// Everything before the message: TLS as configured, `EHLO` and the login.
+fn greet(mut link: Link, config: Config, roots: tls.TrustStore)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    if config.security == Security.Tls { start_tls(mut link, config, roots)? }
+    let _ = expect(mut link, "greeting", 220)?
+    let offers = hello(mut link, config)?
+    if config.security == Security.StartTls {
+        if !offers.start_tls { fail Stop { stage: "starttls", reason: "not_offered" } }
+        let _ = command(mut link, "STARTTLS", "starttls", 220)?
+        start_tls(mut link, config, roots)?
+        // What was offered in the clear may have been changed on the way.
+        offers = hello(mut link, config)?
+    }
+    if !config.username.is_empty() { authenticate(mut link, config, offers)? }
+}
+
+/// Everything up to the server taking the message.
+fn transmit(mut link: Link, mail: Mail)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let _ = command(mut link, "MAIL FROM:<${mail.sender}>", "sender", 250)?
+    for recipient in mail.recipients {
+        let reply = exchange(mut link, "RCPT TO:<$recipient>", "recipient")?
+        // 251: not here, but the server will pass it on.
+        if reply.code != 250 && reply.code != 251 { fail Stop { stage: "recipient", reason: "refused", code: reply.code } }
+    }
+    let _ = command(mut link, "DATA", "data", 354)?
+    try { link.send(mail.data)? } catch { lost => fail Stop { stage: "body", reason: lost.name() } }
+    // From the first byte of the closing point the server may have all it needs to deliver.
+    try { link.send(".\r\n")? } catch { lost => fail Stop { stage: "answer", reason: lost.name(), maybe_sent: true } }
+    let reply: Reply = try { read_reply(mut link)? } catch {
+        lost => fail Stop { stage: "answer", reason: lost.name(), maybe_sent: true }
+    }
+    if reply.code >= 200 && reply.code < 300 { return }
+    // A 4xx or a 5xx says the server did not take it. Anything else says nothing.
+    let refused = reply.code >= 400 && reply.code < 600
+    fail Stop { stage: "answer", reason: "refused", code: reply.code, maybe_sent: !refused }
+}
+
+/// The message is already taken; how the goodbye goes changes nothing.
+fn quit(mut link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let soon = std.sys.Clock.now() + 2_000_000_000
+    if soon < link.deadline { link.deadline = soon }
+    let _done: Result<Reply, Lost> = try say_goodbye(mut link)
+}
+
+fn say_goodbye(mut link: Link) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    link.send("QUIT\r\n")?
+    read_reply(mut link)?
+}
+
+struct Reply {
+    code: u16
+    /// The text of each line, after the code.
+    lines: Vec<str>
+}
+
+/// One reply, of one line or several (RFC 5321 §4.2.1).
+fn read_reply(mut link: Link) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let lines: Vec<str> = []
+    let first: u16 = 0
+    loop {
+        let line = link.line()?
+        let .Some((code, last)) = reply_line(line) else { fail Lost.Protocol }
+        if lines.is_empty() { first = code }
+        if code != first || lines.len() >= 100 { fail Lost.Protocol }
+        lines.push(if line.len() > 4 { line[4..line.len()].clone() } else { "" })
+        if last { return Reply { code, lines } }
+    }
+}
+
+/// The code of a reply line, and whether it is the last one.
+fn reply_line(line: str) -> Option<(u16, bool)> {
+    if line.len() < 3 { return .None }
+    let code: u16 = 0
+    for i in 0..3 {
+        let c = line.byte(i)
+        if c < '0' || c > '9' { return .None }
+        code = code * 10 + (c - '0').to_u16()
+    }
+    if code < 200 || code > 599 { return .None }
+    if line.len() == 3 || line.byte(3) == ' ' { return .Some((code, true)) }
+    if line.byte(3) == '-' { return .Some((code, false)) }
+    .None
+}
+
+/// Read a reply that has to have this code.
+fn expect(mut link: Link, stage: str, wanted: u16) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let reply: Reply = try { read_reply(mut link)? } catch { lost => fail Stop { stage: stage.clone(), reason: lost.name() } }
+    if reply.code != wanted { fail Stop { stage: stage.clone(), reason: "refused", code: reply.code } }
+    reply
+}
+
+fn exchange(mut link: Link, line: str, stage: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    // Nothing was asked yet, so anything the server has already said is not an answer to this.
+    if !link.rx.is_empty() { fail Stop { stage: stage.clone(), reason: "protocol" } }
+    try {
+        link.send("$line\r\n")?
+        read_reply(mut link)?
+    } catch {
+        lost => fail Stop { stage: stage.clone(), reason: lost.name() }
+    }
+}
+
+fn command(mut link: Link, line: str, stage: str, wanted: u16) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let reply = exchange(mut link, line, stage)?
+    if reply.code != wanted { fail Stop { stage: stage.clone(), reason: "refused", code: reply.code } }
+    reply
+}
+
+/// What the server said it can do.
+@derive(Copy)
+struct Offers {
+    start_tls: bool = false
+    plain: bool = false
+    login: bool = false
+}
+
+fn hello(mut link: Link, config: Config) -> Offers needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    let reply = command(mut link, "EHLO ${config.hello_name}", "hello", 250)?
+    offers_of(reply.lines)
+}
+
+fn offers_of(lines: Vec<str>) -> Offers {
+    let offers = Offers {}
+    // The first line greets; the rest are one extension each.
+    for i in 1..lines.len() {
+        let words: str = lines[i].upper()
+        if words == "STARTTLS" { offers.start_tls = true }
+        if words.starts_with("AUTH ") {
+            let ways = words.split(" ")
+            for j in 1..ways.len() {
+                if ways[j] == "PLAIN" { offers.plain = true }
+                if ways[j] == "LOGIN" { offers.login = true }
+            }
+        }
+    }
+    offers
+}
+
+/// Only reached under TLS or on a connection that stays on this machine.
+fn authenticate(mut link: Link, config: Config, offers: Offers) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if offers.plain {
+        let _ = command(mut link, "AUTH PLAIN ${plain_response(config.username, config.password.value)}", "auth", 235)?
+    } else if offers.login {
+        let _ = command(mut link, "AUTH LOGIN", "auth", 334)?
+        let _ = command(mut link, std.enc.base64_str(config.username, .Standard), "auth", 334)?
+        let _ = command(mut link, std.enc.base64_str(config.password.value, .Standard), "auth", 235)?
+    } else {
+        fail Stop { stage: "auth", reason: "not_offered" }
+    }
+}
+
+/// RFC 4616: nothing, the user and the password, with a zero byte between.
+fn plain_response(username: str, password: str) -> str {
+    let joined = std.bytes.Bytes.new()
+    joined.push_byte(0)
+    joined.push_str(username)
+    joined.push_byte(0)
+    joined.push_str(password)
+    let encoded = std.enc.base64_str(joined.view_of(), .Standard)
+    joined.zeroize()
+    encoded
+}

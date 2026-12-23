@@ -1,0 +1,293 @@
+## Add it
+
+```blood
+layer App: artery.server.Site needs { artery.login.Accounts, Home, artery.diagnostics.Events } {
+    // Add artery.login.Accounts.endpoints() to your routes, and artery.login.Accounts.handle(ctx) to your dispatch.
+}
+
+provide { artery.login.sql.SqlLogins, your_mailer } {
+    provide { artery.login.Login.With(artery.login.Config.new("https://app.example"), hashing) } {
+        provide { artery.login.Accounts.Live } { ... }
+    }
+}
+```
+
+In your own controllers, a layer that `needs { artery.login.Login }` can write:
+
+```blood
+let user = artery.login.require(ctx)?          // the User, or 401
+let maybe = artery.login.current(ctx)          // Option<User>
+```
+
+`User` is `{ id: u64, email: str }`. Link your own tables to `id`. `require` only reads the
+session. A route of yours that **changes** something must also refuse other sites:
+
+```blood
+if !artery.login.Login.config().allows(ctx.request) {
+    fail artery.Failure.Forbidden { message: "send application/json from this app" }
+}
+```
+
+## Routes
+
+All take and answer JSON.
+
+| Route | Body | Good answer |
+| --- | --- | --- |
+| `POST /auth/signup` | `email`, `password` | 202, the same for an address that has an account |
+| `POST /auth/confirm` | `token`, `password` | 200, the user; signed in |
+| `POST /auth/login` | `email`, `password` | 200, the user; signed in |
+| `POST /auth/logout` | `{}` | 200; signed out |
+| `GET /auth/me` | | 200, the user; or 401 |
+| `POST /auth/password/forgot` | `email` | 202, the same with or without an account |
+| `POST /auth/password/reset` | `token`, `password` | 200; signed in, signed out everywhere else |
+| `POST /auth/password` | `current_password`, `password` | 200; a new session, signed out everywhere else |
+
+Failures: 401 (wrong e-mail or password, or not confirmed; or not signed in), 403 (not your
+origin, or not `application/json`), 409 (the password changed meanwhile), 422 (bad input, or a
+link that no longer works), 429 with `Retry-After`, 500.
+
+## Your pages
+
+The e-mails link to `<origin>/confirm#token=...` and `<origin>/reset-password#token=...`
+(`confirm_path`, `reset_path`). You write those two pages. The token is after `#`, so it
+reaches no server log. The page reads it and posts it with the password:
+
+```js
+const token = new URLSearchParams(location.hash.slice(1)).get("token");
+await fetch("/auth/confirm", { method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ token, password }) });
+```
+
+Confirming asks for the password. Without that, somebody could sign up with your address and a
+password of theirs, wait for you to click the link, and sign in.
+
+## What it defends, and how
+
+- **Who has an account is not said.** Login, signup and forgot answer the same for a known and
+  an unknown address, hash a password either way (login, signup) and send one e-mail either way
+  (signup, forgot). An address with no account locks like any other. An account cannot sign in
+  before it is confirmed, and is not told apart from a wrong password.
+- **Time.** The work is about the same, not exactly: a known and an unknown address read and
+  write slightly different rows, and an account hashed with other `memory_kib` or `iterations`
+  takes its old time until its next sign in. A slow mailer is slow for both.
+- **Sessions.** 256 random bits in `__Host-artery_session`, `HttpOnly; Secure; SameSite=Lax`; only
+  the SHA-256 is stored. A new one at each sign in. It ends after 7 days unused or 30 days in all.
+  `Secure` and `__Host-` are left out only when the origin is `http://localhost`, `127.0.0.1` or
+  `[::1]`.
+- **Links** work once (of two requests, one), expire (confirm 24 h, reset 1 h), are stored as
+  SHA-256, and die when the password changes.
+- **Other sites.** A request that changes something must say `application/json` and, when it sends
+  an `Origin`, send yours.
+- **Guessing.** Each try is counted before the password is checked. Five wrong ones for an account
+  from one address make it wait 60 s, doubling up to an hour. With addresses known, 100 for one
+  account from anywhere, and 100 requests from one address, per 15 minutes.
+- **Mail.** At most 3 to one address in 15 minutes. A failure to send is not told to the caller,
+  and publishes `login:mail_failed`. The account is kept: "forgot password" gets the person in.
+- **Clock set back.** Sessions and links made "in the future" are refused (sessions work again
+  when the clock catches up), and a lock lasts at most `max_lockout_sec` from now.
+
+## Addresses, and why you should set `proxies`
+
+`artery.server` does not know who is connected, so on its own there is **no per-address limit**:
+a stranger can try one password on many accounts, or ask for mail to many addresses, as fast as
+the hashing allows. And five wrong passwords make the account's owner wait too. The owner always
+has a way in: "forgot password" signs in and lifts the lock, but the stranger can lock it again.
+
+Behind a proxy of yours that appends to `X-Forwarded-For`, set `config.proxies = 1`. Do that only
+if nobody can reach the app around the proxy, or they write the address they like. An IPv6 user
+has many addresses, and each is counted apart.
+
+## How many passwords at once
+
+Each check takes `config.memory_kib` (19 MiB) and two passes, a few tens of milliseconds.
+`hashing` limits how many run at once; the others wait. `std.sync.Semaphore.new(4)` is at most
+76 MiB. Make it before the server starts and give the same one to every thread.
+
+## Config
+
+`Config.new(origin)` takes the origin as a browser writes it (`https://app.example`, no default
+port). The fields: `from`, `name`, `confirm_path`, `reset_path`, `cookie`, `idle_sec`,
+`lifetime_sec`, `confirm_sec`, `reset_sec`, `min_password` (8 characters; at most 1024 bytes),
+`memory_kib`, `iterations`, `lockout` (`artery.authkit.LockoutConfig`), `account_attempts`,
+`address_attempts`, `mails`, `mail_window_sec`, `proxies`.
+
+E-mails are trimmed and `A-Z` is lowered; other letters are kept as written. Passwords are not
+Unicode-normalized.
+
+## Without HTTP
+
+`Login` has the same operations: `user(token)`, `sign_up`, `sign_in`, `sign_out`,
+`sign_out_everywhere(user_id)`, `forgot`, `reset`, `change_password`, `confirm`. They fail with
+`LoginError`. `LoginStore` is the storage service: `LoginStore.Memory(MemoryLogins.new())` for
+tests (call `close` on it at the end), [`artery.login.sql`](../artery-login-sql) for a database.
+
+## A complete program
+
+`package.blood`, then `blood pkg lock`:
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery" } }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-http" } }
+        Dep { name: "artery.login", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-login" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.login.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-login-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-mail" } }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["artery.login", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.login", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.server", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["artery.server", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["artery.server", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["artery.server", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+```
+
+`main.blood`. It prints the e-mails instead of sending them; give it a real `artery.mail.Mailer`
+for anything else.
+
+```blood
+namespace app
+
+@derive(std.Json)
+struct Hello { message: str }
+
+/// The app's own routes.
+@derive(artery.Controller)
+service Home {
+    /// For who is signed in.
+    @artery.get(path: "/")
+    fn greet(ctx: artery.http.HttpContext) -> Hello fails { artery.Failure }
+}
+
+layer HomeController: Home needs { artery.login.Login } {
+    fn greet(ctx: artery.http.HttpContext) -> Hello fails { artery.Failure } {
+        let user = artery.login.require(ctx)?
+        Hello { message: "hello ${user.email}" }
+    }
+}
+
+/// Prints each e-mail instead of sending it. For development.
+layer Printed: artery.mail.Mailer needs { std.sys.Stdio } {
+    fn send(message: artery.mail.Message) -> str fails { artery.mail.MailError } {
+        artery.mail.check(message)?
+        std.sys.Stdio.eprintln("To: ${message.to[0].email}\nSubject: ${message.subject}\n\n${message.text}")
+        "<printed>"
+    }
+}
+
+fn routes() -> artery.http.RouteTable {
+    let made: Option<artery.http.RouteTable> = try artery.table([artery.login.Accounts.endpoints(), Home.endpoints()])
+    // Two actions with one route: a mistake in the program.
+    assert made.is_some()
+    made ?? artery.http.RouteTable.new()
+}
+
+layer App: artery.server.Site needs { artery.login.Accounts, Home, artery.diagnostics.Events } {
+    let routes: artery.http.RouteTable = routes()
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        routes.dispatch_with(request) { ctx =>
+            artery.login.Accounts.handle(ctx) ?? Home.handle(ctx) ?? artery.not_found()
+        }.response.clone()
+    }
+}
+
+/// One thread of the server. `hashing` is shared by all of them.
+fn work(seat: artery.server.Seat, database: str, origin: str, hashing: std.sync.Semaphore)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
+{
+    // Opening fails `Busy` while another thread is opening the same file.
+    for _ in 0..100 {
+        let ended: Result<(), sql.Error> = try attend(seat, database, origin, hashing)
+        match ended {
+            .Ok(_) => return
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(_) => break
+        }
+    }
+    std.sys.Stdio.eprintln("app: a thread could not open $database")
+}
+
+fn attend(seat: artery.server.Seat, database: str, origin: str, hashing: std.sync.Semaphore)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } fails { sql.Error }
+{
+    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true }), artery.diagnostics.Events.Silent } {
+        provide { artery.login.sql.SqlLogins, Printed } {
+            provide { artery.login.Login.With(artery.login.Config.new(origin), hashing) } {
+                provide { artery.login.Accounts.Live, HomeController } {
+                    provide { App } { seat.attend() }
+                }
+            }
+        }
+    }
+}
+
+fn set_up(database: str) -> () needs { std.sys.Host } fails { sql.Error } {
+    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(artery.login.sql.migrations(1, .Sqlite))?
+    }
+}
+
+pub fn main() -> u8 fails { sql.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let database: str = std.sys.Env.var("DATABASE") ?? "app.db"
+        let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000).to_u16()
+        let origin: str = std.sys.Env.var("ORIGIN") ?? "http://localhost:$port"
+        // At most 4 passwords are hashed at once, 19 MiB each.
+        let hashing = std.sync.Semaphore.new(4)
+        set_up(database)?
+        try {
+            artery.server.serve_many(port, artery.server.Options {}, artery.server.Crew { threads: 16 }, { port =>
+                std.sys.Stdio.eprintln("app: http://localhost:$port")
+            }, { seat => work(seat, database, origin, hashing) })?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+            artery.server.CrewError.Threads { .. } => 2
+            artery.server.CrewError.Deserted => 3
+        }
+    }
+}
+```
+
+```sh
+blood build -o app && ./app
+curl -H 'content-type: application/json' -d '{"email":"ana@example.com","password":"correct horse"}' localhost:3000/auth/signup
+# copy the token from the e-mail the server printed
+curl -i -H 'content-type: application/json' -d '{"token":"al_...","password":"correct horse"}' localhost:3000/auth/confirm
+# copy the artery_session cookie from the answer
+curl -H 'cookie: artery_session=as_...' localhost:3000/
+```
+
+## Events
+
+`login:signed_up`, `signed_in`, `signed_out`, `failed`, `confirmed`, `password_reset`,
+`password_changed`, `mail_failed`, `purge_failed`. At most a `user_id`: no e-mail, password or
+token.
+
+## Not there
+
+Changing the e-mail, deleting an account, a second factor, "remember me" choices, a list of
+common passwords, other languages for the e-mails, and a route to list sessions.
+
+## Tests
+
+```sh
+blood test packages/artery-login
+blood lint packages/artery-login
+```
+
+## Module layout
+
+Package `artery-login` (implementation in `accounts.blood`, `config.blood`, `limits.blood`, `login.blood`, `mail.blood`, `memory.blood`, `store.blood`; tests in `accounts_tests.blood`, `support_tests.blood`).

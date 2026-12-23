@@ -53,8 +53,10 @@
 
   /* ------------------------------------------------------- landing: tour */
   function initTabs() {
-    const list = $('[data-tabs]')
-    if (!list) return
+    for (const list of $$('[data-tabs]')) initTabList(list)
+  }
+
+  function initTabList(list) {
     const tabs = $$('[role="tab"]', list)
     const select = (tab, focus) => {
       for (const t of tabs) {

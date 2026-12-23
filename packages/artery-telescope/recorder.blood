@@ -10,33 +10,112 @@ pub service Recorder {
     fn stats() -> Stats
     /// Record something no module publishes, such as a query or an exception.
     fn record(input: RecordInput, now_ms: u64) -> Entry
+    /// `record`, for a caller that does not look at the entry. It costs much less.
+    fn note(input: RecordInput, now_ms: u64) -> ()
     /// Delete entries older than `older_than`, keeping the newest `keep_last` of them.
     fn prune(older_than: u64, keep_last: Option<u64>) -> u64
+    /// The time is now `now_ms`: what is published without a time of its own takes it. Call it
+    /// when a request starts, so that its events are not dated by the one before.
+    fn tick(now_ms: u64) -> ()
 }
 
 /// A telescope being fed from published events. `Recorder.Memory` keeps one; use it
 /// to build a recording layer of your own.
+///
+/// What comes in is kept as it came and only turned into entries when somebody reads: that is
+/// most of the work, and under load most of it is dropped unread.
 pub struct Recording {
-    pub telescope: Telescope
+    telescope: Telescope
     watcher: DiagnosticsWatcher
     last_ts: u64
+    /// Not yet entries, oldest first.
+    waiting: Vec<Waiting> = []
+    /// How many were dropped from the front of `waiting`.
+    skipped: u64 = 0
+}
+
+enum Waiting {
+    Published { ev: artery.diagnostics.DiagnosticEvent, now_ms: u64 }
+    Given { input: RecordInput, now_ms: u64 }
+}
+
+/// The telescope with everything that came in so far.
+pub fn Recording.read(mut r: Recording) -> Telescope {
+    r.settle()
+    r.telescope.clone()
+}
+
+fn Recording.hold(mut r: Recording, move one: Waiting) {
+    r.waiting.push(move one)
+    // Dropped many at a time: each drop moves all that stay.
+    let most = r.telescope.store.max_entries
+    if r.waiting.len() >= most * 2 {
+        let extra = r.waiting.len() - most
+        r.waiting.drop_front(extra)
+        r.skipped += extra
+    }
+}
+
+/// Turn what waits into entries.
+fn Recording.settle(mut r: Recording) {
+    if r.waiting.is_empty() { return }
+    let waiting = std.mem.take(mut r.waiting)
+    let most = r.telescope.store.max_entries
+    let from: u64 = if waiting.len() > most { waiting.len() - most } else { 0 }
+    let inputs: Vec<(RecordInput, u64)> = []
+    for i in from..waiting.len() {
+        match waiting[i] {
+            .Published { ev, now_ms } => inputs.push((input_of(ev, now_ms), now_ms))
+            .Given { input, now_ms } => inputs.push((input.clone(), now_ms))
+        }
+    }
+    r.telescope.absorb(inputs, r.skipped + from)
+    r.skipped = 0
+}
+
+/// The entry of a published event. `orm:query`, from `artery.orm.Watched`, is a query.
+fn input_of(ev: artery.diagnostics.DiagnosticEvent, now_ms: u64) -> RecordInput {
+    if ev.lib == "orm" && ev.event == "query" && ev.payload is .Map(fields) {
+        let input = QueryInput { sql: "", method: .None, duration_ms: ev.duration_ms ?? 0, trace_id: ev.trace_id.clone(), created_at: .Some(now_ms) }
+        for field in fields {
+            match field.value {
+                .Text(value) => if field.key == "sql" { input.sql = value.clone() } else if field.key == "error" { input.error = .Some(value.clone()) }
+                .Bool(value) => if field.key == "in_transaction" { input.in_transaction = .Some(value) }
+                _ => {}
+            }
+        }
+        return build_query_input(input)
+    }
+    build_diagnostic_input(DiagnosticEvent { ts: now_ms, ..DiagnosticEvent.from_published(ev) })
+}
+
+/// Whether entries can wait: nobody hears of each one, and none is left out by chance.
+fn Recording.can_wait(r: Recording) -> bool needs { artery.diagnostics.Events } {
+    r.telescope.keeps_all() && !artery.diagnostics.Events.listening("telescope")
 }
 
 pub fn Recording.new(move telescope: Telescope, move watcher: DiagnosticsWatcher) -> Recording {
     Recording { telescope, watcher, last_ts: 0 }
 }
 
+fn Recording.tick(mut r: Recording, now_ms: u64) {
+    if now_ms > r.last_ts {
+        r.last_ts = now_ms
+    }
+}
+
 /// Record one published event unless the watcher mutes it. Events without a
 /// clock take the latest time seen. Never give it telescope's own events.
 pub fn Recording.take(mut r: Recording, ev: artery.diagnostics.DiagnosticEvent) -> () needs { artery.diagnostics.Events } {
-    if ev.ts > r.last_ts {
-        r.last_ts = ev.ts
-    }
+    r.tick(ev.ts)
     let now_ms = if ev.ts == 0 { r.last_ts } else { ev.ts }
-    let msg = DiagnosticEvent { ts: now_ms, ..DiagnosticEvent.from_published(ev) }
-    if r.watcher.should_record(msg) {
-        let _ = r.telescope.record_diagnostic(msg, now_ms)
+    if !r.watcher.takes(ev) { return }
+    if r.can_wait() {
+        r.hold(.Published { ev: ev.clone(), now_ms })
+        return
     }
+    r.settle()
+    let _ = r.telescope.record(input_of(ev, now_ms), now_ms)
 }
 
 /// A recording that several layers can feed and read, such as one for each thread of a
@@ -65,27 +144,64 @@ pub fn RecorderState.take(s: RecorderState, ev: artery.diagnostics.DiagnosticEve
 }
 
 pub fn RecorderState.list(s: RecorderState, filter: EntryFilter) -> Vec<Entry> {
-    s.recording.with { r => r.telescope.list(filter) }
+    s.recording.with { mut r =>
+        r.settle()
+        r.telescope.list(filter)
+    }
 }
 
 pub fn RecorderState.list_page(s: RecorderState, filter: EntryFilter) -> EntryPage {
-    s.recording.with { r => r.telescope.list_page(filter) }
+    s.recording.with { mut r =>
+        r.settle()
+        r.telescope.list_page(filter)
+    }
 }
 
 pub fn RecorderState.by_trace(s: RecorderState, trace_id: str) -> Vec<Entry> {
-    s.recording.with { r => r.telescope.by_trace(trace_id) }
+    s.recording.with { mut r =>
+        r.settle()
+        r.telescope.by_trace(trace_id)
+    }
 }
 
 pub fn RecorderState.stats(s: RecorderState) -> Stats {
-    s.recording.with { r => r.telescope.stats() }
+    s.recording.with { mut r =>
+        r.settle()
+        r.telescope.stats()
+    }
 }
 
 pub fn RecorderState.record(s: RecorderState, input: RecordInput, now_ms: u64) -> Entry needs { artery.diagnostics.Events } {
-    s.recording.with { mut r => r.telescope.record(input, now_ms) }
+    s.recording.with { mut r =>
+        r.settle()
+        r.telescope.record(input, now_ms)
+    }
+}
+
+/// `record`, for a caller that does not look at the entry.
+pub fn RecorderState.note(s: RecorderState, input: RecordInput, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    s.recording.with { mut r => r.note(input, now_ms) }
+}
+
+fn Recording.note(mut r: Recording, input: RecordInput, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    if r.can_wait() {
+        r.hold(.Given { input: input.clone(), now_ms })
+        return
+    }
+    r.settle()
+    let _ = r.telescope.record(input, now_ms)
+}
+
+/// The time that events without one of their own take from now on.
+pub fn RecorderState.tick(s: RecorderState, now_ms: u64) {
+    s.recording.with { mut r => r.tick(now_ms) }
 }
 
 pub fn RecorderState.prune(s: RecorderState, older_than: u64, keep_last: Option<u64>) -> u64 {
-    s.recording.with { mut r => r.telescope.prune(older_than, keep_last) }
+    s.recording.with { mut r =>
+        r.settle()
+        r.telescope.prune(older_than, keep_last)
+    }
 }
 
 /// Records every event published inside the block into `telescope`, then passes
@@ -112,7 +228,9 @@ pub layer Recorder.Memory(move telescope: Telescope, move watcher: DiagnosticsWa
     fn by_trace(trace_id: str) -> Vec<Entry> { state.by_trace(trace_id) }
     fn stats() -> Stats { state.stats() }
     fn record(input: RecordInput, now_ms: u64) -> Entry { state.record(input, now_ms) }
+    fn note(input: RecordInput, now_ms: u64) -> () { state.note(input, now_ms) }
     fn prune(older_than: u64, keep_last: Option<u64>) -> u64 { state.prune(older_than, keep_last) }
+    fn tick(now_ms: u64) -> () { state.tick(now_ms) }
 }
 
 /// `Recorder.Memory` over a recording kept elsewhere: every layer over the same
@@ -132,5 +250,7 @@ pub layer Recorder.Over(state: RecorderState): Recorder, artery.diagnostics.Even
     fn by_trace(trace_id: str) -> Vec<Entry> { state.by_trace(trace_id) }
     fn stats() -> Stats { state.stats() }
     fn record(input: RecordInput, now_ms: u64) -> Entry { state.record(input, now_ms) }
+    fn note(input: RecordInput, now_ms: u64) -> () { state.note(input, now_ms) }
     fn prune(older_than: u64, keep_last: Option<u64>) -> u64 { state.prune(older_than, keep_last) }
+    fn tick(now_ms: u64) -> () { state.tick(now_ms) }
 }

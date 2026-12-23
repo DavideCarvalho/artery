@@ -1,0 +1,486 @@
+namespace artery.queue.sql
+
+// The workers. Each thread runs one named function of the program, which opens its own
+// database connection and calls `seat.work`. One more thread, the keeper, runs the same
+// function and only renews leases and pushes periodic jobs, so that a long job keeps its
+// lease while the thread that runs it is busy.
+
+/// Settings of `run`.
+pub struct Config {
+    /// Jobs run at once.
+    pub threads: u64 = 1
+    /// Written on the jobs this process holds, for whoever looks at the table.
+    pub name: str = "worker"
+    /// Queues to take from, the first one first. Empty: every queue, by priority alone.
+    pub queues: Vec<str> = []
+    /// How long a job stays held after the process that runs it stops renewing it.
+    pub lease_ms: u64 = 30_000
+    /// How long an idle thread waits before it looks again.
+    pub poll_ms: u64 = 500
+    /// The wait before the second try; twice as long before each one after.
+    pub backoff_ms: u64 = 5_000
+    pub max_backoff_ms: u64 = 3_600_000
+    /// A job taken this many times in a row with no result, as one that crashes its
+    /// process, goes to the failed list the next time.
+    pub max_stalls: u32 = 5
+    /// Periodic jobs: `artery.queue.every(period_ms, job)`.
+    pub every: Vec<artery.queue.Every> = []
+    /// Return once nothing is due, in place of waiting. For scripts and tests.
+    pub until_idle: bool = false
+}
+
+/// Why `run` did not run, or ended on its own.
+@derive(Copy, Eq, Show)
+pub enum RunError {
+    /// `Config.threads` is 0 or more than 64. Nothing was started.
+    Threads { requested: u64 }
+    /// The worker function returned, on the keeper's thread or on every other, while
+    /// nobody had asked to stop: usually a database that could not be opened.
+    Deserted
+}
+
+const MAX_THREADS: u64 = 64
+const TICK_MS: u64 = 50
+const MAX_DB_WAIT_MS: u64 = 5_000
+
+/// A job a thread is running.
+@derive(Copy)
+struct Held {
+    id: u64
+    fence: u64
+    /// Its verdict is being written: a renewal that finds it gone means nothing.
+    ending: bool = false
+}
+
+struct Board {
+    held: Vec<Held> = []
+    /// The keeper is at work: until then no job is taken.
+    kept: bool = false
+    /// Worker threads that have not returned.
+    crew: u64
+    /// The keeper has returned.
+    keeper_gone: bool = false
+    /// The threads that have called `Seat.work`.
+    entered: Set<u64> = Set.new()
+    deserted: bool = false
+}
+
+struct Inner {
+    config: Config
+    stop: std.sync.Atomic<bool>
+    board: std.sync.Mutex<Board>
+}
+
+/// One thread's place: what the worker function is given.
+pub struct Seat {
+    inner: std.sync.Shared<Inner>
+    number: u64
+}
+
+/// Which thread this is: 0 is the keeper, the others run jobs.
+pub fn Seat.number(s: Seat) -> u64 { s.number }
+
+fn Seat.stopping(s: Seat) -> bool {
+    std.sync.Shared.with<Inner, bool>(s.inner, |i: Inner| -> bool { i.stop.load(.Acquire) })
+}
+
+fn Seat.ask_stop(s: Seat) {
+    std.sync.Shared.with<Inner, ()>(s.inner, |i: Inner| { i.stop.store(true, .Release) })
+}
+
+fn Seat.board<R: ?Discard>(s: Seat, f: |mut Board| -> R) -> R {
+    std.sync.Shared.with<Inner, R>(s.inner, |i: Inner| -> R { std.sync.Mutex.with<Board, R>(i.board, f) })
+}
+
+fn Seat.config<R: ?Discard>(s: Seat, f: |Config| -> R) -> R {
+    std.sync.Shared.with<Inner, R>(s.inner, |i: Inner| -> R { f(i.config) })
+}
+
+/// Sleep for `ms`, or less when asked to stop meanwhile.
+fn Seat.pause(s: Seat, ms: u64) needs { std.sys.Clock } {
+    let left = ms
+    while left > 0 && !s.stopping() {
+        let slice = std.num.min<u64>(left, TICK_MS)
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        left -= slice
+    }
+}
+
+/// The work of this thread, until the workers are asked to stop. `handle` runs the job:
+///
+/// ```blood
+/// seat.work({ mut claim => handle(mut claim) })
+/// ```
+///
+/// Call it once, from the worker function, with `sql.Db` provided around it.
+pub fn Seat.work(s: Seat, handle: (mut artery.queue.Claim) -> ())
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let number = s.number
+    s.board(|mut b: Board| { let _ = b.entered.insert(number) })
+    if number == 0 { s.keep() } else { s.labour(handle) }
+}
+
+/// A worker thread: take a job, run it, write what became of it.
+fn Seat.labour(s: Seat, handle: (mut artery.queue.Claim) -> ())
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let (lease, poll, until_idle) = s.config(|c: Config| -> (u64, u64, bool) { (c.lease_ms, c.poll_ms, c.until_idle) })
+    // Without the keeper a long job would lose its lease while it runs.
+    while !s.board(|mut b: Board| -> bool { b.kept }) && !s.stopping() {
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let wait = poll
+    while !s.stopping() {
+        let looked: Result<Option<Taken>, sql.Error> = try s.next_job(lease, false)
+        match move looked {
+            .Err(_) => {
+                report_error("take", 0)
+                s.pause(wait)
+                wait = std.num.min<u64>(std.u64.saturating_add(std.num.max<u64>(wait, 25), wait), MAX_DB_WAIT_MS)
+                if until_idle { break }
+            }
+            .Ok(found) => {
+                wait = poll
+                if move found is .Some(taken) {
+                    s.run_one(move taken, handle)
+                } else {
+                    if until_idle { break }
+                    s.pause(std.num.max<u64>(1, poll))
+                }
+            }
+        }
+    }
+}
+
+fn Seat.next_job(s: Seat, lease_ms: u64, early: bool) -> Option<Taken>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (queues, owner) = s.config(|c: Config| -> (Vec<str>, str) { (c.queues.clone(), c.name.clone()) })
+    take(queues.view_of(), owner, lease_ms, early)?
+}
+
+fn Seat.run_one(s: Seat, move taken: Taken, handle: (mut artery.queue.Claim) -> ())
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let Taken { claim, fence, stalls } = move taken
+    let held = Held { id: claim.id, fence }
+    s.board(|mut b: Board| { b.held.push(held) })
+    let (max_stalls, first, most) = s.config(|c: Config| -> (u32, u64, u64) { (c.max_stalls, c.backoff_ms, c.max_backoff_ms) })
+    let ending: Verdict = if stalls > max_stalls {
+        .Give { message: "taken ${stalls - 1} times with no result: its process stopped each time" }
+    } else {
+        handle(mut claim)
+        verdict(claim, first, most)
+    }
+    s.board(|mut b: Board| {
+        for one in mut b.held {
+            if one.id == held.id && one.fence == held.fence { one.ending = true }
+        }
+    })
+    s.write(claim, fence, ending)
+    s.board(|mut b: Board| {
+        for i in 0..b.held.len() {
+            if b.held[i].id == held.id && b.held[i].fence == held.fence {
+                let _gone: Option<Held> = try b.held.remove(i)
+                return
+            }
+        }
+    })
+}
+
+/// `settle`, tried until the database takes it: the job has run, and giving up now means
+/// running it again. A stop allows a few more tries.
+fn Seat.write(s: Seat, claim: artery.queue.Claim, fence: u64, ending: Verdict)
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let wait: u64 = 20
+    let last: u64 = 0
+    loop {
+        let written: Option<bool> = try settle(claim, fence, ending)
+        if written is .Some(_) { return }
+        report_error("settle", claim.id)
+        if s.stopping() {
+            last += 1
+            if last > 5 { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+        wait = std.num.min<u64>(wait * 2, 1000)
+    }
+}
+
+/// The keeper: renew what the other threads hold, push what is periodic.
+fn Seat.keep(s: Seat) needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let (lease, periods) = s.config(|c: Config| -> (u64, u64) { (c.lease_ms, c.every.len()) })
+    let renew_every = std.num.max<u64>(1, lease / 4).to_i64()
+    let due: Vec<i64> = []
+    for _ in 0..periods {
+        due.push(0)
+    }
+    let renew_at = now_ms() + renew_every
+    s.board(|mut b: Board| { b.kept = true })
+    // Until the workers are done, also after a stop: their jobs still run.
+    while s.board(|mut b: Board| -> u64 { b.crew }) > 0 {
+        let now = now_ms()
+        if now >= renew_at {
+            // A renewal that failed is tried again at the next tick.
+            if s.renew_all(lease) { renew_at = now + renew_every }
+        }
+        if !s.stopping() {
+            for i in 0..periods {
+                if now < due[i] { continue }
+                let every = s.config(|c: Config| -> artery.queue.Every { copy_of(c.every[i]) })
+                let fired: Result<Option<u64>, sql.Error> = try fire(every)
+                if fired.is_ok() {
+                    due[i] = artery.queue.next_period(now, every.period_ms)
+                } else {
+                    report_error("every", 0)
+                    due[i] = now + 1000
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(renew_every.to_u64(), TICK_MS).to_i64()))
+    }
+}
+
+fn copy_of(e: artery.queue.Every) -> artery.queue.Every {
+    let job = e.job
+    artery.queue.Every {
+        key: e.key.clone()
+        period_ms: e.period_ms
+        job: artery.queue.NewJob {
+            name: job.name.clone()
+            payload: job.payload.clone()
+            queue: job.queue.clone()
+            priority: job.priority
+            unique: job.unique.clone()
+            delay_ms: job.delay_ms
+            at_ms: job.at_ms
+            tries: job.tries
+        }
+    }
+}
+
+/// False when the database did not take some renewal.
+fn Seat.renew_all(s: Seat, lease_ms: u64) -> bool needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let all = true
+    let held = s.board(|mut b: Board| -> Vec<Held> { b.held.clone() })
+    for one in held {
+        let still: Option<bool> = try renew(one.id, one.fence, lease_ms)
+        match still {
+            .None => {
+                report_error("renew", one.id)
+                all = false
+            }
+            .Some(true) => {}
+            .Some(false) => {
+                // Finished by its thread meanwhile, or about to be: not lost.
+                let running = s.board(|mut b: Board| -> bool {
+                    for h in b.held {
+                        if h.id == one.id && h.fence == one.fence { return !h.ending }
+                    }
+                    false
+                })
+                if running { report_error("lease_lost", one.id) }
+            }
+        }
+    }
+    all
+}
+
+fn report_error(what: str, id: u64) needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("queue", "worker_error", .None) { =>
+        [artery.diagnostics.text("operation", what), artery.diagnostics.uint("id", id)]
+    }
+}
+
+/// Run the workers until Ctrl+C or SIGTERM. Each thread then finishes the job it is in,
+/// and no other job is taken. A second signal ends the process at once.
+///
+/// `work` runs once on each thread and has to be a named function, since layers cannot be
+/// provided in a closure that runs in a thread. It provides that thread's connection and
+/// services and calls `seat.work`.
+pub fn run(move config: Config, work: Seat -> ()) -> ()
+    needs { std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, RunError } {
+    let threads = checked_threads(config.threads)?
+    // Before any thread starts, so that every thread leaves the signals to this one.
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let inner = shared(move config, threads)
+    let watch = Seat { inner: inner.share(), number: 0 }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for number in 0..threads + 1 {
+            tasks.push_linear(fork { occupy(inner.share(), number, work) })
+        }
+        while !watch.over() && !asked(signals) {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        watch.ask_stop()
+        // Given back before waiting for the threads, so that a second Ctrl+C or SIGTERM
+        // ends a process whose job does not return. The job is taken again after its lease.
+        std.sys.Signals.close(move signals) ?? ()
+        tasks.drain_with({ move task => std.tasks.Task.join_ok(move task) })
+    }
+    finish(move watch, move inner)?
+}
+
+/// `run`, with another part of the program in the same process, such as
+/// `artery.server.serve_many_until`. `beside` runs on a thread of its own and must return
+/// once `over` is true. When it returns, the workers stop too.
+pub fn run_beside(move config: Config, work: Seat -> (), beside: std.sync.Atomic<bool> -> ()) -> ()
+    needs { std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, RunError } {
+    let threads = checked_threads(config.threads)?
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let over = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let inner = shared(move config, threads)
+    let watch = Seat { inner: inner.share(), number: 0 }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { run_other(beside, over, done) })
+        for number in 0..threads + 1 {
+            tasks.push_linear(fork { occupy(inner.share(), number, work) })
+        }
+        while !watch.over() && !done.load(.Acquire) && !asked(signals) {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        // Whatever ended, the other part ends too.
+        watch.ask_stop()
+        over.store(true, .Release)
+        std.sys.Signals.close(move signals) ?? ()
+        tasks.drain_with({ move task => std.tasks.Task.join_ok(move task) })
+    }
+    finish(move watch, move inner)?
+}
+
+/// `run` for a program with its own reason to stop. `stop` is asked every 10 ms on a
+/// thread of its own, so it may use only what is safe to share.
+pub fn run_until(move config: Config, work: Seat -> (), stop: () -> bool) -> ()
+    needs { std.sys.Clock, std.tasks.Tasks } fails { RunError } {
+    let threads = checked_threads(config.threads)?
+    let inner = shared(move config, threads)
+    let watch = Seat { inner: inner.share(), number: 0 }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Forked before the threads: the compiler loses `stop` when it comes after them.
+        tasks.push_linear(fork { watch_stop(inner.share(), stop) })
+        for number in 0..threads + 1 {
+            tasks.push_linear(fork { occupy(inner.share(), number, work) })
+        }
+        tasks.drain_with({ move task => std.tasks.Task.join_ok(move task) })
+    }
+    finish(move watch, move inner)?
+}
+
+fn checked_threads(threads: u64) -> u64 fails { RunError } {
+    if threads == 0 || threads > MAX_THREADS { fail RunError.Threads { requested: threads } }
+    threads
+}
+
+fn shared(move config: Config, threads: u64) -> std.sync.Shared<Inner> {
+    std.sync.Shared.new(Inner {
+        config: move config
+        stop: std.sync.Atomic.new(false)
+        board: std.sync.Mutex.new(Board { crew: threads })
+    })
+}
+
+/// Every thread has returned from its worker function.
+fn Seat.over(s: Seat) -> bool {
+    s.board(|mut b: Board| -> bool { b.crew == 0 && b.keeper_gone })
+}
+
+fn watch_stop(move inner: std.sync.Shared<Inner>, stop: () -> bool) needs { std.sys.Clock } {
+    let seat = Seat { inner: move inner, number: 0 }
+    while !seat.over() {
+        if stop() { seat.ask_stop() }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let Seat { inner: held, number: _ } = move seat
+    release(move held)
+}
+
+fn run_other(beside: std.sync.Atomic<bool> -> (), over: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>) {
+    beside(over)
+    done.store(true, .Release)
+}
+
+fn asked(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    match (try std.sys.Signals.try_recv(signals)) {
+        .Ok(found) => found.is_some()
+        .Err(_) => false
+    }
+}
+
+fn finish(move watch: Seat, move inner: std.sync.Shared<Inner>) -> () fails { RunError } {
+    let deserted = watch.board(|mut b: Board| -> bool { b.deserted })
+    let Seat { inner: last, number: _ } = move watch
+    release(move last)
+    release(move inner)
+    if deserted { fail RunError.Deserted }
+}
+
+/// How often a worker function that returns before `Seat.work` is run again, 100 ms
+/// apart: two threads opening one SQLite file at once find it busy.
+const OPEN_TRIES: u64 = 50
+
+/// One thread: run the worker function, then say that it is gone.
+fn occupy(move inner: std.sync.Shared<Inner>, number: u64, work: Seat -> ()) needs { std.sys.Clock } {
+    let seat = Seat { inner: move inner, number }
+    let left = OPEN_TRIES
+    loop {
+        work(seat)
+        left -= 1
+        if left == 0 || seat.stopping() || seat.board(|mut b: Board| -> bool { b.entered.contains(number) }) { break }
+        seat.pause(100)
+    }
+    let until_idle = seat.config(|c: Config| -> bool { c.until_idle })
+    let asked_to = seat.stopping()
+    let lost = seat.board(|mut b: Board| -> bool {
+        if number == 0 {
+            b.keeper_gone = true
+            // It returns by itself only when the other threads are done.
+            if b.crew == 0 { return false }
+        } else {
+            b.crew -= 1
+            if b.crew > 0 || until_idle { return false }
+        }
+        if !asked_to { b.deserted = true }
+        !asked_to
+    })
+    if lost { seat.ask_stop() }
+    let Seat { inner: held, number: _ } = move seat
+    release(move held)
+}
+
+fn release(move inner: std.sync.Shared<Inner>) {
+    std.sync.Shared.release_with<Inner>(move inner, |move i: Inner| {
+        let Inner { config: _, stop: _, board } = move i
+        let _ = board.into_inner()
+    })
+}
+
+/// What `run_all_now` did.
+@derive(Copy, Eq, Show)
+pub struct Ran {
+    pub done: u64 = 0
+    /// Jobs that ended in the failed list.
+    pub failed: u64 = 0
+}
+
+/// Run every waiting job now, on this thread, whatever its delay, a failing one again
+/// until it is out of tries; then return. Jobs pushed meanwhile are run too. For tests.
+pub fn run_all_now(handle: (mut artery.queue.Claim) -> ()) -> Ran
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let ran = Ran {}
+    loop {
+        let found = take([], "run_all_now", 60_000, true)?
+        let .Some(taken) = move found else { break }
+        let Taken { claim, fence, stalls: _ } = move taken
+        handle(mut claim)
+        let ending = verdict(claim, 0, 0)
+        if settle(claim, fence, ending)? {
+            match ending {
+                .Remove => ran.done += 1
+                .Give { .. } => ran.failed += 1
+                .Again { .. } => {}
+            }
+        }
+    }
+    ran
+}

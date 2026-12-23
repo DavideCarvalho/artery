@@ -8,7 +8,7 @@ fn operations() -> Vec<artery.openapi.Operation> fails { std.json.Bad } {
         artery.openapi.Operation {
             method: "GET",
             path: "/posts/:slug",
-            id: "posts.show",
+            id: "posts.get_post",
             summary: "One post",
             tag: "Posts",
             parameters: [artery.openapi.Parameter { name: "slug", location: .Path, schema: slug }],

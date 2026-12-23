@@ -1,0 +1,182 @@
+namespace artery.queue.sql
+
+// The workers on real threads, each with a connection of its own.
+
+/// Where the threads connect.
+struct Where {
+    /// A SQLite file, or a PostgreSQL URL.
+    at: str
+    postgres: bool
+}
+
+fn slow_notes(mut claim: artery.queue.Claim, ms: u64) needs { sql.Db, std.sys.Clock } {
+    claim.on({ job: Note => {
+        pause(ms)
+        try record(job.n)
+    } })
+}
+
+fn work_sqlite(seat: Seat, path: str, ms: u64) needs { std.sys.Fs, std.sys.Clock, artery.diagnostics.Events } {
+    let attempts: u64 = 0
+    while attempts < 100 {
+        let opened: Option<()> = try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true }) } {
+                seat.work({ mut claim => slow_notes(mut claim, ms) })
+            }
+        }
+        if opened.is_some() { return }
+        attempts += 1
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+fn work_postgres(seat: Seat, url: str, ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, artery.diagnostics.Events } {
+    let done: Option<()> = try {
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            seat.work({ mut claim => slow_notes(mut claim, ms) })
+        }
+    }
+    assert done.is_some()
+}
+
+fn attend(seat: Seat, db: Where, ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide { artery.diagnostics.Events.Silent } {
+        if db.postgres { work_postgres(seat, db.at, ms) } else { work_sqlite(seat, db.at, ms) }
+    }
+}
+
+fn start(move config: Config, db: Where, ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { RunError } {
+    run_until(move config, { seat => attend(seat, db, ms) }, { => false })?
+}
+
+fn start_for(move config: Config, db: Where, ms: u64, stop_after_ms: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { RunError } {
+    let end = now_ms() + stop_after_ms
+    run_until(move config, { seat => attend(seat, db, ms) }, { => now_ms() >= end })?
+}
+
+fn empty_handed(_seat: Seat) {}
+
+fn check_each_once(db: Where)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error, RunError } {
+    clean()?
+    for n in 0u64..100 {
+        let _ = push(Note { n })?
+    }
+    start(Config { threads: 4, until_idle: true, poll_ms: 10 }, db, 1)?
+    assert recorded()? == 100
+    assert distinct_recorded()? == 100
+    assert counts()? == Counts { waiting: 0, running: 0, failed: 0 }
+}
+
+/// Jobs several times as long as the lease, with a second thread looking for work.
+fn check_long_job(db: Where)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error, RunError } {
+    clean()?
+    let _ = push(Note { n: 1 })?
+    start_for(Config { threads: 3, lease_ms: 300, poll_ms: 20 }, db, 1500, 600)?
+    // The stop came while it ran: it was finished, once.
+    assert recorded()? == 1
+    assert counts()? == Counts { waiting: 0, running: 0, failed: 0 }
+}
+
+fn check_stop(db: Where)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error, RunError } {
+    clean()?
+    for n in 0u64..20 {
+        let _ = push(Note { n })?
+    }
+    start_for(Config { threads: 2, poll_ms: 10 }, db, 200, 300)?
+    let done = recorded()?
+    assert done >= 2 && done < 20
+    let left = counts()?
+    assert left.running == 0
+    assert left.waiting == 20 - done
+}
+
+fn check_periodic(db: Where)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    fails { sql.Error, RunError } {
+    clean()?
+    let began = now_ms()
+    let every: Vec<artery.queue.Every> = [artery.queue.every(200, Note { n: 1 })]
+    start_for(Config { threads: 3, poll_ms: 10, every }, db, 1, 1100)?
+    let periods = (now_ms() / 200 - began / 200 + 1).to_u64()
+    let ran = recorded()?
+    assert ran >= 3 && ran <= periods
+}
+
+fn check_poisoned(db: Where)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error, RunError } {
+    clean()?
+    let _ = push(Note { n: 1 })?
+    let _ = sql"UPDATE artery_jobs SET stalls = 2".exec()?
+    start(Config { threads: 1, until_idle: true, max_stalls: 2 }, db, 1)?
+    assert recorded()? == 0
+    assert failed(1, .None)?[0].error.contains("taken 2 times with no result")
+}
+
+fn check_workers(db: Where)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error, RunError } {
+    check_each_once(db)?
+    check_long_job(db)?
+    check_stop(db)?
+    check_periodic(db)?
+    check_poisoned(db)?
+}
+
+fn workers_on_sqlite(path: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error, RunError } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        check_workers(Where { at: path.clone(), postgres: false })?
+    }
+}
+
+test "SQLite: workers on threads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue")?
+        let path = std.path.join(dir.path(), "q.db")
+        let ran: Option<()> = try {
+            provide { std.tasks.PoolTasks, artery.diagnostics.Events.Silent } { workers_on_sqlite(path)? }
+        }
+        dir.close()?
+        assert ran.is_some()
+    }
+}
+
+// One test, so that nothing else drops these tables meanwhile.
+test "PostgreSQL: the store and the workers" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks, artery.diagnostics.Events.Silent, sql.pg.Pooled(pool) } {
+                check_all()?
+                check_workers(Where { at: url.clone(), postgres: true })?
+            }
+        }
+        assert true
+    }
+}
+
+test "run says when its worker function leaves, or cannot have its threads" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let none: Result<(), RunError> = try run_until(Config { threads: 0 }, { seat => empty_handed(seat) }, { => false })
+            assert none is .Err(.Threads { requested: 0 })
+            let gone: Result<(), RunError> = try run_until(Config { threads: 3 }, { seat => empty_handed(seat) }, { => false })
+            assert gone is .Err(.Deserted)
+        }
+    }
+}

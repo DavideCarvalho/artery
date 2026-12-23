@@ -100,8 +100,10 @@ struct Room {
     queued: Vec<Waiting>
     flights: Map<u64, Flight>
     places: Vec<Place>
-    /// Threads that found nothing to do and have not been called since.
-    idle: u64 = 0
+    /// One per thread: what the head of the request it has must carry.
+    covers: Vec<artery.http.Headers>
+    /// Threads that found nothing to do and have not been called since, the last one at the end.
+    idle: Vec<u64> = []
     /// Requests a thread has now.
     running: u64 = 0
     /// Threads whose worker function has not returned.
@@ -114,11 +116,9 @@ struct Room {
 }
 
 struct DeskInner {
-    /// Keeps the channel open: it closes with its last sink.
-    anchor: std.sync.Sink<u8>
-    /// Wakes a thread. The requests themselves are in `Room.queued`, where one whose
-    /// client leaves can be taken back.
-    calls: std.sync.Channel<u8>
+    /// One per thread, released to call it. The requests themselves are in `Room.queued`, where
+    /// one whose client leaves can be taken back.
+    bells: Vec<std.sync.Semaphore>
     /// One per thread, released when its client takes something or leaves.
     space: Vec<std.sync.Semaphore>
     threads: u64
@@ -134,18 +134,20 @@ struct Desk {
 }
 
 fn Desk.new(crew: Crew, live: bool) -> Desk {
-    let calls = std.sync.Channel.new<u8>(crew.threads)
-    let anchor = calls.sink()
+    let bells: Vec<std.sync.Semaphore> = []
     let space: Vec<std.sync.Semaphore> = []
     let places: Vec<Place> = []
+    let covers: Vec<artery.http.Headers> = []
     for _ in 0..crew.threads {
+        bells.push(std.sync.Semaphore.new(0))
         space.push(std.sync.Semaphore.new(0))
         places.push(Place {})
+        covers.push(artery.http.Headers.new())
     }
-    let room = Room { wake: .None, done: [], asked: [], piped: [], queued: [], flights: Map.new(), places, crew: crew.threads }
+    let room = Room { wake: .None, done: [], asked: [], piped: [], queued: [], flights: Map.new(), places, covers, crew: crew.threads }
     Desk {
         inner: std.sync.Shared.new(DeskInner {
-            anchor, calls, space, threads: crew.threads, waiting: crew.waiting, live, room: std.sync.Mutex.new(room)
+            bells, space, threads: crew.threads, waiting: crew.waiting, live, room: std.sync.Mutex.new(room)
         })
     }
 }
@@ -166,9 +168,7 @@ fn Desk.asked(d: Desk) -> Vec<(http.ConnId, StreamAsk)> {
 fn Desk.release(move d: Desk) {
     let Desk { inner } = move d
     std.sync.Shared.release_with<DeskInner>(move inner, |move i: DeskInner| {
-        let DeskInner { anchor, calls, space: _, threads: _, waiting: _, live: _, room } = move i
-        anchor.release()
-        calls.release()
+        let DeskInner { bells: _, space: _, threads: _, waiting: _, live: _, room } = move i
         let Room { wake, .. } = room.into_inner()
         if move wake is .Some(w) { w.release() }
     })
@@ -191,14 +191,11 @@ fn Room.signal(mut r: Room) {
     if r.wake is .Some(w) { w.signal() }
 }
 
-/// Call a thread. There is room: no more calls go out than threads are idle.
-fn DeskInner.call(i: DeskInner) {
-    let sink = i.calls.sink()
-    let _ = sink.try_send(1)
-    sink.release()
+/// Call thread `seat`, which counted as idle.
+fn Desk.call(d: Desk, seat: Option<u64>) {
+    let .Some(at) = seat else { return }
+    std.sync.Shared.with<DeskInner, ()>(d.inner, |i: DeskInner| { i.bells[at].release(1) })
 }
-
-fn Desk.call(d: Desk) { std.sync.Shared.with<DeskInner, ()>(d.inner, |i: DeskInner| { i.call() }) }
 
 /// Let thread `seat` go on writing.
 fn Desk.free_space(d: Desk, seat: Option<u64>) {
@@ -210,31 +207,26 @@ fn Desk.free_space(d: Desk, seat: Option<u64>) {
 fn Desk.submit(d: Desk, id: u64, move flight: Flight, mut job: Option<Job>) -> bool {
     let entry: Option<Flight> = .Some(move flight)
     let waiting = std.sync.Shared.with<DeskInner, u64>(d.inner, |i: DeskInner| -> u64 { i.waiting })
-    let (admitted, call) = d.room(|mut r: Room| -> (bool, bool) {
+    let (admitted, call) = d.room(|mut r: Room| -> (bool, Option<u64>) {
         let room_for = std.u64.saturating_add(r.crew, waiting)
-        if r.closing || r.queued.len() + r.running >= room_for { return (false, false) }
-        let .Some(next) = std.mem.replace<Option<Job>>(mut job, .None) else { return (false, false) }
-        let .Some(f) = std.mem.replace<Option<Flight>>(mut entry, .None) else { return (false, false) }
+        if r.closing || r.queued.len() + r.running >= room_for { return (false, .None) }
+        let .Some(next) = std.mem.replace<Option<Job>>(mut job, .None) else { return (false, .None) }
+        let .Some(f) = std.mem.replace<Option<Flight>>(mut entry, .None) else { return (false, .None) }
         r.flights.insert(id, move f)
         r.queued.push(Waiting { id, job: move next })
-        let call = r.idle > 0
-        if call { r.idle -= 1 }
-        (true, call)
+        // The one that stopped last: its memory is still in the processor's cache, and under
+        // little load the others sleep on.
+        let last: Option<u64> = try r.idle.pop()
+        (true, last)
     })
-    if call { d.call() }
+    d.call(call)
     admitted
 }
 
 /// Wait to be called. False when the server has stopped.
-fn Desk.await_call(d: Desk) -> bool {
-    std.sync.Shared.with<DeskInner, bool>(d.inner, |i: DeskInner| -> bool {
-        try {
-            let _ = i.calls.recv()?
-            true
-        } catch {
-            std.sync.ChannelClosed { .. } => false
-        }
-    })
+fn Desk.await_call(d: Desk, seat: u64) -> bool {
+    std.sync.Shared.with<DeskInner, ()>(d.inner, |i: DeskInner| { i.bells[seat].acquire(1) })
+    d.room(|mut r: Room| -> bool { !r.closing })
 }
 
 /// The oldest waiting request, now held by thread `seat`. When none waits, the thread
@@ -242,13 +234,15 @@ fn Desk.await_call(d: Desk) -> bool {
 fn Desk.take(d: Desk, seat: u64) -> Option<(u64, Job)> {
     d.room(|mut r: Room| -> Option<(u64, Job)> {
         if r.queued.is_empty() {
-            r.idle += 1
+            r.idle.push(seat)
             return .None
         }
         let next: Option<Waiting> = try r.queued.remove(0)
         let .Some(Waiting { id, job }) = move next else { return .None }
         r.running += 1
         r.places[seat] = Place { id }
+        // Never the headers of the request before.
+        r.covers[seat] = artery.http.Headers.new()
         if r.flights.remove(id) is .Some(f) {
             f.seat = seat
             r.flights.insert(id, f)
@@ -296,7 +290,7 @@ fn Desk.finish(d: Desk, seat: u64, id: u64, mut reply: Option<Answer>) {
 /// `finish` for a `Job.Odd`, whose answer is always whole.
 fn Desk.finish_odd(d: Desk, seat: u64, id: u64, meta: http.RequestMeta, flight: http.FlightId, minor: u8, response: artery.http.HttpResponse) {
     let status = response.get_status()
-    let body = response.body_text()
+    let body = response.body_bytes()
     d.room(|mut r: Room| {
         if r.release(seat, id) is .Some(f) && !f.gone {
             let has_body = !body.is_empty() && status >= 200 && status != 204 && status != 304
@@ -306,8 +300,7 @@ fn Desk.finish_odd(d: Desk, seat: u64, id: u64, meta: http.RequestMeta, flight: 
                 conn: f.conn, meta, status: code, headers: move headers, head_only: f.head, minor, has_body
             })
             if has_body && !f.head {
-                let chunk: Vec<u8> = []
-                for byte in std.bytes.of_str(body) { chunk.push(byte) }
+                let chunk = std.mem.replace<Vec<u8>>(mut body, [])
                 r.piped.push(http.PipeAction.Chunk { conn: f.conn, meta, flight, chunk: move chunk, done: true, minor })
             }
         }
@@ -392,7 +385,10 @@ fn Desk.shut(d: Desk) {
         freed
     })
     for seat in freed { d.free_space(.Some(seat)) }
-    std.sync.Shared.with<DeskInner, ()>(d.inner, |i: DeskInner| { i.calls.close() })
+    // Every thread, waiting or about to: each finds that the server is over.
+    std.sync.Shared.with<DeskInner, ()>(d.inner, |i: DeskInner| {
+        for at in 0..i.bells.len() { i.bells[at].release(1) }
+    })
 }
 
 /// A worker function returned. True when it was the last one and the server still runs.
@@ -444,7 +440,7 @@ fn Seat.turns(s: Seat, mark: () -> Option<u64>) needs { Site } {
                     let answer: Answer = match read_request(req) {
                         .Ok(request) => {
                             let response = Site.answer(request)
-                            if live { live_answer(request, response, mark) } else { Answer.Whole { outcome: .Reply(write_response(response)) } }
+                            if live { live_answer(request, move response, mark) } else { Answer.Whole { outcome: .Reply(write_response(move response)) } }
                         }
                         .Err(status) => Answer.Whole { outcome: .Reply(http.Response.status(status)) }
                     }
@@ -464,7 +460,7 @@ fn Seat.turns(s: Seat, mark: () -> Option<u64>) needs { Site } {
                     s.desk.finish_odd(s.number, id, meta, flight, minor, response)
                 }
             }
-        } else if !s.desk.await_call() {
+        } else if !s.desk.await_call(s.number) {
             break
         }
     }
@@ -483,13 +479,13 @@ fn refused(status: u16, reason: str) -> artery.http.HttpResponse {
 }
 
 /// What a thread of `serve_live_many` does with what its `Site` said.
-fn live_answer(request: artery.http.HttpRequest, response: artery.http.HttpResponse, mark: () -> Option<u64>) -> Answer {
+fn live_answer(request: artery.http.HttpRequest, move response: artery.http.HttpResponse, mark: () -> Option<u64>) -> Answer {
     if asks_socket(response) {
         return .Whole { outcome: status_reply(500, socket_advice(request)) }
     }
     let wanted = artery.sse.requested(response)
     let .Some(stream) = move wanted else {
-        return .Whole { outcome: .Reply(write_response(response)) }
+        return .Whole { outcome: .Reply(write_response(move response)) }
     }
     let .Some(last) = mark() else {
         return .Whole { outcome: status_reply(500, "call Seat.attend_live, not Seat.attend, to open event streams") }
@@ -502,6 +498,10 @@ fn live_answer(request: artery.http.HttpRequest, response: artery.http.HttpRespo
     let text: str = start.view_of().to_str() ?? ""
     let parting = write_response(response.clone().remove_header(artery.sse.MARKER).send(text))
     .Stream { ask: StreamAsk { get, stream: move stream, head: move head, resume, mark: last, parting: move parting } }
+}
+
+fn Desk.cover(d: Desk, seat: u64, headers: artery.http.Headers) {
+    d.room(|mut r: Room| { r.covers[seat] = headers.clone() })
 }
 
 /// Send `head` now. False when this answer cannot go in pieces.
@@ -517,7 +517,8 @@ fn Desk.open(d: Desk, seat: u64, head: artery.http.HttpResponse) -> bool {
         if !f.gone {
             let status = head.get_status()
             f.mute = f.head || status < 200 || status == 204 || status == 304
-            r.hand(f.conn, http.Outcome.Pull { head: carried_head(status, head, false), flight: http.FlightId.new(id) })
+            let full = artery.http.covered(head.clone(), r.covers[seat])
+            r.hand(f.conn, http.Outcome.Pull { head: carried_head(status, full, false), flight: http.FlightId.new(id) })
         }
         r.flights.insert(id, f)
         true
@@ -594,6 +595,7 @@ pub layer Outlet.At(seat: Seat): artery.http.Outlet {
     fn write(text: str) -> bool { seat.desk.write(seat.number, text) }
     fn gone() -> bool { seat.desk.gone(seat.number) }
     fn close(complete: bool) -> () { seat.desk.close(seat.number, complete) }
+    fn cover(headers: artery.http.Headers) -> () { seat.desk.cover(seat.number, headers) }
 }
 
 /// Provides `Broadcast` to a thread of `serve_live_many`: it forwards to the one around

@@ -1,0 +1,499 @@
+namespace artery.login
+
+/// Who is signed in. Link your own tables to `id`.
+@derive(Eq, Show, std.Json)
+pub struct User {
+    pub id: u64
+    pub email: str
+}
+
+/// A session just made. Whoever has `token` is this user: it goes in the cookie and nowhere else.
+pub struct Session {
+    pub token: str
+    pub user: User
+}
+
+@derive(Eq, Show)
+pub enum LoginError {
+    /// Something the caller sent cannot be used. `message` says what, never whether an account is.
+    Invalid { field: str, message: str }
+    /// A wrong e-mail, a wrong password or an address not confirmed: which one is not said.
+    WrongCredentials
+    /// Wait `retry_after` seconds.
+    TooMany { retry_after: u64 }
+    /// A link that is unknown, used, expired or older than the password.
+    BadToken
+    NotSignedIn
+    /// The password was changed by another request meanwhile.
+    Changed
+    /// The store, the random source or the password hashing failed.
+    Unavailable
+}
+
+/// The accounts of an app. `address` is the caller's, from `Config.address`, or `""`.
+pub service Login {
+    fn config() -> Config
+    /// Who a session token belongs to. `None` for no session, a dead one or an expired one.
+    fn user(token: str) -> Option<User> fails { LoginError }
+    /// Make an account and send the confirmation. For an address that has one, the same answer,
+    /// with an e-mail that says so.
+    fn sign_up(email: str, password: str, address: str) -> () fails { LoginError }
+    /// The session `old`, the one the caller came with, ends.
+    fn sign_in(email: str, password: str, old: str, address: str) -> Session fails { LoginError }
+    fn sign_out(token: str) -> () fails { LoginError }
+    fn sign_out_everywhere(user_id: u64) -> () fails { LoginError }
+    fn forgot(email: str, address: str) -> () fails { LoginError }
+    /// A new password with a link from `forgot`: signs out everywhere, and signs in.
+    fn reset(token: str, password: str, address: str) -> Session fails { LoginError }
+    /// A new password for who is signed in: signs out everywhere else.
+    fn change_password(token: str, current: str, password: str, address: str) -> Session fails { LoginError }
+    /// Confirm the e-mail with the link from `sign_up` and the password chosen there, and sign in.
+    fn confirm(token: str, password: str, address: str) -> Session fails { LoginError }
+}
+
+/// The most bytes of a password. Longer ones are refused before any hashing.
+pub const MAX_PASSWORD_BYTES: u64 = 1024
+
+priv fn gone(error: StoreError) -> LoginError {
+    match error { .Unavailable => LoginError.Unavailable }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+/// How far in the future a row may be made, between machines whose clocks differ.
+const SKEW_MS: u64 = 300_000
+
+/// Trimmed, with `A-Z` as `a-z`: nothing else is folded, so no two addresses that a mail server
+/// tells apart become one account through a rule about letters.
+fn normal_email(raw: str) -> str fails { LoginError } {
+    let bad = LoginError.Invalid { field: "email", message: "is not an e-mail address" }
+    if raw.len() > 1024 { fail bad }
+    let email = artery.authkit.normalize_email_identifier(raw)
+    for c: u32 in email.chars() {
+        // Characters that show as nothing, or turn the text round, make look-alike addresses. U+FFFD
+        // and half a surrogate pair are what broken input turns into, so two inputs become one.
+        if (c >= 128 && c <= 160) || (c >= 8203 && c <= 8207) || (c >= 8232 && c <= 8238) || (c >= 8288 && c <= 8297) || c == 65279 || c == 65533 || (c >= 55296 && c <= 57343) {
+            fail bad
+        }
+    }
+    let probe = artery.mail.Message { to: [artery.mail.Address.new(email)], subject: "-", text: "-" }
+    let fine: Option<()> = try artery.mail.check(probe)
+    if fine.is_none() { fail bad }
+    email
+}
+
+fn check_new_password(config: Config, password: str, email: str) -> () fails { LoginError } {
+    if password.len() > MAX_PASSWORD_BYTES {
+        fail LoginError.Invalid { field: "password", message: "is too long" }
+    }
+    let policy = artery.authkit.default_password_policy()
+    policy.min_length = config.min_password
+    if artery.authkit.check_password_policy(password, policy).is_some() {
+        fail LoginError.Invalid { field: "password", message: "needs ${config.min_password} characters or more" }
+    }
+    if password.eq_ignore_ascii_case(email) {
+        fail LoginError.Invalid { field: "password", message: "cannot be the e-mail" }
+    }
+}
+
+fn hasher(config: Config) -> artery.hash.ArgonHasher {
+    let cost = artery.hash.ArgonConfig.default()
+    cost.memory = config.memory_kib
+    cost.iterations = config.iterations
+    cost.parallelism = 1
+    artery.hash.ArgonHasher { config: cost }
+}
+
+fn hash_password(config: Config, hashing: std.sync.Semaphore, password: str) -> str
+    needs { std.sys.Random, artery.diagnostics.Events } fails { LoginError }
+{
+    hashing.acquire(1)
+    defer { hashing.release(1) }
+    let made: str = try { hasher(config).make_random(password)? } catch {
+        _ => fail LoginError.Unavailable
+    }
+    made
+}
+
+/// Whether `password` is the account's. Without an account, the same work and `false`.
+fn password_fits(config: Config, hashing: std.sync.Semaphore, user: Option<UserRow>, password: str) -> bool
+    needs { std.sys.Random, artery.diagnostics.Events } fails { LoginError }
+{
+    match user {
+        .Some(found) => {
+            hashing.acquire(1)
+            defer { hashing.release(1) }
+            hasher(config).verify(found.password_hash, password)
+        }
+        .None => {
+            let _ = hash_password(config, hashing, password)?
+            false
+        }
+    }
+}
+
+/// Count this request against its address.
+fn from_address(config: Config, address: str, now: u64) -> () needs { LoginStore, artery.diagnostics.Events } fails { LoginError } {
+    if address.is_empty() { return }
+    let waited: Option<u64> = try { attempt("", address, quota(config.address_attempts, config.lockout.window_sec), now)? }
+        catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    if waited is .Some(seconds) { fail LoginError.TooMany { retry_after: seconds } }
+}
+
+/// Count a password about to be tried against the account. Addresses with no account are counted
+/// too, or the 429 would say which have one.
+fn guess(config: Config, subject: str, address: str, now: u64) -> ()
+    needs { LoginStore, artery.diagnostics.Events } fails { LoginError }
+{
+    let source: str = "from $address"
+    let waited: Option<u64> = try { attempt(subject, source, config.lockout, now)? }
+        catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    if waited is .Some(seconds) { fail LoginError.TooMany { retry_after: seconds } }
+    // Guessing from many addresses at once. A stranger who keeps at it can make the owner wait,
+    // and the way back in is `forgot`, which this does not stop.
+    if !address.is_empty() {
+        let everywhere = artery.authkit.LockoutConfig {
+            enabled: config.lockout.enabled, max_attempts: config.account_attempts, window_sec: config.lockout.window_sec,
+            base_lockout_sec: config.lockout.base_lockout_sec, max_lockout_sec: config.lockout.max_lockout_sec
+        }
+        let all: Option<u64> = try { attempt(subject, "all", everywhere, now)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+        if all is .Some(seconds) { fail LoginError.TooMany { retry_after: seconds } }
+    }
+}
+
+fn forget_guesses(subject: str, address: str) -> () needs { LoginStore } fails { StoreError } {
+    LoginStore.delete_limit(subject, "from $address")?
+    if !address.is_empty() { LoginStore.delete_limit(subject, "all")? }
+}
+
+/// Whether one more e-mail may go to this address.
+fn may_mail(config: Config, email: str, now: u64) -> bool needs { LoginStore, artery.diagnostics.Events } fails { StoreError } {
+    attempt(email, "mail", quota(config.mails, config.mail_window_sec), now)?.is_none()
+}
+
+/// A failure is not told to the caller: it would tell which addresses have an account.
+fn deliver(message: artery.mail.Message, now: u64) -> () needs { artery.mail.Mailer, artery.diagnostics.Events } {
+    let sent: Result<str, artery.mail.MailError> = try artery.mail.Mailer.send(message)
+    if sent.is_err() { artery.diagnostics.emit("login", "mail_failed", .Some(now)) { => [] } }
+}
+
+fn new_token(prefix: str) -> str needs { std.sys.Random } fails { LoginError } {
+    let made: str = try { artery.authkit.generate_opaque_token(prefix)? } catch {
+        std.os.Errno { .. } => fail LoginError.Unavailable
+    }
+    made
+}
+
+/// Make a link for the account, `user_id` 0 for none, and answer the token for the e-mail.
+fn new_link(user_id: u64, version: u64, kind: str, lasts_sec: u64, now: u64) -> str
+    needs { LoginStore, std.sys.Random } fails { LoginError, StoreError }
+{
+    let token = new_token("al_")?
+    LoginStore.add_token(TokenRow {
+        hash: artery.authkit.hash_opaque_token(token), user_id, kind: kind.clone(), version
+        created_ms: now, expires_ms: now + lasts_sec * 1000
+    })?
+    token
+}
+
+/// The account of a link that still works, without using it up.
+fn link_user(token: str, kind: str, now: u64) -> UserRow needs { LoginStore } fails { LoginError, StoreError } {
+    if token.len() > 128 { fail LoginError.BadToken }
+    let hash = artery.authkit.hash_opaque_token(token)
+    let .Some(row) = LoginStore.token(hash)? else { fail LoginError.BadToken }
+    if row.kind != kind || now >= row.expires_ms || row.created_ms > now + SKEW_MS { fail LoginError.BadToken }
+    let .Some(user) = LoginStore.user_by_id(row.user_id)? else { fail LoginError.BadToken }
+    if user.version != row.version { fail LoginError.BadToken }
+    user
+}
+
+/// Use a link up. Of two requests with one link, one gets past here.
+fn use_link(token: str) -> () needs { LoginStore } fails { LoginError, StoreError } {
+    let hash = artery.authkit.hash_opaque_token(token)
+    let taken = LoginStore.take_token(hash)?
+    if taken.is_none() { fail LoginError.BadToken }
+}
+
+fn start_session(config: Config, user: UserRow, version: u64, now: u64) -> Session
+    needs { LoginStore, std.sys.Random, artery.diagnostics.Events } fails { LoginError, StoreError }
+{
+    let token = new_token("as_")?
+    LoginStore.add_session(SessionRow {
+        hash: artery.authkit.hash_opaque_token(token), user_id: user.id, version
+        created_ms: now, seen_ms: now, expires_ms: now + config.lifetime_sec * 1000
+    })?
+    artery.diagnostics.emit("login", "signed_in", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    Session { token, user: User { id: user.id, email: user.email.clone() } }
+}
+
+/// The session of a token, if it still is one, with its account.
+fn session_of(config: Config, token: str, now: u64) -> Option<UserRow> needs { LoginStore } fails { StoreError } {
+    if token.is_empty() || token.len() > 128 { return .None }
+    let hash = artery.authkit.hash_opaque_token(token)
+    let .Some(row) = LoginStore.session(hash)? else { return .None }
+    if now >= row.expires_ms || now >= row.seen_ms + config.idle_sec * 1000 {
+        LoginStore.delete_session(hash)?
+        return .None
+    }
+    // Made in the future: the clock went back. Not trusted until it catches up, and kept, or a
+    // wrong clock for a moment would sign everybody out.
+    if row.created_ms > now + SKEW_MS { return .None }
+    let .Some(user) = LoginStore.user_by_id(row.user_id)? else { return .None }
+    if user.version != row.version || !user.confirmed { return .None }
+    // Not on every request: a minute is close enough for an idle limit.
+    if now >= row.seen_ms + 60_000 { LoginStore.touch_session(hash, now)? }
+    .Some(user)
+}
+
+/// Now and then, drop what expired, so the tables do not grow for ever.
+fn tidy(now: u64) -> () needs { LoginStore, std.sys.Random, artery.diagnostics.Events } {
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(1)
+    if drawn is .Some(byte) && byte[0] == 0 {
+        // The request goes on: what is left is dropped another time.
+        let purged: Result<(), StoreError> = try LoginStore.purge(now)
+        if purged.is_err() { artery.diagnostics.emit("login", "purge_failed", .Some(now)) { => [] } }
+    }
+}
+
+fn do_sign_up(config: Config, hashing: std.sync.Semaphore, typed: str, password: str, address: str) -> ()
+    needs { LoginStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let now = now_ms()
+    let email = normal_email(typed)?
+    check_new_password(config, password, email)?
+    from_address(config, address, now)?
+    tidy(now)
+    // Hashed whether or not the address is taken: it is nearly all the work of this request.
+    let hash = hash_password(config, hashing, password)?
+    let made = LoginStore.create_user(email, hash, now)?
+    if made is .Some(id) {
+        artery.diagnostics.emit("login", "signed_up", .Some(now)) { => [artery.diagnostics.uint("user_id", id)] }
+    } else {
+        // A new account is one more row written, which a database takes milliseconds to commit.
+        // Write one here too: a link nobody has.
+        let _ = new_link(0, 0, "none", config.reset_sec, now)?
+    }
+    if !may_mail(config, email, now)? { return }
+    let message = match made {
+        .Some(id) => confirm_letter(config, email, new_link(id, 1, "confirm", config.confirm_sec, now)?)
+        .None => {
+            let .Some(user) = LoginStore.user_by_email(email)? else { fail LoginError.Unavailable }
+            taken_letter(config, user.email, new_link(user.id, user.version, "reset", config.reset_sec, now)?)
+        }
+    }
+    deliver(message, now)
+}
+
+/// What a sign in came with.
+struct SignIn {
+    email: str
+    password: str
+    old: str
+    address: str
+}
+
+fn do_sign_in(config: Config, hashing: std.sync.Semaphore, move given: SignIn) -> Session
+    needs { LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let SignIn { email: typed, password, old, address } = move given
+    let now = now_ms()
+    let email = normal_email(typed)?
+    if password.len() > MAX_PASSWORD_BYTES { fail LoginError.WrongCredentials }
+    from_address(config, address, now)?
+    guess(config, email, address, now)?
+    let user = LoginStore.user_by_email(email)?
+    let fits = password_fits(config, hashing, user, password)?
+    let .Some(found) = user else {
+        artery.diagnostics.emit("login", "failed", .Some(now)) { => [] }
+        fail LoginError.WrongCredentials
+    }
+    // One answer for both: "not confirmed" after a right password would say, to somebody who
+    // just signed up with a stranger's address, that it had no account.
+    if !fits || !found.confirmed {
+        artery.diagnostics.emit("login", "failed", .Some(now)) { => [artery.diagnostics.uint("user_id", found.id)] }
+        fail LoginError.WrongCredentials
+    }
+    forget_guesses(email, address)?
+    if hasher(config).needs_rehash(found.password_hash) {
+        let fresh = hash_password(config, hashing, password)?
+        LoginStore.rehash(found.id, found.version, fresh)?
+    }
+    // Never a token the caller brought: a new one, and theirs ends.
+    if !old.is_empty() && old.len() <= 128 { LoginStore.delete_session(artery.authkit.hash_opaque_token(old))? }
+    start_session(config, found, found.version, now)?
+}
+
+fn do_forgot(config: Config, typed: str, address: str) -> ()
+    needs { LoginStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let now = now_ms()
+    let email = normal_email(typed)?
+    from_address(config, address, now)?
+    tidy(now)
+    if !may_mail(config, email, now)? { return }
+    let message = match LoginStore.user_by_email(email)? {
+        .Some(user) => reset_letter(config, user.email, new_link(user.id, user.version, "reset", config.reset_sec, now)?)
+        .None => {
+            // A link nobody has, so that both paths write the same.
+            let _ = new_link(0, 0, "reset", config.reset_sec, now)?
+            stranger_letter(config, email)
+        }
+    }
+    deliver(message, now)
+}
+
+fn do_reset(config: Config, hashing: std.sync.Semaphore, token: str, password: str, address: str) -> Session
+    needs { LoginStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let now = now_ms()
+    from_address(config, address, now)?
+    // The link is looked at before the hashing, so a made-up one costs nothing, and the password
+    // before the link is used, so a refused one can be sent again.
+    let user = link_user(token, "reset", now)?
+    check_new_password(config, password, user.email)?
+    let hash = hash_password(config, hashing, password)?
+    use_link(token)?
+    if !LoginStore.set_password(user.id, user.version, hash)? { fail LoginError.BadToken }
+    // Whoever reads the mail gets in, whatever a stranger did to the counters.
+    forget_guesses(user.email, address)?
+    artery.diagnostics.emit("login", "password_reset", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    deliver(changed_letter(config, user.email), now)
+    start_session(config, user, user.version + 1, now)?
+}
+
+/// What a password change came with.
+struct Change {
+    token: str
+    current: str
+    password: str
+    address: str
+}
+
+fn do_change(config: Config, hashing: std.sync.Semaphore, move given: Change) -> Session
+    needs { LoginStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let Change { token, current, password, address } = move given
+    let now = now_ms()
+    let .Some(user) = session_of(config, token, now)? else { fail LoginError.NotSignedIn }
+    check_new_password(config, password, user.email)?
+    from_address(config, address, now)?
+    // Counted apart from sign-in: whoever holds a session cannot lock the owner out of it.
+    let waited = attempt(user.email, "change", config.lockout, now)?
+    if waited is .Some(seconds) { fail LoginError.TooMany { retry_after: seconds } }
+    if current.len() > MAX_PASSWORD_BYTES || !password_fits(config, hashing, .Some(copy_user(user)), current)? {
+        fail LoginError.Invalid { field: "current_password", message: "is not your password" }
+    }
+    let hash = hash_password(config, hashing, password)?
+    if !LoginStore.set_password(user.id, user.version, hash)? { fail LoginError.Changed }
+    LoginStore.delete_limit(user.email, "change")?
+    artery.diagnostics.emit("login", "password_changed", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    deliver(changed_letter(config, user.email), now)
+    start_session(config, user, user.version + 1, now)?
+}
+
+fn do_confirm(config: Config, hashing: std.sync.Semaphore, token: str, password: str, address: str) -> Session
+    needs { LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let now = now_ms()
+    from_address(config, address, now)?
+    let user = link_user(token, "confirm", now)?
+    guess(config, user.email, address, now)?
+    // The password too: somebody who signs up with your address cannot have you confirm the
+    // account by clicking the link, and then use it with the password they chose.
+    if password.len() > MAX_PASSWORD_BYTES || !password_fits(config, hashing, .Some(copy_user(user)), password)? {
+        fail LoginError.Invalid { field: "password", message: "is not the password this account was made with" }
+    }
+    use_link(token)?
+    LoginStore.confirm(user.id, user.version)?
+    forget_guesses(user.email, address)?
+    artery.diagnostics.emit("login", "confirmed", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    start_session(config, user, user.version, now)?
+}
+
+/// The accounts, over a `LoginStore` and a `Mailer`. `hashing` is how many passwords are hashed
+/// at once, each with `config.memory_kib` of memory: make one `std.sync.Semaphore` before the
+/// server starts and give it to every thread.
+pub layer Login.With(config: Config, hashing: std.sync.Semaphore): Login
+    needs { LoginStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+{
+    fn config() -> Config { copy_config(config) }
+
+    fn user(token: str) -> Option<User> fails { LoginError } {
+        let found: Option<UserRow> = try { session_of(config, token, now_ms())? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+        match found {
+            .Some(u) => .Some(User { id: u.id, email: u.email.clone() })
+            .None => .None
+        }
+    }
+
+    fn sign_up(email: str, password: str, address: str) -> () fails { LoginError } {
+        try { do_sign_up(config, hashing, email, password, address)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn sign_in(email: str, password: str, old: str, address: str) -> Session fails { LoginError } {
+        try {
+            let given = SignIn { email: email.clone(), password: password.clone(), old: old.clone(), address: address.clone() }
+            do_sign_in(config, hashing, move given)?
+        }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn sign_out(token: str) -> () fails { LoginError } {
+        if token.is_empty() || token.len() > 128 { return }
+        try {
+            LoginStore.delete_session(artery.authkit.hash_opaque_token(token))?
+            artery.diagnostics.emit("login", "signed_out", .Some(now_ms())) { => [] }
+        } catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+
+    fn sign_out_everywhere(user_id: u64) -> () fails { LoginError } {
+        try { LoginStore.delete_sessions(user_id)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+
+    fn forgot(email: str, address: str) -> () fails { LoginError } {
+        try { do_forgot(config, email, address)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn reset(token: str, password: str, address: str) -> Session fails { LoginError } {
+        try { do_reset(config, hashing, token, password, address)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn change_password(token: str, current: str, password: str, address: str) -> Session fails { LoginError } {
+        try {
+            let given = Change { token: token.clone(), current: current.clone(), password: password.clone(), address: address.clone() }
+            do_change(config, hashing, move given)?
+        }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn confirm(token: str, password: str, address: str) -> Session fails { LoginError } {
+        try { do_confirm(config, hashing, token, password, address)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+}
+
+fn copy_config(c: Config) -> Config {
+    Config {
+        origin: c.origin.clone(), from: c.from.clone(), name: c.name.clone()
+        confirm_path: c.confirm_path.clone(), reset_path: c.reset_path.clone(), cookie: c.cookie.clone()
+        idle_sec: c.idle_sec, lifetime_sec: c.lifetime_sec, confirm_sec: c.confirm_sec, reset_sec: c.reset_sec
+        min_password: c.min_password, memory_kib: c.memory_kib, iterations: c.iterations, lockout: c.lockout
+        account_attempts: c.account_attempts, address_attempts: c.address_attempts
+        mails: c.mails, mail_window_sec: c.mail_window_sec, proxies: c.proxies
+    }
+}

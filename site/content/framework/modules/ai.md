@@ -22,11 +22,11 @@ arrived, `canceled` set, and no usage.
 ## A value of your own type
 
 ```blood
-@derive(artery.validate.Input)
+@derive(artery.Input)
 struct Recipe {
     /// What to call it.
-    @artery.validate.Input(min: 3, max: 80) name: str
-    @artery.validate.Input(min_items: 1) steps: Vec<str>
+    @artery.Input(min: 3, max: 80) name: str
+    @artery.Input(min_items: 1) steps: Vec<str>
 }
 
 fn soup() -> str needs { artery.ai.Model } fails { artery.ai.ObjectError } {

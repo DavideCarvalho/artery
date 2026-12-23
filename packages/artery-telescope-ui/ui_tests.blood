@@ -1,0 +1,295 @@
+namespace artery.telescope.ui
+
+fn at_home(move request: artery.http.HttpRequest) -> artery.http.HttpRequest {
+    request.with_header("host", "127.0.0.1:3000")
+}
+
+fn get(url: str) -> artery.http.HttpRequest fails { artery.http.HttpError } {
+    at_home(artery.http.HttpRequest.get(url)?)
+}
+
+fn local() -> Config { Config { access: .Local, clear: true } }
+
+/// An app that answers everything with `status`, watched.
+fn call(request: artery.http.HttpRequest, config: Config, trace: str, status: u16) -> artery.http.HttpResponse
+    needs { artery.telescope.Recorder, std.sys.Clock } {
+    watch(request, trace, config) { => artery.http.HttpResponse.new().status(status).text("app") }
+}
+
+fn ask(url: str) -> artery.http.HttpResponse needs { artery.telescope.Recorder, std.sys.Clock } fails { artery.http.HttpError } {
+    call(get(url)?, local(), "dashboard", 200)
+}
+
+fn everything() -> Vec<artery.telescope.Entry> needs { artery.telescope.Recorder } {
+    artery.telescope.Recorder.list(artery.telescope.EntryFilter {})
+}
+
+fn listed(query: str) -> Listing needs { artery.telescope.Recorder, std.sys.Clock } fails { artery.http.HttpError } {
+    let made: Option<Listing> = try std.json.decode<Listing>(ask("/telescope/api/entries?$query")?.body_text())
+    assert made.is_some()
+    made ?? Listing { rows: [], more: false }
+}
+
+fn counted() -> Summary needs { artery.telescope.Recorder, std.sys.Clock } fails { artery.http.HttpError } {
+    let made: Option<Summary> = try std.json.decode<Summary>(ask("/telescope/api/summary")?.body_text())
+    assert made.is_some()
+    made ?? summary(local())
+}
+
+fn matched(method: str, pattern: str, trace: str) needs { artery.diagnostics.Events } {
+    let ev = artery.diagnostics.point_event("http", "matched", .None, [artery.diagnostics.text("route", "$method-$pattern")])
+    ev.trace_id = .Some(trace.clone())
+    artery.diagnostics.Events.publish(ev)
+}
+
+fn boom(message: str, trace: str) needs { artery.telescope.Recorder } {
+    let _ = artery.telescope.Recorder.record(artery.telescope.build_exception_input(artery.telescope.ExceptionInput {
+        name: "Boom", message: message.clone(), trace_id: .Some(trace.clone())
+    }), 1)
+}
+
+test "a request is recorded as one entry, without its query string" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        let request = get("/posts/7?token=s3cret")?.with_header("user-agent", "curl/8").with_header("authorization", "Bearer s3cret")
+        let response = call(request, local(), "abc", 201)
+        assert response.get_status() == 201
+        assert response.body_text() == "app"
+        let entries = everything()
+        assert entries.len() == 1
+        assert entries[0].entry_type == "request"
+        assert entries[0].trace_id == Option.Some("abc")
+        assert entries[0].duration_ms.is_some()
+        assert entries[0].tags.contains("status:201")
+        assert entries[0].content.contains("\"url\":\"/posts/7\"")
+        assert entries[0].content.contains("curl/8")
+        assert !entries[0].content.contains("s3cret")
+    }
+}
+
+test "the dashboard does not record itself and the app never sees its requests" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        for url in ["/telescope", "/telescope/", "/telescope/api/summary", "/telescope/api/entries", "/telescope/nothing"] {
+            assert call(get(url)?, local(), "t", 599).get_status() != 599
+        }
+        assert everything().len() == 0
+        // A route that only starts like it is the app's own.
+        assert call(get("/telescopes")?, local(), "t", 599).get_status() == 599
+        assert everything().len() == 1
+    }
+}
+
+test "paths under a skipped prefix are answered and not recorded" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        let config = Config { access: .Denied, skip: ["/health"] }
+        assert call(get("/health")?, config, "t", 200).body_text() == "app"
+        assert everything().len() == 0
+        let _ = call(get("/posts")?, config, "t", 200)
+        assert everything().len() == 1
+    }
+}
+
+test "what looks like a token does not stay in a recorded path" {
+    assert masked_path("/reset/Xy7kQ9mZr4Tn2Lp8Wc5Vb1Hs6Jd3Fg0A") == "/reset/[REDACTED]"
+    assert masked_path("/t/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b") == "/t/[REDACTED]"
+    assert masked_path("/t/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc") == "/t/[REDACTED]"
+    assert masked_path("/t/pat_local0123456789abcdefgh/x") == "/t/[REDACTED]/x"
+    for kept in ["/posts/demo-post-1", "/users/123e4567-e89b-12d3-a456-426614174000", "/blog/how-we-cut-our-p95-in-half-2026", "/", "/a/b.png", "/reports/2026-11"] {
+        assert masked_path(kept) == kept
+    }
+}
+
+test "nobody gets in when access is denied" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        for url in ["/telescope", "/telescope/api/entries", "/telescope/api/summary"] {
+            assert serve(get(url)?, Config { access: .Denied }).get_status() == 404
+        }
+        assert serve(get("/telescope")?, Config { access: Access.when(false) }).get_status() == 404
+        assert serve(get("/telescope")?, Config { access: Access.when(true) }).get_status() == 200
+    }
+}
+
+test "local access wants a loopback host and no proxy in between" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        let plain_request = artery.http.HttpRequest.get("/telescope")?
+        for host in ["localhost", "LocalHost:80", "127.0.0.1", "127.0.0.1:3000", "[::1]:3000", "[::1]"] {
+            assert serve(plain_request.clone().with_header("host", host), local()).get_status() == 200
+        }
+        for host in ["example.com", "127.0.0.1.nip.io", "localhost.evil.example", "localhost:80@evil", "localhost:", "10.0.0.1", ""] {
+            assert serve(plain_request.clone().with_header("host", host), local()).get_status() == 403
+        }
+        for header in ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded", "via"] {
+            assert serve(get("/telescope")?.with_header(header, "x"), local()).get_status() == 403
+        }
+        assert serve(get("/telescope")?.with_ip("203.0.113.9"), local()).get_status() == 403
+    }
+}
+
+fn basic(pair: str) -> str { "Basic ${std.enc.base64_str(pair, std.enc.Base64.Standard)}" }
+
+test "a password is asked for, and a short one lets nobody in" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        let config = Config { access: .Password("correct horse battery") }
+        let request = artery.http.HttpRequest.get("/telescope")?
+        let asked = serve(request, config)
+        assert asked.get_status() == 401
+        assert (asked.get_header("www-authenticate") ?? "").starts_with("Basic ")
+        for wrong in ["a:correct horse", "correct horse battery", "a:", "a:correct horse battery "] {
+            assert serve(request.clone().with_header("authorization", basic(wrong)), config).get_status() == 401
+        }
+        assert serve(request.clone().with_header("authorization", "Basic ***"), config).get_status() == 401
+        assert serve(request.clone().with_header("authorization", basic("anyone:correct horse battery")), config).get_status() == 200
+        let short = Config { access: .Password("short") }
+        assert serve(request.clone().with_header("authorization", basic("a:short")), short).get_status() == 401
+    }
+}
+
+test "only clear writes, and only the dashboard may ask for it" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        let _ = call(get("/a")?, local(), "t", 200)
+        let post = at_home(artery.http.HttpRequest.post("/telescope/api/clear")?)
+        assert serve(at_home(artery.http.HttpRequest.post("/telescope/api/entries")?), local()).get_status() == 405
+        assert serve(get("/telescope/api/clear")?, local()).get_status() == 405
+        assert serve(post.clone().with_header("x-telescope", "1"), Config { access: .Local }).get_status() == 403
+        assert serve(post, local()).get_status() == 403
+        assert serve(post.clone().with_header("x-telescope", "1").with_header("sec-fetch-site", "cross-site"), local()).get_status() == 403
+        assert serve(post.clone().with_header("x-telescope", "1").with_header("sec-fetch-site", "same-site"), local()).get_status() == 403
+        assert everything().len() == 1
+        let done = serve(post.clone().with_header("x-telescope", "1").with_header("sec-fetch-site", "same-origin"), local())
+        assert done.get_status() == 200
+        assert done.body_text() == "{\"cleared\":1}"
+        assert everything().len() == 0
+    }
+}
+
+test "the list filters by type, tag, search, trace and outcome, newest first" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        let _ = call(get("/ok")?, local(), "t1", 200)
+        let _ = call(get("/missing")?, local(), "t2", 404)
+        let _ = call(get("/broken")?, local(), "t3", 500)
+        boom("disk full", "t3")
+        assert listed("")?.rows.len() == 4
+        assert listed("type=request")?.rows.len() == 3
+        assert listed("type=request")?.rows[0].title == "/broken"
+        assert listed("type=exception")?.rows[0].title == "Boom"
+        assert listed("tag=status:404")?.rows[0].title == "/missing"
+        assert listed("q=DISK")?.rows.len() == 1
+        assert listed("trace=t3")?.rows.len() == 2
+        assert listed("only=4xx")?.rows.len() == 1
+        assert listed("only=5xx")?.rows.len() == 1
+        assert listed("only=failed")?.rows.len() == 2
+        assert listed("only=slow")?.rows.len() == 0
+        let first = listed("limit=2")?
+        assert first.rows.len() == 2
+        assert first.more
+        assert !listed("limit=4")?.more
+        assert listed("limit=nonsense")?.rows.len() == 4
+        assert !listed("only=failed&limit=2")?.more
+        assert listed("only=failed&limit=1")?.more
+    }
+}
+
+test "one entry comes with its payload, and one that is gone says so" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        let _ = call(get("/a")?, local(), "t", 200)
+        let id = everything()[0].id.clone()
+        let found = ask("/telescope/api/entry?id=$id")?
+        assert found.get_status() == 200
+        assert found.body_text().contains("status:200")
+        assert ask("/telescope/api/entry?id=tel-nope")?.get_status() == 404
+        assert ask("/telescope/api/entry")?.get_status() == 404
+    }
+}
+
+test "counts group by the matched route, and by the shape of the path without one" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        matched("GET", "/posts/:slug", "t1")
+        let _ = call(get("/posts/one")?, local(), "t1", 200)
+        matched("GET", "/posts/:slug", "t2")
+        let _ = call(get("/posts/two")?, local(), "t2", 503)
+        let _ = call(get("/users/42")?, local(), "t3", 302)
+        let _ = call(get("/users/43")?, local(), "t4", 404)
+        let s = counted()?
+        assert s.requests == 4
+        assert s.ok == 1 && s.redirect == 1 && s.client == 1 && s.server == 1
+        assert s.beats.len() == 4
+        assert s.beats[0].title == "/posts/one"
+        let names: Vec<str> = []
+        for r in s.routes { names.push("${r.route} ${r.count} ${r.failed}") }
+        assert names.contains("GET /posts/:slug 2 1")
+        assert names.contains("GET /users/:id 2 0")
+    }
+}
+
+test "what went wrong is one line for each trace, with the reason beside the request" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        artery.telescope.Recorder.tick(100)
+        boom("no gateway", "t1")
+        artery.diagnostics.emit("payments", "unavailable", .None) { => [] }
+        let _ = call(get("/checkout")?, local(), "t1", 502)
+        boom("alone", "")
+        let s = counted()?
+        assert s.errors == 3
+        let lines: Vec<str> = []
+        for f in s.failures { lines.push("${f.kind} ${f.title} | ${f.sub}") }
+        assert lines.contains("request /checkout | Boom: no gateway")
+        assert lines.contains("exception Boom | alone")
+    }
+}
+
+test "a trace starts with its request" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        matched("GET", "/x", "t1")
+        boom("x", "t1")
+        let _ = call(get("/x")?, local(), "t1", 500)
+        let made: Option<Timeline> = try std.json.decode<Timeline>(ask("/telescope/api/trace?id=t1")?.body_text())
+        let line = made ?? Timeline { rows: [], cut: false }
+        assert line.rows.len() == 3
+        assert line.rows[0].kind == "request"
+        assert line.rows[1].title == "http:matched"
+        assert line.rows[2].title == "Boom"
+        assert ask("/telescope/api/trace")?.body_text() == "{\"rows\":[],\"cut\":false}"
+    }
+}
+
+test "text from strangers comes back as the same text, as JSON" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        let evil = "</script><img src=x onerror=alert(1)>\"'\\\u{202e}\n\u{0}é"
+        artery.diagnostics.emit(evil, evil, .None) { => [artery.diagnostics.text(evil, evil)] }
+        boom(evil, evil)
+        let response = ask("/telescope/api/entries")?
+        assert (response.get_header("content-type") ?? "").starts_with("application/json")
+        assert response.get_header("x-content-type-options") == Option.Some("nosniff")
+        let made: Option<Listing> = try std.json.decode<Listing>(response.body_text())
+        let list = made ?? Listing { rows: [], more: false }
+        assert list.rows.len() == 2
+        assert list.rows[0].trace == evil
+        assert list.rows[1].title == "$evil:$evil"
+    }
+}
+
+test "long text is cut between characters" {
+    assert clip("abc", 3) == "abc"
+    assert clip("ab🩸", 3) == "ab…"
+    assert clip("éé", 1) == "…"
+}
+
+test "the page holds no data and allows only its own style and script" {
+    provide { std.sys.Clock.Fixed, artery.diagnostics.Events.Silent, artery.telescope.Recorder.Memory(artery.telescope.Telescope.new(), artery.telescope.DiagnosticsWatcher.new()) } {
+        boom("secret of the recording", "t")
+        let response = ask("/telescope")?
+        let html = response.body_text()
+        assert !html.contains("secret of the recording")
+        let policy = response.get_header("content-security-policy") ?? ""
+        assert policy.starts_with("default-src 'none'; script-src 'sha256-")
+        assert !policy.contains("unsafe")
+        assert policy.contains(hash(SCRIPT))
+        assert html.contains("<script>$SCRIPT</script>")
+        // One script and one style: a second of either would not run.
+        assert html.split("<script").len() == 2
+        assert html.split("<style").len() == 2
+        assert !html.contains("style=\"")
+        assert !SCRIPT.contains("innerHTML")
+        assert response.get_header("x-frame-options") == Option.Some("DENY")
+        assert response.get_header("cache-control") == Option.Some("no-store")
+    }
+}

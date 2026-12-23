@@ -34,20 +34,20 @@ fn read_settings() -> Settings needs { std.sys.Env } fails { Refused } {
 }
 
 /// The documentation at `/docs`, written from the controller.
-fn docs() -> artery.controller.Docs {
+fn docs() -> artery.Docs {
     let info = artery.openapi.Info { title: "Blog", version: "1.0.0", description: "A small blog on Artery." }
     let token = artery.openapi.Scheme.bearer("token")
-    let made: Option<artery.controller.Docs> = try artery.controller.Docs.new(info, [token], artery.controller.operations([Posts.endpoints()]))
+    let made: Option<artery.Docs> = try artery.Docs.new(info, [token], artery.operations([Posts.endpoints()]))
     assert made.is_some()
-    made ?? artery.controller.Docs { document: "", title: "" }
+    made ?? artery.Docs { document: "", title: "" }
 }
 
-fn routes(docs: artery.controller.Docs) -> artery.http.Router {
+fn routes(docs: artery.Docs) -> artery.http.Router {
     let router = artery.http.Router.new()
     router.add(artery.http.Route.get("/health", artery.http.by_name).as("health"))
     router.add(artery.http.Route.get("/graphql", artery.http.by_name).as("playground"))
     router.add(artery.http.Route.get("/traces/:id", artery.http.by_name).as("traces.show"))
-    let added = try artery.controller.add_to(mut router, [Posts.endpoints(), artery.graphql.endpoints()])
+    let added = try artery.add_to(mut router, [Posts.endpoints(), BlogApi.endpoints()])
     docs.add_to(mut router)
     let committed = try router.commit()
     assert added.is_ok() && committed.is_ok()
@@ -56,7 +56,7 @@ fn routes(docs: artery.controller.Docs) -> artery.http.Router {
 
 /// What Telescope saw of one request.
 fn show_trace(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } fails { artery.controller.Failure } {
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } fails { artery.Failure } {
     let _ = authenticate(ctx)?
     let seen: Vec<str> = []
     for entry in artery.telescope.Recorder.by_trace(ctx.param_or("id", "")) {
@@ -66,19 +66,19 @@ fn show_trace(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
 }
 
 /// The same posts as the controller's, as a GraphQL API.
-fn answer_graphql(api: artery.graphql.Api, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio, ListCache, artery.diagnostics.Events } fails { artery.controller.Failure } {
+fn answer_graphql(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, ListCache, artery.diagnostics.Events } fails { artery.Failure } {
     let viewer = viewer_of(ctx)?
     let id: Option<str> = match viewer { .Some(user_id) => .Some("$user_id"), .None => .None }
     let answer = provide { BlogGraph(viewer) } {
-        artery.graphql.handle_as(ctx, api, artery.graphql.Viewer { id }) { op, input => try BlogApi.resolve(op, input) }
+        BlogApi.handle_as(ctx, artery.graphql.Viewer { id })
     }
     // Only somebody signed in can have changed the list.
     if viewer.is_some() { ListCache.clear() }
-    answer ?? artery.controller.not_found()
+    answer ?? artery.not_found()
 }
 
-fn handle(api: artery.graphql.Api, docs: artery.controller.Docs, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+fn handle(docs: artery.Docs, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
     needs { Posts, ListCache, sql.Db, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
     if Posts.handle(ctx) is .Some(response) { return response.clone() }
     if docs.handle(ctx) is .Some(response) { return response.clone() }
@@ -86,11 +86,11 @@ fn handle(api: artery.graphql.Api, docs: artery.controller.Docs, ctx: artery.htt
         match ctx.route_name() {
             "health" => artery.http.HttpResponse.new().ok("ok")
             "playground" => artery.http.HttpResponse.new().header("content-type", "text/html; charset=utf-8").send(artery.graphql.playground("/graphql"))
-            "graphql.answer" => answer_graphql(api, ctx)?
+            "graphql.answer" => answer_graphql(ctx)?
             "traces.show" => show_trace(ctx)?
-            _ => artery.controller.not_found()
+            _ => artery.not_found()
         }
-    } catch { failure => artery.controller.failed(failure) }
+    } catch { failure => artery.failed(failure) }
 }
 
 @derive(std.Json)
@@ -102,25 +102,43 @@ struct Unrouted { errors: Vec<Reason> }
 layer BlogSite: artery.server.Site
     needs { ListCache, sql.Db, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
     let limiter: std.sync.Mutex<artery.limiter.MemoryStore> = comment_limiter()
-    let docs: artery.controller.Docs = docs()
+    let docs: artery.Docs = docs()
     let router: artery.http.Router = routes(docs)
-    let api: artery.graphql.Api = BlogApi.graphql()
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
         let context = artery.server.context_of(request, std.sys.Clock.now())
         let trace_id = context.trace_id.clone()
-        let result = provide { artery.context.Scope.With(context) } {
-            provide { PostsLive(limiter) } {
-                router.dispatch_with(request) { ctx => handle(api, docs, ctx) }
-            }
+        // The dashboard at `/telescope`, and one `request` entry for everything else.
+        artery.telescope.ui.watch(request, trace_id, dashboard()) { =>
+            respond(request, context, router, limiter, docs).header("x-trace-id", trace_id)
         }
-        // The router's own 404 and 405 are plain text.
-        let response = if result.matched { result.response.clone() } else {
-            let why = if result.status == 405 { "this route does not take that method" } else { "not found" }
-            result.response.clone().json(Unrouted { errors: [Reason { message: why }] })
-        }
-        response.header("x-trace-id", trace_id)
     }
+}
+
+/// The answer of the app, under the request's own trace.
+fn respond(
+    request: artery.http.HttpRequest,
+    context: artery.context.Context,
+    router: artery.http.Router,
+    limiter: std.sync.Mutex<artery.limiter.MemoryStore>,
+    docs: artery.Docs,
+) -> artery.http.HttpResponse
+    needs { ListCache, sql.Db, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
+    let result = provide { artery.context.Scope.With(context.clone()) } {
+        provide { PostsController(limiter) } {
+            router.dispatch_with(request) { ctx => handle(docs, ctx) }
+        }
+    }
+    if result.matched { return result.response.clone() }
+    // The router's own 404 and 405 are plain text.
+    let why = if result.status == 405 { "this route does not take that method" } else { "not found" }
+    result.response.clone().json(Unrouted { errors: [Reason { message: why }] })
+}
+
+/// Who sees what Telescope recorded: whoever is at this machine, as the server listens nowhere
+/// else. A blog on the internet would ask who is signed in instead.
+fn dashboard() -> artery.telescope.ui.Config {
+    artery.telescope.ui.Config { access: .Local, clear: true, skip: ["/health"] }
 }
 
 /// Serve until told to stop. Answers what went wrong, if anything did.
@@ -132,7 +150,7 @@ fn serve(settings: Settings) -> Option<str> needs { sql.Db, std.sys.Host, artery
     } {
         try {
             artery.server.serve(settings.port, artery.server.Options {}, { port =>
-                std.sys.Stdio.eprintln("blog: http://127.0.0.1:$port, stored in ${settings.database}")
+                std.sys.Stdio.eprintln("blog: http://127.0.0.1:$port, stored in ${settings.database}, dashboard at /telescope")
             })?
             .None
         } catch {

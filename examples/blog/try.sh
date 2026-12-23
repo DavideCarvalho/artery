@@ -120,7 +120,7 @@ expect "its author does" 200 "$(status "${ada[@]}" "$url/posts/not-yet")"
 # Documentation
 has "the docs page opens" 'api-reference' "$(req "$url/docs")"
 document=$(req "$url/openapi.json")
-has "every route is described" '"operationId":"posts.comment"' "$document"
+has "every route is described" '"operationId":"posts.add_comment"' "$document"
 has "with its rules" '"maxLength":120' "$document"
 has "and what it needs" '"security":[{"token":[]}]' "$document"
 
@@ -138,6 +138,16 @@ has "the list knows the new post" 'from-graphql' "$(req "$url/posts")"
 has "a field that does not exist" 'Cannot query field' "$(gql '{ posts { nope } }')"
 has "the playground opens" 'GraphiQL.createFetcher' "$(req "$url/graphql")"
 expect "a body that is not GraphQL" 400 "$(status -X POST -d 'x' "$url/graphql")"
+
+# The dashboard
+has "the dashboard opens" '<title>Telescope' "$(req "$url/telescope")"
+seen=$(req "$url/telescope/api/entries?type=request&q=graphql&limit=1")
+has "it lists requests" '"title":"/graphql"' "$seen"
+has "it counts by route" '"route":"POST /posts/:slug/comments"' "$(req "$url/telescope/api/summary")"
+has "but not its own" '"rows":[]' "$(req "$url/telescope/api/entries?type=request&q=telescope")"
+expect "not through a proxy" 403 "$(status -H 'X-Forwarded-For: 203.0.113.9' "$url/telescope/api/entries")"
+expect "nor under another name" 403 "$(status -H 'Host: blog.example' "$url/telescope/api/entries")"
+expect "clearing needs the dashboard's header" 403 "$(status -X POST "$url/telescope/api/clear")"
 
 expect "an unknown route" '{"errors":[{"message":"not found"}]}' "$(req "$url/nope")"
 expect "a method the route does not take" 405 "$(status -X PATCH "$url/posts")"

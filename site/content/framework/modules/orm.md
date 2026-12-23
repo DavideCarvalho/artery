@@ -9,8 +9,8 @@ Package {
     name: "app"
     deps: [
         Dep {
-            name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery" }
+            name: "artery.all"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -18,11 +18,12 @@ Package {
     ]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery", "artery.chat"], caps: [.Random] }
-        Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
-        Grant { via: ["artery", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.web"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.orm"], caps: [.Clock] }
     ]
 }
 ```
@@ -142,6 +143,7 @@ N+1. Nothing loads by itself: reading a relation you did not ask for fails with
 | --- | --- |
 | `has_one`, `has_many`, `belongs_to`, `many_to_many`, `has_many_through` | Declare a relation |
 | `preload(relation)` | Bring every related row along |
+| `Book.author().each(books)?` | The parent of each, in order, with one query. For a GraphQL field |
 | `preload_where(relation, query)` | Bring some, in an order, with relations of their own |
 | `preload_count(relation)` | Bring only how many. Read it with `count_of(row)` |
 | `load_for(rows)` | Run the preloads of a query for rows you already have |
@@ -237,4 +239,4 @@ They use a database, so they need the native engine.
 
 ## Module layout
 
-Package `artery-orm` (implementation in `aggregates.blood`, `belongs_to.blood`, `bulk.blood`, `changes.blood`, `factory.blood`, `fake.blood`, `has_one.blood`, `many.blood`, `many_to_many.blood`, `model.blood`, `paginate.blood`, `persist.blood`, `preload.blood`, `query.blood`, `related.blood`, `relations.blood`, `schema.blood`, `seeder.blood`, `through.blood`, `transaction.blood`, `trash.blood`, `upsert.blood`; tests in `aggregates_tests.blood`, `bulk_tests.blood`, `changes_tests.blood`, `core_tests.blood`, `factory_tests.blood`, `fake_tests.blood`, `integration_tests.blood`, `many_tests.blood`, `models_tests.blood`, `paginate_tests.blood`, `preload_tests.blood`, `relations_belongs_to_tests.blood`, `relations_has_one_tests.blood`, `relations_many_to_many_tests.blood`, `relations_related_tests.blood`, `relations_through_tests.blood`, `schema_tests.blood`, `seeder_tests.blood`, `transaction_tests.blood`, `trash_tests.blood`, `upsert_tests.blood`).
+Package `artery-orm` (implementation in `aggregates.blood`, `belongs_to.blood`, `bulk.blood`, `changes.blood`, `derive.blood`, `factory.blood`, `fake.blood`, `has_one.blood`, `many.blood`, `many_to_many.blood`, `model.blood`, `paginate.blood`, `persist.blood`, `preload.blood`, `query.blood`, `records.blood`, `related.blood`, `relations.blood`, `schema.blood`, `seeder.blood`, `through.blood`, `transaction.blood`, `trash.blood`, `upsert.blood`, `watched.blood`; tests in `aggregates_tests.blood`, `bulk_tests.blood`, `changes_tests.blood`, `core_tests.blood`, `factory_tests.blood`, `fake_tests.blood`, `integration_tests.blood`, `many_tests.blood`, `models_tests.blood`, `paginate_tests.blood`, `preload_tests.blood`, `relations_belongs_to_tests.blood`, `relations_has_one_tests.blood`, `relations_many_to_many_tests.blood`, `relations_related_tests.blood`, `relations_through_tests.blood`, `schema_tests.blood`, `seeder_tests.blood`, `transaction_tests.blood`, `trash_tests.blood`, `upsert_tests.blood`, `watched_tests.blood`).

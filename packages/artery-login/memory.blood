@@ -1,0 +1,239 @@
+namespace artery.login
+
+/// Accounts in memory, for tests and trying things out. Make one before the server starts and give
+/// it to `LoginStore.Memory` on each thread. It is all lost when the process stops.
+pub struct MemoryLogins {
+    state: std.sync.Mutex<Tables>
+}
+
+/// Drop the accounts. Call it when the threads that use them have stopped.
+pub fn MemoryLogins.close(move logins: MemoryLogins) {
+    let MemoryLogins { state } = move logins
+    let _ = state.into_inner()
+}
+
+struct Kept {
+    row: LimitRow
+    expires_ms: u64
+}
+
+struct Tables {
+    users: Map<u64, UserRow>
+    emails: Map<str, u64>
+    next_id: u64
+    sessions: Map<str, SessionRow>
+    tokens: Map<str, TokenRow>
+    limits: Map<str, Kept>
+}
+
+pub fn MemoryLogins.new() -> MemoryLogins {
+    MemoryLogins {
+        state: std.sync.Mutex.new(Tables {
+            users: Map.new(), emails: Map.new(), next_id: 0, sessions: Map.new(), tokens: Map.new(), limits: Map.new()
+        })
+    }
+}
+
+/// An e-mail holds no line break, so this cannot be two pairs.
+fn limit_key(subject: str, source: str) -> str { "$subject\n$source" }
+
+fn copy_user(u: UserRow) -> UserRow {
+    UserRow { id: u.id, email: u.email.clone(), password_hash: u.password_hash.clone(), version: u.version, confirmed: u.confirmed }
+}
+
+fn copy_session(s: SessionRow) -> SessionRow {
+    SessionRow { hash: s.hash.clone(), user_id: s.user_id, version: s.version, created_ms: s.created_ms, seen_ms: s.seen_ms, expires_ms: s.expires_ms }
+}
+
+fn copy_token(t: TokenRow) -> TokenRow {
+    TokenRow { hash: t.hash.clone(), user_id: t.user_id, kind: t.kind.clone(), version: t.version, created_ms: t.created_ms, expires_ms: t.expires_ms }
+}
+
+fn Tables.create(mut t: Tables, email: str, password_hash: str) -> Option<u64> {
+    if t.emails.contains(email) { return .None }
+    t.next_id += 1
+    let id = t.next_id
+    t.emails.insert(email.clone(), id)
+    t.users.insert(id, UserRow { id, email: email.clone(), password_hash: password_hash.clone(), version: 1, confirmed: false })
+    .Some(id)
+}
+
+fn Tables.user(t: Tables, id: u64) -> Option<UserRow> {
+    match t.users.get_view(id) {
+        .Some(u) => .Some(copy_user(u))
+        .None => .None
+    }
+}
+
+fn Tables.by_email(t: Tables, email: str) -> Option<UserRow> {
+    let .Some(id) = t.emails.lookup(email) else { return .None }
+    t.user(id)
+}
+
+/// Change the account if it is at `version`.
+priv fn Tables.change(mut t: Tables, id: u64, version: u64, password_hash: Option<str>, confirmed: bool, next: bool) -> bool {
+    let .Some(u) = t.user(id) else { return false }
+    if u.version != version { return false }
+    if password_hash is .Some(hash) { u.password_hash = hash.clone() }
+    if confirmed { u.confirmed = true }
+    if next { u.version += 1 }
+    t.users.insert(id, u)
+    true
+}
+
+fn Tables.session(t: Tables, hash: str) -> Option<SessionRow> {
+    match t.sessions.get_view(hash) {
+        .Some(s) => .Some(copy_session(s))
+        .None => .None
+    }
+}
+
+fn Tables.touch(mut t: Tables, hash: str, seen_ms: u64) {
+    let .Some(s) = t.session(hash) else { return }
+    s.seen_ms = seen_ms
+    t.sessions.insert(hash.clone(), s)
+}
+
+fn Tables.drop_sessions(mut t: Tables, user_id: u64) {
+    let gone: Vec<str> = []
+    for hash in t.sessions.keys_view() {
+        if t.sessions.get_view(hash) is .Some(s) && s.user_id == user_id { gone.push(hash.clone()) }
+    }
+    for hash in gone { let _ = t.sessions.remove(hash) }
+}
+
+fn Tables.drop_tokens(mut t: Tables, user_id: u64) {
+    let gone: Vec<str> = []
+    for hash in t.tokens.keys_view() {
+        if t.tokens.get_view(hash) is .Some(row) && row.user_id == user_id { gone.push(hash.clone()) }
+    }
+    for hash in gone { let _ = t.tokens.remove(hash) }
+}
+
+fn Tables.new_password(mut t: Tables, id: u64, version: u64, password_hash: str) -> bool {
+    if !t.change(id, version, .Some(password_hash.clone()), true, true) { return false }
+    t.drop_sessions(id)
+    t.drop_tokens(id)
+    true
+}
+
+fn Tables.token(t: Tables, hash: str) -> Option<TokenRow> {
+    match t.tokens.get_view(hash) {
+        .Some(row) => .Some(copy_token(row))
+        .None => .None
+    }
+}
+
+fn Tables.limit(t: Tables, key: str) -> Option<LimitRow> {
+    match t.limits.get_view(key) {
+        .Some(kept) => .Some(LimitRow { data: kept.row.data.clone(), version: kept.row.version })
+        .None => .None
+    }
+}
+
+fn Tables.save_limit(mut t: Tables, key: str, data: str, version: u64, expires_ms: u64) -> bool {
+    let stored: u64 = match t.limits.get_view(key) {
+        .Some(kept) => kept.row.version
+        .None => 0
+    }
+    if stored != version { return false }
+    t.limits.insert(key.clone(), Kept { row: LimitRow { data: data.clone(), version: version + 1 }, expires_ms })
+    true
+}
+
+fn Tables.purge(mut t: Tables, now_ms: u64) {
+    let sessions: Vec<str> = []
+    for key in t.sessions.keys_view() {
+        if t.sessions.get_view(key) is .Some(row) && row.expires_ms <= now_ms { sessions.push(key.clone()) }
+    }
+    for key in sessions { let _ = t.sessions.remove(key) }
+    let tokens: Vec<str> = []
+    for key in t.tokens.keys_view() {
+        if t.tokens.get_view(key) is .Some(row) && row.expires_ms <= now_ms { tokens.push(key.clone()) }
+    }
+    for key in tokens { let _ = t.tokens.remove(key) }
+    let limits: Vec<str> = []
+    for key in t.limits.keys_view() {
+        if t.limits.get_view(key) is .Some(kept) && kept.expires_ms <= now_ms { limits.push(key.clone()) }
+    }
+    for key in limits { let _ = t.limits.remove(key) }
+}
+
+/// `LoginStore` over `MemoryLogins`.
+pub layer LoginStore.Memory(logins: MemoryLogins): LoginStore {
+    fn create_user(email: str, password_hash: str, _now_ms: u64) -> Option<u64> fails { StoreError } {
+        create_in(logins.state, email, password_hash)
+    }
+    fn user_by_email(email: str) -> Option<UserRow> fails { StoreError } { by_email_in(logins.state, email) }
+    fn user_by_id(id: u64) -> Option<UserRow> fails { StoreError } { logins.state.with({ mut t => t.user(id) }) }
+    fn set_password(id: u64, version: u64, password_hash: str) -> bool fails { StoreError } {
+        password_in(logins.state, id, version, password_hash)
+    }
+    fn rehash(id: u64, version: u64, password_hash: str) -> () fails { StoreError } {
+        rehash_in(logins.state, id, version, password_hash)
+    }
+    fn confirm(id: u64, version: u64) -> () fails { StoreError } {
+        let _ = logins.state.with({ mut t => t.change(id, version, .None, true, false) })
+    }
+    fn add_session(session: SessionRow) -> () fails { StoreError } { add_session_in(logins.state, session) }
+    fn session(hash: str) -> Option<SessionRow> fails { StoreError } { session_in(logins.state, hash) }
+    fn touch_session(hash: str, seen_ms: u64) -> () fails { StoreError } { touch_in(logins.state, hash, seen_ms) }
+    fn delete_session(hash: str) -> () fails { StoreError } { delete_session_in(logins.state, hash) }
+    fn delete_sessions(user_id: u64) -> () fails { StoreError } {
+        logins.state.with({ mut t => t.drop_sessions(user_id) })
+    }
+    fn add_token(token: TokenRow) -> () fails { StoreError } { add_token_in(logins.state, token) }
+    fn token(hash: str) -> Option<TokenRow> fails { StoreError } { token_in(logins.state, hash) }
+    fn take_token(hash: str) -> Option<TokenRow> fails { StoreError } { take_in(logins.state, hash) }
+    fn limit(subject: str, source: str) -> Option<LimitRow> fails { StoreError } { limit_in(logins.state, subject, source) }
+    fn save_limit(subject: str, source: str, data: str, version: u64, expires_ms: u64) -> bool fails { StoreError } {
+        save_limit_in(logins.state, subject, source, data, version, expires_ms)
+    }
+    fn delete_limit(subject: str, source: str) -> () fails { StoreError } { delete_limit_in(logins.state, subject, source) }
+    fn purge(now_ms: u64) -> () fails { StoreError } { logins.state.with({ mut t => t.purge(now_ms) }) }
+}
+
+// Named functions: the compiler refuses some of these closures inside a fallible operation.
+
+fn create_in(state: std.sync.Mutex<Tables>, email: str, password_hash: str) -> Option<u64> {
+    state.with({ mut t => t.create(email, password_hash) })
+}
+fn by_email_in(state: std.sync.Mutex<Tables>, email: str) -> Option<UserRow> {
+    state.with({ mut t => t.by_email(email) })
+}
+fn password_in(state: std.sync.Mutex<Tables>, id: u64, version: u64, password_hash: str) -> bool {
+    state.with({ mut t => t.new_password(id, version, password_hash) })
+}
+fn rehash_in(state: std.sync.Mutex<Tables>, id: u64, version: u64, password_hash: str) {
+    let _ = state.with({ mut t => t.change(id, version, .Some(password_hash.clone()), false, false) })
+}
+fn add_session_in(state: std.sync.Mutex<Tables>, session: SessionRow) {
+    state.with({ mut t => t.sessions.insert(session.hash.clone(), copy_session(session)) })
+}
+fn session_in(state: std.sync.Mutex<Tables>, hash: str) -> Option<SessionRow> {
+    state.with({ mut t => t.session(hash) })
+}
+fn touch_in(state: std.sync.Mutex<Tables>, hash: str, seen_ms: u64) {
+    state.with({ mut t => t.touch(hash, seen_ms) })
+}
+fn delete_session_in(state: std.sync.Mutex<Tables>, hash: str) {
+    state.with({ mut t => { let _ = t.sessions.remove(hash) } })
+}
+fn add_token_in(state: std.sync.Mutex<Tables>, token: TokenRow) {
+    state.with({ mut t => t.tokens.insert(token.hash.clone(), copy_token(token)) })
+}
+fn token_in(state: std.sync.Mutex<Tables>, hash: str) -> Option<TokenRow> {
+    state.with({ mut t => t.token(hash) })
+}
+fn take_in(state: std.sync.Mutex<Tables>, hash: str) -> Option<TokenRow> {
+    state.with({ mut t => t.tokens.remove(hash) })
+}
+fn limit_in(state: std.sync.Mutex<Tables>, subject: str, source: str) -> Option<LimitRow> {
+    state.with({ mut t => t.limit(limit_key(subject, source)) })
+}
+fn save_limit_in(state: std.sync.Mutex<Tables>, subject: str, source: str, data: str, version: u64, expires_ms: u64) -> bool {
+    state.with({ mut t => t.save_limit(limit_key(subject, source), data, version, expires_ms) })
+}
+fn delete_limit_in(state: std.sync.Mutex<Tables>, subject: str, source: str) {
+    state.with({ mut t => { let _ = t.limits.remove(limit_key(subject, source)) } })
+}

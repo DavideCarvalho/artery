@@ -1,0 +1,382 @@
+namespace artery.web
+
+// What a web app owes a browser: which other sites may read it (CORS), which may make it
+// do things (CSRF), and the headers that narrow what a page can be used for.
+
+/// Why the settings were refused. They are checked when they are made, at start.
+@derive(Eq, Show)
+pub enum WebError {
+    /// Not `scheme://host` or `scheme://host:port`.
+    Origin { origin: str }
+    /// Any site with the visitor's cookies is no protection at all.
+    CredentialsWithAnyOrigin
+}
+
+/// Which pages of other sites may read this one's answers.
+pub struct Cors {
+    priv origins: Vec<str>
+    priv any: bool = false
+    priv with_credentials: bool = false
+    priv allowed_methods: Vec<str> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
+    priv allowed_headers: Vec<str> = ["content-type", "authorization", "x-csrf-token", "x-request-id"]
+    priv exposed: Vec<str> = []
+    priv max_age_seconds: u64 = 600
+}
+
+/// The origins allowed, as browsers send them: `https://app.example.com`, or `*` for any.
+pub fn Cors.new(origins: Vec<str>) -> Cors fails { WebError } {
+    let kept: Vec<str> = []
+    let any = false
+    for origin in origins {
+        if origin == "*" { any = true }
+        else { kept.push(checked_origin(origin)?) }
+    }
+    Cors { origins: kept, any }
+}
+
+/// Let those pages send and receive cookies. Refused with `*`.
+pub fn Cors.credentials(move c: Cors) -> Cors fails { WebError } {
+    if c.any { fail WebError.CredentialsWithAnyOrigin }
+    c.with_credentials = true
+    c
+}
+
+pub fn Cors.methods(move c: Cors, methods: Vec<str>) -> Cors {
+    c.allowed_methods = methods.clone()
+    c
+}
+
+/// The request headers they may set, besides those any page may. `*` allows any.
+pub fn Cors.headers(move c: Cors, headers: Vec<str>) -> Cors {
+    c.allowed_headers = headers.clone()
+    c
+}
+
+/// The response headers their scripts may read.
+pub fn Cors.expose(move c: Cors, headers: Vec<str>) -> Cors {
+    c.exposed = headers.clone()
+    c
+}
+
+/// How long a browser remembers a preflight.
+pub fn Cors.max_age(move c: Cors, seconds: u64) -> Cors {
+    c.max_age_seconds = seconds
+    c
+}
+
+priv fn Cors.allows(c: Cors, origin: str) -> bool { c.any || c.origins.contains(origin.clone()) }
+
+/// `scheme://host[:port]` in lower case, without a path.
+priv fn checked_origin(origin: str) -> str fails { WebError } {
+    let bad = WebError.Origin { origin: origin.clone() }
+    let at: u64 = origin.find("://") ?? 0
+    if at == 0 || at + 3 >= origin.len() { fail bad }
+    for i in 0..origin.len() {
+        let c = origin.byte(i)
+        if c <= 32 || c >= 127 || c == 42 || c == 44 || c == 64 || c == 35 || c == 63 { fail bad }
+        if c == 47 && i != at + 1 && i != at + 2 { fail bad }
+    }
+    lower(origin)
+}
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { out.push_byte(std.text.ascii_lower(text.byte(i))) }
+    out.view_of().to_str() ?? ""
+}
+
+/// The policy of an app. `Web.new()` has the safe defaults: no other origin, state changed
+/// only by this site's own pages, and the security headers.
+pub struct Web {
+    priv sharing: Vec<Cors> = []
+    priv trusted: Vec<str> = []
+    priv open: Vec<str> = []
+    priv tokens: bool = false
+    priv extra: Vec<(str, str)> = []
+}
+
+pub fn Web.new() -> Web { Web {} }
+
+pub fn Web.cors(move w: Web, cors: Cors) -> Web {
+    w.sharing = [cors.clone()]
+    w
+}
+
+/// Another origin that may change state, such as this site's public address when a proxy
+/// rewrites `Host`.
+pub fn Web.trust(move w: Web, origin: str) -> Web fails { WebError } {
+    w.trusted.push(checked_origin(origin)?)
+    w
+}
+
+/// Also ask for a token on every POST an HTML form could send. Put `form_token` in each form.
+pub fn Web.forms(move w: Web) -> Web {
+    w.tokens = true
+    w
+}
+
+/// Do not check requests to `path`: it, or everything below it when it ends in `/*`. For
+/// what other sites are meant to post to, such as the return of a payment page. Whoever
+/// answers there must not act on cookies.
+pub fn Web.exempt(move w: Web, path: str) -> Web {
+    w.open.push(path.clone())
+    w
+}
+
+/// Send `name: value` on every answer, in place of the default of that name. An empty
+/// `value` drops the default. An answer that sets the header itself keeps its own.
+pub fn Web.header(move w: Web, name: str, value: str) -> Web {
+    w.extra.push((lower(name), value.clone()))
+    w
+}
+
+/// `Strict-Transport-Security`: browsers then refuse plain HTTP to this host for
+/// `seconds`. It cannot be taken back, so it is off until asked for.
+pub fn Web.hsts(move w: Web, seconds: u64) -> Web {
+    w.header("strict-transport-security", "max-age=$seconds; includeSubDomains")
+}
+
+priv fn defaults() -> Vec<(str, str)> {
+    [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "strict-origin-when-cross-origin"),
+        ("cross-origin-opener-policy", "same-origin-allow-popups"),
+        ("content-security-policy", "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"),
+    ]
+}
+
+/// The answer the request gets without reaching the app, if any: to a browser's preflight,
+/// or to a request that another site may not make. Ask it first, for every request.
+///
+/// It also hands this request's headers to the server, so that an answer sent in pieces
+/// (`artery.http.stream`), whose head leaves before `after` sees it, has them too. Hence
+/// `artery.http.Outlet`: provide `artery.http.Outlet.Whole` where nothing else does.
+pub fn Web.before(w: Web, request: artery.http.HttpRequest) -> Option<artery.http.HttpResponse> needs { artery.http.Outlet } {
+    artery.http.Outlet.cover(w.head_of(request))
+    if preflight(w, request) is .Some(answer) { return .Some(w.after(request, move answer)) }
+    let .Some(why) = refusal(w, request) else { return .None }
+    .Some(w.after(request, artery.http.HttpResponse.new().status(403).text(why)))
+}
+
+/// Add the headers to the app's answer. Give it every answer.
+pub fn Web.after(w: Web, request: artery.http.HttpRequest, move response: artery.http.HttpResponse) -> artery.http.HttpResponse {
+    w.stamp(request).apply(move response)
+}
+
+/// The headers one request's answer gets.
+priv struct Stamp {
+    /// Added where the answer has none of that name.
+    priv missing: Vec<(str, str)> = []
+    /// Set whatever the answer says.
+    priv forced: Vec<(str, str)> = []
+    priv vary: bool = false
+}
+
+priv fn Web.stamp(w: Web, request: artery.http.HttpRequest) -> Stamp {
+    let missing: Vec<(str, str)> = []
+    for (name, value) in defaults() {
+        let replaced = false
+        for (other, _) in w.extra { if other == name { replaced = true } }
+        if !replaced { missing.push((name.clone(), value.clone())) }
+    }
+    for (name, value) in w.extra {
+        if !value.is_empty() { missing.push((name.clone(), value.clone())) }
+    }
+    let forced: Vec<(str, str)> = []
+    for cors in w.sharing {
+        let .Some(origin) = request.header("origin") else { continue }
+        if !cors.allows(lower(origin)) { continue }
+        forced.push(("access-control-allow-origin", if cors.any { "*" } else { origin }))
+        if cors.with_credentials { forced.push(("access-control-allow-credentials", "true")) }
+        if !cors.exposed.is_empty() { forced.push(("access-control-expose-headers", std.text.join(cors.exposed, ", "))) }
+    }
+    Stamp { missing, forced, vary: !w.sharing.is_empty() }
+}
+
+priv fn Stamp.apply(s: Stamp, move response: artery.http.HttpResponse) -> artery.http.HttpResponse {
+    let out = response
+    for (name, value) in s.missing {
+        if !out.has_header(name) { out = out.header(name, value) }
+    }
+    for (name, value) in s.forced { out = out.header(name, value) }
+    if s.vary { out = add_vary(out, "Origin") }
+    out
+}
+
+priv fn Web.head_of(w: Web, request: artery.http.HttpRequest) -> artery.http.Headers {
+    let stamp = w.stamp(request)
+    let out = artery.http.Headers.new()
+    for (name, value) in stamp.missing { out.set(name, value) }
+    for (name, value) in stamp.forced { out.set(name, value) }
+    if stamp.vary { out.add("vary", "Origin") }
+    out
+}
+
+/// Add `name` to `Vary` once, keeping what is there.
+priv fn add_vary(move response: artery.http.HttpResponse, name: str) -> artery.http.HttpResponse {
+    let held: str = std.text.join(response.get_headers().get_all("vary"), ", ")
+    for one in held.split(",") {
+        let listed: str = one.trim().clone()
+        if listed.eq_ignore_ascii_case(name) || listed == "*" { return response }
+    }
+    let value: str = if held.is_empty() { name.clone() } else { "$held, $name" }
+    response.header("vary", value)
+}
+
+priv fn preflight(w: Web, request: artery.http.HttpRequest) -> Option<artery.http.HttpResponse> {
+    if request.intended() != "OPTIONS" || w.sharing.is_empty() { return .None }
+    let .Some(origin) = request.header("origin") else { return .None }
+    let .Some(method) = request.header("access-control-request-method") else { return .None }
+    let cors = w.sharing[0].clone()
+    let asked: Vec<str> = []
+    for one in (request.header("access-control-request-headers") ?? "").split(",") {
+        let name = lower(one.trim())
+        if !name.is_empty() { asked.push(name) }
+    }
+    let any_header = cors.allowed_headers.contains("*")
+    let allowed = cors.allows(lower(origin)) && cors.allowed_methods.contains(method)
+    let known: Vec<str> = []
+    for name in cors.allowed_headers { known.push(lower(name)) }
+    for name in asked {
+        // The headers every page may send need no permission.
+        if !any_header && !known.contains(name) && name != "accept" && name != "accept-language" && name != "content-language" {
+            allowed = false
+        }
+    }
+    let out = artery.http.HttpResponse.new().header("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+    if !allowed { return .Some(out.status(403).text("not allowed from this origin")) }
+    out = out.status(204)
+        .header("access-control-allow-methods", std.text.join(cors.allowed_methods, ", "))
+        .header("access-control-max-age", "${cors.max_age_seconds}")
+    let listed: str = if any_header { std.text.join(asked, ", ") } else { std.text.join(cors.allowed_headers, ", ") }
+    if !listed.is_empty() { out = out.header("access-control-allow-headers", listed) }
+    .Some(out)
+}
+
+/// Why this request may not change anything, if it may not.
+priv fn refusal(w: Web, request: artery.http.HttpRequest) -> Option<str> {
+    // The method sent, not the one a form field claims.
+    let method: str = request.intended()
+    if method == "GET" || method == "HEAD" || method == "OPTIONS" { return .None }
+    let path: str = request.pathname()
+    for open in w.open {
+        if open.ends_with("/*") {
+            let below: str = open[0..open.len() - 1].clone()
+            if path.starts_with(below) && !path.contains("/.") { return .None }
+        } else if path == open {
+            return .None
+        }
+    }
+    if !from_here(w, request) { return .Some("cross-site request refused") }
+    if w.tokens && method == "POST" && form_can_send(request) && !token_matches(request) {
+        return .Some("the form's token is missing or wrong; reload the page and try again")
+    }
+    .None
+}
+
+/// `Sec-Fetch-Site`, then `Origin`. Browsers set both and no script can.
+priv fn from_here(w: Web, request: artery.http.HttpRequest) -> bool {
+    let site = request.header("sec-fetch-site")
+    if site == .Some("same-origin") || site == .Some("none") { return true }
+    let .Some(sent) = request.header("origin") else {
+        // Neither header: not a browser of the last years, so no cookies were lent to
+        // somebody else's page.
+        return site.is_none()
+    }
+    let origin = lower(sent)
+    if w.trusted.contains(origin.clone()) { return true }
+    for cors in w.sharing {
+        // An origin that may read with cookies may write with them. One that may only
+        // read without them may write only without them.
+        if !cors.any && cors.allows(origin) && (cors.with_credentials || request.header("cookie").is_none()) { return true }
+        // A token a script had to put there. A browser attaches a `Basic` password by
+        // itself, so that one proves nothing.
+        if cors.any && request.header("cookie").is_none() && lower(request.header("authorization") ?? "").starts_with("bearer ") { return true }
+    }
+    if site.is_some() { return false }
+    let at: u64 = origin.find("://") ?? 0
+    if at == 0 { return false }
+    let authority: str = origin[at + 3..origin.len()].clone()
+    let .Some(host) = request.header("host") else { return false }
+    authority == lower(host)
+}
+
+/// The content types a page can post to another site without asking first.
+priv fn form_can_send(request: artery.http.HttpRequest) -> bool {
+    let kind: str = request.content_type() ?? ""
+    kind.is_empty() || kind == "application/x-www-form-urlencoded" || kind == "multipart/form-data" || kind == "text/plain"
+}
+
+priv fn on_loopback(request: artery.http.HttpRequest) -> bool {
+    let host: str = request.hostname() ?? ""
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+}
+
+/// `__Host-` cookies can only be set by this host over TLS, so a sibling site cannot plant
+/// one. A loopback address has no TLS.
+priv fn cookie_name(request: artery.http.HttpRequest) -> str {
+    if on_loopback(request) { "csrf" } else { "__Host-csrf" }
+}
+
+priv fn token_in_cookie(request: artery.http.HttpRequest) -> Option<str> {
+    let .Some(token) = request.raw_cookie(cookie_name(request)) else { return .None }
+    if token.len() != 64 { return .None }
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return .None }
+    }
+    .Some(token)
+}
+
+/// The token of the cookie, given back in the `_csrf` field of the form or the
+/// `x-csrf-token` header. Another site can send the cookie but cannot read it.
+priv fn token_matches(request: artery.http.HttpRequest) -> bool {
+    let .Some(expected) = token_in_cookie(request) else { return false }
+    let sent: str = match request.header("x-csrf-token") {
+        .Some(value) => value
+        .None => match request.body_data.get_cloned("_csrf") {
+            .Some(.Str(value)) => value
+            _ => return false
+        }
+    }
+    std.crypto.ct_eq(sent, expected)
+}
+
+/// The token for the forms of a page.
+pub struct FormToken {
+    pub value: str
+    priv cookie: str
+    priv secure: bool
+    priv fresh: bool
+}
+
+/// The visitor's token, made when they have none. Put `input()` in each form of the page
+/// and give the page's response to `keep`.
+pub fn form_token(request: artery.http.HttpRequest) -> FormToken needs { std.sys.Random } {
+    let secure = !on_loopback(request)
+    let cookie = cookie_name(request)
+    match token_in_cookie(request) {
+        .Some(value) => FormToken { value, cookie, secure, fresh: false }
+        .None => {
+            // A machine without randomness gives no token, and the form is then refused.
+            let random: Option<Vec<u8>> = try { std.sys.Random.bytes(32)? }
+            match move random {
+                .Some(found) => FormToken { value: std.enc.hex_str(found[0..found.len()]), cookie, secure, fresh: true }
+                .None => FormToken { value: "", cookie, secure, fresh: false }
+            }
+        }
+    }
+}
+
+/// The hidden field that sends the token back.
+pub fn FormToken.input(t: FormToken) -> str { "<input type=\"hidden\" name=\"_csrf\" value=\"${t.value}\">" }
+
+/// Set the cookie, when the visitor does not have it yet, and keep the page out of shared
+/// caches, since it holds their token.
+pub fn FormToken.keep(t: FormToken, move response: artery.http.HttpResponse) -> artery.http.HttpResponse {
+    let out = response.header("cache-control", "no-store")
+    if !t.fresh { return out }
+    let secure: str = if t.secure { "; Secure" } else { "" }
+    out.append("set-cookie", "${t.cookie}=${t.value}; Path=/; HttpOnly; SameSite=Lax$secure")
+}

@@ -14,8 +14,8 @@ Package {
     name: "app"
     deps: [
         Dep {
-            name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery" }
+            name: "artery.all"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -23,11 +23,12 @@ Package {
     ]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery", "artery.chat"], caps: [.Random] }
-        Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
-        Grant { via: ["artery", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.web"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.orm"], caps: [.Clock] }
     ]
 }
 ```
@@ -147,6 +148,7 @@ N+1. Nothing loads by itself: reading a relation you did not ask for fails with
 | --- | --- |
 | `has_one`, `has_many`, `belongs_to`, `many_to_many`, `has_many_through` | Declare a relation |
 | `preload(relation)` | Bring every related row along |
+| `Book.author().each(books)?` | The parent of each, in order, with one query. For a GraphQL field |
 | `preload_where(relation, query)` | Bring some, in an order, with relations of their own |
 | `preload_count(relation)` | Bring only how many. Read it with `count_of(row)` |
 | `load_for(rows)` | Run the preloads of a query for rows you already have |

@@ -1,27 +1,41 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.10.0 --name artery.lock --path packages/artery-lock'
+const GET = 'curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh'
+const NEW = 'artery new shop && cd shop && blood run'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 // What an app needs, and the modules that are the answer.
+// Code in one block, or in one tab for each part of it.
+function codeTabs(id, code, codeBlock, esc) {
+  if (typeof code === 'string') return codeBlock(code, 'blood')
+  // The controller is what people came to read; the rest is a tab away.
+  const open = Math.max(0, code.findIndex((c) => c.tab === 'Controller'))
+  const tabs = code.map((c, i) => `<button type="button" role="tab" id="${id}-tab-${i}" aria-controls="${id}-code-${i}" aria-selected="${i === open}"${i === open ? '' : ' tabindex="-1"'}>${esc(c.tab)}</button>`).join('')
+  const panels = code.map((c, i) => `<div role="tabpanel" id="${id}-code-${i}" aria-labelledby="${id}-tab-${i}"${i === open ? '' : ' hidden'}>${codeBlock(c.code, 'blood')}</div>`).join('')
+  return `<div class="code-tabs"><div class="code-tabs-list" role="tablist" aria-label="Parts of the code" data-tabs>${tabs}</div>${panels}</div>`
+}
+
 const NEEDS = [
   ['A database', ['orm', 'config-sql']],
-  ['Controllers', ['controller', 'validate', 'http', 'server']],
+  ['Controllers', ['controller', 'validate', 'http', 'server', 'web']],
   ['An API with docs', ['openapi', 'graphql', 'api', 'filter']],
   ['Pages', ['inertia', 'session']],
-  ['Login', ['authkit', 'hash']],
+  ['Login', ['login', 'login-sql', 'authkit', 'hash']],
+  ['E-mail', ['mail', 'mail-smtp']],
   ['Permissions', ['authz', 'authz-sql']],
   ['Payments', ['payments', 'payments-sql', 'payments-stripe']],
   ['Speed', ['cache', 'limiter', 'lock']],
-  ['Long-running work', ['durable', 'durable-sql', 'resilience']],
+  ['Work in the background', ['queue', 'queue-sql', 'durable', 'durable-sql', 'resilience']],
   ['Real time', ['websocket', 'sse', 'broadcast', 'collaboration']],
   ['Files and content', ['media', 'cms']],
   ['Safe releases', ['flags', 'flags-sql', 'config']],
   ['AI', ['ai', 'ai-anthropic', 'ai-openai', 'agent', 'mcp', 'chat', 'chat-sql']],
-  ['Answers at 3 a.m.', ['telescope', 'events']],
+  ['Answers at 3 a.m.', ['telescope-ui', 'telescope', 'events']],
 ]
 
 export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
+  // Two pages can be about one package.
+  const count = new Set(modules.map((m) => m.folder)).size
   const tabs = tour.stops
     .map((s, i) => `<button type="button" role="tab" id="tab-${s.id}" aria-controls="stop-${s.id}" aria-selected="${i === 0}"${i === 0 ? '' : ' tabindex="-1"'}>${esc(s.title)}</button>`)
     .join('')
@@ -30,7 +44,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
 
   const panels = tour.stops
     .map((s, i) => `<div class="stop" role="tabpanel" id="stop-${s.id}" aria-labelledby="tab-${s.id}"${i === 0 ? '' : ' hidden'}>
-        <div class="stop-code"><p class="stop-label">Your code</p>${codeBlock(s.code, 'blood')}</div>
+        <div class="stop-code"><p class="stop-label">Your code</p>${codeTabs(s.id, s.code, codeBlock, esc)}</div>
         <div class="stop-events"><p class="stop-label">What it published</p><ol class="stream">${s.events.map(eventLine).join('')}</ol><a class="more" href="docs/modules/${s.module}/">${esc(s.title)} reference</a></div>
       </div>`)
     .join('\n')
@@ -65,7 +79,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="hero-copy">
       <h1 class="hero-h1" id="hero-title"><span class="hero-title"><span class="hero-title-text" data-text="ARTERY">Artery</span></span>
       <span class="hero-tagline">the <em>framework</em> for Blood. <span class="uline">Batteries included</span>.</span></h1>
-      <p class="hero-lead">Controllers with validation, an ORM, API docs, GraphQL, WebSocket, auth, payments, cache, durable workflows and the rest of ${modules.length} modules. Written together, tested together, and they already know how to work with each other.</p>
+      <p class="hero-lead">Controllers with validation, an ORM, API docs, GraphQL, WebSocket, auth, payments, cache, durable workflows and the rest of ${count} modules. Written together, tested together, and they already know how to work with each other.</p>
       <div class="hero-cta">
         <a class="btn btn-red" href="docs/start/">Get started</a>
         <a class="btn btn-ghost" href="#modules">See the modules</a>
@@ -89,7 +103,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="lead-in">
       <h2 id="needs-title">What does your app need? <em>It's in there.</em></h2>
       <p>No afternoon spent comparing packages, and no glue between them. One framework, one version number, one place to look things up.</p>
-      <a class="more" href="#modules">All ${modules.length} modules</a>
+      <a class="more" href="#modules">All ${count} modules</a>
     </div>
     <ul class="needs-list">${needs}</ul>
   </div>
@@ -99,12 +113,12 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   <div class="wrap reader-grid">
     <div class="lead-in">
       <h2 id="controllers-title">Write a <em>controller.</em></h2>
-      <p>A route, what it takes and what it answers. The name of a parameter says where it comes from: <code>params</code>, <code>query</code>, <code>body</code>, <code>headers</code> or <code>cookies</code>. Any other name does not compile, and neither does a <code>:id</code> that nobody reads.</p>
-      <p class="aside">Post a title that is too short and a tag that is a number, and the caller hears about both:</p>
+      <p>A model, its routes, and what they do. A post that is not there answers 404, and one that breaks a rule answers 422, without you writing either.</p>
+      <p class="aside">Post a title that is too short and a body that is a number, and the caller hears about both:</p>
       ${codeBlock(tour.refusal, 'json')}
       <a class="more" href="docs/modules/controller/">Controller reference</a>
     </div>
-    ${codeBlock(tour.controller, 'blood')}
+    ${codeTabs('crud', tour.controller, codeBlock, esc)}
   </div>
 </section>
 
@@ -116,6 +130,17 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     </div>
     <img src="assets/img/api-docs.webp" alt="The generated documentation of a blog API: the list of routes, the rules of the body of POST /posts and a request ready to send" width="1440" height="820" loading="lazy">
     <a class="more" href="docs/modules/openapi/">OpenAPI reference</a>
+  </div>
+</section>
+
+<section class="docs-shot" id="dashboard" aria-labelledby="dashboard-title">
+  <div class="wrap">
+    <div class="lead-in">
+      <h2 id="dashboard-title">See what <em>each request did.</em></h2>
+      <p>Open <code>/telescope</code> and pick a request: the queries it ran, the events it published, and what failed. Passwords and the values of your queries are not kept.</p>
+    </div>
+    <img src="assets/img/dashboard.webp" alt="The Telescope dashboard: a list of requests, and one of them open with its two database queries on a timeline" width="1440" height="820" loading="lazy">
+    <a class="more" href="docs/modules/telescope-ui/">Dashboard reference</a>
   </div>
 </section>
 
@@ -181,7 +206,7 @@ ${film}
       </dl>
       <a class="more" href="docs/modules/chat/">Chat reference</a>
     </div>
-    ${codeBlock(tour.chat, 'blood')}
+    ${codeTabs('chat-code', tour.chat, codeBlock, esc)}
   </div>
 </section>
 
@@ -215,7 +240,7 @@ ${film}
 <section class="shelves" id="modules" aria-labelledby="modules-title">
   <div class="wrap">
     <div class="lead-in">
-      <h2 id="modules-title">${modules.length} modules, <em>built in.</em></h2>
+      <h2 id="modules-title">${count} modules, <em>built in.</em></h2>
       <p>One repository, one version, tested together. Use all of them or only one. What a module does not do yet is written on its page.</p>
     </div>
     <div class="shelf-grid">${catalog}</div>
@@ -228,9 +253,10 @@ ${film}
       <h2 id="begin-title">Open a terminal.</h2>
       <ol class="steps">
         <li><p>Install the Blood toolchain</p><div class="cmd"><code>${esc(INSTALL)}</code><button class="copy-btn" type="button" data-copy-text="${esc(INSTALL)}" aria-label="Copy the install command">Copy</button></div></li>
-        <li><p>Add a module to your project</p><div class="cmd"><code>${esc(ADD)}</code><button class="copy-btn" type="button" data-copy-text="${esc(ADD)}" aria-label="Copy the command that adds a module">Copy</button></div></li>
+        <li><p>Install Artery</p><div class="cmd"><code>${esc(GET)}</code><button class="copy-btn" type="button" data-copy-text="${esc(GET)}" aria-label="Copy the command that installs Artery">Copy</button></div></li>
+        <li><p>Start an app, with login, API docs and a dashboard</p><div class="cmd"><code>${esc(NEW)}</code><button class="copy-btn" type="button" data-copy-text="${esc(NEW)}" aria-label="Copy the command that starts an app">Copy</button></div></li>
       </ol>
-      <p class="begin-next">To add the whole framework, see <a href="docs/start/#add-artery-to-a-project">Getting started</a>.</p>
+      <p class="begin-next">Already have a project? <a href="docs/start/#add-artery-to-a-project">Add Artery to it</a>, whole or one module.</p>
     </div>
     <img src="assets/img/mascot.svg" alt="" width="240" height="280" loading="lazy">
   </div>

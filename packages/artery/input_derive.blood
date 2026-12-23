@@ -1,0 +1,305 @@
+namespace artery
+
+priv fn refuse_input(at: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: at.clone(), reason: reason.clone() }
+}
+
+@budget(max_steps: 6000000)
+pub fn derive_input(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_input(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}
+
+priv fn whole(mut b: std.meta.Builder, n: i64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Lit { lit: .I64 { value: n } })
+}
+
+/// What a type is made of: the lists, maps and options around one kind of value.
+priv struct InputShape { list: bool, map: bool, leaf: str }
+
+priv fn shape(s: std.meta.Schema, ty: std.meta.Ty) -> InputShape {
+    let at = ty
+    let list = false
+    let map = false
+    loop (depth: u64 = 0) {
+        if depth > 16 { break InputShape { list, map, leaf: "other" } }
+        match std.meta.ty_node(s, at) {
+            .Str => break InputShape { list, map, leaf: "text" }
+            .Bool => break InputShape { list, map, leaf: "bool" }
+            .Scalar { .. } => break InputShape { list, map, leaf: "number" }
+            .Named { def, args } => {
+                let path = std.meta.def_info(s, def).path
+                if path == "std.Option" && args.len() == 1 { at = args[0]; continue(depth + 1) }
+                if path == "std.Vec" && args.len() == 1 { list = true; at = args[0]; continue(depth + 1) }
+                if path == "std.Map" && args.len() == 2 { map = true; at = args[1]; continue(depth + 1) }
+                break InputShape { list, map, leaf: "other" }
+            }
+            _ => break InputShape { list, map, leaf: "other" }
+        }
+    }
+}
+
+priv fn is_path(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Named { def, .. } => std.meta.def_info(s, def).path == path
+        _ => false
+    }
+}
+
+/// Refuses a rule that means nothing on the field's type, or limits nothing can meet.
+priv fn check_rules(s: std.meta.Schema, f: std.meta.Field) -> () fails { std.meta.Refused } {
+    let kind = shape(s, f.ty)
+    for a in f.attrs {
+        let key = a.key
+        if key == "check" { fail refuse_input(f.name, "`check` goes on the struct, not on a field") }
+        if (key == "trim" || key == "email" || key == "url" || key == "one_of") && kind.leaf != "text" {
+            fail refuse_input(f.name, "`$key` is a rule for text, and this field holds none")
+        }
+        if (key == "min" || key == "max") && kind.leaf != "text" && kind.leaf != "number" {
+            fail refuse_input(f.name, "`$key` is a rule for text and numbers, and this field holds neither")
+        }
+        if (key == "min_items" || key == "max_items") && !kind.list && !kind.map {
+            fail refuse_input(f.name, "`$key` is a rule for a list or a map, and this field is neither")
+        }
+        if key == "min_items" || key == "max_items" || (kind.leaf == "text" && (key == "min" || key == "max")) {
+            if std.meta.attr_int(f.attrs, key, 0)? < 0 { fail refuse_input(f.name, "`$key` cannot be negative") }
+        }
+    }
+    for pair in [("min", "max"), ("min_items", "max_items")] {
+        let (low, high) = pair
+        if std.meta.has_attr(f.attrs, low)? && std.meta.has_attr(f.attrs, high)?
+            && std.meta.attr_int(f.attrs, low, 0)? > std.meta.attr_int(f.attrs, high, 0)? {
+            fail refuse_input(f.name, "`$low` is above `$high`")
+        }
+    }
+    if std.meta.attr_bool(f.attrs, "email")? && std.meta.attr_bool(f.attrs, "url")? {
+        fail refuse_input(f.name, "a text is not both an e-mail address and a web address")
+    }
+}
+
+priv fn rule_of(s: std.meta.Schema, mut b: std.meta.Builder, f: std.meta.Field) -> std.meta.Expr fails { std.meta.Refused } {
+    check_rules(s, f)?
+    let rule = std.meta.declared_use(s, "artery.input_rule")?
+    let limits = std.meta.declared_use(s, "artery.DerivedLimits")?
+    let set = " "
+    for a in f.attrs { std.text.push(mut set, "${a.key} ") }
+    let trim = std.meta.attr_bool(f.attrs, "trim")?
+    let email = std.meta.attr_bool(f.attrs, "email")?
+    let url = std.meta.attr_bool(f.attrs, "url")?
+    let one_of = std.meta.attr_str(f.attrs, "one_of", "")?
+    let min = whole(mut b, std.meta.attr_int(f.attrs, "min", 0)?)
+    let max = whole(mut b, std.meta.attr_int(f.attrs, "max", 0)?)
+    let min_items = whole(mut b, std.meta.attr_int(f.attrs, "min_items", 0)?)
+    let max_items = whole(mut b, std.meta.attr_int(f.attrs, "max_items", 0)?)
+    quote { $(rule)($(limits) { set: $set, min: $min, max: $max, min_items: $min_items, max_items: $max_items, trim: $trim, email: $email, url: $url }, $one_of) }
+}
+
+/// `TooMany` is `too_many`.
+priv fn input_snake(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_upper(c) {
+            let after_lower = i > 0 && !std.text.is_ascii_upper(name.byte(i - 1)) && name.byte(i - 1) != 95
+            let ends_run = i > 0 && i + 1 < name.len() && std.text.is_ascii_upper(name.byte(i - 1)) && std.text.is_ascii_lower(name.byte(i + 1))
+            if after_lower || ends_run { out.push_byte(95) }
+            out.push_byte(std.text.ascii_lower(c))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn plan_input(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Struct { fields, .. } => plan_struct(s, info, fields)?
+        .Enum { variants, .. } => plan_enum(s, info, variants)?
+        _ => fail refuse_input("", "derive artery.Input on a struct or an enum")
+    }
+}
+
+priv fn plan_enum(s: std.meta.Schema, info: std.meta.DefInfo, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    if variants.is_empty() { fail refuse_input("", "an input enum needs a variant") }
+    let renamed = std.meta.attr_str(std.meta.def_attrs(s, s.target), "rename_all", "")?
+    for a in std.meta.def_attrs(s, s.target) {
+        if a.key != "rename_all" { fail refuse_input("", "`${a.key}` says nothing about an enum: it takes `rename_all`") }
+    }
+    if !renamed.is_empty() && renamed != "snake_case" { fail refuse_input("", "`rename_all` is \"snake_case\" or left out") }
+    let variant_of = std.meta.declared_use(s, "artery.input_variant")?
+    let no_variant = std.meta.declared_use(s, "artery.input_no_variant")?
+    let enum_schema = std.meta.declared_use(s, "artery.input_enum_schema")?
+    let option = std.meta.declared_use(s, "std.Option")?
+    let present = std.meta.declared_use(s, "artery.input_present")?
+    let is = std.meta.declared_use(s, "artery.input_is")?
+    let target = s.target
+    let b = std.meta.builder(s)
+    let value = std.meta.param(mut b, 0)
+    let rule = std.meta.param(mut b, 1)
+    let at = std.meta.param(mut b, 2)
+    let into = std.meta.param(mut b, 3)
+    let names: Vec<str> = []
+    for v in variants {
+        if !v.fields.is_empty() { fail refuse_input(v.name, "an input enum has no variants with fields") }
+        let name: str = if renamed.is_empty() { v.name.clone() } else { input_snake(v.name) }
+        if names.contains(name) { fail refuse_input(v.name, "two variants read as `$name`") }
+        names.push(name)
+    }
+    let listed = std.text.join(names, ",")
+    let shown = std.text.join(names, ", ")
+    let taken = std.meta.local(mut b, "taken")
+    let found = quote { { if $(present)::<str>($taken) { $(no_variant)($shown, $at, mut $into) }; $(option).None {} } }
+    for i in 0..variants.len() {
+        let name = names[i]
+        let made = std.meta.push_expr(mut b, .EnumInit { ty: target, type_args: [], variant: variants[i].name.clone(), fields: [] })
+        found = quote { if $(is)($taken, $name) { $(option).Some { value: $made } } else { $found } }
+    }
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let option_ty = std.meta.push_ty(mut b, .Named { def: option, args: [str_ty] })
+    let read = std.meta.let_expr(mut b, "taken", option_ty, quote { $(variant_of)($value, $rule, $at, mut $into) }, found)
+    let doc = info.doc
+    let describe = quote { $(enum_schema)($listed, $doc) }
+    let nothing = std.meta.unit(mut b)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "read", overflow: .Default, body: read },
+        std.meta.ImplFn { name: "names", overflow: .Default, body: nothing },
+        std.meta.ImplFn { name: "describe", overflow: .Default, body: describe },
+        std.meta.ImplFn { name: "check", overflow: .Default, body: nothing },
+    ])
+}
+
+priv fn plan_struct(s: std.meta.Schema, info: std.meta.DefInfo, fields: Vec<std.meta.Field>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let header = std.meta.def_attrs(s, s.target)
+    for a in header {
+        if a.key == "rename_all" { fail refuse_input("", "`rename_all` goes on an enum") }
+        if a.key != "check" { fail refuse_input("", "`${a.key}` goes on a field; the struct takes only `check`") }
+    }
+    if fields.is_empty() { fail refuse_input("", "an input struct needs a field") }
+    let object = std.meta.declared_use(s, "artery.input_object")?
+    let close = std.meta.declared_use(s, "artery.input_close")?
+    let field_of = std.meta.declared_use(s, "artery.input_field")?
+    let defaulted = std.meta.declared_use(s, "artery.input_defaulted")?
+    let count = std.meta.declared_use(s, "artery.input_count")?
+    let clean = std.meta.declared_use(s, "artery.input_clean")?
+    let present = std.meta.declared_use(s, "artery.input_present")?
+    let need = std.meta.declared_use(s, "artery.input_need")?
+    let check_at = std.meta.declared_use(s, "artery.input_check_at")?
+    let check_done = std.meta.declared_use(s, "artery.input_check_done")?
+    let name_of = std.meta.declared_use(s, "artery.input_name")?
+    let begin = std.meta.declared_use(s, "artery.input_begin")?
+    let struct_schema = std.meta.declared_use(s, "artery.input_struct_schema")?
+    let property = std.meta.declared_use(s, "artery.input_property")?
+    let default_of = std.meta.declared_use(s, "artery.input_default")?
+    let end = std.meta.declared_use(s, "artery.input_end")?
+    let check_of = std.meta.declared_use(s, "artery.input_check")?
+    let draft = std.meta.declared_use(s, "artery.DerivedObject")?
+    let describe_of = std.meta.declared_use(s, "artery.input_describe")?
+    let ref_to = std.meta.declared_use(s, "artery.input_ref")?
+    let option = std.meta.declared_use(s, "std.Option")?
+    let target = s.target
+    let b = std.meta.builder(s)
+    let value = std.meta.param(mut b, 0)
+    let at = std.meta.param(mut b, 2)
+    let into = std.meta.param(mut b, 3)
+    let before = std.meta.local(mut b, "before")
+    let names_into = std.meta.param(mut b, 0)
+    let doc_param = std.meta.param(mut b, 1)
+    let u64_ty = std.meta.u64_ty(mut b)
+    let held_names: Vec<str> = []
+    let held_types: Vec<std.meta.Ty> = []
+    let reads: Vec<std.meta.Expr> = []
+    let required: Vec<std.meta.FieldInit> = []
+    let optional: Vec<u64> = []
+    let named: Vec<std.meta.Expr> = []
+    let described: Vec<std.meta.Expr> = []
+    let ready = quote { $(clean)($into, $before) }
+    let object_local = std.meta.local(mut b, "schema")
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.refined is .Some(_) { fail refuse_input(f.name, "a refined type cannot be read: use its base type and a rule") }
+        let ty = f.ty
+        let key = f.name
+        let rule = rule_of(s, mut b, f)?
+        let local = "f_$key"
+        let held = std.meta.local(mut b, local)
+        let has_default = !(f.default is .Required)
+        if has_default {
+            optional.push(i)
+            reads.push(quote { $(defaulted)::<$(ty)>($value, $key, $at, $rule, mut $into) })
+        } else {
+            reads.push(quote { $(field_of)::<$(ty)>($value, $key, $at, $rule, mut $into) })
+            required.push(std.meta.FieldInit { name: key.clone(), value: quote { $(need)::<$(ty)>(move $held) } })
+            ready = quote { $ready && $(present)::<$(ty)>($held) }
+        }
+        held_names.push(local)
+        held_types.push(std.meta.push_ty(mut b, .Named { def: option, args: [ty] }))
+        named.push(quote { $(name_of)(mut $names_into, $key) })
+        let fallback = quote { "" }
+        if f.default is .Literal { value: literal } {
+            let written = std.meta.push_expr(mut b, .Lit { lit: literal.clone() })
+            fallback = quote { $(default_of)::<$(ty)>($written) }
+        }
+        let about = f.doc
+        let must = !has_default && !is_path(s, ty, "std.Option")
+        let schema_rule = rule_of(s, mut b, f)?
+        described.push(quote { $(property)(mut $object_local, $key, $(describe_of)::<$(ty)>($schema_rule, mut $doc_param), $must, $about, $fallback) })
+    }
+
+    // The struct with its required fields, then each given field that has a default written over it.
+    let made = std.meta.local(mut b, "made")
+    let self_ty = std.meta.push_ty(mut b, .Named { def: target, args: [] })
+    let outcome = std.meta.local(mut b, "outcome")
+    let option_self = std.meta.push_ty(mut b, .Named { def: option, args: [self_ty] })
+    let previous = std.meta.local(mut b, "previous")
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let checked = quote { $(check_of)::<$(self_ty)>($made, mut $into) }
+    let after_check = quote { if $(clean)($into, $before) { $(option).Some { value: move $made } } else { $(option).None {} } }
+    let tail = quote { { $checked; $(check_done)(mut $into, $previous); $after_check } }
+    let body = std.meta.let_expr(mut b, "previous", str_ty, quote { $(check_at)(mut $into, $at) }, tail)
+    for back in 0..optional.len() {
+        let i = optional[optional.len() - 1 - back]
+        let ty = fields[i].ty
+        let key = fields[i].name
+        let held = std.meta.local(mut b, held_names[i])
+        let changed = std.meta.push_expr(mut b, .StructUpdate {
+            ty: target, type_args: [], base: quote { move $made },
+            fields: [std.meta.FieldInit { name: key.clone(), value: quote { $(need)::<$(ty)>(move $held) } }],
+        })
+        let next = quote { if $(present)::<$(ty)>($held) { $changed } else { move $made } }
+        body = std.meta.let_expr(mut b, "made", self_ty, next, body)
+    }
+    let base = std.meta.push_expr(mut b, .StructInit { ty: target, type_args: [], fields: required })
+    let build = std.meta.let_expr(mut b, "made", self_ty, base, body)
+    let decided = quote { if $ready { $build } else { $(option).None {} } }
+    let after = quote { { $(close)(mut $into); $outcome } }
+    let kept = std.meta.let_expr(mut b, "outcome", option_self, decided, after)
+    for back in 0..held_names.len() {
+        let i = held_names.len() - 1 - back
+        kept = std.meta.let_expr(mut b, held_names[i], held_types[i], reads[i], kept)
+    }
+    let counted = std.meta.let_expr(mut b, "before", u64_ty, quote { $(count)($into) }, kept)
+    let read = quote { if $(object)($value, $at, mut $into) { $counted } else { $(option).None {} } }
+
+    let names_body = std.meta.block_stmts(mut b, named)
+    let full_name = info.path
+    let about = info.doc
+    let steps = std.meta.block_stmts(mut b, described)
+    let ending = quote { $(end)(mut $doc_param, $full_name, move $object_local, $about) }
+    let filled = quote { { $steps; $ending } }
+    let filling = std.meta.push_expr(mut b, .Let {
+        ty: std.meta.push_ty(mut b, .Named { def: draft, args: [] }), name: "schema", value: quote { $(struct_schema)() }, body: filled,
+    })
+    let describe = quote { { if $(begin)(mut $doc_param, $full_name) { $filling }; $(ref_to)($full_name) } }
+    let checking = match std.meta.attr_fn(header, "check")? {
+        .Some(f) => std.meta.fn_call(mut b, f, [std.meta.read_arg(value), std.meta.inout_arg(std.meta.param(mut b, 1))])
+        .None => std.meta.unit(mut b)
+    }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "check", overflow: .Default, body: checking },
+        std.meta.ImplFn { name: "read", overflow: .Default, body: read },
+        std.meta.ImplFn { name: "names", overflow: .Default, body: names_body },
+        std.meta.ImplFn { name: "describe", overflow: .Default, body: describe },
+    ])
+}

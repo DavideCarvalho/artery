@@ -30,8 +30,8 @@ run `blood pkg lock`:
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "...", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "...", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
@@ -135,12 +135,12 @@ layer Api: artery.server.Site needs { Users, artery.diagnostics.Events } {
     let routes: artery.http.RouteTable = routes()
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
-        routes.dispatch_with(request) { ctx => Users.handle(ctx) ?? artery.controller.not_found() }.response.clone()
+        routes.dispatch_with(request) { ctx => Users.handle(ctx) ?? artery.not_found() }.response.clone()
     }
 }
 
 fn routes() -> artery.http.RouteTable {
-    let made: Option<artery.http.RouteTable> = try artery.controller.table([Users.endpoints()])
+    let made: Option<artery.http.RouteTable> = try artery.table([Users.endpoints()])
     // Two actions with one route: a mistake in the program.
     assert made.is_some()
     made ?? artery.http.RouteTable.new()
@@ -379,6 +379,42 @@ safe to share.
 A target that no route takes (see "Differences from `serve`") cannot open a stream: it is
 answered 400.
 
+## Static files
+
+A `Folder` serves a directory under a path, with `serve` and `serve_many` alike. Hold it in
+your `Site`, declare `needs { std.sys.Fs }`, and ask it before the router:
+
+```blood
+fn assets() -> artery.server.Folder {
+    artery.server.Folder.at("/", "dist").immutable("assets/").fallback("index.html").except("/api")
+}
+
+// in the layer:   let files: artery.server.Folder = assets()
+// in `answer`:    if files.answer(request) is .Some(found) { return found }
+```
+
+(The chain goes in a function: Blood 0.0.19 refuses it in a layer's `let`.) `answer` gives
+`None` for another path, a method other than `GET` and `HEAD`, or a file that is not there, so
+your router answers 404. `check()` fails when the folder is missing: call it at start.
+
+- `Content-Type` from the extension, `nosniff`, `ETag` and `Last-Modified` with 304, one
+  `Range` (206, or 416), `HEAD`.
+- `Cache-Control` is `no-cache` unless `cache(value)` says otherwise. Below `immutable(under)`
+  it is a year and `immutable`: only for names that hold a hash of their content.
+- A directory serves its `index.html`, and `/docs` redirects to `/docs/`.
+- `fallback(file)` answers browsers (`Accept: text/html`) asking for a page that is no file,
+  for single-page apps. `except(prefix)` leaves paths such as `/api` alone.
+- Not served: a name starting with `.`, anything reached through a symbolic link below the
+  folder (the folder itself may be one), and what is not an ordinary file. A link that is
+  swapped in while a request is read is caught through `/proc` on Linux; on a system without
+  it, somebody who can write in the folder could race it.
+- A file is read whole into memory, for `HEAD` too. One over `max_file` (32 MiB) answers 500;
+  ranges of it within the limit are served.
+- Nothing is compressed. A proxy in front can.
+
+For CORS and security headers on these answers, pass them through
+[`artery.web`](../artery-web/README.md).
+
 ## Sharing a process
 
 `serve` watches Ctrl+C and SIGTERM itself, and a signal reaches only one watcher. A program that
@@ -405,6 +441,8 @@ on a thread of its own: `examples/orders` shows how to connect it to `artery.dur
 | `Crew`, `CrewError` | Its settings and refusals |
 | `Seat`, `Seat.attend(seat)`, `Seat.number(seat)` | One thread's place; `attend` answers with the provided `Site` until the server stops |
 | `Outlet.At(seat)` | The `artery.http.Outlet` of a thread: pieces leave as they are written |
+| `Folder.at(prefix, root)`, `immutable`, `cache`, `fallback`, `except`, `max_file`, `check`, `answer(request)` | Static files |
+| `content_type_of(name)` | The type of a file by its extension |
 | `context_of(request, seed)` | The context for `artery.context.Scope.With`: continues the caller's trace, or starts one |
 | `serve_live(port, options, realtime, ready)` | `serve`, plus event streams and sockets |
 | `serve_live_many(port, options, realtime, crew, ready, work)` | `serve_live` with a thread for each of `crew.threads` requests; `work(seat)` runs on each. Fails with `IoError` or `CrewError` |
@@ -419,8 +457,11 @@ on a thread of its own: `examples/orders` shows how to connect it to `artery.dur
 - It listens only on this machine unless `public` is set.
 - `serve`, `serve_until` and `serve_live` answer one request at a time. A slow answer holds up
   the others. Use `serve_many` or `serve_live_many` for that.
-- Form bodies are parsed into `input`. Any other text body, JSON included, is in
-  `raw`. A body that is not UTF-8 is answered 415, and one over `max_body` 413.
+- The fields of a form, urlencoded or multipart, are parsed into `input`. A body of UTF-8
+  text, JSON included, is in `raw`; any other body is in `raw_bytes`, with `raw` empty.
+  `body_bytes()` gives either. An urlencoded body that is not UTF-8 is answered 415, and any
+  body over `max_body` 413. Raise `max_body` (1 MiB) for uploads; a request is held in memory.
+- `HttpResponse.bytes` answers any bytes.
 - The server sets the length, date and connection headers itself and ignores yours.
   A header value with a line break is dropped, so it cannot add another header.
 - `HttpRequest.ip` is empty, because the client address is not available here. Do
@@ -429,8 +470,8 @@ on a thread of its own: `examples/orders` shows how to connect it to `artery.dur
 
 ## Deliberately left out
 
-TLS, HTTP/2 and file uploads. Put a proxy in front to serve the internet. Streams and sockets
-are written by one thread.
+TLS and HTTP/2. Put a proxy in front to serve the internet. Bodies are not streamed: an upload
+or a file is held whole in memory. Streams and sockets are written by one thread.
 
 ## Tests
 

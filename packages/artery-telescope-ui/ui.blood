@@ -1,0 +1,233 @@
+/// What Telescope recorded, on a page at `/telescope`. See README.md.
+namespace artery.telescope.ui
+
+/// Where the dashboard is.
+pub const PATH: str = "/telescope"
+
+/// A password shorter than this lets nobody in.
+pub const MIN_PASSWORD_BYTES: u64 = 12
+
+/// Who may see the dashboard, decided for each request.
+pub enum Access {
+    /// Nobody. The dashboard answers 404, as if it did not exist.
+    Denied
+    /// For development, on a server that listens only on this machine: a request that names a
+    /// loopback host and carries no header a proxy adds. The server does not tell a site the
+    /// caller's address, so this cannot be checked better. A proxy that rewrites `Host` and adds
+    /// no forwarding header, as nginx does by default, would let everybody in: never use it
+    /// behind a proxy or with `Options.public`.
+    Local
+    /// Your code decided that this caller may.
+    Allowed
+    /// HTTP Basic authentication: the browser asks, and any user name is taken. It is sent as
+    /// it is, so put TLS in front.
+    Password(str)
+}
+
+/// `Allowed` or `Denied`, for a question your app answers: `Access.when(user.is_admin)`.
+pub fn Access.when(yes: bool) -> Access {
+    if yes { .Allowed } else { .Denied }
+}
+
+/// How the dashboard behaves. Only `access` has no default.
+pub struct Config {
+    pub access: Access
+    /// Offer a button that forgets everything recorded. Off, the dashboard only reads.
+    pub clear: bool = false
+    /// A request that took this long, in milliseconds, is shown as slow.
+    pub slow_ms: u64 = 500
+    /// Requests whose path starts with one of these are not recorded, such as `/health`.
+    pub skip: Vec<str> = []
+}
+
+/// Whether the dashboard takes this request.
+pub fn owns(request: artery.http.HttpRequest) -> bool {
+    let path = request.pathname()
+    path == PATH || path.starts_with("/telescope/")
+}
+
+/// Answer the dashboard, or run `answer` and record what became of the request: method, path,
+/// status, how long it took and `trace_id`, as one `request` entry.
+///
+/// ```
+/// let context = artery.server.context_of(request, std.sys.Clock.now())
+/// artery.telescope.ui.watch(request, context.trace_id, artery.telescope.ui.Config { access: .Local }) { =>
+///     provide { artery.context.Scope.With(context) } { router.dispatch_with(request) { ctx => handle(ctx) }.response.clone() }
+/// }
+/// ```
+///
+/// Requests for the dashboard never reach `answer` and are not recorded. The query string is not
+/// recorded, and a part of the path that looks like a token is replaced by `[REDACTED]`.
+pub fn watch(
+    request: artery.http.HttpRequest,
+    trace_id: str,
+    config: Config,
+    answer: () -> artery.http.HttpResponse,
+) -> artery.http.HttpResponse needs { artery.telescope.Recorder, std.sys.Clock } {
+    if owns(request) { return serve(request, config) }
+    let path = request.pathname()
+    for prefix in config.skip {
+        if path.starts_with(prefix) { return answer() }
+    }
+    let at = wall_ms()
+    // What the request publishes without a time of its own takes this one.
+    artery.telescope.Recorder.tick(at)
+    let started = std.sys.Clock.now()
+    let response = answer()
+    let took = std.sys.Clock.now()
+    let duration_ms = if took > started { (took - started) / 1_000_000 } else { 0 }
+    let input = artery.telescope.build_request_input(artery.telescope.RequestInput {
+        method: request.method()
+        url: masked_path(path)
+        status: .Some(response.get_status().to_u64())
+        duration_ms
+        trace_id: if trace_id.is_empty() { .None } else { .Some(trace_id.clone()) }
+        context_json: .Some(seen_headers(request))
+        created_at: .Some(at)
+    })
+    artery.telescope.Recorder.note(input, at + duration_ms)
+    response
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+/// The few headers that help to tell callers apart and carry no credential.
+fn seen_headers(request: artery.http.HttpRequest) -> str {
+    let out = std.json.object()
+    for name in ["host", "user-agent", "content-type", "content-length", "x-request-id"] {
+        if request.header(name) is .Some(value) {
+            out.push(name, std.json.Value.Str { value: clip(value, 300) })
+        }
+    }
+    std.json.encode(out.finish())
+}
+
+// ---- what a path may hold that must not be kept ----
+
+/// The path with each part that looks like a token replaced. A guess: a long part with
+/// upper case, lower case and digits, a long hexadecimal one, or a JSON web token. A UUID
+/// stays, as it usually names a record.
+fn masked_path(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        out.push(if looks_secret(part) { "[REDACTED]" } else { part.clone() })
+    }
+    std.text.join(out, "/")
+}
+
+priv fn looks_secret(part: str) -> bool {
+    if part.len() < 24 || is_uuid(part) { return false }
+    let upper = false
+    let lower = false
+    let digit = false
+    let hex = true
+    let dots: u64 = 0
+    let dashes: u64 = 0
+    for i in 0..part.len() {
+        let c: u8 = part.byte(i)
+        if c >= 'A' && c <= 'Z' { upper = true }
+        if c >= 'a' && c <= 'z' { lower = true }
+        if c >= '0' && c <= '9' { digit = true }
+        if c == '.' { dots += 1 }
+        if c == '-' { dashes += 1 }
+        if !is_hex(c) { hex = false }
+    }
+    let token = digit && upper && lower
+    // `pat_0123…`: a prefix and then letters and digits with no words to them.
+    let prefixed = digit && dashes == 0 && dots == 0 && part.contains("_") && part.split("_").len() <= 3
+    let jwt = dots == 2 && part.starts_with("eyJ")
+    hex || token || prefixed || jwt
+}
+
+fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+fn is_uuid(part: str) -> bool {
+    if part.len() != 36 { return false }
+    for i in 0..part.len() {
+        let c: u8 = part.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash { if c != '-' { return false } } else if !is_hex(c) { return false }
+    }
+    true
+}
+
+/// At most `most` bytes of `text`, cut between characters.
+fn clip(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = most
+    while end > 0 && (text.byte(end) & 192) == 128 { end -= 1 }
+    let out: str = text[0..end].clone()
+    out.push("…")
+    out
+}
+
+// ---- who may ----
+
+/// The answer that turns a caller away, or `None` when they may see the dashboard.
+fn refusal(request: artery.http.HttpRequest, access: Access) -> Option<artery.http.HttpResponse> {
+    match access {
+        .Allowed => .None
+        .Denied => .Some(plain(404, "Not found"))
+        .Local => {
+            if from_here(request) { .None } else {
+                .Some(plain(403, "Telescope answers only requests that come straight from this machine."))
+            }
+        }
+        .Password(password) => {
+            if password.len() >= MIN_PASSWORD_BYTES && gave_password(request, password) { .None } else {
+                .Some(plain(401, "A password is needed.").header("www-authenticate", "Basic realm=\"Telescope\", charset=\"UTF-8\""))
+            }
+        }
+    }
+}
+
+priv fn from_here(request: artery.http.HttpRequest) -> bool {
+    for name in ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via"] {
+        if request.header(name).is_some() { return false }
+    }
+    let ip = request.ip()
+    if !ip.is_empty() && ip != "127.0.0.1" && ip != "::1" { return false }
+    // A page of another site that points its name at this machine sends its own name.
+    let host = artery.telescope.lower_ascii(request.header("host") ?? "")
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if host == name { return true }
+        if host.starts_with(name) && host.len() > name.len() + 1 && host.byte(name.len()) == ':' {
+            let port: str = host[name.len() + 1..host.len()].clone()
+            let number: Option<u64> = try std.num.parse_u64(port)
+            return number.is_some()
+        }
+    }
+    false
+}
+
+priv fn gave_password(request: artery.http.HttpRequest, password: str) -> bool {
+    let header = request.header("authorization") ?? ""
+    if !header.starts_with("Basic ") { return false }
+    let encoded: str = header["Basic ".len()..header.len()].clone()
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(encoded.trim(), std.enc.Base64.Standard)
+    let .Some(bytes) = decoded else { return false }
+    let found: Option<str> = try { std.bytes.to_str(bytes)? }
+    let .Some(pair) = found else { return false }
+    let at: u64 = pair.find(":") ?? pair.len()
+    if at == pair.len() { return false }
+    let given: str = pair[at + 1..pair.len()].clone()
+    std.crypto.ct_eq(given, password)
+}
+
+fn plain(status: u16, message: str) -> artery.http.HttpResponse {
+    guarded(artery.http.HttpResponse.new().status(status).header("content-type", "text/plain; charset=utf-8").send(message))
+}
+
+/// What every answer of the dashboard carries.
+fn guarded(move response: artery.http.HttpResponse) -> artery.http.HttpResponse {
+    response
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header("x-frame-options", "DENY")
+        .header("cross-origin-resource-policy", "same-origin")
+}

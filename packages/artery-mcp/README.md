@@ -3,7 +3,7 @@
 Tools, their input schemas, and a transport-free [MCP](https://modelcontextprotocol.io) server.
 
 A library that offers tools depends on this package alone, never on a model or an agent.
-Depends on `artery.diagnostics`, `artery.validate` and Blood's `jsonrpc`.
+Depends on `artery.diagnostics`, `artery` and Blood's `jsonrpc`.
 
 ## Files
 
@@ -22,14 +22,14 @@ Depends on `artery.diagnostics`, `artery.validate` and Blood's `jsonrpc`.
 ## Tools from a service
 
 ```blood
-@derive(artery.validate.Input)
+@derive(artery.Input)
 struct City {
     /// Which city.
-    @artery.validate.Input(min: 2, max: 40, trim: true) name: str
+    @artery.Input(min: 2, max: 40, trim: true) name: str
 }
 
-@derive(artery.validate.Input)
-struct Umbrella { @artery.validate.Input(one_of: "red,black") colour: str }
+@derive(artery.Input)
+struct Umbrella { @artery.Input(one_of: "red,black") colour: str }
 
 @derive(std.Json)
 struct Forecast { rain: bool }
@@ -60,7 +60,7 @@ This writes `Weather.tools() -> Vec<ToolDef>` and
 `Weather.call(request) -> Result<str, str>`, which `artery.agent.run_agent`, `generate_text` and
 `ToolRegistry.call` take.
 
-- A marked operation takes at most one input, a struct that derives `artery.validate.Input`, and
+- A marked operation takes at most one input, a struct that derives `artery.Input`, and
   may also take the `artery.mcp.ToolRequest`: `actor_id`, `roles` and `tenant_ref` say who asks.
   A server fills them from its `Caller`, an agent run from its actor; a direct registry call
   leaves them empty.
@@ -322,14 +322,14 @@ Lengths count characters. A served tool's input must be an object.
 Use `to_json_schema` to send a schema to a peer: `std.json.encode` writes `min_length`,
 `max_length` and `"type":"any"`, which JSON Schema does not know.
 
-`Schema.of<T>()` is the schema of a type that derives `artery.validate.Input`, with its limits,
+`Schema.of<T>()` is the schema of a type that derives `artery.Input`, with its limits,
 formats, defaults and `$defs` for types that repeat or hold themselves.
 `Schema.from_json_schema(value)` reads a JSON Schema; keywords outside the subset are kept in
 `keywords` and written out again, but `validate_schema` does not check them. A custom `check`
 function has no schema: only reading the input applies it.
 
 ```blood
-@derive(artery.validate.Input)
+@derive(artery.Input)
 struct Node { name: str, children: Vec<Node> = [] }
 
 fn tree_schema() -> str { artery.mcp.Schema.of<Node>().to_json_schema() }

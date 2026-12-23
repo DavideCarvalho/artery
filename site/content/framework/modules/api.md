@@ -68,7 +68,7 @@ operations in the same one, and to serve a page that reads it:
 
 ```blood
 let all = artery.api.operations(gate, exposed, "/api", caller)
-all.push(artery.openapi.Operation { method: "GET", path: "/posts", id: "posts.index" })
+all.push(artery.openapi.Operation { method: "GET", path: "/posts", id: "posts.list_posts" })
 let info = artery.openapi.Info { title: "Shop", version: "1" }
 let document = artery.openapi.document(info, artery.api.security_schemes(), all)?
 let page = artery.openapi.docs_page(.Scalar, "/openapi.json", "Shop")

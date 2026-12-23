@@ -1,0 +1,200 @@
+namespace artery.queue.sql
+
+// Taking jobs, saying what became of them, and the failed list.
+
+@derive(sql.Row)
+struct JobRow {
+    id: u64
+    queue: str
+    name: str
+    payload: str
+    failures: u32
+    tries: u32
+    stalls: u32
+    fence: u64
+}
+
+/// A job taken: what the handler sees, and what proves it is still this worker's.
+struct Taken {
+    claim: artery.queue.Claim
+    fence: u64
+    /// Claims in a row with no result, this one included.
+    stalls: u32
+}
+
+/// Take the next job of one queue, or of any with `queue` empty, holding it until
+/// `until`. With `early`, delays and backoffs are not waited for.
+fn take_from(queue: str, owner: str, now: i64, until: i64, early: bool) -> Option<Taken>
+    needs { sql.Db } fails { sql.Error } {
+    let in_queue = if queue.is_empty() { sql.frag("") } else { sql"AND queue = $queue" }
+    let due = if early { sql"AND (owner = '' OR due_at <= $now)" } else { sql"AND due_at <= $now" }
+    let postgres = sql.Db.dialect() == .Postgres
+    // On SQLite even an UPDATE of nothing takes the one write lock: look first.
+    if !postgres && sql"SELECT id FROM artery_jobs WHERE failed_at IS NULL $due $in_queue LIMIT 1".scalar_opt<u64>()?.is_none() {
+        return .None
+    }
+    // Workers skip the job another one is taking instead of waiting for it.
+    let lock = if postgres { sql.frag("FOR UPDATE SKIP LOCKED") } else { sql.frag("") }
+    let due_again = if early { sql"AND (owner = '' OR due_at <= $now)" } else { sql"AND due_at <= $now" }
+    let in_queue_again = if queue.is_empty() { sql.frag("") } else { sql"AND queue = $queue" }
+    let row = sql"UPDATE artery_jobs SET fence = fence + 1, stalls = stalls + 1, due_at = $until, owner = $owner WHERE id = (SELECT id FROM artery_jobs WHERE failed_at IS NULL $due_again $in_queue_again ORDER BY priority DESC, due_at, id LIMIT 1 $lock) RETURNING id, queue, name, payload, failures, tries, stalls, fence".query_opt<JobRow>()?
+    match row {
+        .Some(found) => .Some(Taken {
+            claim: artery.queue.Claim {
+                id: found.id
+                queue: found.queue.clone()
+                name: found.name.clone()
+                payload: found.payload.clone()
+                attempt: found.failures + 1
+                tries: found.tries
+            }
+            fence: found.fence
+            stalls: found.stalls
+        })
+        .None => .None
+    }
+}
+
+/// The next job of `queues`, looked at in their order; with none named, of any queue.
+fn take(queues: [str], owner: str, lease_ms: u64, early: bool) -> Option<Taken>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    let until = now + lease_ms.to_i64()
+    if queues.is_empty() { return take_from("", owner, now, until, early)? }
+    for queue in queues {
+        if take_from(queue, owner, now, until, early)? is .Some(taken) { return .Some(move taken) }
+    }
+    .None
+}
+
+/// Start the lease of a taken job again. False when it is no longer held.
+fn renew(id: u64, fence: u64, lease_ms: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let until = now_ms() + lease_ms.to_i64()
+    sql"UPDATE artery_jobs SET due_at = $until WHERE id = $id AND fence = $fence AND owner <> '' AND failed_at IS NULL".exec()? == 1
+}
+
+/// What to do with a job whose handler has run.
+enum Verdict {
+    Remove
+    /// Keep it for another try.
+    Again { message: str, wait_ms: u64 }
+    /// To the failed list.
+    Give { message: str }
+}
+
+fn verdict(claim: artery.queue.Claim, backoff_ms: u64, max_backoff_ms: u64) -> Verdict {
+    match claim.outcome {
+        .Done => .Remove
+        .Unreadable { message } => .Give { message: message.clone() }
+        .Error { message } => retry_or_give(claim, message.clone(), backoff_ms, max_backoff_ms)
+        .Unhandled => retry_or_give(claim, "nothing handles the job '${claim.name}'", backoff_ms, max_backoff_ms)
+    }
+}
+
+fn retry_or_give(claim: artery.queue.Claim, move message: str, backoff_ms: u64, max_backoff_ms: u64) -> Verdict {
+    if claim.attempt >= claim.tries {
+        .Give { message: move message }
+    } else {
+        .Again { message: move message, wait_ms: artery.queue.backoff_ms(claim.attempt, backoff_ms, max_backoff_ms) }
+    }
+}
+
+/// Write the verdict, only if the job is still held with `fence`. False when it is not:
+/// somebody else has it, and nothing was written.
+fn settle(claim: artery.queue.Claim, fence: u64, verdict: Verdict) -> bool
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let id = claim.id
+    let now = now_ms()
+    let written: bool = match verdict {
+        .Remove => sql"DELETE FROM artery_jobs WHERE id = $id AND fence = $fence".exec()? == 1
+        .Again { message, wait_ms } => {
+            let due = now + wait_ms.to_i64()
+            let failures = claim.attempt.to_u64()
+            sql"UPDATE artery_jobs SET failures = $failures, stalls = 0, owner = '', error = $message, due_at = $due WHERE id = $id AND fence = $fence".exec()? == 1
+        }
+        .Give { message } => {
+            let failures = claim.attempt.to_u64()
+            sql"UPDATE artery_jobs SET failures = $failures, stalls = 0, owner = '', error = $message, failed_at = $now, unique_key = NULL WHERE id = $id AND fence = $fence".exec()? == 1
+        }
+    }
+    let event: str = if !written {
+        "lease_lost"
+    } else {
+        match verdict {
+            .Remove => "done"
+            .Again { .. } => "failed"
+            .Give { .. } => "dead"
+        }
+    }
+    report_job(event, claim, now)
+    written
+}
+
+/// An event about a job: which one, never its data or its error.
+fn report_job(event: str, claim: artery.queue.Claim, now: i64) needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("queue", event, .Some(now.to_u64())) { =>
+        [
+            artery.diagnostics.uint("id", claim.id)
+            artery.diagnostics.text("name", claim.name)
+            artery.diagnostics.text("queue", claim.queue)
+            artery.diagnostics.uint("attempt", claim.attempt.to_u64())
+        ]
+    }
+}
+
+/// A job in the failed list.
+@derive(sql.Row, std.Json)
+pub struct FailedJob {
+    pub id: u64
+    pub queue: str
+    pub name: str
+    pub payload: str
+    pub error: str
+    pub failures: u32
+    pub failed_at: i64
+}
+
+/// The failed list, newest first, `limit` at a time. For the next page give the last id
+/// seen as `before`.
+pub fn failed(limit: u64, before: Option<u64>) -> Vec<FailedJob> needs { sql.Db } fails { sql.Error } {
+    let older = match before {
+        .Some(id) => sql"AND id < $id"
+        .None => sql.frag("")
+    }
+    sql"SELECT id, queue, name, payload, error, failures, failed_at FROM artery_jobs WHERE failed_at IS NOT NULL $older ORDER BY id DESC LIMIT $limit".query_as<FailedJob>()?
+}
+
+/// Put a failed job back, due now, with all its tries. It no longer has its unique key.
+/// False when there is no such failed job.
+pub fn retry(id: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql"UPDATE artery_jobs SET failed_at = NULL, failures = 0, stalls = 0, error = '', due_at = $now WHERE id = $id AND failed_at IS NOT NULL".exec()? == 1
+}
+
+/// `retry` for the whole failed list. Answers how many.
+pub fn retry_all() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql"UPDATE artery_jobs SET failed_at = NULL, failures = 0, stalls = 0, error = '', due_at = $now WHERE failed_at IS NOT NULL".exec()?.to_u64()
+}
+
+/// Remove a failed job. False when there is no such failed job.
+pub fn delete(id: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM artery_jobs WHERE id = $id AND failed_at IS NOT NULL".exec()? == 1
+}
+
+/// How many jobs there are.
+@derive(Copy, Eq, Show, sql.Row, std.Json)
+pub struct Counts {
+    /// Due or delayed, and held by nobody.
+    pub waiting: u64
+    /// Taken by a worker, also one that has died and whose lease has not ended.
+    pub running: u64
+    pub failed: u64
+}
+
+pub fn counts() -> Counts needs { sql.Db } fails { sql.Error } {
+    let waiting = sql"SELECT COUNT(*) FROM artery_jobs WHERE failed_at IS NULL AND owner = ''".scalar<u64>()?
+    let running = sql"SELECT COUNT(*) FROM artery_jobs WHERE failed_at IS NULL AND owner <> ''".scalar<u64>()?
+    let failed = sql"SELECT COUNT(*) FROM artery_jobs WHERE failed_at IS NOT NULL".scalar<u64>()?
+    Counts { waiting, running, failed }
+}

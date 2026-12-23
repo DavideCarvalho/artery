@@ -51,7 +51,7 @@ The layer borrows the state from a parameter of the function that provides it.
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `telescope_entries` | `1000` | Entries Telescope keeps. `0` turns recording off |
+| `telescope_entries` | `1000` | Entries Telescope keeps. `0` turns recording off, of events and of `Recorder.record` |
 | `sampling`, `redaction` | keep all, default redaction | Passed to Telescope |
 | `mute` | none | `module:event` names Telescope does not record |
 | `tool_permission_prefix` | `tools.` | An agent tool needs the permission `<prefix><tool>` |

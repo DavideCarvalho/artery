@@ -7,7 +7,7 @@ the model. The provider is a layer: [`artery.ai.anthropic`](../artery-ai-anthrop
 Tools and several steps are in [`artery.agent`](../artery-agent/README.md). Below the calls are
 messages, conversations, history trimming and structured output, ported from
 `agora-agent/packages/adonis/src`. Depends on `artery.diagnostics`, `artery.mcp` and
-`artery.validate`.
+`artery`.
 
 ## One call, one answer
 
@@ -33,11 +33,11 @@ arrived, `canceled` set, and no usage.
 ## A value of your own type
 
 ```blood
-@derive(artery.validate.Input)
+@derive(artery.Input)
 struct Recipe {
     /// What to call it.
-    @artery.validate.Input(min: 3, max: 80) name: str
-    @artery.validate.Input(min_items: 1) steps: Vec<str>
+    @artery.Input(min: 3, max: 80) name: str
+    @artery.Input(min_items: 1) steps: Vec<str>
 }
 
 fn soup() -> str needs { artery.ai.Model } fails { artery.ai.ObjectError } {

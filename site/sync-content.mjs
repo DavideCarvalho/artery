@@ -26,6 +26,7 @@ const modules = [
   { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Permissions in SQL', group: 'Server & storage',    ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
   { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in SQL',     group: 'Server & storage',      ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
   // Core
+  { id: 'cli',       folder: 'artery-cli',             title: 'Command line',     group: 'Core',                  ns: 'artery.cli',             blurb: 'Starts an app, and writes its models, controllers and tests.' },
   { id: 'app',       folder: 'artery-app',             title: 'App',              group: 'Core',                  ns: 'artery.app',             blurb: 'One configuration that makes the modules work together.' },
   { id: 'context',   folder: 'artery-context',         title: 'Context',          group: 'Core',                  ns: 'artery.context',         blurb: 'Request-scoped values, baggage and W3C trace parents.' },
   { id: 'config',    folder: 'artery-config',          title: 'Config',           group: 'Core',                  ns: 'artery.config',          blurb: 'Central configuration with masking, versioning and diffs.' },
@@ -38,16 +39,21 @@ const modules = [
   { id: 'limiter',   folder: 'artery-limiter',         title: 'Rate limiter',     group: 'Resilience & state',    ns: 'artery.limiter',         blurb: 'Fixed-window limits, penalties and multi-limiters.' },
   { id: 'session',   folder: 'artery-session',         title: 'Session',          group: 'Resilience & state',    ns: 'artery.session',         blurb: 'Session store, rotation, flash data and cookie binding.' },
   { id: 'resilience',folder: 'artery-resilience',      title: 'Resilience',       group: 'Resilience & state',    ns: 'artery.resilience',      blurb: 'Retry with backoff, circuit breakers, timeouts and bulkheads.' },
+  { id: 'queue', folder: 'artery-queue', title: 'Jobs', group: 'Resilience & state', ns: 'artery.queue', blurb: 'Work done after the answer: jobs, retries and periodic work.' },
+  { id: 'queue-sql', folder: 'artery-queue-sql', title: 'Jobs in SQL', group: 'Resilience & state', ns: 'artery.queue.sql', blurb: 'Jobs that wait in your database, and the workers that take them.' },
   { id: 'durable',   folder: 'artery-durable',         title: 'Durable workflows',group: 'Resilience & state',    ns: 'artery.durable',         blurb: 'Replayable steps, signals, timers and scheduled runs.' },
   // Web
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             group: 'Web',                   ns: 'artery.http',            blurb: 'Router, request, response and cookies.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          group: 'Web',                   ns: 'artery.inertia',         blurb: 'Inertia.js pages, partial reloads, deferred props and scroll.' },
-  { id: 'controller', folder: 'artery-controller',     title: 'Controller',       group: 'Web',                   ns: 'artery.controller',      blurb: 'Routes from a service, with inputs checked and docs written for you.' },
-  { id: 'validate',  folder: 'artery-validate',        title: 'Validation',       group: 'Web',                   ns: 'artery.validate',        blurb: 'Rules on your structs. Every problem at once, and where it is.' },
+  { id: 'controller', folder: 'artery', title: 'Controller', group: 'Web', ns: 'artery', blurb: 'Routes from a service, with inputs checked and docs written for you.' },
+  { id: 'web', folder: 'artery-web', title: 'CORS and CSRF', group: 'Web', ns: 'artery.web', blurb: 'Which other sites may read yours, and which may not touch it.' },
+  { id: 'validate', folder: 'artery', title: 'Validation', group: 'Web', ns: 'artery', blurb: 'Rules on your structs. Every problem at once, and where it is.', readme: 'INPUT.md' },
   { id: 'openapi',   folder: 'artery-openapi',         title: 'OpenAPI',          group: 'Web',                   ns: 'artery.openapi',         blurb: 'An OpenAPI 3.1 document, with Scalar, Swagger, Redoc or Elements.' },
   { id: 'graphql',   folder: 'artery-graphql',         title: 'GraphQL',          group: 'Web',                   ns: 'artery.graphql',         blurb: 'A GraphQL API from your structs and services, without N+1.' },
   { id: 'api',       folder: 'artery-api',             title: 'Library API',      group: 'Web',                   ns: 'artery.api',             blurb: 'The libraries in your REST and GraphQL API, from one declaration.' },
   // Security
+  { id: 'login', folder: 'artery-login', title: 'Login', group: 'Security', ns: 'artery.login', blurb: 'Sign up, sign in, sessions and forgotten passwords, ready to use.' },
+  { id: 'login-sql', folder: 'artery-login-sql', title: 'Login in SQL', group: 'Security', ns: 'artery.login.sql', blurb: 'Accounts and sessions in SQLite or PostgreSQL.' },
   { id: 'hash',      folder: 'artery-hash',            title: 'Hash',             group: 'Security',              ns: 'artery.hash',            blurb: 'Password hashing, verification and rehash checks.' },
   { id: 'encryption',folder: 'artery-encryption',      title: 'Encryption',       group: 'Security',              ns: 'artery.encryption',      blurb: 'Authenticated encryption with key rotation.' },
   { id: 'crypto',    folder: 'artery-crypto',          title: 'Crypto',           group: 'Security',              ns: 'artery.crypto',          blurb: 'Versioned keys, encrypt/sign/HMAC and sealed envelopes.' },
@@ -55,10 +61,14 @@ const modules = [
   // Observability
   { id: 'events',    folder: 'artery-diagnostics',     title: 'Events & diagnostics', group: 'Observability',     ns: 'artery.diagnostics',     blurb: 'The built-in event bus every module publishes to.' },
   { id: 'telescope', folder: 'artery-telescope',       title: 'Telescope',        group: 'Observability',         ns: 'artery.telescope',       blurb: 'Entry store, sampling, redaction, fingerprints and alerts.' },
+  { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Dashboard', group: 'Observability', ns: 'artery.telescope.ui', blurb: 'Every request on a page, with its queries and what failed.' },
   { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', group: 'Observability', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
   // Product
   { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Money, customers, subscriptions, invoices and webhooks.' },
   { id: 'payments-stripe', folder: 'artery-payments-stripe', title: 'Stripe',         group: 'Product',               ns: 'artery.payments.stripe', blurb: 'Stripe as the gateway: cards, refunds and webhooks.' },
+  { id: 'mail', folder: 'artery-mail', title: 'Mail', group: 'Product', ns: 'artery.mail', blurb: 'One way to send e-mail, printed in development and kept in tests.' },
+  { id: 'mail-terminal', folder: 'artery-mail-terminal', title: 'Mail in the terminal', group: 'Product', ns: 'artery.mail.terminal', blurb: 'Prints e-mails while you develop, with links you can open.' },
+  { id: 'mail-smtp', folder: 'artery-mail-smtp', title: 'Mail over SMTP', group: 'Product', ns: 'artery.mail.smtp', blurb: 'Sends through any provider that speaks SMTP, always encrypted.' },
   { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Collections, disks, conversions and attachments.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              group: 'Product',               ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
   // Realtime
@@ -163,7 +173,7 @@ function presentAsBuiltIn(body, m) {
 
 const index = []
 for (const m of modules) {
-  const readme = join(frameworkRepo, 'packages', m.folder, 'README.md')
+  const readme = join(frameworkRepo, 'packages', m.folder, m.readme ?? 'README.md')
   if (!existsSync(readme)) { console.warn('missing module README:', m.folder); continue }
   const md = readFileSync(readme, 'utf8')
   let body = md.replace(/\r\n/g, '\n')

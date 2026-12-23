@@ -100,6 +100,22 @@
   short-circuits the pipeline. Middleware order is global tags, then group
   layers (outer to inner), then route tags.
 
+## Bytes and multipart
+
+- `HttpRequest.raw()` is the body when it is UTF-8 text. Other bodies are in the field
+  `raw_bytes`. `body_bytes()` copies either; `with_body_bytes` and `set_body` set them.
+- `HttpResponse.bytes(data)` answers any bytes, without copying them (`application/octet-stream`
+  unless a type is set). `body_bytes()`, `body_len()` and `into_body()` read them.
+  `ResponseBody` has the variant `Bytes`, so an exhaustive `match` on it needs that arm.
+  `body_text()` of it is empty.
+- `HttpRequest.multipart(limits)` reads `multipart/form-data` into `Multipart { fields, files }`,
+  or fails `MultipartError` (`status()` gives 415, 400 or 413). `multipart_fields` reads the
+  text fields only. `UploadLimits` bounds the body, a file, the number of files and fields, a
+  field and a part's headers. `safe_file_name` makes a client's file name harmless.
+- `DispatchResult.into_response()` gives the answer without copying its body.
+- `Outlet.cover(headers)` and `covered(head, headers)` put headers on an answer sent in pieces.
+  A `head` given to `stream` must be text.
+
 ## Handlers that use other modules
 
 A handler stored on a route is a plain function pointer, so it cannot reach your
@@ -164,8 +180,7 @@ duration because `dispatch` takes no clock. There is no `error` event: handlers 
 ## Deliberately left out
 
 - The HTTP kernel/server runtime: sockets, Node `http` integration, streaming
-  bodies, Server-Sent Events, file uploads/multipart parsing beyond the raw
-  body, and bodyparser middleware.
+  bodies, Server-Sent Events and bodyparser middleware.
 - Exception handler formatting and the Adonis error page renderer; this module
   returns plain typed errors (`HttpError`, `RouterError`) and minimal 404/405
   responses.
@@ -180,4 +195,4 @@ duration because `dispatch` takes no clock. There is no `error` event: handlers 
 
 ## Module layout
 
-Package `artery-http` (implementation in `http.blood`, `outlet.blood`; tests in `events_dispatch_tests.blood`, `http_tests.blood`, `outlet_tests.blood`, `query_limits_tests.blood`, `table_tests.blood`).
+Package `artery-http` (implementation in `http.blood`, `multipart.blood`, `outlet.blood`; tests in `events_dispatch_tests.blood`, `http_tests.blood`, `multipart_tests.blood`, `outlet_tests.blood`, `query_limits_tests.blood`, `table_tests.blood`).

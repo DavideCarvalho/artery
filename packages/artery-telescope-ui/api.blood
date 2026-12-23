@@ -1,0 +1,486 @@
+namespace artery.telescope.ui
+
+// The page and the JSON it reads. Every text in these answers was written by somebody else:
+// it is only ever encoded as JSON here, and only ever set as text by the page.
+
+/// The most entries one listing gives.
+pub const MAX_LIMIT: u64 = 1000
+
+priv const MAX_TRACE: u64 = 500
+priv const BEATS: u64 = 160
+priv const ROUTES: u64 = 6
+priv const FAILURES: u64 = 5
+
+/// One entry as a line of a list.
+@derive(std.Json)
+struct Row {
+    pub id: str
+    pub kind: str
+    pub at: u64
+    pub ms: Option<u64>
+    pub trace: str
+    pub title: str
+    pub sub: str
+    pub method: str
+    /// The HTTP status, or 0.
+    pub status: u64
+    pub failed: bool
+}
+
+@derive(std.Json)
+struct Listing { pub rows: Vec<Row>, pub more: bool }
+
+@derive(std.Json)
+struct Detail { pub row: Row, pub origin: str, pub family: str, pub tags: Vec<str>, pub content: str }
+
+@derive(std.Json)
+struct Timeline { pub rows: Vec<Row>, pub cut: bool }
+
+@derive(std.Json)
+struct RouteStat {
+    pub route: str
+    pub count: u64
+    pub failed: u64
+    pub p50: u64
+    pub p95: u64
+    pub max: u64
+    /// The entry that took longest.
+    pub slowest: str
+}
+
+@derive(std.Json)
+struct Kind { pub kind: str, pub count: u64 }
+
+@derive(std.Json)
+struct Summary {
+    pub now: u64
+    pub total: u64
+    pub requests: u64
+    pub ok: u64
+    pub redirect: u64
+    pub client: u64
+    pub server: u64
+    pub slow: u64
+    pub p50: u64
+    pub p95: u64
+    pub errors: u64
+    pub routes: Vec<RouteStat>
+    pub failures: Vec<Row>
+    /// The newest requests, oldest first.
+    pub beats: Vec<Row>
+    pub kinds: Vec<Kind>
+    pub slow_ms: u64
+    pub clear: bool
+}
+
+@derive(std.Json)
+struct Problem { pub message: str }
+
+/// Answer a request the dashboard `owns`. `watch` calls it; call it yourself when you record
+/// requests some other way.
+pub fn serve(request: artery.http.HttpRequest, config: Config) -> artery.http.HttpResponse
+    needs { artery.telescope.Recorder, std.sys.Clock } {
+    if refusal(request, config.access) is .Some(no) { return no.clone() }
+    let path = request.pathname()
+    let method = request.intended_method.clone()
+    if path == "/telescope/api/clear" {
+        if method != "POST" { return problem(405, "send POST").header("allow", "POST") }
+        return forget(request, config)
+    }
+    if method != "GET" && method != "HEAD" {
+        return problem(405, "the dashboard only reads").header("allow", "GET, HEAD")
+    }
+    let query = request.qs()
+    if path == PATH || path == "/telescope/" { return page() }
+    if path == "/telescope/api/summary" { return answer(std.json.encode(summary(config))) }
+    if path == "/telescope/api/entries" {
+        let wanted = Wanted {
+            kind: query.get_str("type") ?? ""
+            tag: query.get_str("tag") ?? ""
+            search: query.get_str("q") ?? ""
+            trace: query.get_str("trace") ?? ""
+            only: query.get_str("only") ?? ""
+            limit: number(query.get_str("limit") ?? "", 100)
+        }
+        return answer(std.json.encode(listing(wanted, config.slow_ms)))
+    }
+    if path == "/telescope/api/entry" {
+        let id = query.get_str("id") ?? ""
+        let found = for e in artery.telescope.Recorder.list(artery.telescope.EntryFilter {}) {
+            if e.id == id { break Option.Some(e.clone()) }
+        } else { Option<artery.telescope.Entry>.None }
+        let .Some(entry) = found else { return problem(404, "no such entry: it may have made room for newer ones") }
+        return answer(std.json.encode(Detail {
+            row: row_of(entry), origin: entry.origin.clone(), family: entry.family_hash.clone() ?? ""
+            tags: entry.tags.clone(), content: entry.content.clone()
+        }))
+    }
+    if path == "/telescope/api/trace" {
+        return answer(std.json.encode(timeline(query.get_str("id") ?? "")))
+    }
+    problem(404, "not found")
+}
+
+fn answer(json: str) -> artery.http.HttpResponse {
+    guarded(artery.http.HttpResponse.new().json_raw(json))
+}
+
+fn problem(status: u16, message: str) -> artery.http.HttpResponse {
+    guarded(artery.http.HttpResponse.new().status(status).json(Problem { message: message.clone() }))
+}
+
+/// Forgetting is the one thing that writes, so it asks for more: the header `x-telescope`, which
+/// a form of another site cannot send and a script of another site may not without asking first.
+fn forget(request: artery.http.HttpRequest, config: Config) -> artery.http.HttpResponse
+    needs { artery.telescope.Recorder } {
+    if !config.clear { return problem(403, "clearing is off: set clear in the dashboard's Config") }
+    let site = request.header("sec-fetch-site") ?? "same-origin"
+    if request.header("x-telescope").is_none() || (site != "same-origin" && site != "none") {
+        return problem(403, "only the dashboard itself may clear")
+    }
+    let gone = artery.telescope.Recorder.prune(std.u64.MAX, .None)
+    answer("{\"cleared\":$gone}")
+}
+
+fn number(text: str, fallback: u64) -> u64 {
+    let read: Option<u64> = try std.num.parse_u64(text)
+    read ?? fallback
+}
+
+// ---- reading an entry ----
+
+fn member(value: artery.telescope.Json, key: str) -> Option<artery.telescope.Json> {
+    if value is .Obj(fields) {
+        for f in fields {
+            if f.key == key { return .Some(f.value.clone()) }
+        }
+    }
+    .None
+}
+
+fn text_at(value: artery.telescope.Json, key: str) -> str {
+    match member(value, key) {
+        .Some(.Str(s)) => s.clone()
+        .Some(.Num(n)) => n.clone()
+        .Some(.Bool(b)) => "$b"
+        _ => ""
+    }
+}
+
+fn tag_value(e: artery.telescope.Entry, prefix: str) -> str {
+    for tag in e.tags {
+        if tag.starts_with(prefix) {
+            let rest: str = tag[prefix.len()..tag.len()].clone()
+            return rest
+        }
+    }
+    ""
+}
+
+/// The first few plain fields of an event's payload: `table posts · rows 3`.
+priv fn gist(payload: artery.telescope.Json) -> str {
+    let out: Vec<str> = []
+    if payload is .Obj(fields) {
+        for f in fields {
+            let value: str = match f.value {
+                .Str(s) => clip(s, 80)
+                .Num(n) => n.clone()
+                .Bool(b) => "$b"
+                _ => continue
+            }
+            if value.is_empty() { continue }
+            out.push("${f.key} $value")
+            if out.len() == 4 { break }
+        }
+    } else if payload is .Str(s) {
+        out.push(clip(s, 160))
+    }
+    std.text.join(out, " · ")
+}
+
+/// The statuses and names that mean something went wrong.
+priv fn went_wrong(e: artery.telescope.Entry, status: u64) -> bool {
+    if status >= 500 || artery.telescope.is_exception_type(e.entry_type) { return true }
+    if e.tags.contains("failed") { return true }
+    if e.entry_type != artery.telescope.TYPE_DIAGNOSTIC { return false }
+    let name = tag_value(e, "event:")
+    name.contains("fail") || name.ends_with("error") || name.ends_with("unavailable")
+}
+
+fn row_of(e: artery.telescope.Entry) -> Row {
+    let title = ""
+    let sub = ""
+    let method = ""
+    let status: u64 = 0
+    if e.entry_type == artery.telescope.TYPE_REQUEST {
+        let content = artery.telescope.parse_json_lossy(e.content)
+        method = text_at(content, "method")
+        title = text_at(content, "url")
+        status = number(text_at(content, "status"), 0)
+        if member(content, "context") is .Some(headers) { sub = text_at(headers, "user-agent") }
+    } else if e.entry_type == artery.telescope.TYPE_DIAGNOSTIC {
+        let content = artery.telescope.parse_json_lossy(e.content)
+        title = "${tag_value(e, "lib:")}:${tag_value(e, "event:")}"
+        if member(content, "payload") is .Some(payload) { sub = gist(payload) }
+    } else {
+        let content = artery.telescope.parse_json_lossy(e.content)
+        if e.entry_type == artery.telescope.TYPE_QUERY {
+            title = text_at(content, "sql")
+            sub = text_at(content, "error")
+        } else {
+            title = text_at(content, "name")
+            sub = text_at(content, "message")
+        }
+        if title.is_empty() { title = e.entry_type.clone() }
+    }
+    Row {
+        id: e.id.clone()
+        kind: e.entry_type.clone()
+        at: e.created_at
+        ms: e.duration_ms
+        trace: e.trace_id.clone() ?? ""
+        title: clip(title, 300)
+        sub: clip(sub, 300)
+        method: clip(method, 16)
+        status
+        failed: went_wrong(e, status)
+    }
+}
+
+// ---- the list ----
+
+priv struct Wanted {
+    kind: str
+    tag: str
+    search: str
+    trace: str
+    /// `failed`, `slow`, `4xx`, `5xx` or nothing.
+    only: str
+    limit: u64
+}
+
+priv fn set(text: str) -> Option<str> {
+    if text.is_empty() { .None } else { .Some(text.clone()) }
+}
+
+priv fn keeps(row: Row, only: str, slow_ms: u64) -> bool {
+    if only == "failed" { return row.failed }
+    if only == "slow" { return (row.ms ?? 0) >= slow_ms }
+    if only == "4xx" { return row.status >= 400 && row.status < 500 }
+    if only == "5xx" { return row.status >= 500 }
+    true
+}
+
+priv fn listing(wanted: Wanted, slow_ms: u64) -> Listing needs { artery.telescope.Recorder } {
+    let limit = if wanted.limit == 0 || wanted.limit > MAX_LIMIT { MAX_LIMIT } else { wanted.limit }
+    let filter = artery.telescope.EntryFilter {
+        entry_type: set(wanted.kind)
+        tag: set(wanted.tag)
+        search: set(wanted.search)
+        trace_id: set(wanted.trace)
+    }
+    // Without a test of the row the store can stop as soon as it has enough.
+    if wanted.only.is_empty() { filter.size = .Some(limit + 1) }
+    let rows: Vec<Row> = []
+    // Whether there is a row beyond the last one given.
+    let more = for e in artery.telescope.Recorder.list(filter) {
+        let row = row_of(e)
+        if !keeps(row, wanted.only, slow_ms) { continue }
+        if rows.len() == limit { break true }
+        rows.push(row)
+    } else { false }
+    Listing { rows, more }
+}
+
+/// Everything under one trace: the request first, then the rest as it was recorded.
+priv fn timeline(trace: str) -> Timeline needs { artery.telescope.Recorder } {
+    let entries = artery.telescope.Recorder.by_trace(trace)
+    if trace.is_empty() { return Timeline { rows: [], cut: false } }
+    entries.sort_by { a, b => a.sequence.cmp(b.sequence) }
+    let rows: Vec<Row> = []
+    for e in entries {
+        if e.entry_type == artery.telescope.TYPE_REQUEST { rows.push(row_of(e)) }
+    }
+    let cut = for e in entries {
+        if e.entry_type == artery.telescope.TYPE_REQUEST { continue }
+        if rows.len() == MAX_TRACE { break true }
+        rows.push(row_of(e))
+    } else { false }
+    Timeline { rows, cut }
+}
+
+// ---- the counts ----
+
+priv struct Seen {
+    route: str
+    times: Vec<u64>
+    failed: u64
+    max: u64
+    slowest: str
+}
+
+/// The route a request is counted under when no router said: numbers and ids become `:id`.
+priv fn shape(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        let digits = !part.is_empty()
+        for i in 0..part.len() {
+            let c: u8 = part.byte(i)
+            if c < '0' || c > '9' { digits = false }
+        }
+        out.push(if digits || is_uuid(part) { ":id" } else { part.clone() })
+    }
+    std.text.join(out, "/")
+}
+
+/// The route each trace matched, as the `http:matched` events say it.
+priv fn routes_of(entries: Vec<artery.telescope.Entry>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for e in entries {
+        if e.family_hash is .Some(family) && (family == "http:matched" || family == "http:unmatched") {
+            let .Some(trace) = e.trace_id else { continue }
+            if family == "http:unmatched" {
+                out.insert(trace.clone(), "(no route)")
+                continue
+            }
+            let content = artery.telescope.parse_json_lossy(e.content)
+            let .Some(payload) = member(content, "payload") else { continue }
+            // The key of a route is its method, a dash and its pattern.
+            let key = text_at(payload, "route")
+            let dash: u64 = key.find("-") ?? key.len()
+            if dash < key.len() {
+                let pattern: str = key[dash + 1..key.len()].clone()
+                out.insert(trace.clone(), pattern)
+            }
+        }
+    }
+    out
+}
+
+priv fn percentile(sorted: Vec<u64>, percent: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    // The nearest rank: the smallest value that this share of them does not exceed.
+    let rank = (sorted.len() * percent + 99) / 100
+    sorted[if rank == 0 { 0 } else { rank - 1 }]
+}
+
+priv fn bump(mut kinds: Vec<Kind>, kind: str) {
+    for k in mut kinds {
+        if k.kind == kind {
+            k.count += 1
+            return
+        }
+    }
+    kinds.push(Kind { kind: kind.clone(), count: 1 })
+}
+
+/// What went wrong under one trace: the entry to show, and what an exception or an event of
+/// the same trace says about why.
+priv struct Trouble {
+    shown: artery.telescope.Entry
+    cause: str
+    /// How well `cause` explains: an exception says more than an event.
+    rank: u64
+}
+
+/// How much an entry is the one to show for its trace: the request, then the exception.
+priv fn weight(e: artery.telescope.Entry) -> u64 {
+    if e.entry_type == artery.telescope.TYPE_REQUEST { return 3 }
+    if artery.telescope.is_exception_type(e.entry_type) { return 2 }
+    1
+}
+
+priv fn note_trouble(mut troubles: Vec<Trouble>, mut at: Map<str, u64>, e: artery.telescope.Entry) {
+    let trace: str = e.trace_id.clone() ?? ""
+    let found: Option<u64> = if trace.is_empty() { .None } else { at.lookup(trace.clone()) }
+    let i: u64 = match found {
+        .Some(i) => i
+        .None => {
+            if !trace.is_empty() { at.insert(trace.clone(), troubles.len()) }
+            troubles.push(Trouble { shown: e.clone(), cause: "", rank: 0 })
+            troubles.len() - 1
+        }
+    }
+    if weight(e) > weight(troubles[i].shown) { troubles[i].shown = e.clone() }
+    if e.entry_type != artery.telescope.TYPE_REQUEST && weight(e) > troubles[i].rank {
+        let row = row_of(e)
+        troubles[i].rank = weight(e)
+        troubles[i].cause = if row.sub.is_empty() { row.title.clone() } else { "${row.title}: ${row.sub}" }
+    }
+}
+
+priv fn summary(config: Config) -> Summary needs { artery.telescope.Recorder, std.sys.Clock } {
+    let entries = artery.telescope.Recorder.list(artery.telescope.EntryFilter {})
+    let matched = routes_of(entries)
+    let out = Summary {
+        now: wall_ms(), total: entries.len(), requests: 0, ok: 0, redirect: 0, client: 0, server: 0
+        slow: 0, p50: 0, p95: 0, errors: 0, routes: [], failures: [], beats: [], kinds: []
+        slow_ms: config.slow_ms, clear: config.clear
+    }
+    let all: Vec<u64> = []
+    let seen: Vec<Seen> = []
+    let index: Map<str, u64> = Map.new()
+    let troubles: Vec<Trouble> = []
+    let troubled: Map<str, u64> = Map.new()
+    for e in entries {
+        bump(mut out.kinds, e.entry_type)
+        let is_request = e.entry_type == artery.telescope.TYPE_REQUEST
+        // A row costs a parse, so only the entries that may be shown get one.
+        let status = if is_request { number(tag_value(e, "status:"), 0) } else { 0 }
+        let failed = went_wrong(e, status)
+        if failed { note_trouble(mut troubles, mut troubled, e) }
+        if !is_request { continue }
+        let row = row_of(e)
+        out.requests += 1
+        if status >= 500 { out.server += 1 } else if status >= 400 { out.client += 1 }
+        else if status >= 300 { out.redirect += 1 } else { out.ok += 1 }
+        let ms = e.duration_ms ?? 0
+        if ms >= config.slow_ms { out.slow += 1 }
+        all.push(ms)
+        if out.beats.len() < BEATS { out.beats.push(row.clone()) }
+
+        let pattern: str = matched.lookup(row.trace.clone()) ?? shape(row.title)
+        let route = "${row.method} $pattern"
+        let at: u64 = match index.lookup(route.clone()) {
+            .Some(i) => i
+            .None => {
+                index.insert(route.clone(), seen.len())
+                seen.push(Seen { route: route.clone(), times: [], failed: 0, max: 0, slowest: row.id.clone() })
+                seen.len() - 1
+            }
+        }
+        seen[at].times.push(ms)
+        if status >= 500 { seen[at].failed += 1 }
+        if ms > seen[at].max {
+            seen[at].max = ms
+            seen[at].slowest = row.id.clone()
+        }
+    }
+    out.errors = troubles.len()
+    for i in 0..troubles.len() {
+        if i == FAILURES { break }
+        let row = row_of(troubles[i].shown)
+        if !troubles[i].cause.is_empty() && row.kind == artery.telescope.TYPE_REQUEST {
+            row.sub = clip(troubles[i].cause, 300)
+        }
+        out.failures.push(row)
+    }
+    out.beats.reverse()
+    all.sort()
+    out.p50 = percentile(all, 50)
+    out.p95 = percentile(all, 95)
+    let routes: Vec<RouteStat> = []
+    for s in mut seen {
+        s.times.sort()
+        routes.push(RouteStat {
+            route: clip(s.route, 300), count: s.times.len(), failed: s.failed
+            p50: percentile(s.times, 50), p95: percentile(s.times, 95), max: s.max, slowest: s.slowest.clone()
+        })
+    }
+    routes.sort_by { a, b => if a.p95 != b.p95 { b.p95.cmp(a.p95) } else { b.count.cmp(a.count) } }
+    for i in 0..routes.len() {
+        if i == ROUTES { break }
+        out.routes.push(routes[i].clone())
+    }
+    out
+}
