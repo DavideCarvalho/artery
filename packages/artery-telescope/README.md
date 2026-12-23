@@ -342,7 +342,10 @@ Events are passed on, so other readers still see them. Telescope's own events ar
 passed on but not recorded, because recording one would publish another. If you
 write a reader that records into a `Telescope` yourself, skip lib `telescope` too.
 
-`Recorder` has `list`, `list_page`, `by_trace`, `stats`, `record` and `prune`.
+`Recorder` has `list`, `list_page`, `by_trace`, `stats`, `record`, `prune` and `tick`.
+Events published without a time of their own take the latest one seen. Call `tick(now_ms)` when a
+request starts, as `artery.telescope.ui.watch` does, so that they are not dated by the request
+before it.
 
 ### One recording for several threads
 
@@ -369,7 +372,7 @@ artery.server.serve_many(3333, artery.server.Options {}, artery.server.Crew {}, 
 
 The layer borrows the state from a parameter of the function that provides it.
 `RecorderState` also has `take`, `list`, `list_page`, `by_trace`, `stats`, `record` and
-`prune`, for reading outside a layer.
+`prune` and `tick`, for reading outside a layer.
 
 ## Tests
 

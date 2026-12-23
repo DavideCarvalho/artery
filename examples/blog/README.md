@@ -70,6 +70,16 @@ curl -H "$ada" localhost:3333/traces/<id>
 ["context:bound","http:request","http:matched","orm:created","orm:attached","http:response","context:released"]
 ```
 
+## What it is doing
+
+Open http://localhost:3333/telescope: the requests, what failed, the slowest routes, and each
+request with what the modules did for it. It is `artery.telescope.ui`, around the answer in
+`main.blood`. `/health` is left out.
+
+It is open to whoever is at this machine (`access: .Local`), which is only right because the
+blog listens nowhere else. Behind a proxy, ask for a password or your sign-in instead: see
+[its README](../../packages/artery-telescope-ui/README.md#who-may-see-it).
+
 ## Routes
 
 | Route | Token | What it does |
@@ -86,6 +96,7 @@ curl -H "$ada" localhost:3333/traces/<id>
 | `GET /graphql` | no | A playground for it |
 | `POST /graphql` | to write, and for drafts | The posts as a GraphQL API |
 | `GET /traces/:id` | yes | What one request did |
+| `GET /telescope` | from this machine | The dashboard |
 
 Errors are `{"errors": [{"message": "..."}]}`. 422 lists everything wrong with the request at
 once, each with where it is:
@@ -119,6 +130,7 @@ with `retry-after`, and 500 with the cause on stderr only.
 - `artery.cache`: the list of posts, dropped by tag on every write.
 - `artery.limiter`: comments.
 - `artery.app`: Telescope, for the traces.
+- `artery.telescope.ui`: the dashboard at `/telescope`, and the record of each request.
 - `artery.http`, `artery.server` and `artery.context`: routes, the server and one
   trace for each request.
 
