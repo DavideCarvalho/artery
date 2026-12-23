@@ -85,11 +85,11 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.4.0 is.** The logic of each module, running in memory. Three
-> go further: the ORM, the HTTP server and config in SQL use a real database or port. The other
-> modules have no database store yet, and there are no Redis or payment gateway drivers
-> and no dashboards. Each module page lists what is left out. Expect breaking changes
-> between versions.
+> **What 0.4.0 is.** The logic of each module, running in memory. The ORM, config in SQL
+> and the server go further and use a real database or port. The other modules have no
+> database store yet, and there are no Redis or payment gateway drivers and no dashboards.
+> The server answers one request at a time and has no TLS. Each module page lists what is
+> left out. Expect breaking changes between versions.
 
 ## Make the modules work together
 

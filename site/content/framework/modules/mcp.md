@@ -29,6 +29,21 @@ pub fn call_notes_tool(
 - Give every tool `roles`. A tool with none is open to every caller.
 - Read `request.input`, which passed the schema. Keep secrets out of the output.
 
+`arguments.blood` has what toolsets repeat:
+
+```blood
+read_tool(name, description, input: Schema, role) -> ToolDef
+closed_input(properties: Vec<(str, Schema)>, required: Vec<str>) -> Schema
+text_argument(input, name) -> Option<str>      // "" counts as absent
+number_argument(input, name) -> Option<u64>
+flag_argument(input, name) -> Option<bool>
+tool_failure(message) -> Result<str, ToolFailure>
+page_schema() / limit_schema() -> Schema
+page_of(input, total) -> Page                  // { start, end, page, size, next }
+write_paging(mut w, page, total)               // the `next` and `total` fields
+mask_emails(text) -> str                       // "ana@x.com" -> "***@x.com"
+```
+
 ## Serving them
 
 ```blood
@@ -48,7 +63,7 @@ let reply: Option<str> = server.handle(body, caller, { request =>
 ```
 
 `handle` takes one message or batch and returns the reply, or `.None` when nothing is owed.
-It needs `artery.diagnostics.Events` and `std.sys.Clock` (to time calls).
+It needs `artery.diagnostics.Events`.
 
 ### From an HTTP route
 
@@ -64,7 +79,7 @@ fn serve_mcp(
     store: artery.config.sql.SqlStore,
     request: artery.http.HttpRequest,
 ) -> artery.http.HttpResponse
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events } {
+    needs { sql.Db, std.sys.Stdio, artery.diagnostics.Events } {
     let call = artery.mcp.McpHttpRequest {
         method: request.method(),
         body: request.raw() ?? "",
@@ -185,7 +200,7 @@ Published under the module name `mcp`.
 
 | Event | When it fires | Fields |
 | --- | --- | --- |
-| `tool_called` | A tool ran, from the server or a `ToolRegistry`. | `tool`, `ok`; from the server `duration_ms`; from an agent `run_id` or `proposal_id` |
+| `tool_called` | A tool ran, from the server or a `ToolRegistry`. | `tool`, `ok`; from an agent `run_id` or `proposal_id` |
 
 Arguments, outputs, error messages, caller ids and tokens are never published. A refused call
 (unknown tool, invalid arguments) publishes nothing.
@@ -222,4 +237,4 @@ blood test --engine vm packages/artery-mcp   # tests that record events are refu
 
 ## Module layout
 
-Package `artery-mcp` (implementation in `http.blood`, `json.blood`, `json_schema.blood`, `registry.blood`, `schema.blood`, `server.blood`, `toolset.blood`; tests in `events_tests.blood`, `http_tests.blood`, `registry_tests.blood`, `schema_tests.blood`, `server_tests.blood`).
+Package `artery-mcp` (implementation in `arguments.blood`, `http.blood`, `json.blood`, `json_schema.blood`, `registry.blood`, `schema.blood`, `server.blood`, `toolset.blood`; tests in `arguments_tests.blood`, `events_tests.blood`, `http_tests.blood`, `registry_tests.blood`, `schema_tests.blood`, `server_tests.blood`).

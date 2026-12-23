@@ -64,7 +64,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="hero-copy">
       <h1 class="hero-h1" id="hero-title"><span class="hero-title"><span class="hero-title-text" data-text="ARTERY">Artery</span></span>
       <span class="hero-tagline">the <em>framework</em> for Blood. <span class="uline">Batteries included</span>.</span></h1>
-      <p class="hero-lead">An ORM, an HTTP server, auth, payments, cache, durable workflows and the rest of ${modules.length} modules. Written together, tested together, and they already know how to work with each other.</p>
+      <p class="hero-lead">An ORM, GraphQL, a server with WebSocket, auth, payments, cache, durable workflows and the rest of ${modules.length} modules. Written together, tested together, and they already know how to work with each other.</p>
       <div class="hero-cta">
         <a class="btn btn-red" href="docs/start/">Get started</a>
         <a class="btn btn-ghost" href="#modules">See the modules</a>

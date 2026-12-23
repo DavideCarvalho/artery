@@ -212,6 +212,31 @@ references (only when `validate_ruleset_with_metrics` supplies the external list
 optional `options.metrics`); experiment control/confidence; and flag declarations against the
 flag's variants. Messages and paths follow the TS format.
 
+## Tools for agents
+
+`tools.blood` offers a `Ruleset`, ported from the dev tools of `adonis-flags` to [`artery.mcp`](../artery-mcp/README.md). Every tool is
+read-only and needs the role `flags:read`; list tools take `page` and `limit` (default 20, at most
+100) and return `{ items, next, total }`.
+
+```blood
+flags_tools() -> artery.mcp.Toolset
+call_flags_tool(ruleset: Ruleset, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `flags_list_flags` | `search`, `tag`, `page`, `limit` |
+| `flags_get_flag` | `key` |
+| `flags_evaluate` | `key` (omitted: every flag, paged), `targetingKey`, `attributes`, `page`, `limit` |
+| `flags_list_segments` | `page`, `limit` |
+| `flags_list_metrics` | `page`, `limit` |
+
+- `flags_evaluate` publishes no event and records no exposure. It uses the declared default, or
+  `null` without a declaration, and knows no sticky assignments.
+- E-mail addresses (override subjects, segment members, rule values, owners) are masked.
+- Not ported, because a `Ruleset` holds no such data: overview, stale flags, experiments and
+  their results, change requests, audit and ops. None of the write tools is ported.
+
 ## Events
 
 `evaluate` and `evaluate_with` need `artery.diagnostics.Events`. Each call
@@ -262,4 +287,4 @@ and serialize it/its results with plain `std.json` is included.
 
 ## Module layout
 
-Package `artery-flags` (implementation in `bucket.blood`, `evaluate.blood`, `regex.blood`, `ruleset.blood`, `validate.blood`, `value.blood`; tests in `bucket_tests.blood`, `evaluate_tests.blood`, `events_tests.blood`, `json_tests.blood`, `regex_tests.blood`, `validate_tests.blood`).
+Package `artery-flags` (implementation in `bucket.blood`, `evaluate.blood`, `regex.blood`, `ruleset.blood`, `tools.blood`, `validate.blood`, `value.blood`; tests in `bucket_tests.blood`, `evaluate_tests.blood`, `events_tests.blood`, `json_tests.blood`, `regex_tests.blood`, `tools_tests.blood`, `validate_tests.blood`).
