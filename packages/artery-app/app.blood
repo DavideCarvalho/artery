@@ -54,77 +54,113 @@ fn settings_of(config: AppConfig) -> Settings {
     }
 }
 
-fn recording_of(config: AppConfig) -> std.sync.Mutex<artery.telescope.Recording> {
+fn recorder_of(config: AppConfig) -> artery.telescope.RecorderState {
     let telescope = artery.telescope.Telescope.with_config(config.telescope_entries, config.sampling, config.redaction)
     let watcher = artery.telescope.DiagnosticsWatcher.with_exclude(config.mute)
-    std.sync.Mutex.new(artery.telescope.Recording.new(move telescope, move watcher))
+    artery.telescope.RecorderState.new(move telescope, move watcher)
 }
 
 fn cache_of(config: AppConfig) -> artery.cache.Cache {
     artery.cache.Cache.with_options("artery.app", config.cache_entries)
 }
 
+/// What `App.Over` shares between the threads of a server: the settings, the recording
+/// and the app's cache. Make it before the threads start and release it when they are
+/// done:
+///
+/// ```
+/// let state = artery.app.AppState.new(config)
+/// defer state.release()
+/// ```
+pub linear struct AppState {
+    settings: Settings
+    recorder: artery.telescope.RecorderState
+    cache: artery.cache.Cache
+}
+
+pub fn AppState.new(config: AppConfig) -> AppState {
+    AppState { settings: settings_of(config), recorder: recorder_of(config), cache: cache_of(config) }
+}
+
+/// Forget what was recorded and cached.
+pub fn AppState.release(move s: AppState) {
+    let AppState { settings: _, recorder, cache } = move s
+    recorder.release()
+    artery.cache.Cache.release(move cache)
+}
+
+fn AppState.cache_put(s: AppState, key: str, value: str, ttl_ms: u64, tag: str, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    let _ = s.cache.set(key, value, .Some(ttl_ms), [tag.clone()], now_ms)
+}
+
+/// Record the event and pass it on to the reader around the layer.
+fn AppState.publish(s: AppState, ev: artery.diagnostics.DiagnosticEvent) -> () needs { artery.diagnostics.Events } {
+    if s.settings.recording {
+        s.recorder.take(ev)
+    }
+    if artery.diagnostics.Events.listening(ev.lib) {
+        artery.diagnostics.Events.publish(ev)
+    }
+}
+
 /// Every module in one process, each with its own data. Provides the wiring,
 /// records events in Telescope and passes them on.
 ///
 /// List it before `artery.context.Scope.With`, so events arrive stamped.
+///
+/// Its data is its own: under `artery.server.serve_many`, where each thread provides
+/// its layers, use `App.Over`.
 pub layer App.Standalone(move config: AppConfig): App, artery.telescope.Recorder, artery.diagnostics.Events
     needs { artery.diagnostics.Events } {
-    let settings: Settings = settings_of(config)
-    let state: std.sync.Mutex<artery.telescope.Recording> = recording_of(config)
-    let cache: artery.cache.Cache = cache_of(config)
-    defer artery.cache.Cache.release(move cache)
+    let state: AppState = AppState.new(config)
+    defer AppState.release(move state)
 
-    fn tool_permission(tool: str) -> str {
-        "${settings.tool_permission_prefix}$tool"
-    }
-    fn payments_policy() -> artery.resilience.Policy {
-        settings.payments.clone()
-    }
-    fn flags_ttl_ms() -> u64 {
-        settings.flags_ttl_ms
-    }
-    fn config_ttl_ms() -> u64 {
-        settings.config_ttl_ms
-    }
-    fn cache_get(key: str, now_ms: u64) -> Option<str> {
-        cache.get(key, now_ms)
-    }
+    fn tool_permission(tool: str) -> str { "${state.settings.tool_permission_prefix}$tool" }
+    fn payments_policy() -> artery.resilience.Policy { state.settings.payments.clone() }
+    fn flags_ttl_ms() -> u64 { state.settings.flags_ttl_ms }
+    fn config_ttl_ms() -> u64 { state.settings.config_ttl_ms }
+    fn cache_get(key: str, now_ms: u64) -> Option<str> { state.cache.get(key, now_ms) }
     fn cache_put(key: str, value: str, ttl_ms: u64, tag: str, now_ms: u64) -> () {
-        let _ = cache.set(key, value, .Some(ttl_ms), [tag.clone()], now_ms)
+        state.cache_put(key, value, ttl_ms, tag, now_ms)
     }
-    fn cache_drop(tag: str, now_ms: u64) -> u64 {
-        cache.delete_by_tag(tag, now_ms)
-    }
+    fn cache_drop(tag: str, now_ms: u64) -> u64 { state.cache.delete_by_tag(tag, now_ms) }
 
     fn listening(lib: str) -> bool {
-        (settings.recording && lib != "telescope") || artery.diagnostics.Events.listening(lib)
+        (state.settings.recording && lib != "telescope") || artery.diagnostics.Events.listening(lib)
     }
-    fn publish(ev: artery.diagnostics.DiagnosticEvent) -> () {
-        if settings.recording && ev.lib != "telescope" {
-            state.with { mut r => r.take(ev) }
-        }
-        if artery.diagnostics.Events.listening(ev.lib) {
-            artery.diagnostics.Events.publish(ev)
-        }
-    }
+    fn publish(ev: artery.diagnostics.DiagnosticEvent) -> () { state.publish(ev) }
 
-    fn list(filter: artery.telescope.EntryFilter) -> Vec<artery.telescope.Entry> {
-        state.with { r => r.telescope.list(filter) }
+    fn list(filter: artery.telescope.EntryFilter) -> Vec<artery.telescope.Entry> { state.recorder.list(filter) }
+    fn list_page(filter: artery.telescope.EntryFilter) -> artery.telescope.EntryPage { state.recorder.list_page(filter) }
+    fn by_trace(trace_id: str) -> Vec<artery.telescope.Entry> { state.recorder.by_trace(trace_id) }
+    fn stats() -> artery.telescope.Stats { state.recorder.stats() }
+    fn record(input: artery.telescope.RecordInput, now_ms: u64) -> artery.telescope.Entry { state.recorder.record(input, now_ms) }
+    fn prune(older_than: u64, keep_last: Option<u64>) -> u64 { state.recorder.prune(older_than, keep_last) }
+}
+
+/// `App.Standalone` over state kept elsewhere, so that the threads of a server see one
+/// cache and one recording.
+pub layer App.Over(state: AppState): App, artery.telescope.Recorder, artery.diagnostics.Events
+    needs { artery.diagnostics.Events } {
+    fn tool_permission(tool: str) -> str { "${state.settings.tool_permission_prefix}$tool" }
+    fn payments_policy() -> artery.resilience.Policy { state.settings.payments.clone() }
+    fn flags_ttl_ms() -> u64 { state.settings.flags_ttl_ms }
+    fn config_ttl_ms() -> u64 { state.settings.config_ttl_ms }
+    fn cache_get(key: str, now_ms: u64) -> Option<str> { state.cache.get(key, now_ms) }
+    fn cache_put(key: str, value: str, ttl_ms: u64, tag: str, now_ms: u64) -> () {
+        state.cache_put(key, value, ttl_ms, tag, now_ms)
     }
-    fn list_page(filter: artery.telescope.EntryFilter) -> artery.telescope.EntryPage {
-        state.with { r => r.telescope.list_page(filter) }
+    fn cache_drop(tag: str, now_ms: u64) -> u64 { state.cache.delete_by_tag(tag, now_ms) }
+
+    fn listening(lib: str) -> bool {
+        (state.settings.recording && lib != "telescope") || artery.diagnostics.Events.listening(lib)
     }
-    fn by_trace(trace_id: str) -> Vec<artery.telescope.Entry> {
-        state.with { r => r.telescope.by_trace(trace_id) }
-    }
-    fn stats() -> artery.telescope.Stats {
-        state.with { r => r.telescope.stats() }
-    }
-    fn record(input: artery.telescope.RecordInput, now_ms: u64) -> artery.telescope.Entry {
-        state.with { mut r => r.telescope.record(input, now_ms) }
-    }
-    fn prune(older_than: u64, keep_last: Option<u64>) -> u64 {
-        state.with { mut r => r.telescope.prune(older_than, keep_last) }
-    }
+    fn publish(ev: artery.diagnostics.DiagnosticEvent) -> () { state.publish(ev) }
+
+    fn list(filter: artery.telescope.EntryFilter) -> Vec<artery.telescope.Entry> { state.recorder.list(filter) }
+    fn list_page(filter: artery.telescope.EntryFilter) -> artery.telescope.EntryPage { state.recorder.list_page(filter) }
+    fn by_trace(trace_id: str) -> Vec<artery.telescope.Entry> { state.recorder.by_trace(trace_id) }
+    fn stats() -> artery.telescope.Stats { state.recorder.stats() }
+    fn record(input: artery.telescope.RecordInput, now_ms: u64) -> artery.telescope.Entry { state.recorder.record(input, now_ms) }
+    fn prune(older_than: u64, keep_last: Option<u64>) -> u64 { state.recorder.prune(older_than, keep_last) }
 }

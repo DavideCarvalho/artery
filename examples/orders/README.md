@@ -24,6 +24,9 @@ Without `ROLE` the one process does both, and makes the tables itself.
 | `api.blood` | The controller: place, approve, show. It executes nothing |
 | `main.blood` | The roles |
 
+The API answers four requests at once (`artery.server.serve_many_until`), each thread with a
+connection to the database of its own.
+
 Stop a worker with Ctrl+C or SIGTERM: it finishes its step and gives the order back. Kill it with
 `kill -9`: the steps that finished do not run again, and another worker takes over when the lease
 ends. The step that was running runs again, which is why `charge` uses `ctx.step_key()`.

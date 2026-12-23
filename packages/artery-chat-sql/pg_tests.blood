@@ -1,0 +1,97 @@
+namespace artery.chat.sql
+
+// The same on PostgreSQL, when `PG_URL` names a scratch database: its tables are dropped. Without
+// it these tests pass without doing anything.
+
+fn clean() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS artery_chats; DROP TABLE IF EXISTS artery_chat_runs; DROP TABLE IF EXISTS schema_migrations")?
+    sql.exec_script("CREATE TABLE artery_chat_runs (n BIGINT NOT NULL)")?
+    assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1
+}
+
+fn pause() {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(20_000_000)
+    flag.close()
+}
+
+/// What the tool does: it leaves a row, so that the database counts the runs.
+fn leave_a_row() -> Result<str, str> needs { sql.Db } {
+    let done: Result<i64, sql.Error> = try sql"INSERT INTO artery_chat_runs (n) VALUES (1)".exec()
+    if done.is_ok() { .Ok("{}") } else { .Err("not recorded") }
+}
+
+fn runs() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM artery_chat_runs".scalar<i64>()?
+}
+
+/// One thread sending the approval, on connections of its own from the pool.
+fn worker(body: str) needs { std.sys.Random, sql.Db } {
+    provide {
+        artery.diagnostics.Events.Silent, artery.http.Outlet.Whole,
+        artery.ai.Model.Scripted([artery.ai.ModelTurn.new("Sent.")])
+    } {
+        provide { SqlChats } {
+            let tools: Vec<artery.mcp.ToolDef> = [artery.mcp.ToolDef.action("send", "Sends", artery.mcp.Schema.object())]
+            let _ = try {
+                artery.chat.respond(artery.chat.read_request(body)?, artery.chat.Chat.new("ana", 1000), tools, { _ =>
+                    let done = leave_a_row()
+                    pause()
+                    done
+                })?
+            }
+        }
+    }
+}
+
+fn race(body: str) needs { std.sys.Random, std.tasks.Tasks, sql.Db } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..6 { tasks.push_linear(fork { worker(body) }) }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+/// A chat with one action waiting, and the approval that answers it.
+fn prepared(id: str) -> str needs { artery.chat.ChatStore, std.sys.Random, artery.diagnostics.Events, artery.http.Outlet } fails { artery.chat.ChatError } {
+    provide { artery.ai.Model.Scripted([ask_to_send()]) } {
+        let tools: Vec<artery.mcp.ToolDef> = [artery.mcp.ToolDef.action("send", "Sends", artery.mcp.Schema.object())]
+        let ana = artery.chat.Chat.new("ana", 1000)
+        let body = "{\"id\":\"$id\",\"messages\":[{\"id\":\"u1\",\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"Send\"}]}]}"
+        let _ = artery.chat.respond(artery.chat.read_request(body)?, ana, tools, { _ => .Ok("{}") })?
+        let approval = first_approval(artery.chat.Chat.new("ana", 1000), id)?
+        "{\"id\":\"$id\",\"messages\":[{\"id\":\"a\",\"role\":\"assistant\",\"parts\":[{\"type\":\"tool-send\",\"state\":\"approval-responded\",\"approval\":{\"id\":\"$approval\",\"approved\":true}}]}]}"
+    }
+}
+
+fn on_postgres() -> ()
+    needs { sql.Db, std.sys.Random, std.tasks.Tasks, artery.diagnostics.Events, artery.http.Outlet }
+    fails { sql.Error, artery.chat.StoreError, artery.chat.ChatError }
+{
+    clean()?
+    provide { SqlChats } {
+        contract("k1")?
+        assert approved_once("chat1")? == 1
+        for round in 0..8 {
+            let body: str = prepared("race$round") ?? ""
+            race(body)
+            assert runs()? == round.to_i64() + 1
+        }
+    }
+}
+
+test "PostgreSQL keeps chats and runs an approval once among threads" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks, artery.diagnostics.Events.Silent, artery.http.Outlet.Whole } {
+                provide { sql.pg.Pooled(pool) } {
+                    on_postgres()?
+                }
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL") is .None
+        }
+    }
+}

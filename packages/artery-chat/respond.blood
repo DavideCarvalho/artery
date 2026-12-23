@@ -1,0 +1,305 @@
+namespace artery.chat
+
+/// Who is chatting and what governs the run. Make one for each request.
+pub struct Chat {
+    /// Who asks, as your app authenticated them. A chat belongs to this id and tenant. Never
+    /// take it from the request body.
+    pub actor_id: str
+    /// The clock, for events and for how long an approval lasts.
+    pub now_ms: u64
+    pub actor_roles: Vec<str> = []
+    pub tenant_ref: str = ""
+    pub system: str = ""
+    /// Budgets, allowed tools and confirmations. `Chat.new` refuses a tool with roles to an
+    /// actor with none.
+    pub policy: artery.agent.Policy
+    /// How long an action waits for its approval.
+    pub confirm_ttl_ms: u64 = artery.agent.DEFAULT_CONFIRM_TTL_MS
+    pub max_turns: u64 = 200
+    /// How much of the chat the model is sent.
+    pub window: artery.ai.HistoryWindow = artery.ai.HistoryWindow {}
+    /// Show the model's reasoning summaries on the page.
+    pub send_reasoning: bool = true
+    /// Show the page the error text of a failed tool instead of "The tool failed.". The model
+    /// gets the text either way.
+    pub show_tool_errors: bool = false
+}
+
+pub fn Chat.new(actor_id: str, now_ms: u64) -> Chat {
+    Chat { actor_id: actor_id.clone(), now_ms, policy: artery.agent.Policy.new().with_empty_roles_allow(false) }
+}
+
+/// Answer one request of `useChat`: apply it to the stored chat, run the actions it approves,
+/// ask the model and send the answer as a UI message stream.
+///
+/// The chat is saved before an action runs or the model is asked, and again with the answer.
+/// An approved action runs at most once, also for equal requests that arrive together. If the
+/// process dies after the approval was saved, the action is not run again: the chat then says
+/// that its outcome is unknown (`UNKNOWN_OUTCOME`). If it dies while the model answers, the
+/// message is kept and the answer is lost, with the results of the tools of that answer.
+///
+/// When the client leaves, the run stops and what was produced is saved. A model failure sends
+/// an `error` part with a fixed text. It fails, with nothing sent, when the request is refused
+/// or the store fails: answer `error.response()`.
+///
+/// Tool inputs and outputs are sent to the page. Return from `exec` only what the person may see.
+pub fn respond(
+    request: ChatRequest,
+    chat: Chat,
+    tools: Vec<artery.mcp.ToolDef>,
+    exec: (artery.mcp.ToolRequest) -> Result<str, str>,
+) -> artery.http.HttpResponse
+    needs { ChatStore, artery.ai.Model, artery.http.Outlet, artery.diagnostics.Events, std.sys.Random }
+    fails { ChatError }
+{
+    let registry = artery.mcp.ToolRegistry.new()
+    let confirmed: Set<str> = Set.new()
+    for def in tools {
+        let added: Result<(), artery.mcp.ToolError> = try registry.register(def)
+        if added.is_err() { fail ChatError.DuplicateTool }
+        if chat.policy.needs_confirmation(def) { let _ = confirmed.insert(def.name.clone()) }
+    }
+    let seed = new_id()?
+    let claimed = claim(chat, request)?
+    let outputs = run_approved(mut claimed, chat, registry, exec)?
+
+    let conversation = claimed.conversation.clone()
+    let turn = conversation.turns[claimed.turn].clone()
+    artery.http.stream(stream_head()) { mut out =>
+        let reply = Reply {
+            writer: Writer.new(turn.parts.len()), out_parts: [], assistant_id: turn.assistant_id.clone()
+            seed: seed.clone(), confirmed: confirmed.clone(), reasoning: chat.send_reasoning, tool_errors: chat.show_tool_errors
+        }
+        let _ = reply.writer.start(mut out, turn.assistant_id)
+        for approval_id in claimed.tell { tell(mut reply.writer, mut out, turn, approval_id) }
+        for part in outputs { announce(mut reply.writer, mut out, part) }
+        if claimed.ask {
+            answer(mut reply, mut out, mut conversation, claimed.turn, chat, tools, exec)
+        } else {
+            let _ = reply.writer.finish(mut out, "stop")
+        }
+        let _ = reply.writer.done(mut out)
+    }
+}
+
+priv fn announce(mut writer: Writer, mut out: artery.http.Out, part: UiPart) -> () needs { artery.http.Outlet } {
+    if part.state == "output-available" {
+        let _ = writer.tool_output_available(mut out, part.call_id, part.output)
+    } else if part.state == "output-error" {
+        let _ = writer.tool_output_error(mut out, part.call_id, part.error)
+    } else if part.state == "output-denied" {
+        let _ = writer.tool_output_denied(mut out, part.call_id)
+    }
+}
+
+/// Tell the page how a call that it answered stands. Approved ones are told by `run_approved`.
+priv fn tell(mut writer: Writer, mut out: artery.http.Out, turn: Turn, approval_id: str) -> () needs { artery.http.Outlet } {
+    let .Some(p) = part_of(turn, approval_id) else { return }
+    announce(mut writer, mut out, turn.parts[p])
+}
+
+/// Run the actions this request claimed, and save what came of them. Answers their parts, which
+/// are no longer in `claimed.tell`.
+priv fn run_approved(
+    mut claimed: Claim,
+    chat: Chat,
+    registry: artery.mcp.ToolRegistry,
+    exec: (artery.mcp.ToolRequest) -> Result<str, str>,
+) -> Vec<UiPart> needs { ChatStore, artery.diagnostics.Events } fails { ChatError } {
+    let parts: Vec<UiPart> = []
+    if claimed.run.is_empty() { return parts }
+    let c = claimed.conversation.clone()
+    let book = book_of(c)?
+    for index in claimed.run {
+        let approval = c.approvals[index].clone()
+        let turn = c.turns[claimed.turn].clone()
+        // Roles may have changed since the action was proposed.
+        let allowed = match registry.get(approval.tool) {
+            .Some(def) => def.enabled && chat.policy.allows_tool(def, chat.actor_roles)
+            .None => false
+        }
+        let done: Option<artery.agent.Outcome> = if allowed {
+            // The book does not know roles; a tool may ask for them.
+            try {
+                book.execute(approval.proposal_id, registry, { call: artery.mcp.ToolRequest =>
+                    let own = call.clone()
+                    own.roles = chat.actor_roles.clone()
+                    exec(own)
+                }, chat.now_ms)?
+            }
+        } else {
+            .None
+        }
+        let result: artery.ai.ToolResult = match done {
+            .Some(outcome) => if outcome.execution_status == "succeeded" {
+                let output = storable(outcome.result.clone() ?? "null", std.json.encode(outcome.result.clone() ?? ""))
+                artery.ai.ToolResult.ok(approval.call_id, approval.tool, output)
+            } else {
+                artery.ai.ToolResult.failed(approval.call_id, approval.tool, outcome.error.clone() ?? TOOL_FAILED)
+            }
+            .None => artery.ai.ToolResult.failed(approval.call_id, approval.tool, "This action is not allowed. Nothing ran.")
+        }
+        if part_of(turn, approval.id) is .Some(p) {
+            if result.error is .Some(error) {
+                turn.parts[p].state = "output-error"
+                turn.parts[p].error = if chat.show_tool_errors || !allowed { error.clone() } else { TOOL_FAILED.clone() }
+            } else {
+                turn.parts[p].state = "output-available"
+                turn.parts[p].output = result.output.clone()
+                turn.parts[p].error = ""
+            }
+            parts.push(turn.parts[p].clone())
+        }
+        set_result(mut turn, approval.call_id, result)
+        c.turns[claimed.turn] = turn
+        c.approvals[index].state = "done"
+    }
+    let ran: Set<str> = Set.new()
+    for part in parts { let _ = ran.insert(part.approval_id.clone()) }
+    let others: Vec<str> = []
+    for approval_id in claimed.tell {
+        if !ran.contains(approval_id) { others.push(approval_id.clone()) }
+    }
+    claimed.tell = others
+    c.proposals = book.to_json()
+    commit(mut c, claimed.turn)?
+    claimed.conversation = c
+    parts
+}
+
+/// Save one turn of a chat that others may have changed in the meantime. Their changes are kept;
+/// a turn that was removed meanwhile is not brought back.
+priv fn commit(mut c: Conversation, turn: u64) -> () needs { ChatStore } fails { ChatError } {
+    let ours = c.turns[turn].clone()
+    for _ in 0..CLAIM_ATTEMPTS {
+        if save(c)? is .Saved {
+            c.version += 1
+            return
+        }
+        let .Some(latest) = stored(c.id)? else { return }
+        let .Some(at) = turn_of(latest, ours.assistant_id) else { return }
+        let approvals: Vec<Approval> = []
+        for approval in latest.approvals {
+            if approval.assistant_id != ours.assistant_id { approvals.push(approval.clone()) }
+        }
+        for approval in c.approvals {
+            if approval.assistant_id == ours.assistant_id { approvals.push(approval.clone()) }
+        }
+        latest.approvals = approvals
+        latest.turns[at] = ours.clone()
+        if at + 1 == latest.turns.len() {
+            latest.proposals = c.proposals.clone()
+        } else {
+            // The person wrote again while this ran: nothing of this turn waits any more.
+            for i in 0..latest.approvals.len() {
+                let a = latest.approvals[i].clone()
+                if a.assistant_id == ours.assistant_id && a.state == "pending" {
+                    deny(mut latest, i, "superseded", refusal(a, "{\"rejected\":true}", SUPERSEDED_ACTION, false))
+                }
+            }
+        }
+        c = latest
+        ours = c.turns[at].clone()
+    }
+    fail ChatError.Busy
+}
+
+/// Ask the model, send what it does and save it.
+priv fn answer(
+    mut reply: Reply,
+    mut out: artery.http.Out,
+    mut c: Conversation,
+    turn: u64,
+    chat: Chat,
+    tools: Vec<artery.mcp.ToolDef>,
+    exec: (artery.mcp.ToolRequest) -> Result<str, str>,
+) -> () needs { ChatStore, artery.ai.Model, artery.http.Outlet, artery.diagnostics.Events } {
+    let all: Vec<artery.ai.Message> = []
+    for i in 0..turn + 1 {
+        all.push(artery.ai.Message.user(c.turns[i].user_text))
+        for message in c.turns[i].history { all.push(message.clone()) }
+    }
+    let window = chat.window.select(all)
+    let sent: Vec<artery.ai.Message> = []
+    for message in window.keep {
+        // Some providers refuse a history that starts with an answer.
+        if sent.is_empty() && message.role != .User { continue }
+        sent.push(message.clone())
+    }
+    if sent.is_empty() {
+        // The window cut into the turn being answered.
+        sent.push(artery.ai.Message.user(c.turns[turn].user_text))
+        for message in c.turns[turn].history { sent.push(message.clone()) }
+    }
+
+    let read: Result<artery.agent.ProposalBook, ChatError> = try book_of(c)
+    let book: artery.agent.ProposalBook = match move read {
+        .Ok(found) => found
+        // A damaged book is never taken for an empty one.
+        .Err(error) => {
+            let _ = reply.writer.error(mut out, error.message())
+            return
+        }
+    }
+    let options = artery.agent.Options {
+        policy: chat.policy.clone(), proposals: book, now_ms: chat.now_ms, actor_id: chat.actor_id.clone()
+        actor_roles: chat.actor_roles.clone(), tenant_ref: chat.tenant_ref.clone()
+        run_id: reply.assistant_id.clone(), confirm_ttl_ms: chat.confirm_ttl_ms
+    }
+    let ran: Result<artery.agent.AgentRunResult, artery.agent.AgentError> = try artery.agent.stream_text(
+        artery.ai.Prompt { system: chat.system.clone(), messages: sent.clone() },
+        tools, exec, mut options, { piece => Reply.hear(mut reply, mut out, piece) },
+    )
+    let history: Vec<artery.ai.Message> = []
+    let finish = "other"
+    let failed = ""
+    match move ran {
+        .Ok(result) => {
+            for i in sent.len()..result.messages.len() {
+                let message = result.messages[i].clone()
+                // A call that the run stopped before was answered only on the messages.
+                if message.tool_results is .Some(results) {
+                    for one in results { Reply.result(mut reply, mut out, one) }
+                }
+                history.push(storable_message(message))
+            }
+            finish = if result.status == .AwaitingConfirmation { "tool-calls" }
+                else {
+                    match result.stop {
+                        .Done => "stop"
+                        .ToolUse => "tool-calls"
+                        .MaxTokens => "length"
+                        .Refused => "content-filter"
+                        _ => "other"
+                    }
+                }
+        }
+        .Err(error) => {
+            Reply.settle_calls(mut reply, mut out)
+            for message in history_of(reply.out_parts) { history.push(storable_message(message)) }
+            failed = match error {
+                .Refused => "The assistant declined to answer."
+                .MaxStepsExceeded | .BudgetExceeded => "The assistant stopped: this needed too many steps."
+                _ => MODEL_FAILED.clone()
+            }
+        }
+    }
+    Reply.settle_calls(mut reply, mut out)
+
+    let current = c.turns[turn].clone()
+    for message in history { current.history.push(message.clone()) }
+    for part in reply.out_parts { current.parts.push(part.clone()) }
+    c.turns[turn] = current
+    for approval in reply.asked { c.approvals.push(approval.clone()) }
+    c.proposals = options.proposals.to_json()
+    let saved: Result<(), ChatError> = try commit(mut c, turn)
+    if saved.is_err() { failed = ChatError.Store.message() }
+
+    if !failed.is_empty() {
+        let _ = reply.writer.error(mut out, failed)
+    } else if out.gone() {
+        let _ = reply.writer.abort(mut out)
+    } else {
+        let _ = reply.writer.finish(mut out, finish)
+    }
+}

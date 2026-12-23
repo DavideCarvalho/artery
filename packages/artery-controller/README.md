@@ -153,6 +153,9 @@ value.
 `router(lists)` gives a committed router. It refuses two endpoints with the same method and
 path, whatever their params are called. A `GET` also answers `HEAD`.
 
+`table(lists)` gives the same routes as an `artery.http.RouteTable`, which is plain data. Use it
+in the `Site` of `artery.server.serve_many`; it has `dispatch_with` and no middleware.
+
 For a router you already have, or for middleware:
 
 ```blood

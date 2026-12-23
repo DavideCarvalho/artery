@@ -1,0 +1,114 @@
+namespace artery.chat
+
+// Two requests for one chat at the same time.
+
+test "a repeat that arrives while the action runs does not run it, nor ask the model" {
+    provide { std.sys.Random.Live, ChatStore.Memory, Runs.Counted, artery.diagnostics.Events.Silent, artery.http.Outlet.Whole } {
+        provide { artery.ai.Model.Scripted([call("c1", "send", "{}"), say("Sent.")]) } {
+            let _ = send(said("chat1", "u1", "Send it"))?
+            let body = answering("chat1", waiting("chat1")?, true)
+            let during = ""
+            let response = respond(read_request(body)?, ana(), tools(), { r =>
+                during = try { send(body)? } catch { e => e.message() }
+                exec(r)
+            })?
+            assert Runs.of("send") == 1
+            assert chunks(during) == ["start", "tool-output-error $UNKNOWN_OUTCOME", "finish stop", "[DONE]"]
+            assert chunks(response.body_text())[1] == "tool-output-available"
+            assert states("chat1")? == ["send:output-available"]
+            assert artery.ai.ModelScript.requests().len() == 2
+        }
+    }
+}
+
+test "a message written while an action runs keeps both" {
+    provide { std.sys.Random.Live, ChatStore.Memory, Runs.Counted, artery.diagnostics.Events.Silent, artery.http.Outlet.Whole } {
+        provide { artery.ai.Model.Scripted([call("c1", "send", "{}"), say("Meanwhile."), say("Sent.")]) } {
+            let _ = send(said("chat1", "u1", "Send it"))?
+            let body = answering("chat1", waiting("chat1")?, true)
+            let _ = respond(read_request(body)?, ana(), tools(), { r =>
+                let _ = try { send(said("chat1", "u2", "And?"))? } catch { e => e.message() }
+                exec(r)
+            })?
+            let c = chat_of("chat1")?
+            assert c.turns.len() == 2 && c.turns[1].user_text == "And?" && c.turns[1].parts[1].text == "Meanwhile."
+            assert states("chat1")? == ["send:output-available"] && c.approvals[0].state == "done"
+            assert Runs.of("send") == 1
+        }
+    }
+}
+
+/// Counts runs across threads.
+struct Tally {
+    runs: std.sync.Shared<std.sync.Mutex<u64>>
+    answered: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+fn Tally.close(move t: Tally) {
+    let Tally { runs, answered } = move t
+    std.sync.Shared.release_mutex(move runs)
+    std.sync.Shared.release_mutex(move answered)
+}
+
+fn bump(n: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.with_mutex(n, { mut v => v += 1 }) }
+
+fn count(n: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 { std.sync.Shared.with_mutex(n, { mut v => v }) }
+
+fn pause() {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(5_000_000)
+    flag.close()
+}
+
+/// One thread answering `body`, with the services of its own that a server thread has.
+fn worker(chats: MemoryChats, tally: Tally, body: str) needs { std.sys.Random } {
+    provide {
+        ChatStore.Over(chats), artery.diagnostics.Events.Silent, artery.http.Outlet.Whole,
+        artery.ai.Model.Scripted([say("Sent.")])
+    } {
+        let answered = try {
+            let _ = respond(read_request(body)?, ana(), tools(), { _ =>
+                bump(tally.runs)
+                pause()
+                .Ok("{}")
+            })?
+            true
+        } catch { e => e == .Duplicate }
+        if answered { bump(tally.answered) }
+    }
+}
+
+fn race(chats: MemoryChats, tally: Tally, body: str, threads: u64) needs { std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..threads { tasks.push_linear(fork { worker(chats, tally, body) }) }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+/// A chat with one action waiting, and the approval that answers it.
+fn prepared(chats: MemoryChats, id: str) -> str needs { std.sys.Random } fails { ChatError } {
+    provide {
+        ChatStore.Over(chats), artery.diagnostics.Events.Silent, artery.http.Outlet.Whole,
+        artery.ai.Model.Scripted([call("c1", "send", "{}")])
+    } {
+        let _ = respond(read_request(said(id, "u1", "Send it"))?, ana(), tools(), { _ => .Ok("{}") })?
+        answering(id, waiting(id)?, true)
+    }
+}
+
+test "equal approvals on many threads at once run the action once" {
+    let chats = MemoryChats.new()
+    defer chats.close()
+    let tally = Tally { runs: std.sync.Shared.new_mutex(0), answered: std.sync.Shared.new_mutex(0) }
+    defer tally.close()
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        for round in 0..25 {
+            let body = prepared(chats, "chat$round")?
+            race(chats, tally, body, 6)
+            assert count(tally.runs) == round + 1
+        }
+    }
+    // Every one of them was answered: the others with what the first had decided.
+    assert count(tally.answered) == 25 * 6
+}

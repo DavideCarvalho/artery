@@ -1,0 +1,156 @@
+namespace artery.chat
+
+// What `useChat` sends. The browser holds the history, so almost all of it is ignored here.
+
+/// The largest request body. `useChat` sends the whole history each time: see the README for
+/// sending the last message only.
+pub const MAX_BODY_BYTES: u64 = 4_194_304
+/// The most text of one user message, in bytes.
+pub const MAX_TEXT_BYTES: u64 = 32_768
+priv const MAX_ID_BYTES: u64 = 128
+priv const MAX_MESSAGES: u64 = 2_000
+priv const MAX_PARTS: u64 = 1_000
+priv const MAX_ANSWERS: u64 = 16
+priv const MAX_REASON_BYTES: u64 = 1_000
+
+/// Why `useChat` sent the request.
+@derive(Copy, Eq, Show)
+pub enum Trigger {
+    /// A new or edited message, or the answer to an approval.
+    Submit
+    /// Answer the last message again.
+    Regenerate
+}
+
+/// The person's message, as the browser wrote it.
+@derive(Eq, Show)
+pub struct UserMessage {
+    pub id: str
+    pub text: str
+}
+
+/// A yes or a no to an action that waits. It is only a claim until the store confirms that the
+/// chat asked for it.
+@derive(Eq, Show)
+pub struct ApprovalAnswer {
+    pub approval_id: str
+    pub approved: bool
+    pub reason: str = ""
+}
+
+/// The part of a request that is read.
+@derive(Eq, Show)
+pub struct ChatRequest {
+    /// The id of the chat, chosen by the browser.
+    pub id: str
+    pub trigger: Trigger
+    /// The `messageId` of the request, or empty.
+    pub message_id: str = ""
+    /// The last message, when it is the person's.
+    pub user: Option<UserMessage> = .None
+    /// The answers on the last message, when it is the assistant's.
+    pub answers: Vec<ApprovalAnswer> = []
+}
+
+/// Ids are chosen by the browser, so they are held to a short plain alphabet.
+priv fn is_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ID_BYTES { return false }
+    for c: u32 in id.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Read the body of a chat request: `id`, `trigger`, `messageId` and the last message of
+/// `messages`. Of a user message the text parts are read; of an assistant message, the answers
+/// to approvals. Everything else the browser claims is ignored.
+///
+/// Fails `TooLarge` over a limit and `BadRequest` otherwise. It does not check who sent the
+/// request: your app does that, and also refuses requests from other sites (check the `Origin`
+/// or `content-type` header).
+pub fn read_request(body: str) -> ChatRequest fails { ChatError } {
+    if body.len() > MAX_BODY_BYTES { fail ChatError.TooLarge }
+    try {
+        read_body(body)?
+    } catch {
+        std.json.Bad { .. } => fail ChatError.BadRequest
+        _ => ?
+    }
+}
+
+priv fn read_body(body: str) -> ChatRequest fails { std.json.Bad, ChatError } {
+    // The whole document is checked first, nesting depth included: the reads below skip parts.
+    let bytes = std.bytes.of_str(body)
+    let whole = std.json.Cursor.new(bytes)
+    whole.skip_value()?
+    if !whole.at_end() { fail ChatError.BadRequest }
+    let root = std.json.Cursor.new(bytes)
+    let id = root.field("id")?.as_str()?
+    if !is_id(id) { fail ChatError.BadRequest }
+    let trigger_text = root.opt_str("trigger")? ?? "submit-message"
+    let trigger: Trigger = if trigger_text == "submit-message" { .Submit }
+        else if trigger_text == "regenerate-message" { .Regenerate }
+        else { fail ChatError.BadRequest }
+    let message_id = root.opt_str("messageId")? ?? ""
+    if !message_id.is_empty() && !is_id(message_id) { fail ChatError.BadRequest }
+
+    let messages = root.field("messages")?
+    let count: u64 = 0
+    while messages.next_elem()? is .Some(_) {
+        count += 1
+        if count > MAX_MESSAGES { fail ChatError.TooLarge }
+    }
+    if count == 0 { fail ChatError.BadRequest }
+    let last = root.field("messages")?.index(count - 1)?
+    let role = last.field("role")?.as_str()?
+    let request = ChatRequest { id, trigger, message_id }
+    if role == "user" {
+        request.user = .Some(read_user(last)?)
+    } else if role == "assistant" && trigger == .Submit {
+        request.answers = read_answers(last)?
+        if request.answers.is_empty() { fail ChatError.BadRequest }
+    } else {
+        fail ChatError.BadRequest
+    }
+    request
+}
+
+priv fn read_user(message: std.json.Cursor) -> UserMessage fails { std.json.Bad, ChatError } {
+    let id = message.field("id")?.as_str()?
+    if !is_id(id) { fail ChatError.BadRequest }
+    let parts = message.field("parts")?
+    let text = ""
+    let count: u64 = 0
+    while parts.next_elem()? is .Some(part) {
+        count += 1
+        if count > MAX_PARTS { fail ChatError.TooLarge }
+        if part.field("type")?.as_str()? != "text" { continue }
+        let piece = part.field("text")?.as_str()?
+        if piece.len() > MAX_TEXT_BYTES || text.len() + piece.len() > MAX_TEXT_BYTES { fail ChatError.TooLarge }
+        if !text.is_empty() { text.push("\n") }
+        text.push(piece)
+    }
+    if text.trim().is_empty() { fail ChatError.BadRequest }
+    UserMessage { id, text }
+}
+
+priv fn read_answers(message: std.json.Cursor) -> Vec<ApprovalAnswer> fails { std.json.Bad, ChatError } {
+    let parts = message.field("parts")?
+    let answers: Vec<ApprovalAnswer> = []
+    let count: u64 = 0
+    while parts.next_elem()? is .Some(part) {
+        count += 1
+        if count > MAX_PARTS { fail ChatError.TooLarge }
+        let state = part.opt_str("state")? ?? ""
+        if state != "approval-responded" { continue }
+        if answers.len() >= MAX_ANSWERS { fail ChatError.TooLarge }
+        let approval = part.field("approval")?
+        let approval_id = approval.field("id")?.as_str()?
+        if !is_id(approval_id) { fail ChatError.BadRequest }
+        let reason = approval.opt_str("reason")? ?? ""
+        if reason.len() > MAX_REASON_BYTES { fail ChatError.TooLarge }
+        answers.push(ApprovalAnswer { approval_id, approved: approval.field("approved")?.as_bool()?, reason })
+    }
+    answers
+}

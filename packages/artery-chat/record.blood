@@ -1,0 +1,201 @@
+namespace artery.chat
+
+// The answer as it is produced: each thing that happens is recorded for the store and sent to
+// the page.
+
+priv const MODEL_FAILED: str = "The assistant could not answer. Try again."
+priv const TOOL_FAILED: str = "The tool failed."
+
+priv struct Reply {
+    writer: Writer
+    out_parts: Vec<UiPart>
+    in_step: bool = false
+    /// The actions asked for in this request.
+    asked: Vec<Approval> = []
+    assistant_id: str
+    seed: str
+    /// Tools whose calls wait for a person instead of running.
+    confirmed: Set<str>
+    reasoning: bool
+    tool_errors: bool
+}
+
+fn Reply.step(mut r: Reply, mut out: artery.http.Out) -> () needs { artery.http.Outlet } {
+    if r.in_step { return }
+    r.in_step = true
+    r.out_parts.push(UiPart { kind: "step-start" })
+    let _ = r.writer.start_step(mut out)
+}
+
+fn Reply.add_text(mut r: Reply, kind: str, text: str) {
+    let n = r.out_parts.len()
+    if n > 0 && r.out_parts[n - 1].kind == kind {
+        r.out_parts[n - 1].text.push(text)
+    } else {
+        r.out_parts.push(UiPart { kind: kind.clone(), text: text.clone() })
+    }
+}
+
+/// The part of a call of the current step, added if it is new.
+fn Reply.tool_part(mut r: Reply, call_id: str, name: str) -> u64 {
+    let i = r.out_parts.len()
+    while i > 0 {
+        i -= 1
+        if r.out_parts[i].kind == "step-start" { break }
+        if r.out_parts[i].kind == "tool" && r.out_parts[i].call_id == call_id { return i }
+    }
+    r.out_parts.push(UiPart { kind: "tool", tool: name.clone(), call_id: call_id.clone(), state: "input-streaming" })
+    r.out_parts.len() - 1
+}
+
+/// What came of a call: recorded and sent. A call that already has its answer stays as it is.
+fn Reply.result(mut r: Reply, mut out: artery.http.Out, result: artery.ai.ToolResult) -> () needs { artery.http.Outlet } {
+    // The last part with this id: a provider may use an id again in a later step.
+    let found: Option<u64> = .None
+    for n in 0..r.out_parts.len() {
+        if r.out_parts[n].kind == "tool" && r.out_parts[n].call_id == result.tool_call_id { found = .Some(n) }
+    }
+    let i: u64 = match found {
+        .Some(n) => n
+        .None => r.tool_part(result.tool_call_id, result.name)
+    }
+    let part = r.out_parts[i].clone()
+    if part.state == "output-available" || part.state == "output-error" || part.state == "approval-requested" { return }
+    if result.error is .Some(error) {
+        let shown: str = if r.tool_errors || result.denied || error == artery.agent.SKIPPED_FOR_CONFIRMATION
+            || error == artery.agent.SKIPPED_AFTER_CANCEL { error.clone() } else { TOOL_FAILED.clone() }
+        part.state = "output-error"
+        part.error = shown.clone()
+        let _ = r.writer.tool_output_error(mut out, part.call_id, shown)
+    } else if r.confirmed.contains(result.name) {
+        // Such a tool never runs in the loop: what answered is the receipt of a proposal.
+        let receipt: Option<artery.agent.ProposalReceipt> = try { std.json.decode<artery.agent.ProposalReceipt>(result.output)? }
+        let .Some(waiting) = receipt else { return }
+        let id = "${r.seed}-${r.asked.len()}"
+        r.asked.push(Approval {
+            id: id.clone(), proposal_id: waiting.proposal_id.clone(), call_id: part.call_id.clone()
+            tool: part.tool.clone(), assistant_id: r.assistant_id.clone()
+        })
+        part.state = "approval-requested"
+        part.approval_id = id.clone()
+        let _ = r.writer.tool_approval_request(mut out, id, part.call_id)
+    } else {
+        part.state = "output-available"
+        part.output = result.output.clone()
+        let _ = r.writer.tool_output_available(mut out, part.call_id, part.output)
+    }
+    r.out_parts[i] = part
+}
+
+/// One piece of the run. False when nobody is reading any more, which stops the run.
+fn Reply.hear(mut r: Reply, mut out: artery.http.Out, piece: artery.agent.AgentPart) -> bool needs { artery.http.Outlet } {
+    match piece {
+        .Text { text } => {
+            if !text.is_empty() {
+                r.step(mut out)
+                r.add_text("text", text)
+                let _ = r.writer.text(mut out, text)
+            }
+        }
+        .Thinking { text } => {
+            if r.reasoning && !text.is_empty() {
+                r.step(mut out)
+                r.add_text("reasoning", text)
+                let _ = r.writer.reasoning(mut out, text)
+            }
+        }
+        .ToolCall { id, name } => {
+            r.step(mut out)
+            let _ = r.tool_part(id, name)
+            let _ = r.writer.tool_input_start(mut out, id, name)
+        }
+        .ToolInput { id, name, input } => {
+            r.step(mut out)
+            let i = r.tool_part(id, name)
+            r.out_parts[i].input = input.encode()
+            r.out_parts[i].state = "input-available"
+            let _ = r.writer.tool_input_available(mut out, id, name, r.out_parts[i].input)
+        }
+        .ToolResult { result } => r.result(mut out, result)
+        .StepFinished { .. } => {
+            if r.in_step {
+                r.in_step = false
+                let _ = r.writer.finish_step(mut out)
+            }
+        }
+    }
+    !out.gone()
+}
+
+/// Settle the calls that never got an answer, so that no part stays waiting on the page.
+fn Reply.settle_calls(mut r: Reply, mut out: artery.http.Out) -> () needs { artery.http.Outlet } {
+    for i in 0..r.out_parts.len() {
+        let part = r.out_parts[i].clone()
+        if part.kind != "tool" || (part.state != "input-streaming" && part.state != "input-available") { continue }
+        let error: str = if part.state == "input-streaming" { artery.agent.SKIPPED_AFTER_CANCEL.clone() } else { TOOL_FAILED.clone() }
+        r.out_parts[i].state = "output-error"
+        r.out_parts[i].error = error.clone()
+        let _ = r.writer.tool_output_error(mut out, part.call_id, error)
+    }
+}
+
+/// JSON a stored document can hold: `text` on one line, or `fallback` when it is not JSON or is
+/// nested too deeply.
+priv fn storable(text: str, fallback: str) -> str {
+    parsed(text) ?? fallback.clone()
+}
+
+priv fn storable_message(message: artery.ai.Message) -> artery.ai.Message {
+    let out = message.clone()
+    if message.tool_calls is .Some(calls) {
+        let kept: Vec<artery.ai.ToolCall> = []
+        for call in calls { kept.push(artery.ai.ToolCall.new(call.id, call.name, storable(call.arguments, "{}"))) }
+        out.tool_calls = .Some(kept)
+    }
+    if message.tool_results is .Some(results) {
+        let kept: Vec<artery.ai.ToolResult> = []
+        for result in results {
+            let copy = result.clone()
+            copy.output = storable(result.output, std.json.encode(result.output))
+            kept.push(copy)
+        }
+        out.tool_results = .Some(kept)
+    }
+    if message.replay is .Some(replay) {
+        let content = storable(replay.content, "")
+        // The provider must get its turn back byte for byte, or not at all.
+        if content.is_empty() { out.replay = .None }
+    }
+    out
+}
+
+/// The history of a run that failed, rebuilt from what was seen of it: the run keeps none.
+priv fn history_of(parts: Vec<UiPart>) -> Vec<artery.ai.Message> {
+    let out: Vec<artery.ai.Message> = []
+    let text = ""
+    let calls: Vec<artery.ai.ToolCall> = []
+    let results: Vec<artery.ai.ToolResult> = []
+    for i in 0..=parts.len() {
+        if i == parts.len() || parts[i].kind == "step-start" {
+            if !calls.is_empty() {
+                out.push(artery.ai.Message { role: .Assistant, content: text.clone(), tool_calls: .Some(calls.clone()), tool_results: .Some(results.clone()) })
+            } else if !text.is_empty() {
+                out.push(artery.ai.Message.assistant(text))
+            }
+            text = ""
+            calls.clear()
+            results.clear()
+            continue
+        }
+        let part = parts[i].clone()
+        if part.kind == "text" { text.push(part.text) }
+        if part.kind != "tool" || part.input.is_empty() { continue }
+        calls.push(artery.ai.ToolCall.new(part.call_id, part.tool, part.input))
+        results.push(if part.state == "output-available" {
+            artery.ai.ToolResult.ok(part.call_id, part.tool, part.output)
+        } else {
+            artery.ai.ToolResult.failed(part.call_id, part.tool, part.error)
+        })
+    }
+    out
+}

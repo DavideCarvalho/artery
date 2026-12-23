@@ -10,7 +10,7 @@ IoC container or wall-clock dependency.
 
 | File | Purpose |
 | --- | --- |
-| `package.blood` | Package `artery.http` `0.8.0` |
+| `package.blood` | Package `artery.http` `0.9.0` |
 | `http.blood` | `namespace artery.http` — complete implementation |
 | `http_tests.blood` | 39 tests (event tests need the native engine) |
 | `README.md` | API map, behaviour notes and omissions |
@@ -132,6 +132,12 @@ let result = router.dispatch_with(request) { ctx => match ctx.route_name() {
     _ => HttpResponse.new().not_found("")
 } }
 ```
+
+`Router.table()` gives the routes as a `RouteTable`: plain data, with `dispatch_with` and without
+handlers or middleware. A layer in a thread of `artery.server.serve_many` can keep it whatever
+else the thread uses, which is not so for a `Router`.
+
+`artery.http.stream` answers in pieces, from any handler: see `outlet.blood`.
 
 The closure can use every service and value of its caller. Matching, middleware,
 404 and 405 work as in `dispatch`.

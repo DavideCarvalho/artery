@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, an HTTP server, auth, sessions, payments, cache, locks, rate
-limits, feature flags, durable workflows, media, a CMS, agents and more: 46 modules
+limits, feature flags, durable workflows, media, a CMS, agents and more: 48 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -37,12 +37,13 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery" }
             caps: [.Clock, .Random]
         }
     ]
     grants: [
         Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery", "artery.chat"], caps: [.Random] }
         Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery", "artery.hash"], caps: [.Random] }
         Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
@@ -64,7 +65,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.8.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.9.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -85,12 +86,12 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.8.0 is.** The logic of each module, running in memory. The ORM, the
+> **What 0.9.0 is.** The logic of each module, running in memory. The ORM, the
 > server, and config, flags, permissions, workflows and payments in SQL go further and use a
 > real database or port. The other modules have no database store yet, and there are no
 > Redis or payment gateway drivers and no dashboards. The drivers for Claude and OpenAI have
 > not talked to the real APIs yet.
-> The server answers one request at a time and has no TLS. Each module page lists what is
+> The server has no TLS, and WebSocket and event streams run on one thread. Each module page lists what is
 > left out. Expect breaking changes between versions.
 
 ## Make the modules work together
@@ -130,6 +131,14 @@ services, `artery.controller.Docs` serves [OpenAPI](/docs/modules/openapi/) docu
 separate packages, so that a project without a network or a database does not have to
 allow either. `examples/config-server` in the repository puts both together.
 
+## Answer many at once
+
+`serve` answers one request after another, which is fast when answers come from memory.
+`serve_many` answers on as many threads as you say, each with its own database connection, for
+answers that take time. It also sends an answer while it is being made: write it with
+`artery.http.stream`, in a controller or anywhere else, and stop when nobody reads any more.
+See [Server](/docs/modules/server/#many-requests-at-once).
+
 ## Go live
 
 `serve_live` serves the same site and keeps [WebSocket](/docs/modules/websocket/) and
@@ -150,7 +159,7 @@ Telescope, and they answer over REST, GraphQL and MCP with one set of permission
 transactions. It comes with the framework; add the database driver you want.
 `examples/blog` is a small API built with it.
 
-Five modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
+Six modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
 to add its tables to yours, and several processes may share the database:
 
 | Module | What stays |
@@ -160,6 +169,7 @@ to add its tables to yours, and several processes may share the database:
 | [Permissions in SQL](/docs/modules/authz-sql/) | Roles and permissions, checked with one query |
 | [Flags in SQL](/docs/modules/flags-sql/) | Every version of your feature flags, and who changed what |
 | [Config in SQL](/docs/modules/config-sql/) | Every version of your configuration, secrets encrypted |
+| [Chat in SQL](/docs/modules/chat-sql/) | Conversations with a model, and the actions they wait for |
 
 `examples/orders` puts three of them in one file, and its script kills a worker in the middle
 of an order.
@@ -178,6 +188,10 @@ its own rules. The model is a layer: [Claude](/docs/modules/ai-anthropic/) or
 [OpenAI](/docs/modules/ai-openai/). [Agent](/docs/modules/agent/) adds tools, written as a service
 like a controller, with permissions and approvals.
 
+[Chat](/docs/modules/chat/) puts it in a page: it is the server of `useChat`, from the Vercel AI
+SDK. The answer arrives as it is written, tools that change something ask the person first, and
+[Chat in SQL](/docs/modules/chat-sql/) keeps the conversations. `examples/chat` runs without a key.
+
 ## Work on Artery itself
 
 ```sh
@@ -195,7 +209,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   46 modules in total
+  ...                   48 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

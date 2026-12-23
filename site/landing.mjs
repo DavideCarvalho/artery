@@ -1,6 +1,6 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.8.0 --name artery.lock --path packages/artery-lock'
+const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.9.0 --name artery.lock --path packages/artery-lock'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 // What an app needs, and the modules that are the answer.
@@ -17,7 +17,7 @@ const NEEDS = [
   ['Real time', ['websocket', 'sse', 'broadcast', 'collaboration']],
   ['Files and content', ['media', 'cms']],
   ['Safe releases', ['flags', 'flags-sql', 'config']],
-  ['AI', ['ai', 'ai-anthropic', 'ai-openai', 'agent', 'mcp']],
+  ['AI', ['ai', 'ai-anthropic', 'ai-openai', 'agent', 'mcp', 'chat', 'chat-sql']],
   ['Answers at 3 a.m.', ['telescope', 'events']],
 ]
 
@@ -166,6 +166,22 @@ ${film}
       <a class="more" href="docs/modules/ai/">AI reference</a>
     </div>
     ${codeBlock(tour.ai, 'blood')}
+  </div>
+</section>
+
+<section class="reader" id="chat" aria-labelledby="chat-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="chat-title">A chat in the browser. <em>One controller.</em></h2>
+      <p>The page is <code>useChat</code> from the Vercel AI SDK, as it comes. The answer arrives as it is written, and everyone else is answered meanwhile.</p>
+      <dl>
+        <div><dt>Asks before it acts</dt><dd>A tool that changes something waits for a yes in the page. It then runs once at most, whatever the browser sends.</dd></div>
+        <div><dt>The server remembers</dt><dd>Chats are kept in memory, SQLite or PostgreSQL. What the browser claims about the past is ignored.</dd></div>
+        <div><dt>Stop means stop</dt><dd>Close the page or press Stop, and the model is no longer asked. What it had written is kept.</dd></div>
+      </dl>
+      <a class="more" href="docs/modules/chat/">Chat reference</a>
+    </div>
+    ${codeBlock(tour.chat, 'blood')}
   </div>
 </section>
 

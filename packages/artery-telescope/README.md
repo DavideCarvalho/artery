@@ -11,7 +11,7 @@ RNG state or caller-supplied).
 
 ## Files
 
-- `package.blood` — package manifest (`artery.telescope`, `0.8.0`).
+- `package.blood` — package manifest (`artery.telescope`, `0.9.0`).
 - `json.blood` — small owned JSON DOM, strict parser, lossy parser, encoder and
   builders used for entry `content`.
 - `store.blood` — `Entry`, `RecordInput`, `EntryFilter`, `MemoryStore`,
@@ -343,6 +343,33 @@ passed on but not recorded, because recording one would publish another. If you
 write a reader that records into a `Telescope` yourself, skip lib `telescope` too.
 
 `Recorder` has `list`, `list_page`, `by_trace`, `stats`, `record` and `prune`.
+
+### One recording for several threads
+
+`Recorder.Memory` keeps its recording inside the layer. Under `artery.server.serve_many` each
+thread provides its own layers, so make the recording once and give each thread a
+`Recorder.Over` it:
+
+```blood
+fn attend(seat: artery.server.Seat, state: artery.telescope.RecorderState) {
+    provide { artery.diagnostics.Events.Silent } {
+        provide { artery.telescope.Recorder.Over(state), artery.server.Outlet.At(seat) } {
+            provide { Shop } { seat.attend() }
+        }
+    }
+}
+
+// In main:
+let state = artery.telescope.RecorderState.new(Telescope.new(), DiagnosticsWatcher.new())
+defer state.release()
+artery.server.serve_many(3333, artery.server.Options {}, artery.server.Crew {}, { _ => () }) { seat =>
+    attend(seat, state)
+}?
+```
+
+The layer borrows the state from a parameter of the function that provides it.
+`RecorderState` also has `take`, `list`, `list_page`, `by_trace`, `stats`, `record` and
+`prune`, for reading outside a layer.
 
 ## Tests
 

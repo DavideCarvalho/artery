@@ -88,6 +88,19 @@ The result is an `AgentRunResult`: `text`, `usage` (all model calls added up), `
 - A run that still wants tools after its last step fails `MaxStepsExceeded`, as `run_agent`
   does, and what it wrote is not returned.
 
+## Changed in 0.9.0
+
+- `AgentPart` has a new variant, `ToolInput { id, name, input: std.json.Value }`, sent once per
+  call when its arguments are complete and before the tool runs, also for a call that is then
+  refused. A `match` on `AgentPart` has to handle it. `input` is a string when the model did not
+  write JSON. Answering `false` to it stops the run before the tool.
+- `AgentPart` no longer derives `Show`; it implements it.
+- `ProposalBook.to_json()` and `ProposalBook.from_json(text)` keep a book between requests. A
+  document that `to_json` did not write fails with `BookError.Invalid`: it is never read as an
+  empty or a partial book.
+
+[`artery.chat`](../artery-chat) puts these together for a chat in the browser.
+
 ## Changed in 0.7.0
 
 Breaking, with no aliases: Blood is pre-alpha and so is this.
@@ -177,6 +190,8 @@ ProposalBook.approve(mut this, id: str, actor: str, proof: ConfirmProof, now_ms:
 ProposalBook.reject(mut this, id: str, actor: str, reason: str, now_ms: u64) -> Proposal fails { AgentError }
 ProposalBook.execute(mut this, id: str, registry: ToolRegistry,
                      exec: (ToolRequest) -> Result<str, str>, now_ms: u64) -> Outcome fails { AgentError }
+ProposalBook.to_json() -> str
+ProposalBook.from_json(text: str) -> ProposalBook fails { BookError }
 ```
 
 ### Agent loop (`runner.blood`)

@@ -116,6 +116,12 @@ let result = router.dispatch_with(request) { ctx => match ctx.route_name() {
 } }
 ```
 
+`Router.table()` gives the routes as a `RouteTable`: plain data, with `dispatch_with` and without
+handlers or middleware. A layer in a thread of `artery.server.serve_many` can keep it whatever
+else the thread uses, which is not so for a `Router`.
+
+`artery.http.stream` answers in pieces, from any handler: see `outlet.blood`.
+
 The closure can use every service and value of its caller. Matching, middleware,
 404 and 405 work as in `dispatch`.
 
@@ -174,4 +180,4 @@ duration because `dispatch` takes no clock. There is no `error` event: handlers 
 
 ## Module layout
 
-Package `artery-http` (implementation in `http.blood`; tests in `events_dispatch_tests.blood`, `http_tests.blood`, `query_limits_tests.blood`).
+Package `artery-http` (implementation in `http.blood`, `outlet.blood`; tests in `events_dispatch_tests.blood`, `http_tests.blood`, `outlet_tests.blood`, `query_limits_tests.blood`, `table_tests.blood`).
