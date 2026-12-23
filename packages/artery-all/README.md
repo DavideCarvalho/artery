@@ -22,7 +22,7 @@ Package {
         Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.login"], caps: [.Clock, .Random] }
-        Grant { via: ["artery.all", "artery.mail"], caps: [.Stdio] }
+        Grant { via: ["artery.all", "artery.mail.terminal"], caps: [.Stdio] }
         Grant { via: ["artery.all", "artery.telescope.ui"], caps: [.Clock] }
         Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }

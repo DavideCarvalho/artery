@@ -28,4 +28,4 @@ let user = artery.login.require(ctx)?
 ```
 
 E-mails are printed in the terminal. To send them, put `artery.mail.smtp.Smtp` in place of
-`artery.mail.Mailer.Terminal` in `server.blood`.
+`artery.mail.terminal.Terminal` in `server.blood`.

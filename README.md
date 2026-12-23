@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-57 modules, written in Blood, released together and made to work together.
+58 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -109,7 +109,8 @@ packages/
   artery-chat/               artery.chat                the server of useChat: streaming chat with approvals
   artery-chat-sql/           artery.chat.sql            chats in a database
   artery-sail/               artery.sail                local envs, ports, compose
-  artery-mail/               artery.mail                the Mailer service: memory and terminal layers
+  artery-mail/               artery.mail                the Mailer service, and a layer that keeps mail for tests
+  artery-mail-terminal/      artery.mail.terminal       prints mail while you develop
   artery-mail-smtp/          artery.mail.smtp           sends mail over SMTP, tried only against a fake
 examples/blog/               a blog API: a controller, its docs, ORM, tokens, cache and traces
 examples/live/               a chat over WebSocket and server-sent events
@@ -204,6 +205,7 @@ which includes every test that records events.
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
 | Command line | `artery.cli` | 16 | 10, 6 refused | 0 | database changes, other databases, removing what it wrote |
 | Mail | `artery.mail` | 4 | 2, 2 refused | 0 | attachments, templates |
+| Mail in the terminal | `artery.mail.terminal` | 0 | 0 | 0 | |
 | SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, attachments, pooling |
 | Login | `artery.login` | 15 | 2, 13 refused | 0 | e-mail change, second factor, pages |
 | Login in SQL | `artery.login.sql` | 4 | 0, 4 refused | 0 | MySQL |

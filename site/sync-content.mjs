@@ -67,6 +67,7 @@ const modules = [
   { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Money, customers, subscriptions, invoices and webhooks.' },
   { id: 'payments-stripe', folder: 'artery-payments-stripe', title: 'Stripe',         group: 'Product',               ns: 'artery.payments.stripe', blurb: 'Stripe as the gateway: cards, refunds and webhooks.' },
   { id: 'mail', folder: 'artery-mail', title: 'Mail', group: 'Product', ns: 'artery.mail', blurb: 'One way to send e-mail, printed in development and kept in tests.' },
+  { id: 'mail-terminal', folder: 'artery-mail-terminal', title: 'Mail in the terminal', group: 'Product', ns: 'artery.mail.terminal', blurb: 'Prints e-mails while you develop, with links you can open.' },
   { id: 'mail-smtp', folder: 'artery-mail-smtp', title: 'Mail over SMTP', group: 'Product', ns: 'artery.mail.smtp', blurb: 'Sends through any provider that speaks SMTP, always encrypted.' },
   { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Collections, disks, conversions and attachments.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              group: 'Product',               ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
