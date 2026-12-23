@@ -58,6 +58,7 @@ const modules = [
   { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', group: 'Observability', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
   // Product
   { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Money, customers, subscriptions, invoices and webhooks.' },
+  { id: 'payments-stripe', folder: 'artery-payments-stripe', title: 'Stripe',         group: 'Product',               ns: 'artery.payments.stripe', blurb: 'Stripe as the gateway: cards, refunds and webhooks.' },
   { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Collections, disks, conversions and attachments.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              group: 'Product',               ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
   // Realtime

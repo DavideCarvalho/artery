@@ -1,0 +1,465 @@
+namespace artery.payments.stripe
+
+// Reading Stripe's objects. Each reader answers `.None` for an object it cannot read exactly, and
+// the caller turns that into `Unavailable` (or an invalid webhook), never into a failure.
+
+/// No list or time is read past these, so arithmetic on them cannot overflow.
+const MOST_SECONDS: u64 = 100_000_000_000
+
+fn text_of(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    c.opt_str(key)?
+}
+
+/// A field that names another object: its id, or the object expanded in place.
+fn id_of(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(value) = c.opt_field(key)? else { return .None }
+    if value.kind()? is .Object { return value.opt_str("id")? }
+    .Some(value.as_str()?)
+}
+
+/// A Unix time in seconds, as milliseconds.
+fn millis_of(c: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let .Some(seconds) = c.opt_u64(key)? else { return .None }
+    if seconds > MOST_SECONDS { return .None }
+    .Some(seconds * 1000)
+}
+
+fn metadata_of(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(metadata) = c.opt_field("metadata")? else { return .None }
+    metadata.opt_str(key)?
+}
+
+fn money_of(c: std.json.Cursor, amount_key: str) -> Option<artery.payments.Money> fails { std.json.Bad } {
+    let .Some(amount) = c.opt_i64(amount_key)? else { return .None }
+    let .Some(currency) = c.opt_str("currency")? else { return .None }
+    let .Some(minor) = from_stripe_amount(amount, currency) else { return .None }
+    .Some(artery.payments.Money.new(minor, currency))
+}
+
+fn refusal_of(status: u16, body: str, replayed: bool) -> Option<Refusal> {
+    try {
+        let error = std.json.Cursor.new(body).field("error")?
+        .Some(Refusal {
+            status,
+            kind: error.str_or("type", "")?,
+            code: error.str_or("code", "")?,
+            param: error.str_or("param", "")?,
+            replayed,
+            body: body.clone(),
+        })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------- payments
+
+/// A PaymentIntent, as far as this layer reads it.
+struct Intent {
+    id: str
+    status: str
+    money: artery.payments.Money
+    received: i64 = 0
+    customer_id: Option<str> = .None
+    description: Option<str> = .None
+    reference: Option<str> = .None
+    /// Set on the charge of a managed subscription.
+    subscription_id: Option<str> = .None
+    key: Option<str> = .None
+    failed_before: bool = false
+    created_at_ms: u64 = 0
+    paid_at_ms: Option<u64> = .None
+    /// Of the latest charge, when it was expanded.
+    refunded: bool = false
+    refunded_amount: i64 = 0
+    disputed: bool = false
+    client_secret: Option<str> = .None
+}
+
+fn intent_at(c: std.json.Cursor) -> Option<Intent> fails { std.json.Bad } {
+    if (c.str_or("object", "")?) != "payment_intent" { return .None }
+    let .Some(id) = text_of(c, "id")? else { return .None }
+    let .Some(status) = text_of(c, "status")? else { return .None }
+    let .Some(money) = money_of(c, "amount")? else { return .None }
+    let out = Intent { id, status, money }
+    if c.opt_i64("amount_received")? is .Some(received) {
+        out.received = from_stripe_amount(received, out.money.currency) ?? return .None
+    }
+    out.customer_id = id_of(c, "customer")?
+    out.description = text_of(c, "description")?
+    out.reference = metadata_of(c, "artery_reference")?
+    out.subscription_id = metadata_of(c, "artery_subscription")?
+    out.key = metadata_of(c, "artery_key")?
+    out.failed_before = c.opt_field("last_payment_error")?.is_some()
+    out.created_at_ms = millis_of(c, "created")? ?? 0
+    out.client_secret = text_of(c, "client_secret")?
+    if c.opt_field("latest_charge")? is .Some(charge) && charge.kind()? is .Object {
+        out.refunded = charge.bool_or("refunded", false)?
+        out.disputed = charge.bool_or("disputed", false)?
+        if charge.opt_i64("amount_refunded")? is .Some(amount) {
+            out.refunded_amount = from_stripe_amount(amount, out.money.currency) ?? return .None
+        }
+        out.paid_at_ms = millis_of(charge, "created")?
+    }
+    .Some(out)
+}
+
+fn read_intent(body: str) -> Option<Intent> {
+    try {
+        intent_at(std.json.Cursor.new(body))?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The payment an intent stands for, with `status` as the caller decided it.
+fn payment_of(intent: Intent, status: artery.payments.BillingStatus, now_ms: u64) -> artery.payments.Payment {
+    let paid: bool = status is .Paid || status is .Refunded || status is .Disputed
+    let amount: artery.payments.Money = if paid && intent.received > 0 {
+        artery.payments.Money.new(intent.received, intent.money.currency)
+    } else {
+        intent.money.clone()
+    }
+    let paid_at_ms: Option<u64> = if !paid {
+        .None
+    } else if intent.paid_at_ms is .Some(at) {
+        .Some(at)
+    } else {
+        .Some(now_ms)
+    }
+    artery.payments.Payment {
+        id: intent.id.clone()
+        gateway_id: intent.id.clone()
+        provider: PROVIDER
+        amount
+        status
+        customer_id: intent.customer_id.clone()
+        subscription_id: intent.subscription_id.clone()
+        external_reference: intent.reference.clone()
+        refunded_amount: intent.refunded_amount
+        method: .Some(artery.payments.PaymentMethod.Card)
+        description: intent.description.clone()
+        created_at_ms: if intent.created_at_ms > 0 { intent.created_at_ms } else { now_ms }
+        paid_at_ms
+    }
+}
+
+/// Where an intent stands, or `.None` when that cannot be said.
+///
+/// The charge of a managed subscription (`cycle`) is only ever `Paid`, `Failed` or unsaid:
+/// `artery.payments` takes every other status of such a charge for a paid cycle.
+fn status_of(intent: Intent, cycle: bool) -> Option<artery.payments.BillingStatus> {
+    let status: Option<artery.payments.BillingStatus> = match intent.status {
+        "succeeded" => .Some(if intent.refunded { .Refunded } else { .Paid })
+        "processing" => if cycle { .None } else { .Some(.Pending) }
+        "requires_action" => if cycle { .None } else { .Some(.Pending) }
+        "requires_confirmation" => if cycle { .None } else { .Some(.Pending) }
+        "requires_capture" => if cycle { .None } else { .Some(.Authorized) }
+        "requires_payment_method" => if intent.failed_before {
+            .Some(.Failed)
+        } else if cycle {
+            .None
+        } else {
+            .Some(.Pending)
+        }
+        "canceled" => .Some(if cycle { .Failed } else { .Canceled })
+        _ => .None
+    }
+    status
+}
+
+// ---------------------------------------------------------------- refunds
+
+struct RefundObject {
+    refund: artery.payments.Refund
+    key: Option<str>
+}
+
+fn refund_at(c: std.json.Cursor) -> Option<RefundObject> fails { std.json.Bad } {
+    if (c.str_or("object", "")?) != "refund" { return .None }
+    let .Some(id) = text_of(c, "id")? else { return .None }
+    let .Some(money) = money_of(c, "amount")? else { return .None }
+    let status: artery.payments.RefundStatus = match (c.str_or("status", "")?) {
+        "succeeded" => .Succeeded
+        "pending" => .Pending
+        "requires_action" => .Pending
+        "failed" => .Failed
+        "canceled" => .Failed
+        _ => return .None
+    }
+    // A refund of a charge made without an intent is not one of this layer's payments.
+    let payment_id: str = id_of(c, "payment_intent")? ?? ""
+    .Some(RefundObject {
+        refund: artery.payments.Refund {
+            id: id.clone(),
+            gateway_id: id.clone(),
+            payment_id,
+            provider: PROVIDER,
+            amount: money,
+            status,
+            idempotency_key: .None,
+            created_at_ms: millis_of(c, "created")? ?? 0,
+        },
+        key: metadata_of(c, "artery_key")?,
+    })
+}
+
+fn read_refund(body: str) -> Option<RefundObject> {
+    try {
+        refund_at(std.json.Cursor.new(body))?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------- customers
+
+fn customer_at(c: std.json.Cursor) -> Option<artery.payments.Customer> fails { std.json.Bad } {
+    if (c.str_or("object", "")?) != "customer" { return .None }
+    let .Some(id) = text_of(c, "id")? else { return .None }
+    .Some(artery.payments.Customer {
+        id: id.clone(),
+        gateway_id: id.clone(),
+        provider: PROVIDER,
+        owner_type: metadata_of(c, "artery_owner_type")?,
+        owner_id: metadata_of(c, "artery_owner_id")?,
+        email: text_of(c, "email")?,
+        name: text_of(c, "name")?,
+        tax_id: .None,
+        created_at_ms: millis_of(c, "created")? ?? 0,
+    })
+}
+
+// ---------------------------------------------------------------- subscriptions
+
+struct Plan {
+    subscription: artery.payments.Subscription
+    /// The id of each item, and what one is: for an update.
+    items: Vec<str>
+    product: str = ""
+    interval: str = ""
+    interval_count: u64 = 1
+    currency: str = ""
+    cancel_at: bool = false
+    cancel_at_period_end: bool = false
+}
+
+fn cycle_name(interval: str, count: u64) -> str {
+    if interval == "week" && count == 1 { return "WEEKLY" }
+    if interval == "week" && count == 2 { return "BIWEEKLY" }
+    if interval == "month" && count == 1 { return "MONTHLY" }
+    if interval == "month" && count == 3 { return "QUARTERLY" }
+    if interval == "month" && count == 6 { return "SEMIANNUAL" }
+    if interval == "year" && count == 1 { return "YEARLY" }
+    "${interval}_$count"
+}
+
+fn number_in(text: Option<str>) -> Option<u64> {
+    let .Some(t) = text else { return .None }
+    if t.is_empty() || t.len() > 9 { return .None }
+    let n: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+fn plan_at(c: std.json.Cursor, now_ms: u64) -> Option<Plan> fails { std.json.Bad } {
+    if (c.str_or("object", "")?) != "subscription" { return .None }
+    let .Some(id) = text_of(c, "id")? else { return .None }
+    let .Some(customer) = id_of(c, "customer")? else { return .None }
+    let status: artery.payments.SubscriptionStatus = match (c.str_or("status", "")?) {
+        "trialing" => .Trialing
+        "active" => .Active
+        "incomplete" => .Incomplete
+        "incomplete_expired" => .Ended
+        "past_due" => .PastDue
+        "unpaid" => .PastDue
+        "canceled" => .Canceled
+        "paused" => .Paused
+        _ => return .None
+    }
+    let item_ids: Vec<str> = []
+    let product: str = ""
+    let interval: str = ""
+    let interval_count: u64 = 1
+    let currency: str = c.str_or("currency", "")?
+    let total: i64 = 0
+    let quantity: u64 = 1
+    // Older API versions, which a webhook endpoint may be set to, keep the period here.
+    let period_start: Option<u64> = millis_of(c, "current_period_start")?
+    let period_end: Option<u64> = millis_of(c, "current_period_end")?
+    let list = c.field("items")?.field("data")?
+    while list.next_elem()? is .Some(item) {
+        let .Some(item_id) = text_of(item, "id")? else { return .None }
+        let price = item.field("price")?
+        let count: u64 = item.u64_or("quantity", 1)?
+        let unit: i64 = price.opt_i64("unit_amount")? ?? return .None
+        if unit < 0 || unit > 999_999_999_999 || count > 1_000_000 { return .None }
+        let line: i64 = try {
+            unit.checked_mul(count.to_i64())?
+        } catch {
+            std.Overflow { .. } => return .None,
+        }
+        total = try {
+            total.checked_add(line)?
+        } catch {
+            std.Overflow { .. } => return .None,
+        }
+        if item_ids.is_empty() {
+            product = id_of(price, "product")? ?? ""
+            quantity = count
+            currency = price.str_or("currency", currency)?
+            if price.opt_field("recurring")? is .Some(recurring) {
+                interval = recurring.str_or("interval", "")?
+                interval_count = recurring.u64_or("interval_count", 1)?
+            }
+        }
+        if period_start.is_none() { period_start = millis_of(item, "current_period_start")? }
+        if period_end.is_none() { period_end = millis_of(item, "current_period_end")? }
+        item_ids.push(item_id)
+    }
+    let .Some(minor) = from_stripe_amount(total, currency) else { return .None }
+    let ended: bool = status is .Canceled || status is .Ended
+    let cancel_at: Option<u64> = millis_of(c, "cancel_at")?
+    let at_period_end: bool = c.bool_or("cancel_at_period_end", false)?
+    let scheduled: bool = !ended && (at_period_end || cancel_at.is_some())
+    let ends_at_ms: Option<u64> = if ended {
+        match millis_of(c, "ended_at")? {
+            .Some(at) => .Some(at)
+            .None => millis_of(c, "canceled_at")?
+        }
+    } else if cancel_at.is_some() {
+        cancel_at
+    } else if at_period_end {
+        period_end
+    } else {
+        .None
+    }
+    let trial_end: Option<u64> = millis_of(c, "trial_end")?
+    let next_charge_at_ms: Option<u64> = if scheduled || ended {
+        .None
+    } else if status is .Trialing {
+        trial_end
+    } else if status is .Active || status is .PastDue {
+        period_end
+    } else {
+        .None
+    }
+    .Some(Plan {
+        subscription: artery.payments.Subscription {
+            id: id.clone(),
+            gateway_id: .Some(id.clone()),
+            provider: PROVIDER,
+            customer_id: customer,
+            status,
+            plan_id: product.clone(),
+            quantity: number_in(metadata_of(c, "artery_quantity")?) ?? quantity,
+            amount: .Some(artery.payments.Money.new(minor, currency)),
+            cycle: cycle_name(interval, interval_count),
+            managed: false,
+            method: .None,
+            description: text_of(c, "description")?,
+            external_reference: metadata_of(c, "artery_reference")?,
+            current_period_start_ms: period_start,
+            current_period_end_ms: period_end,
+            next_charge_at_ms,
+            trial_end_ms: trial_end,
+            cancel_at_period_end: scheduled,
+            ends_at_ms,
+            last_renewal_error: .None,
+            last_renewal_attempt_at_ms: .None,
+            renewal_failure_count: 0,
+            payment_method_id: id_of(c, "default_payment_method")?,
+            created_at_ms: millis_of(c, "created")? ?? now_ms,
+        },
+        items: item_ids,
+        product,
+        interval,
+        interval_count,
+        currency,
+        cancel_at: cancel_at.is_some(),
+        cancel_at_period_end: at_period_end,
+    })
+}
+
+fn read_plan(body: str, now_ms: u64) -> Option<Plan> {
+    try {
+        plan_at(std.json.Cursor.new(body), now_ms)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------- invoices and disputes
+
+fn invoice_at(c: std.json.Cursor) -> Option<artery.payments.Invoice> fails { std.json.Bad } {
+    if (c.str_or("object", "")?) != "invoice" { return .None }
+    let .Some(id) = text_of(c, "id")? else { return .None }
+    let status: artery.payments.InvoiceStatus = match (c.str_or("status", "")?) {
+        "draft" => .Draft
+        "open" => .Open
+        "paid" => .Paid
+        "uncollectible" => .Uncollectible
+        "void" => .Void
+        _ => return .None
+    }
+    let .Some(money) = money_of(c, "total")? else { return .None }
+    let subscription_id: Option<str> = match c.opt_field("parent")? {
+        .Some(parent) => match parent.opt_field("subscription_details")? {
+            .Some(details) => id_of(details, "subscription")?
+            .None => .None
+        }
+        // Older API versions.
+        .None => id_of(c, "subscription")?
+    }
+    let pdf: Option<str> = match text_of(c, "invoice_pdf")? {
+        .Some(url) => .Some(url)
+        .None => text_of(c, "hosted_invoice_url")?
+    }
+    .Some(artery.payments.Invoice {
+        id: id.clone(),
+        gateway_id: id.clone(),
+        provider: PROVIDER,
+        customer_id: id_of(c, "customer")?,
+        subscription_id,
+        status,
+        amount: money,
+        number: text_of(c, "number")?,
+        hosted_pdf_url: pdf,
+        created_at_ms: millis_of(c, "created")? ?? 0,
+    })
+}
+
+fn dispute_at(c: std.json.Cursor) -> Option<artery.payments.Dispute> fails { std.json.Bad } {
+    if (c.str_or("object", "")?) != "dispute" { return .None }
+    let .Some(id) = text_of(c, "id")? else { return .None }
+    let status: artery.payments.DisputeStatus = match (c.str_or("status", "")?) {
+        "warning_needs_response" => .Warning
+        "warning_under_review" => .Warning
+        "warning_closed" => .Canceled
+        "prevented" => .Canceled
+        "needs_response" => .Open
+        "under_review" => .UnderReview
+        "won" => .Won
+        "lost" => .Lost
+        _ => return .None
+    }
+    let due: Option<u64> = match c.opt_field("evidence_details")? {
+        .Some(details) => millis_of(details, "due_by")?
+        .None => .None
+    }
+    .Some(artery.payments.Dispute {
+        id: id.clone(),
+        gateway_id: id.clone(),
+        payment_id: id_of(c, "payment_intent")? ?? "",
+        provider: PROVIDER,
+        status,
+        amount: money_of(c, "amount")?,
+        reason: text_of(c, "reason")?,
+        evidence_due_by_ms: due,
+        created_at_ms: millis_of(c, "created")? ?? 0,
+    })
+}

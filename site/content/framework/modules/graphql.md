@@ -20,15 +20,22 @@ service Blog {
 }
 ```
 
-Implement the service with a layer, as any other. Then answer requests:
+Implement the service with a layer, as any other, and put it next to your controllers:
 
 ```blood
-let api = Blog.graphql()   // once, at the start
-let request = artery.graphql.Request.from_json(body)?
-let answer = api.execute(request, artery.graphql.ExecuteOptions { viewer }) { op, input =>
-    try Blog.resolve(op, input)
+let router = artery.controller.router([Users.endpoints(), artery.graphql.endpoints()])?
+
+router.dispatch_with(request) { ctx =>
+    Users.handle(ctx)
+        ?? artery.graphql.handle(ctx, Blog.graphql()) { op, input => try Blog.resolve(op, input) }
+        ?? artery.controller.not_found()
 }
 ```
+
+It answers `POST /graphql`. `handle_as` takes the `Viewer` your app signed in. Only a body that
+says it is `application/json` is answered, so a form on another site cannot act for a person.
+A larger API is worth making once: keep `Blog.graphql()` in the state of your layer. Without HTTP,
+or for other limits, use `Api.execute`.
 
 `examples/blog` serves one over HTTP with the ORM behind it.
 
@@ -191,4 +198,4 @@ blood lint packages/artery-graphql
 
 ## Module layout
 
-Package `artery-graphql` (implementation in `api.blood`, `ast.blood`, `coerce.blood`, `derive.blood`, `errors.blood`, `execute.blood`, `introspection.blood`, `lexer.blood`, `loader.blood`, `meta.blood`, `overlap.blood`, `parser.blood`, `playground.blood`, `schema.blood`, `schema_validate.blood`, `sdl.blood`, `types.blood`, `validate.blood`; tests in `attack_tests.blood`, `coerce_tests.blood`, `derive_tests.blood`, `errors_tests.blood`, `execute_tests.blood`, `fixtures_tests.blood`, `fuzz_tests.blood`, `introspection_tests.blood`, `loader_tests.blood`, `parser_tests.blood`, `playground_tests.blood`, `readme_tests.blood`, `schema_tests.blood`, `sdl_tests.blood`, `validate_tests.blood`).
+Package `artery-graphql` (implementation in `api.blood`, `ast.blood`, `coerce.blood`, `derive.blood`, `errors.blood`, `execute.blood`, `handle.blood`, `introspection.blood`, `lexer.blood`, `loader.blood`, `meta.blood`, `overlap.blood`, `parser.blood`, `playground.blood`, `schema.blood`, `schema_validate.blood`, `sdl.blood`, `types.blood`, `validate.blood`; tests in `attack_tests.blood`, `coerce_tests.blood`, `derive_tests.blood`, `errors_tests.blood`, `execute_tests.blood`, `fixtures_tests.blood`, `fuzz_tests.blood`, `handle_tests.blood`, `introspection_tests.blood`, `loader_tests.blood`, `parser_tests.blood`, `playground_tests.blood`, `readme_tests.blood`, `schema_tests.blood`, `sdl_tests.blood`, `validate_tests.blood`).

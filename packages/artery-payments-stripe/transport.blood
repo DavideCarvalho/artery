@@ -1,0 +1,188 @@
+namespace artery.payments.stripe
+
+/// What one request came to.
+enum Answer {
+    /// A 2xx. `replayed` says that it is the saved answer of an earlier request with this key,
+    /// which may be out of date.
+    Success { body: str, replayed: bool }
+    /// Stripe read the request and said no.
+    Refused { refusal: Refusal }
+    /// Nobody can tell what happened.
+    Unknown
+}
+
+/// The `error` object of a 4xx.
+struct Refusal {
+    status: u16
+    kind: str = ""
+    code: str = ""
+    param: str = ""
+    replayed: bool = false
+    body: str = ""
+}
+
+/// One request. `form` and `idempotency_key` are only for a `POST`.
+struct Call {
+    method: http.Method
+    /// Path and query, from `/v1/`.
+    path: str
+    form: str = ""
+    idempotency_key: str = ""
+}
+
+fn get_call(path: str) -> Call {
+    Call { method: http.Method.Get, path: path.clone() }
+}
+
+fn post_call(path: str, form: str, idempotency_key: str) -> Call {
+    Call { method: http.Method.Post, path: path.clone(), form: form.clone(), idempotency_key: idempotency_key.clone() }
+}
+
+/// When the operation that starts now has to be over, on the monotonic clock.
+fn deadline_of(config: Config) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + config.operation_ms() * 1_000_000
+}
+
+fn left_ms(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { 0 } else { (deadline - now) / 1_000_000 }
+}
+
+/// Send `call`, repeating it with the same key while the failure may pass.
+///
+/// Once a `POST` may have reached Stripe without a readable answer, only a success, a saved
+/// answer or a card decline still says what happened: any other refusal of a later try is
+/// `Unknown`, since it says nothing about the earlier one.
+fn send(config: Config, call: Call, deadline: u64) -> Answer needs { http.Client, std.sys.Clock } {
+    let retries: u64 = if config.max_retries > 3 { 3 } else { config.max_retries }
+    let tries: u64 = 0
+    let in_doubt = false
+    loop {
+        let left = left_ms(deadline)
+        if left == 0 { return Answer.Unknown }
+        let again: Option<u64> = match attempt(config, call, left) {
+            .Done { answer } => {
+                if answer is .Refused { refusal } {
+                    let definite = !in_doubt || refusal.replayed || refusal.kind == "card_error"
+                    if !definite { return Answer.Unknown }
+                }
+                return answer
+            }
+            .Retry { wait_ms, executed } => {
+                if executed && call.method == http.Method.Post { in_doubt = true }
+                .Some(wait_ms)
+            }
+            .GiveUp => .None
+        }
+        let .Some(asked) = again else { return Answer.Unknown }
+        if tries >= retries { return Answer.Unknown }
+        // 500 ms, then 1 s, then 2 s, each with up to 250 ms more.
+        let backoff: u64 = (500u64 << tries) + std.sys.Clock.now() % 250
+        let wait_ms: u64 = if asked > backoff { asked } else { backoff }
+        if wait_ms >= left_ms(deadline) { return Answer.Unknown }
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        tries += 1
+    }
+}
+
+enum Tried {
+    Done { answer: Answer }
+    /// `executed`: Stripe may have started on it.
+    Retry { wait_ms: u64, executed: bool }
+    GiveUp
+}
+
+fn request_of(config: Config, call: Call, left: u64) -> Option<http.ClientRequest> {
+    let base: str = config.endpoint() ?? return .None
+    let connect: u64 = if config.connect_timeout_ms < left { config.connect_timeout_ms } else { left }
+    try {
+        let request = http.ClientRequest.new(call.method, "$base${call.path}")
+            .with_bearer(config.key.value)?
+            .with_header("Stripe-Version", API_VERSION)?
+            .with_header("User-Agent", "artery-payments-stripe")?
+            .with_timeout(http.ClientTimeout { connect_ms: connect, headers_ms: left, total_ms: left, idle_ms: left })
+            .with_max_response_bytes(config.max_response_bytes)
+        if call.method != http.Method.Post {
+            return .Some(request)
+        }
+        let keyed = request
+            .with_text_body(call.form)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Idempotency-Key", call.idempotency_key)?
+        .Some(keyed)
+    } catch {
+        // The error would quote the key.
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => .None,
+    }
+}
+
+fn attempt(config: Config, call: Call, left: u64) -> Tried needs { http.Client } {
+    let .Some(request) = request_of(config, call, left) else { return Tried.GiveUp }
+    // A `ClientError` can hold the headers, so it goes no further than here.
+    match (try http.Client.execute(request)) {
+        .Ok(response) => read_answer(config, response)
+        .Err(error) => match error {
+            http.ClientError.Request { kind, .. } => match kind {
+                http.RequestError.Connect { .. } | http.RequestError.Dns { .. } =>
+                    Tried.Retry { wait_ms: 0, executed: false }
+                http.RequestError.Timeout { phase } =>
+                    Tried.Retry { wait_ms: 0, executed: phase != http.TimeoutPhase.Connect }
+                http.RequestError.Transport { .. } | http.RequestError.BodyRead { .. } =>
+                    Tried.Retry { wait_ms: 0, executed: true }
+                _ => Tried.GiveUp
+            }
+            http.ClientError.Response { .. } => Tried.Retry { wait_ms: 0, executed: true }
+        }
+    }
+}
+
+fn read_answer(config: Config, response: http.ClientResponse) -> Tried {
+    let status: u16 = response.status
+    let replayed: bool = (response.header("idempotent-replayed") ?? "") == "true"
+    let should: str = response.header("stripe-should-retry") ?? ""
+    let wait_ms: u64 = retry_after_ms(response.header("retry-after") ?? "")
+    let text: Option<str> = if response.body.len() > config.max_response_bytes {
+        .None
+    } else {
+        utf8(response.body.view_of())
+    }
+    if status >= 200 && status < 300 {
+        let .Some(body) = text else { return Tried.Done { answer: Answer.Unknown } }
+        return Tried.Done { answer: Answer.Success { body, replayed } }
+    }
+    let may_retry = should != "false"
+    if status == 409 || status == 429 || status >= 500 {
+        // A saved 500 is all this key will ever answer.
+        if replayed || !may_retry { return Tried.GiveUp }
+        return Tried.Retry { wait_ms, executed: status != 429 }
+    }
+    if status == 400 || status == 402 || status == 404 {
+        let .Some(body) = text else { return Tried.Done { answer: Answer.Unknown } }
+        let .Some(refusal) = refusal_of(status, body, replayed) else { return Tried.Done { answer: Answer.Unknown } }
+        // The key was used for another request: something may have happened under it.
+        if refusal.kind == "idempotency_error" { return Tried.Done { answer: Answer.Unknown } }
+        return Tried.Done { answer: Answer.Refused { refusal } }
+    }
+    // 401 and 403 included: a wrong or rotated key says nothing about the operation, and calling
+    // it a failure would close the caller's idempotency key for good.
+    if should == "true" { return Tried.Retry { wait_ms, executed: true } }
+    Tried.GiveUp
+}
+
+/// `retry-after` in seconds; 0 when absent or unreadable.
+fn retry_after_ms(text: str) -> u64 {
+    if text.is_empty() || text.len() > 6 { return 0 }
+    let n = std.num.parse_u64(text) ?? 0
+    n * 1000
+}
+
+fn utf8(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}

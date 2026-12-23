@@ -1,0 +1,385 @@
+namespace artery.payments.stripe
+
+fn config() -> Config {
+    Config.new("sk_test_fake")
+}
+
+fn intent(status: str, extra: str) -> str {
+    "{\"object\":\"payment_intent\",\"id\":\"pi_1\",\"status\":\"$status\",\"amount\":2990,\"currency\":\"brl\",\"customer\":\"cus_1\",\"created\":1700000000,\"metadata\":{}$extra}"
+}
+
+fn cycle_intent(status: str, extra: str) -> str {
+    "{\"object\":\"payment_intent\",\"id\":\"pi_1\",\"status\":\"$status\",\"amount\":2990,\"currency\":\"brl\",\"created\":1700000000,\"metadata\":{\"artery_subscription\":\"msub_1\"}$extra}"
+}
+
+fn failure(status: u16, kind: str, code: str, param: str) -> str {
+    "{\"error\":{\"type\":\"$kind\",\"code\":\"$code\",\"param\":\"$param\",\"message\":\"no\"}}"
+}
+
+fn request() -> artery.payments.ChargeRequest {
+    let req = artery.payments.ChargeRequest.new(artery.payments.Money.new(2990, "brl"))
+    req.customer_id = .Some("cus_1")
+    req.payment_method_id = .Some("pm_card_visa")
+    req.idempotency_key = .Some("order:1")
+    req
+}
+
+fn cycle_request() -> artery.payments.ChargeRequest {
+    let req = request()
+    req.customer_id = .None
+    req.subscription_id = .Some("msub_1")
+    req.off_session = true
+    req
+}
+
+/// Answer every `POST` to the intents with `status` and `body`.
+fn answer(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/v1/payment_intents", status, body)
+}
+
+fn charged(req: artery.payments.ChargeRequest) -> Result<artery.payments.BillingStatus, artery.payments.PaymentError>
+    needs { artery.payments.Gateway } {
+    match (try artery.payments.Gateway.charge("stripe", req, 5)) {
+        .Ok(payment) => .Ok(payment.status)
+        .Err(e) => .Err(e)
+    }
+}
+
+fn unavailable_charge() -> Result<artery.payments.BillingStatus, artery.payments.PaymentError> {
+    .Err(artery.payments.PaymentError.Unavailable)
+}
+
+test "a charge is a form with the version, the key and the caller's idempotency key" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config()) } {
+            answer(200, intent("succeeded", ",\"amount_received\":2990"))
+            let req = request()
+            req.external_reference = .Some("order 1")
+            let payment = artery.payments.Gateway.charge("stripe", req, 5)?
+            assert payment.status == .Paid
+            assert payment.gateway_id == "pi_1"
+            assert payment.amount == artery.payments.Money.new(2990, "brl")
+            assert payment.created_at_ms == 1_700_000_000_000
+
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1
+            assert sent[0].url == "https://api.stripe.com/v1/payment_intents"
+            assert sent[0].headers.get("authorization") == .Some("Bearer sk_test_fake")
+            assert sent[0].headers.get("stripe-version") == .Some(API_VERSION)
+            assert sent[0].headers.get("idempotency-key") == .Some(stripe_idempotency_key(config(), "charge", "order:1"))
+            let .Text { data } = sent[0].body else { assert false; return }
+            assert data.starts_with("amount=2990&currency=brl&customer=cus_1&payment_method=pm_card_visa&allowed_payment_method_types%5B0%5D=card&confirm=true&")
+            assert data.contains("metadata%5Bartery_reference%5D=order%201")
+            assert !data.contains("off_session")
+
+            // The same request is the same bytes, whenever it is made.
+            let _ = artery.payments.Gateway.charge("stripe", req, 999)?
+            let again = http.ClientStubCtrl.requests()
+            assert again[1].body == again[0].body
+        }
+    }
+}
+
+test "what cannot be told is Unavailable, never a failure and never not found" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config()) } {
+            let cases: Vec<(u16, str)> = [
+                (500, failure(500, "api_error", "", "")),
+                (502, "<html>"),
+                (503, ""),
+                (409, failure(409, "invalid_request_error", "idempotency_key_in_use", "")),
+                (429, failure(429, "invalid_request_error", "rate_limit", "")),
+                (401, failure(401, "invalid_request_error", "", "")),
+                (403, failure(403, "invalid_request_error", "", "")),
+                (400, failure(400, "idempotency_error", "", "")),
+                (400, "not json"),
+                (402, "{}"),
+                (302, ""),
+                (200, ""),
+                (200, "{\"object\":\"payment_intent\""),
+                (200, intent("something_new", "")),
+                (200, intent("succeeded", "").replace("2990", "2991")),
+                (200, intent("succeeded", "").replace("brl", "usd")),
+            ]
+            for case in cases {
+                answer(case.0, case.1)
+                assert charged(request()) == unavailable_charge()
+            }
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Any, http.RequestError.Timeout { phase: http.TimeoutPhase.Header })
+            http.ClientStubCtrl.clear_requests()
+            assert charged(request()) == unavailable_charge()
+            // Repeated, with the same key each time.
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 3
+            assert sent[2].headers.get("idempotency-key") == sent[0].headers.get("idempotency-key")
+
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 500, "")
+            assert (try artery.payments.Gateway.find_payment("stripe", "pi_1")) == .Err(artery.payments.PaymentError.Unavailable)
+            http.ClientStubCtrl.clear_routes()
+            // A 404 that is not Stripe saying so.
+            http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 404, "<html>no route</html>")
+            assert (try artery.payments.Gateway.find_payment("stripe", "pi_1")) == .Err(artery.payments.PaymentError.Unavailable)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 404, failure(404, "invalid_request_error", "resource_missing", "intent"))
+            assert artery.payments.Gateway.find_payment("stripe", "pi_1")?.is_none()
+        }
+    }
+}
+
+test "a declined card is a decline, with the id of the intent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config()) } {
+            answer(402, "{\"error\":{\"type\":\"card_error\",\"code\":\"card_declined\",\"payment_intent\":${intent("requires_payment_method", "")}}}")
+            let payment = artery.payments.Gateway.charge("stripe", request(), 5)?
+            assert payment.status == .Failed
+            assert payment.gateway_id == "pi_1"
+            assert payment.paid_at_ms == .None
+            // Without an intent there is no record to make.
+            answer(402, failure(402, "card_error", "card_declined", ""))
+            assert charged(request()) == .Err(artery.payments.PaymentError.Declined)
+        }
+    }
+}
+
+test "a refusal that says nothing happened has its own error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config()) } {
+            let cases: Vec<(str, str, artery.payments.PaymentError)> = [
+                ("resource_missing", "customer", artery.payments.PaymentError.NotFound),
+                ("amount_too_small", "amount", artery.payments.PaymentError.InvalidAmount),
+                ("", "currency", artery.payments.PaymentError.InvalidAmount),
+                ("parameter_unknown", "x", artery.payments.PaymentError.NotConfigured),
+            ]
+            for case in cases {
+                answer(400, failure(400, "invalid_request_error", case.0, case.1))
+                assert charged(request()) == .Err(case.2)
+            }
+        }
+    }
+}
+
+test "nothing is sent for a charge that cannot be made safely" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config()) } {
+            let no_key = request()
+            no_key.idempotency_key = .None
+            assert charged(no_key) == .Err(artery.payments.PaymentError.CapabilityUnsupported)
+            let pix = request()
+            pix.method = .Some("pix")
+            assert charged(pix) == .Err(artery.payments.PaymentError.CapabilityUnsupported)
+            let no_method = request()
+            no_method.payment_method_id = .None
+            assert charged(no_method) == .Err(artery.payments.PaymentError.NotConfigured)
+            let traversal = request()
+            traversal.customer_id = .Some("cus_1/../x")
+            assert charged(traversal) == .Err(artery.payments.PaymentError.NotFound)
+            let waiting = cycle_request()
+            waiting.confirm = false
+            assert charged(waiting) == .Err(artery.payments.PaymentError.CapabilityUnsupported)
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "a payment that needs the person is pending, and a cycle that does is ended" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config()) } {
+            answer(200, intent("requires_action", ""))
+            assert charged(request()) == .Ok(artery.payments.BillingStatus.Pending)
+            answer(200, intent("processing", ""))
+            assert charged(request()) == .Ok(artery.payments.BillingStatus.Pending)
+            answer(200, intent("requires_capture", ""))
+            assert charged(request()) == .Ok(artery.payments.BillingStatus.Authorized)
+            answer(200, intent("canceled", ""))
+            assert charged(request()) == .Ok(artery.payments.BillingStatus.Canceled)
+
+            for status in ["requires_action", "requires_confirmation", "requires_payment_method", "requires_capture"] {
+                answer(200, cycle_intent(status, ""))
+                http.ClientStubCtrl.on_post("/v1/payment_intents/pi_1/cancel", 200, cycle_intent("canceled", ""))
+                assert charged(cycle_request()) == .Ok(artery.payments.BillingStatus.Failed)
+            }
+            // The cancel was refused because it had been paid meanwhile.
+            answer(200, cycle_intent("requires_action", ""))
+            http.ClientStubCtrl.on_post("/v1/payment_intents/pi_1/cancel", 400, failure(400, "invalid_request_error", "payment_intent_unexpected_state", ""))
+            http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 200, cycle_intent("succeeded", ""))
+            assert charged(cycle_request()) == .Ok(artery.payments.BillingStatus.Paid)
+            // The cancel got no answer, and it still waits: nothing can be said.
+            answer(200, cycle_intent("requires_action", ""))
+            http.ClientStubCtrl.on_post("/v1/payment_intents/pi_1/cancel", 500, "")
+            http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 200, cycle_intent("requires_action", ""))
+            assert charged(cycle_request()) == unavailable_charge()
+            // One being processed cannot be ended.
+            answer(200, cycle_intent("processing", ""))
+            assert charged(cycle_request()) == unavailable_charge()
+            answer(200, cycle_intent("canceled", ""))
+            assert charged(cycle_request()) == .Ok(artery.payments.BillingStatus.Failed)
+        }
+    }
+}
+
+test "a saved answer is read again, since things may have moved" {
+    let replayed = http.ClientHeaders.new()
+    try { replayed.set("Idempotent-Replayed", "true")? } catch { _ => assert false }
+    let config_of = http.ClientStubConfig.empty().with_route(http.StubRoute.any(
+        http.StubMatch.Exact { path: "/v1/payment_intents" },
+        http.StubReply.Ok { status: 200, headers: replayed, body: std.bytes.of_str(intent("requires_action", "")) },
+    ))
+    provide { http.Client.Stub(move config_of), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config()) } {
+            http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 200, intent("succeeded", ",\"latest_charge\":{\"refunded\":false,\"amount_refunded\":1000,\"created\":1700000001}"))
+            let payment = artery.payments.Gateway.charge("stripe", request(), 5)?
+            assert payment.status == .Paid
+            assert payment.refunded_amount == 1000
+            assert payment.paid_at_ms == .Some(1_700_000_001_000)
+        }
+    }
+}
+
+test "a disputed payment is disputed only while a dispute is not won" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config()) } {
+            for case in [("needs_response", artery.payments.BillingStatus.Disputed), ("lost", artery.payments.BillingStatus.Disputed), ("won", artery.payments.BillingStatus.Paid)] {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 200, intent("succeeded", ",\"latest_charge\":{\"disputed\":true}"))
+                http.ClientStubCtrl.on_get("/v1/disputes", 200, "{\"has_more\":false,\"data\":[{\"status\":\"${case.0}\"}]}")
+                let found = artery.payments.Gateway.find_payment("stripe", "pi_1")?
+                let .Some(payment) = found else { assert false; return }
+                assert payment.status == case.1
+            }
+        }
+    }
+}
+
+fn refund_object(status: str, amount: i64) -> str {
+    "{\"object\":\"refund\",\"id\":\"re_1\",\"status\":\"$status\",\"amount\":$amount,\"currency\":\"brl\",\"payment_intent\":\"pi_1\",\"created\":1700000000,\"metadata\":{}}"
+}
+
+test "a refund maps every status, and more than what is left says so" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config()) } {
+            for case in [("succeeded", artery.payments.RefundStatus.Succeeded), ("pending", artery.payments.RefundStatus.Pending), ("requires_action", artery.payments.RefundStatus.Pending), ("failed", artery.payments.RefundStatus.Failed), ("canceled", artery.payments.RefundStatus.Failed)] {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on_post("/v1/refunds", 200, refund_object(case.0, 2990))
+                let refund = artery.payments.Gateway.refund("stripe", "pi_1", .None, .Some("r:1"), 5)?
+                assert refund.status == case.1
+                assert refund.payment_id == "pi_1"
+                assert refund.idempotency_key == .Some("r:1")
+            }
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 200, intent("succeeded", ""))
+            http.ClientStubCtrl.on_post("/v1/refunds", 400, failure(400, "invalid_request_error", "", "amount"))
+            assert (try artery.payments.Gateway.refund("stripe", "pi_1", .Some(5000), .Some("r:2"), 5)) == .Err(artery.payments.PaymentError.RefundExceedsPayment)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 200, intent("succeeded", ""))
+            // Another amount than the one asked for is not this refund.
+            http.ClientStubCtrl.on_post("/v1/refunds", 200, refund_object("succeeded", 100))
+            assert (try artery.payments.Gateway.refund("stripe", "pi_1", .Some(200), .Some("r:3"), 5)) == .Err(artery.payments.PaymentError.Unavailable)
+            assert (try artery.payments.Gateway.refund("stripe", "pi_1", .Some(200), .None, 5)) == .Err(artery.payments.PaymentError.CapabilityUnsupported)
+        }
+    }
+}
+
+test "another provider goes down the stack, and an unusable config serves nobody" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]), artery.payments.stripe.Stripe(config()) } {
+            assert artery.payments.Gateway.serves("stripe")
+            assert artery.payments.Gateway.serves("memory")
+            assert !artery.payments.Gateway.serves("other")
+            assert artery.payments.Gateway.charge("memory", request(), 5)?.status == .Paid
+            assert artery.payments.Gateway.supported_methods("stripe") == ["credit_card"]
+            assert artery.payments.Gateway.capabilities("stripe").refunds
+        }
+        provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(Config.new("sk_live_fake")) } {
+            assert !artery.payments.Gateway.serves("stripe")
+            assert charged(request()) == .Err(artery.payments.PaymentError.UnknownDriver)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "only a one-off payment that waits for the person has a client secret" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, artery.diagnostics.Events.Silent } {
+        let secret = ",\"client_secret\":\"pi_1_secret_x\""
+        http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 200, intent("requires_action", secret))
+        let found = client_secret(config(), "pi_1")?
+        let .Some(value) = found else { assert false; return }
+        assert value.reveal() == "pi_1_secret_x"
+        for case in [
+            (intent("succeeded", secret), artery.payments.PaymentError.NotActive),
+            (intent("requires_payment_method", ",\"last_payment_error\":{}$secret"), artery.payments.PaymentError.NotActive),
+            (cycle_intent("requires_action", secret), artery.payments.PaymentError.CapabilityUnsupported),
+        ] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/payment_intents/pi_1", 200, case.0)
+            let out: Option<artery.payments.PaymentError> = match (try client_secret(config(), "pi_1")) {
+                .Ok(_) => .None
+                .Err(e) => .Some(e)
+            }
+            assert out == .Some(case.1)
+        }
+    }
+}
+
+test "a webhook is verified against every secret and every signature, within the tolerance" {
+    let body = "{\"id\":\"evt_1\",\"type\":\"ping\",\"created\":1700000000,\"data\":{\"object\":{}}}"
+    // Python: hmac.new(b"whsec_test_secret", b"1700000000." + body, sha256).hexdigest()
+    let good = "fcd05cea2833dc2cb7730d75a073f76f06f70c7c36aefea6c40874ec9886191d"
+    let secrets: Vec<WebhookSecret> = [WebhookSecret.new("whsec_old"), WebhookSecret.new("whsec_test_secret")]
+    let now: u64 = 1_700_000_100_000
+    assert verify_signature(body, "t=1700000000,v1=$good", secrets, 300, now)
+    assert verify_signature(body, "t=1700000000,v1=00,v1=$good,v0=ff", secrets, 300, now)
+    assert !verify_signature(body, "t=1700000000,v1=$good", [WebhookSecret.new("whsec_old")], 300, now)
+    assert !verify_signature("$body ", "t=1700000000,v1=$good", secrets, 300, now)
+    assert !verify_signature(body, "t=1700000001,v1=$good", secrets, 300, now)
+    assert !verify_signature(body, "t=1700000000,t=1700000000,v1=$good", secrets, 300, now)
+    assert !verify_signature(body, "t=1700000000,v0=$good", secrets, 300, now)
+    assert !verify_signature(body, "v1=$good", secrets, 300, now)
+    assert !verify_signature(body, "t=soon,v1=$good", secrets, 300, now)
+    assert !verify_signature(body, "t=1700000000,v1=$good", secrets, 300, now + 300_000)
+    assert !verify_signature(body, "t=1700000000,v1=$good", secrets, 300, 1_699_999_000_000)
+    assert verify_signature(body, "t=1700000000,v1=$good", secrets, 0, now + 300_000)
+    assert !verify_signature(body, "t=1700000000,v1=$good", [], 300, now)
+
+    let config = Config { webhook_secrets: secrets, ..config() }
+    let delivery = read_webhook(config, body, "t=1700000000,v1=$good", now)?
+    assert delivery.id == "evt_1"
+    assert delivery.effect is .Ignored
+    let forged: Option<artery.payments.PaymentError> = match (try read_webhook(config, body, "t=1700000000,v1=00", now)) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+    assert forged == .Some(artery.payments.PaymentError.WebhookInvalid)
+}
+
+fn signed(body: str) -> str {
+    let tag: [u8; 32] = std.crypto.hmac_sha256("whsec_t", "1700000000.$body")
+    "t=1700000000,v1=${std.enc.hex_str(tag)}"
+}
+
+fn event_of(kind: str, object: str) -> str {
+    "{\"id\":\"evt_1\",\"type\":\"$kind\",\"created\":1700000000,\"data\":{\"object\":$object}}"
+}
+
+test "an unfinished charge of a managed subscription is not recorded" {
+    let config = config().with_webhook_secret("whsec_t")
+    for status in ["requires_action", "processing", "requires_confirmation"] {
+        let body = event_of("payment_intent.$status", cycle_intent(status, ""))
+        assert read_webhook(config, body, signed(body), 1_700_000_000_000)?.effect is .Ignored
+    }
+    let body = event_of("payment_intent.canceled", cycle_intent("canceled", ""))
+    let delivery = read_webhook(config, body, signed(body), 1_700_000_000_000)?
+    let .Payment { payment } = delivery.effect else { assert false; return }
+    assert payment.status == .Failed
+    // Live mode, and a known event that cannot be read.
+    for bad in [
+        "{\"livemode\":true,\"id\":\"evt_1\",\"type\":\"ping\",\"created\":1,\"data\":{\"object\":{}}}",
+        event_of("payment_intent.succeeded", "{}"),
+        "[]",
+    ] {
+        let out = try read_webhook(config, bad, signed(bad), 1_700_000_000_000)
+        assert out is .Err(_)
+    }
+}

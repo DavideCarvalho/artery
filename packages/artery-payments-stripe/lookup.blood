@@ -1,0 +1,95 @@
+namespace artery.payments.stripe
+
+// What `artery.payments.Gateway` has no operation for: looking for what an unanswered request
+// did, and finishing a payment that needs the person.
+
+/// The client secret of a payment, for Stripe.js to finish it in the browser. It shows as
+/// `ClientSecret(***)`; `reveal` it only into the page of the customer who pays.
+pub struct ClientSecret {
+    priv value: str
+}
+
+pub fn ClientSecret.reveal(secret: ClientSecret) -> str {
+    secret.value.clone()
+}
+
+impl std.Show for ClientSecret {
+    fn show(_secret: ClientSecret, mut s: str) {
+        s.push("ClientSecret(***)")
+    }
+}
+
+/// The secret of the payment `payment_id`, or `.None` when Stripe knows no such payment.
+///
+/// Only a `Pending` payment that waits for the person has one. Any other fails `NotActive`, and
+/// a managed subscription's charge `CapabilityUnsupported`: the store may already be charging
+/// that cycle again, so paying the declined one would charge it twice.
+pub fn client_secret(config: Config, payment_id: str) -> Option<ClientSecret>
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    if !config.usable() { fail artery.payments.PaymentError.NotConfigured }
+    if !is_stripe_id(payment_id) { return .None }
+    match read_object(config, "/v1/payment_intents/$payment_id", deadline_of(config)) {
+        .Found { body } => {
+            let .Some(intent) = read_intent(body) else { fail artery.payments.PaymentError.Unavailable }
+            if intent.subscription_id.is_some() { fail artery.payments.PaymentError.CapabilityUnsupported }
+            let waiting = intent.status == "requires_action" || intent.status == "requires_confirmation"
+                || (intent.status == "requires_payment_method" && !intent.failed_before)
+            if !waiting { fail artery.payments.PaymentError.NotActive }
+            let .Some(secret) = intent.client_secret else { fail artery.payments.PaymentError.Unavailable }
+            .Some(ClientSecret { value: secret.clone() })
+        }
+        .Missing => .None
+        .Unsaid => fail artery.payments.PaymentError.Unavailable
+    }
+}
+
+/// The payment Stripe made for the caller's `idempotency_key`, among the payments of
+/// `customer_id` (every payment when `.None`). For an attempt that may not be repeated: pass it
+/// to `SqlStore.resolve_charge`.
+///
+/// `.None` says that Stripe lists none. Right after an unanswered request it may still be at
+/// work, so wait some minutes before acting on that. Fails `Unavailable` when more than
+/// `max_pages` pages would have to be read to say it.
+pub fn find_charge(config: Config, customer_id: Option<str>, idempotency_key: str) -> Option<artery.payments.Payment>
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    if !config.usable() { fail artery.payments.PaymentError.NotConfigured }
+    let wanted: str = stripe_idempotency_key(config, "charge", idempotency_key)
+    let filter: str = match customer_id {
+        .Some(id) => {
+            if !is_stripe_id(id) { return .None }
+            "&customer=$id"
+        }
+        .None => ""
+    }
+    let deadline = deadline_of(config)
+    let listed: Option<Vec<str>> = list_all(config, "/v1/payment_intents?limit=100&expand%5B%5D=data.latest_charge$filter", deadline)?
+    let .Some(rows) = listed else { fail artery.payments.PaymentError.Unavailable }
+    for row in rows {
+        let .Some(intent) = read_intent(row) else { fail artery.payments.PaymentError.Unavailable }
+        if intent.key == .Some(wanted.clone()) {
+            return .Some(current_payment(config, intent, deadline)?)
+        }
+    }
+    .None
+}
+
+/// The refund Stripe made of the payment `payment_id` for the caller's `idempotency_key`. As
+/// `find_charge`, for `SqlStore.resolve_refund`.
+pub fn find_refund(config: Config, payment_id: str, idempotency_key: str) -> Option<artery.payments.Refund>
+    needs { http.Client, std.sys.Clock }
+    fails { artery.payments.PaymentError } {
+    if !config.usable() { fail artery.payments.PaymentError.NotConfigured }
+    if !is_stripe_id(payment_id) { return .None }
+    let wanted: str = stripe_idempotency_key(config, "refund", idempotency_key)
+    let listed: Option<Vec<str>> = list_all(config, "/v1/refunds?limit=100&payment_intent=$payment_id", deadline_of(config))?
+    let .Some(rows) = listed else { fail artery.payments.PaymentError.Unavailable }
+    for row in rows {
+        let .Some(found) = read_refund(row) else { fail artery.payments.PaymentError.Unavailable }
+        if found.key == .Some(wanted.clone()) {
+            return .Some(artery.payments.Refund { idempotency_key: .Some(idempotency_key.clone()), ..found.refund.clone() })
+        }
+    }
+    .None
+}

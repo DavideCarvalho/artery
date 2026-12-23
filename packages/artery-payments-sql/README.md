@@ -5,8 +5,8 @@ webhook event ids) in a SQL database, on `artery.orm` and Blood's `sql`. For an 
 loads the rows into the library's `BillingStore`, runs the library's own rules and writes
 back what changed.
 
-Tested on SQLite and PostgreSQL. **No gateway for a real provider is shipped**, and it has not run
-against a real payment gateway.
+Tested on SQLite and PostgreSQL. It has not run against a real payment gateway. The gateway for
+Stripe is [`artery.payments.stripe`](../artery-payments-stripe/README.md).
 
 ## Install
 
@@ -18,9 +18,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.payments", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-payments" } }
-        Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.payments", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-payments" } }
+        Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]

@@ -4,14 +4,16 @@ Serves the `artery.http` router over HTTP/1.1, on Blood's own `http` package.
 
 ## Which serve function
 
-| | `serve` | `serve_until` | `serve_many` | `serve_many_until` | `serve_live` |
-| --- | --- | --- | --- | --- | --- |
-| Requests answered at once | 1 | 1 | `Crew.threads` | `Crew.threads` | 1 |
-| Answers in pieces (`artery.http.stream`) | at the end | at the end | as written | as written | at the end |
-| Stops on | Ctrl+C, SIGTERM | your `stop()` | Ctrl+C, SIGTERM | your `stop()` | Ctrl+C, SIGTERM |
-| Event streams and sockets of `artery.broadcast` | no | no | no | no | yes |
-| Layers are provided | once | once | once per thread | once per thread | once |
-| Needs `std.tasks.PoolTasks` | no | no | yes | yes | no |
+| | `serve` | `serve_until` | `serve_many` | `serve_many_until` | `serve_live` | `serve_live_many` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Requests answered at once | 1 | 1 | `Crew.threads` | `Crew.threads` | 1 | `Crew.threads` |
+| Answers in pieces (`artery.http.stream`) | at the end | at the end | as written | as written | at the end | as written |
+| Stops on | Ctrl+C, SIGTERM | your `stop()` | Ctrl+C, SIGTERM | your `stop()` | Ctrl+C, SIGTERM | Ctrl+C, SIGTERM |
+| Event streams and sockets of `artery.broadcast` | no | no | no | no | yes | yes |
+| Layers are provided | once | once | once per thread | once per thread | once | once per thread, and once for sockets |
+| Needs `std.tasks.PoolTasks` | no | no | yes | yes | no | yes |
+
+`serve_live_many_until` is `serve_live_many` that also stops on your `stop()`.
 
 Start with `serve`. Use `serve_many` when an answer takes time (a model, a slow query, another
 service) or has to arrive as it is written. For quick answers from memory `serve` handles more
@@ -225,8 +227,8 @@ exceptions:
 
 ## Streams and sockets
 
-`serve_live` serves the same `Site`, and keeps the connections open for responses
-made by `artery.sse.Stream` and `artery.websocket.Socket`. What is published with
+`serve_live` and `serve_live_many` serve the same `Site`, and keep the connections open
+for responses made by `artery.sse.Stream` and `artery.websocket.Socket`. What is published with
 `artery.broadcast.publish` reaches both.
 
 ```blood
@@ -234,6 +236,7 @@ let rules = artery.broadcast.Rules.new().subscribe("rooms/:room", .Public)
 provide {
     artery.diagnostics.Events.Silent,
     artery.broadcast.Broadcast.Memory(artery.broadcast.Config { start_id: artery.server.start_id() }),
+    artery.server.Sockets.Quiet,
     Shop,
 } {
     artery.server.serve_live(3333, artery.server.Options {}, artery.server.Realtime.new(rules), { port =>
@@ -243,25 +246,138 @@ provide {
 ```
 
 `Shop` publishes by declaring `needs { artery.broadcast.Broadcast }`. To decide
-`Access.Ask` topics or handle socket messages, provide a layer of
-`artery.server.Sockets`; the default allows and answers nothing. `examples/live` is a
+`Access.Ask` topics or handle socket messages, provide a layer of your own of
+`artery.server.Sockets` instead of `Sockets.Quiet`, which allows and answers nothing. `examples/live` is a
 complete program.
 
 `Realtime`: `rules`, `origins`, `socket` (`artery.websocket.Limits`), `max_sockets`
 and `max_streams` (1000), `max_topics` (64), `stream_queue` (1 MiB),
 `stream_write_ms` (10 s), `client_publish` (off).
 
-- One thread does everything. A socket with input wakes the server at once; an idle
+- Under `serve_live` one thread does everything. A socket with input wakes the server at once; an idle
   one costs no work beyond a timer four times a second.
 - A stream or socket that cannot keep up is disconnected. Nothing is buffered
   without limit, but the worst case is large: 1 MiB for each slow connection.
 - On Ctrl+C or SIGTERM streams are closed and sockets get close code 1001. A socket
   that does not answer is cut after `Limits.close_ms`.
-- Publishing happens while answering a request or a socket message. There is no
-  timer or background job that can publish yet.
+- Publishing happens while answering a request or a socket message. The server runs no
+  timer or background job of its own that publishes.
 - To wake on socket input, the server registers each socket with the reactor of
   Blood's `http` through `Reactor.watch_signal_fd`, the one public call that watches
   a descriptor. It is meant for signals: check this when upgrading Blood.
+
+## Streams and sockets on many threads
+
+`serve_live` answers one request at a time, so a slow one holds up every stream and socket.
+`serve_live_many` answers requests on the threads of a `Crew`, as `serve_many` does, while the
+calling thread keeps the streams and sockets.
+
+```blood
+namespace app
+
+/// What one thread provides. A named function: layers cannot be provided in a closure.
+fn attend(seat: artery.server.Seat) needs { artery.broadcast.Broadcast } {
+    provide { artery.server.Publishing.At(seat), artery.server.Outlet.At(seat) } {
+        provide { artery.diagnostics.Events.Silent, Shop } { seat.attend_live() }
+    }
+}
+
+layer Shop: artery.server.Site needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        if request.pathname() == "/events" {
+            artery.sse.Stream.of(["news"]).response()
+        } else if request.pathname() == "/ws" {
+            artery.websocket.Socket.open().listen("news").response()
+        } else {
+            let id = artery.broadcast.publish("news", "", request.raw() ?? "")
+            artery.http.HttpResponse.new().ok("$id")
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let live = artery.server.Realtime.new(artery.broadcast.Rules.new().subscribe("news", .Public))
+    live.socket_paths = ["/ws"]
+    provide {
+        std.tasks.PoolTasks,
+        artery.server.Sockets.Quiet,
+        artery.diagnostics.Events.Silent,
+        artery.broadcast.Broadcast.Memory(artery.broadcast.Config { start_id: artery.server.start_id() }),
+        Shop,
+    } {
+        try {
+            artery.server.serve_live_many(3333, artery.server.Options {}, live, artery.server.Crew {}, { port =>
+                std.sys.Stdio.eprintln("listening on $port")
+            }) { seat => attend(seat) }?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+            artery.server.CrewError.Threads { .. } => 2
+            artery.server.CrewError.Deserted => 3
+        }
+    }
+}
+```
+
+Its `package.blood` (add the Git `source` of `artery.server` as under Install):
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "artery.broadcast" }
+        Dep { name: "artery.diagnostics" }
+        Dep { name: "artery.http" }
+        Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.sse" }
+        Dep { name: "artery.websocket" }
+    ]
+}
+```
+
+It takes the grants of `http` listed under Install. `examples/live` is a complete program.
+
+### The two sides
+
+- **The threads** call `seat.attend_live()`, with `Publishing.At(seat)` and `Outlet.At(seat)`
+  around the `Site`. They answer every request except those on a socket path.
+- **The calling thread** upgrades sockets, on `Realtime.socket_paths` only, with the `Site`,
+  `Sockets`, `Events` and `Broadcast` provided around `serve_live_many`. Every method on such a
+  path is answered there, one at a time, so keep what it does there quick. If that `Site`
+  declares `artery.http.Outlet`, provide `Outlet.Whole` for it.
+- A socket asked for on another path is answered 500, with a text that says to add the path.
+  `socket_paths` are exact paths; a pattern such as `/ws/:room` makes the server fail at start.
+- `seat.attend()` instead of `attend_live()` answers 500 to a request for a stream.
+- `Sockets.allow` and `Sockets.message` run on the calling thread, for the streams the threads
+  ask for too: the same rules are checked as under `serve_live`.
+- The `Events` of the calling thread gets `denied`, `subscribed` and `dropped`. `Events` cannot
+  be shared, so each thread provides its own for what its `Site` publishes.
+
+### Publishing
+
+- With `Publishing.At(seat)` around the `Site`, a publish wakes the server at once. Without it,
+  or from a thread of your own, listeners get it within 50 ms.
+- A new listener starts after the last event published when its `Site` answered. Those published
+  while the stream is being opened are sent from the replay buffer. If more than
+  `Config.replay` of them were published to a topic by then, it gets `artery:gap`.
+- A listener with more than `Config.max_pending` (1000) events not yet taken by the server is
+  dropped, however fast it reads. A request that publishes thousands of events in a row can do
+  that to every listener: raise `max_pending`, or publish less at once.
+- A replay (`Last-Event-ID`, or `after` on a socket) is not sent twice: what it holds is left
+  out of the events that follow.
+
+### Stopping and limits
+
+Stopping, `Crew` limits and answers in pieces work as under `serve_many`; streams are closed and
+sockets get close code 1001, as under `serve_live`. An open stream or socket takes no thread.
+A request for a stream that a thread is still answering at that point gets `retry:` and `id:`
+and is closed, so `EventSource` comes back and resumes.
+The `stop` of `serve_live_many_until` runs on a thread of its own, so it may use only what is
+safe to share.
+
+A target that no route takes (see "Differences from `serve`") cannot open a stream: it is
+answered 400.
 
 ## Sharing a process
 
@@ -291,14 +407,18 @@ on a thread of its own: `examples/orders` shows how to connect it to `artery.dur
 | `Outlet.At(seat)` | The `artery.http.Outlet` of a thread: pieces leave as they are written |
 | `context_of(request, seed)` | The context for `artery.context.Scope.With`: continues the caller's trace, or starts one |
 | `serve_live(port, options, realtime, ready)` | `serve`, plus event streams and sockets |
-| `Realtime`, `Sockets`, `Peer`, `start_id()` | Its settings and the app's side of sockets |
+| `serve_live_many(port, options, realtime, crew, ready, work)` | `serve_live` with a thread for each of `crew.threads` requests; `work(seat)` runs on each. Fails with `IoError` or `CrewError` |
+| `serve_live_many_until(port, options, realtime, crew, ready, work, stop)` | The same, and stops when `stop()` answers true |
+| `Seat.attend_live(seat)` | `attend` that can also open event streams |
+| `Publishing.At(seat)` | The `Broadcast` of a thread: forwards, and wakes the server |
+| `Realtime`, `Sockets`, `Peer`, `start_id()` | Its settings and the app's side of sockets. `Realtime.socket_paths` is used by `serve_live_many` |
 | `Bridge` | The layer that connects a `Site` to Blood's `http.App`, for a server or test kit of your own |
 
 ## Behaviour
 
 - It listens only on this machine unless `public` is set.
 - `serve`, `serve_until` and `serve_live` answer one request at a time. A slow answer holds up
-  the others.
+  the others. Use `serve_many` or `serve_live_many` for that.
 - Form bodies are parsed into `input`. Any other text body, JSON included, is in
   `raw`. A body that is not UTF-8 is answered 415, and one over `max_body` 413.
 - The server sets the length, date and connection headers itself and ignores yours.
@@ -309,8 +429,8 @@ on a thread of its own: `examples/orders` shows how to connect it to `artery.dur
 
 ## Deliberately left out
 
-TLS, HTTP/2, file uploads, and live topic streams or sockets on more than one thread. Put a
-proxy in front to serve the internet.
+TLS, HTTP/2 and file uploads. Put a proxy in front to serve the internet. Streams and sockets
+are written by one thread.
 
 ## Tests
 

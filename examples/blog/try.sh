@@ -137,7 +137,7 @@ has "twice is a conflict" 'CONFLICT' "$(gql "$write" "${ada[@]}")"
 has "the list knows the new post" 'from-graphql' "$(req "$url/posts")"
 has "a field that does not exist" 'Cannot query field' "$(gql '{ posts { nope } }')"
 has "the playground opens" 'GraphiQL.createFetcher' "$(req "$url/graphql")"
-expect "a body that is not GraphQL" 422 "$(status -X POST -d 'x' "$url/graphql")"
+expect "a body that is not GraphQL" 400 "$(status -X POST -d 'x' "$url/graphql")"
 
 expect "an unknown route" '{"errors":[{"message":"not found"}]}' "$(req "$url/nope")"
 expect "a method the route does not take" 405 "$(status -X PATCH "$url/posts")"
