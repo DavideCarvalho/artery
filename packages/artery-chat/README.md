@@ -1,0 +1,294 @@
+# artery.chat
+
+The server side of [`useChat`](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot) of the Vercel AI SDK:
+the UI message stream protocol (v1), a stored conversation, and tools that wait for the person's
+approval. Checked against `ai@7.1.18` and `@ai-sdk/react@4.0.214`.
+
+The browser is not trusted. It chooses the chat id and the text of its message; the history, the
+tool results and what an approval runs all come from the server's store.
+
+## A complete program
+
+The server. It needs `artery.agent`, `artery.ai`, `artery.ai.anthropic`, `artery.chat`,
+`artery.diagnostics`, `artery.http`, `artery.mcp`, `artery.server` and `http` (see
+[artery.ai.anthropic](../artery-ai-anthropic/README.md) for the capabilities they ask for).
+
+```blood
+namespace app
+
+@derive(artery.validate.Input)
+struct City { @artery.validate.Input(min: 2) name: str }
+
+@derive(std.Json)
+struct Forecast { city: str, rain: bool }
+
+@derive(std.Json)
+struct Ordered { city: str }
+
+@derive(artery.mcp.Tools)
+service Weather {
+    /// Whether it rains in a city today.
+    @artery.mcp.read fn forecast(input: City) -> Forecast
+    /// Send an umbrella to a city. The person has to approve it.
+    @artery.mcp.action fn send_umbrella(input: City) -> Ordered
+}
+
+layer Weather.Fixed: Weather {
+    fn forecast(input: City) -> Forecast { Forecast { city: input.name.clone(), rain: true } }
+    fn send_umbrella(input: City) -> Ordered { Ordered { city: input.name.clone() } }
+}
+
+/// Who is asking. Here a proxy that signs people in sets the header and removes any the browser
+/// sent. Use your sessions or tokens: never anything the browser can choose.
+priv fn signed_in(request: artery.http.HttpRequest) -> str {
+    request.header("x-forwarded-user") ?? ""
+}
+
+layer Site: artery.server.Site
+    needs { Weather, artery.chat.ChatStore, artery.ai.Model, artery.http.Outlet, artery.diagnostics.Events, std.sys.Random, std.sys.Clock }
+{
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let chat = artery.chat.Chat.new(signed_in(request), (std.time.wall_ns() / 1_000_000).to_u64())
+        chat.system = "Be brief."
+        let path = request.pathname()
+        try {
+            if request.method() == "POST" && path == "/api/chat" {
+                // A form on another site cannot send this type, so it cannot speak for the person.
+                if (request.header("content-type") ?? "") != "application/json" {
+                    artery.http.HttpResponse.new().status(415)
+                } else {
+                    let asked = artery.chat.read_request(request.raw() ?? "")?
+                    artery.chat.respond(asked, chat, Weather.tools(), { call => Weather.call(call) })?
+                }
+            } else if request.method() == "GET" && path.starts_with("/api/chat/") {
+                let found = artery.chat.load_chat(chat, path[10..path.len()])?
+                let shown: str = match found {
+                    .Some(conversation) => artery.chat.messages_json(conversation)
+                    .None => "[]"
+                }
+                artery.http.HttpResponse.new().json_raw(shown)
+            } else {
+                artery.http.HttpResponse.new().status(404)
+            }
+        } catch {
+            error => error.response()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+        let key = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") ?? ""
+        provide {
+            artery.ai.anthropic.Claude(artery.ai.anthropic.Config.new(key)),
+            artery.diagnostics.Events.Silent, artery.chat.ChatStore.Memory, artery.http.Outlet.Whole, Weather.Fixed,
+        } {
+            provide { Site } {
+                try {
+                    artery.server.serve(3000, artery.server.Options {}, { port =>
+                        std.sys.Stdio.eprintln("listening on $port")
+                    })?
+                    0
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        std.sys.Stdio.eprintln("cannot serve: $kind $path")
+                        1
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+The page, in React. Proxy `/api` to the server (with Vite, `server.proxy`).
+
+```tsx
+import { useEffect, useState } from 'react';
+import { useChat } from '@ai-sdk/react';
+import {
+  DefaultChatTransport,
+  lastAssistantMessageIsCompleteWithApprovalResponses,
+  type UIMessage,
+} from 'ai';
+
+const transport = new DefaultChatTransport({
+  api: '/api/chat',
+  // The server reads the last message only, so send no more than that.
+  prepareSendMessagesRequest: ({ id, messages, trigger, messageId }) => ({
+    body: { id, trigger, messageId, messages: messages.slice(-1) },
+  }),
+});
+
+/** A chat that is still there after a reload. Keep `id` in the address. */
+export function Chat({ id }: { id: string }) {
+  const [stored, setStored] = useState<UIMessage[]>();
+  useEffect(() => {
+    fetch(`/api/chat/${encodeURIComponent(id)}`)
+      .then(response => response.json())
+      .then(setStored);
+  }, [id]);
+  return stored ? <Messages key={id} id={id} stored={stored} /> : <p>Loading…</p>;
+}
+
+function Messages({ id, stored }: { id: string; stored: UIMessage[] }) {
+  const [input, setInput] = useState('');
+  const { messages, sendMessage, addToolApprovalResponse, regenerate, stop, status, error } = useChat({
+    id,
+    messages: stored,
+    transport,
+    // Sends the answer to an approval as soon as it is given.
+    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
+  });
+  const busy = status === 'submitted' || status === 'streaming';
+
+  return (
+    <div>
+      {messages.map(message => (
+        <div key={message.id}>
+          <strong>{message.role === 'user' ? 'You' : 'Assistant'}</strong>
+          {message.parts.map((part, i) => {
+            if (part.type === 'text') return <p key={i}>{part.text}</p>;
+            if (part.type === 'reasoning') return <em key={i}>{part.text}</em>;
+            if (!part.type.startsWith('tool-') || !('state' in part)) return null;
+            const name = part.type.slice('tool-'.length);
+            if (part.state === 'approval-requested') {
+              return (
+                <p key={i}>
+                  Allow {name} with {JSON.stringify(part.input)}?{' '}
+                  <button onClick={() => addToolApprovalResponse({ id: part.approval.id, approved: true })}>Yes</button>
+                  <button onClick={() => addToolApprovalResponse({ id: part.approval.id, approved: false })}>No</button>
+                </p>
+              );
+            }
+            return (
+              <p key={i}>
+                {name}: {part.state}
+                {part.state === 'output-error' ? ` (${part.errorText})` : null}
+              </p>
+            );
+          })}
+        </div>
+      ))}
+      {error ? <p role="alert">{error.message}</p> : null}
+      <form
+        onSubmit={event => {
+          event.preventDefault();
+          if (input.trim()) sendMessage({ text: input });
+          setInput('');
+        }}
+      >
+        <input value={input} onChange={event => setInput(event.target.value)} />
+        <button disabled={busy}>Send</button>
+        {busy ? (
+          <button type="button" onClick={stop}>Stop</button>
+        ) : (
+          <button type="button" onClick={() => regenerate()} disabled={messages.length === 0}>Again</button>
+        )}
+      </form>
+    </div>
+  );
+}
+```
+
+With `artery.server.serve` the answer arrives all at once when it is complete. To have it arrive
+as it is written, and to notice a client that left, serve with `artery.server.serve_many` and
+provide its `Outlet` in place of `artery.http.Outlet.Whole` (see
+[artery.server](../artery-server/README.md)). Make the chats before the server starts, with
+`MemoryChats.new()`, and give each thread `ChatStore.Over(chats)`, or use
+[artery.chat.sql](../artery-chat-sql/README.md). `ChatStore.Memory` belongs to one thread.
+
+## What a request can do
+
+Of the body, `read_request` reads `id`, `trigger`, `messageId` and the last message:
+
+| The last message | What happens |
+| --- | --- |
+| Of the person | Its text parts become a new turn. Files and everything else are ignored |
+| Of the assistant, with approvals answered | The answers are matched against what the chat asked for |
+| Anything else | `BadRequest` |
+
+- **A new message** closes every action still waiting. It never runs.
+- **`regenerate`** answers the stored message again. The browser's copy of it is not used.
+- **Editing** (`sendMessage` with `messageId`) drops that message and everything after it.
+- Neither can drop a turn in which an approved action ran: `ActionAlreadyRan`.
+- **The same message twice** is `Duplicate`: `regenerate` is how to ask again.
+
+## Approvals
+
+An action (an `@artery.mcp.action` tool, one with `confirm`, or one named in
+`policy.require_confirmation`) does not run when the model calls it. The page gets
+`tool-approval-request`, and `useChat` sends the answer in a second request. Then:
+
+- The approval must be one this chat asked for, of the same actor and tenant. Its id is random.
+- What runs is the stored call, with the stored arguments.
+- The role and the policy are checked again, and an answer after `confirm_ttl_ms` is denied.
+- **It runs at most once.** The yes is saved before the tool is called, with the version of the
+  chat, so of two equal requests only one saves it. A repeat is told how things stand and runs
+  nothing.
+- **If the process dies** between saving the yes and saving the result, the action is not run
+  again, ever. The chat says `UNKNOWN_OUTCOME` to the person and to the model: it may or may not
+  have happened. If running it twice is harmless and running it never is not, the person can ask
+  for it again and approve it again.
+- A repeat that arrives while the action is still running is told the same. The stored chat has
+  the result once it is there.
+
+Tools that need no approval run while the model answers, and their results are saved with the
+answer. They are not protected this way: make only harmless things run without approval.
+
+## What the page is sent
+
+The text, the reasoning summaries (`send_reasoning: false` leaves them out), and **the input and
+output of every tool**. Return from a tool only what the person may see. The error of a failed tool
+is shown as "The tool failed." unless `show_tool_errors` is set. When the model fails, the page
+gets a fixed text, never the provider's.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Request body | `MAX_BODY_BYTES` (4 MiB). `artery.server` has its own `max_body`, 1 MiB by default |
+| Text of a message | `MAX_TEXT_BYTES` (32 KiB) |
+| Chat and message ids | 128 characters of `A-Z a-z 0-9 - _` |
+| Turns of a chat | `Chat.max_turns` (200) |
+| What the model is sent | `Chat.window` (the last 40 messages) |
+| Steps and tokens | `Chat.policy.budgets` |
+
+There is no limit on how many chats a person starts or how often they ask: use
+[`artery.limiter`](../artery-limiter), and check the sign-in before reading the body.
+
+## API
+
+```text
+read_request(body: str) -> ChatRequest fails { ChatError }
+respond(request, chat: Chat, tools: Vec<ToolDef>, exec) -> HttpResponse fails { ChatError }
+    needs { ChatStore, artery.ai.Model, artery.http.Outlet, artery.diagnostics.Events, std.sys.Random }
+load_chat(chat: Chat, id: str) -> Option<Conversation> needs { ChatStore } fails { ChatError }
+messages(conversation) -> Vec<UiMessage>      UiMessage.to_json() / UiPart.to_json()
+messages_json(conversation) -> str
+
+Chat.new(actor_id, now_ms)   actor_roles, tenant_ref, system, policy, confirm_ttl_ms,
+                             max_turns, window, send_reasoning, show_tool_errors
+ChatError.status() / message() / response()
+
+service ChatStore { load(id) -> Option<Conversation>; save(conversation) -> Saved | Conflict }
+ChatStore.Memory             one thread
+MemoryChats.new() / close    with ChatStore.Over(chats), shared by threads
+encode_conversation / decode_conversation     for a store of your own
+
+stream_head()                the head of the protocol
+Writer.new(first_block)      start, start_step, text, reasoning, tool_input_start,
+                             tool_input_available, tool_output_available, tool_output_error,
+                             tool_output_denied, tool_approval_request, finish_step, finish,
+                             error, abort, done
+```
+
+`Writer` is for an answer `respond` does not make, inside `artery.http.stream(stream_head())`.
+
+A store of your own must compare the version and write in one atomic step. Without that, an
+approved action can run twice.
+
+## Left out
+
+Files and images in messages, resuming a stream after a reload, data and source parts, message
+metadata, tools that run in the browser, and streaming a tool's arguments piece by piece.

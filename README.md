@@ -99,6 +99,8 @@ packages/
   artery-ai-anthropic/       artery.ai.anthropic        Claude models
   artery-ai-openai/          artery.ai.openai           OpenAI models, and servers that speak the same
   artery-agent/              artery.agent               agent loop, governance, guardrails
+  artery-chat/               artery.chat                the server of useChat: streaming chat with approvals
+  artery-chat-sql/           artery.chat.sql            chats in a database
   artery-sail/               artery.sail                local envs, ports, compose
 examples/blog/               a blog API: a controller, its docs, ORM, tokens, cache and traces
 examples/live/               a chat over WebSocket and server-sent events

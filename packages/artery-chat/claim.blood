@@ -1,0 +1,282 @@
+namespace artery.chat
+
+// What a request changes before anything is answered. It is all saved before an action runs or
+// the model is asked, so that of two equal requests only one does either.
+
+/// What the model is told, and the page shows, about an action that was approved and whose
+/// result was not recorded.
+pub const UNKNOWN_OUTCOME: str =
+    "Approved, but no result was recorded: it may or may not have run. Check before asking for it again."
+/// What the model is told about an action that waited when the person wrote again.
+pub const SUPERSEDED_ACTION: str =
+    "The person sent another message without approving this action. Nothing ran and nothing changed."
+
+priv const CLAIM_ATTEMPTS: u64 = 4
+
+/// What is left to do for a request.
+priv struct Claim {
+    conversation: Conversation
+    /// The turn being answered.
+    turn: u64
+    /// Indexes in `conversation.approvals` of the actions this request, and no other, may run.
+    run: Vec<u64> = []
+    /// Approvals whose part the page must be told about: decided now, or before.
+    tell: Vec<str> = []
+    /// False when the request only repeats answers that were already taken.
+    ask: bool = true
+}
+
+/// The store key of a chat. It holds the owner, so that the id of another person's chat names a
+/// chat of your own, one that does not exist yet.
+priv fn chat_key(owner: str, id: str) -> str { "$owner:$id" }
+
+priv fn owner_of(chat: Chat) -> str {
+    let who: Vec<str> = [chat.tenant_ref.clone(), chat.actor_id.clone()]
+    std.enc.hex_str(std.crypto.sha256(std.json.encode(who)))
+}
+
+/// The stored chat with this browser id, when it is the actor's.
+pub fn load_chat(chat: Chat, id: str) -> Option<Conversation> needs { ChatStore } fails { ChatError } {
+    if chat.actor_id.is_empty() { fail ChatError.Unauthenticated }
+    let owner = owner_of(chat)
+    match stored(chat_key(owner, id))? {
+        .Some(c) => if c.owner == owner { .Some(c) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn stored(key: str) -> Option<Conversation> needs { ChatStore } fails { ChatError } {
+    try {
+        ChatStore.load(key)?
+    } catch {
+        StoreError.Unavailable => fail ChatError.Store
+    }
+}
+
+priv fn save(c: Conversation) -> SaveResult needs { ChatStore } fails { ChatError } {
+    try {
+        ChatStore.save(c)?
+    } catch {
+        StoreError.Unavailable => fail ChatError.Store
+    }
+}
+
+priv fn book_of(c: Conversation) -> artery.agent.ProposalBook fails { ChatError } {
+    if c.proposals.is_empty() { return artery.agent.ProposalBook.new() }
+    try {
+        artery.agent.ProposalBook.from_json(c.proposals)?
+    } catch {
+        artery.agent.BookError.Invalid => fail ChatError.Store
+    }
+}
+
+/// 32 random hex digits.
+priv fn new_id() -> str needs { std.sys.Random } fails { ChatError } {
+    let made: std.Uuid = try {
+        std.Uuid.v4()?
+    } catch {
+        std.os.Errno { .. } => fail ChatError.Store
+    }
+    made.text().replace("-", "")
+}
+
+/// Put `result` in the place of what the model was last told about a call. An earlier step may
+/// have used the same call id.
+priv fn set_result(mut turn: Turn, call_id: str, result: artery.ai.ToolResult) {
+    let at: Option<(u64, u64)> = .None
+    for m in 0..turn.history.len() {
+        let results = turn.history[m].tool_results ?? []
+        for i in 0..results.len() {
+            if results[i].tool_call_id == call_id { at = .Some((m, i)) }
+        }
+    }
+    let .Some((m, i)) = at else { return }
+    let message = turn.history[m].clone()
+    let results = message.tool_results ?? []
+    results[i] = result.clone()
+    message.tool_results = .Some(results)
+    turn.history[m] = message
+}
+
+/// The part that asked for an approval.
+priv fn part_of(turn: Turn, approval_id: str) -> Option<u64> {
+    for i in 0..turn.parts.len() {
+        if turn.parts[i].kind == "tool" && turn.parts[i].approval_id == approval_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn turn_of(c: Conversation, assistant_id: str) -> Option<u64> {
+    for i in 0..c.turns.len() {
+        if c.turns[i].assistant_id == assistant_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Close a waiting action without running it.
+priv fn deny(mut c: Conversation, index: u64, reason: str, told: artery.ai.ToolResult) {
+    c.approvals[index].state = "denied"
+    let call_id = c.approvals[index].call_id.clone()
+    let .Some(t) = turn_of(c, c.approvals[index].assistant_id) else { return }
+    let turn = c.turns[t].clone()
+    if part_of(turn, c.approvals[index].id) is .Some(p) {
+        turn.parts[p].state = "output-denied"
+        turn.parts[p].approved = .Some(false)
+        turn.parts[p].reason = reason.clone()
+    }
+    set_result(mut turn, call_id, told)
+    c.turns[t] = turn
+}
+
+priv fn refusal(a: Approval, output: str, error: str, expired: bool) -> artery.ai.ToolResult {
+    artery.ai.ToolResult {
+        tool_call_id: a.call_id.clone(), name: a.tool.clone(), output: output.clone()
+        error: .Some(error.clone()), denied: true, expired
+    }
+}
+
+/// Take the answers of one request. Only an action still `pending` changes.
+priv fn decide(mut c: Conversation, chat: Chat, answers: Vec<ApprovalAnswer>)
+    -> Claim needs { artery.diagnostics.Events } fails { ChatError }
+{
+    let book = book_of(c)?
+    let run: Vec<u64> = []
+    let tell: Vec<str> = []
+    let turn_id = ""
+    let changed = false
+    for answer in answers {
+        let found: Option<u64> = .None
+        for i in 0..c.approvals.len() {
+            if c.approvals[i].id == answer.approval_id { found = .Some(i) }
+        }
+        let .Some(i) = found else { fail ChatError.UnknownApproval }
+        let approval = c.approvals[i].clone()
+        if turn_id.is_empty() { turn_id = approval.assistant_id.clone() }
+        if approval.assistant_id != turn_id { fail ChatError.BadRequest }
+        if tell.contains(approval.id) { continue }
+        tell.push(approval.id.clone())
+        if approval.state != "pending" { continue }
+        let .Some(proposal) = book.get(approval.proposal_id) else { fail ChatError.Store }
+        if proposal.actor_ref != chat.actor_id || proposal.tenant_ref != chat.tenant_ref { fail ChatError.UnknownApproval }
+        changed = true
+        if chat.now_ms > proposal.expires_at {
+            deny(mut c, i, "expired", refusal(approval, "{\"rejected\":true,\"expired\":true}", artery.ai.EXPIRED_TOOL_CALL, true))
+        } else if !answer.approved {
+            let rejected: Result<artery.agent.Proposal, artery.agent.AgentError> = try book.reject(proposal.id, chat.actor_id, answer.reason, chat.now_ms)
+            if rejected.is_err() { fail ChatError.Store }
+            let told: str = if answer.reason.is_empty() { artery.ai.DECLINED_TOOL_CALL.clone() }
+                else { "${artery.ai.DECLINED_TOOL_CALL} Their reason: ${std.json.encode(answer.reason)}" }
+            deny(mut c, i, answer.reason, refusal(approval, "{\"rejected\":true}", told, false))
+        } else {
+            approve(mut book, proposal, chat)?
+            c.approvals[i].state = "claimed"
+            run.push(i)
+            let .Some(t) = turn_of(c, approval.assistant_id) else { fail ChatError.Store }
+            let turn = c.turns[t].clone()
+            // Stored before the action runs: if the process dies, this is what stays true.
+            if part_of(turn, approval.id) is .Some(p) {
+                turn.parts[p].state = "output-error"
+                turn.parts[p].approved = .Some(true)
+                turn.parts[p].error = UNKNOWN_OUTCOME.clone()
+            }
+            set_result(mut turn, approval.call_id, artery.ai.ToolResult.failed(approval.call_id, approval.tool, UNKNOWN_OUTCOME))
+            c.turns[t] = turn
+        }
+    }
+    c.proposals = book.to_json()
+    let .Some(turn) = turn_of(c, turn_id) else { fail ChatError.UnknownApproval }
+    Claim { conversation: c.clone(), turn, run, tell, ask: changed }
+}
+
+priv fn approve(mut book: artery.agent.ProposalBook, proposal: artery.agent.Proposal, chat: Chat)
+    -> () needs { artery.diagnostics.Events } fails { ChatError }
+{
+    // The book wants a signed token, for approvals that travel by link. Here the request was
+    // matched to the owner's chat, so the token only has to satisfy the book.
+    let key = "artery.chat"
+    try {
+        let args = artery.agent.ConfirmSubject.from_args_text(
+            proposal.tool_name, artery.agent.ConfirmActor.new(proposal.actor_ref, proposal.tenant_ref), proposal.arguments,
+        )?
+        let token = artery.agent.sign_confirm_token(args, key, proposal.expires_at)?
+        let _ = book.approve(proposal.id, chat.actor_id, artery.agent.ConfirmProof.new(token, key), chat.now_ms)?
+    } catch {
+        _ => fail ChatError.Store
+    }
+}
+
+/// Add the person's message as a new turn, dropping what it replaces.
+priv fn add_turn(mut c: Conversation, chat: Chat, request: ChatRequest, user: UserMessage, assistant_id: str)
+    -> Claim fails { ChatError }
+{
+    let same: Option<u64> = .None
+    let named: Option<u64> = .None
+    for i in 0..c.turns.len() {
+        if c.turns[i].user_id == user.id { same = .Some(i) }
+        if c.turns[i].user_id == request.message_id || c.turns[i].assistant_id == request.message_id { named = .Some(i) }
+    }
+    let user_id = user.id.clone()
+    let text = user.text.clone()
+    let from: Option<u64> = .None
+    if request.trigger == .Regenerate {
+        from = if named.is_some() { named } else { same }
+        if from is .Some(i) {
+            // The stored message is answered again, not the browser's copy of it.
+            user_id = c.turns[i].user_id.clone()
+            text = c.turns[i].user_text.clone()
+        }
+    } else if same is .Some(i) {
+        if request.message_id != user.id { fail ChatError.Duplicate }
+        from = .Some(i)
+    }
+    if from is .Some(first) {
+        let dropped: Set<str> = Set.new()
+        for i in first..c.turns.len() { let _ = dropped.insert(c.turns[i].assistant_id.clone()) }
+        c.turns.truncate(first)
+        let kept: Vec<Approval> = []
+        for approval in c.approvals {
+            if !dropped.contains(approval.assistant_id) {
+                kept.push(approval.clone())
+                continue
+            }
+            if approval.state == "claimed" || approval.state == "done" { fail ChatError.ActionAlreadyRan }
+        }
+        c.approvals = kept
+    }
+    for i in 0..c.approvals.len() {
+        if c.approvals[i].state == "pending" {
+            deny(mut c, i, "superseded", refusal(c.approvals[i].clone(), "{\"rejected\":true}", SUPERSEDED_ACTION, false))
+        }
+    }
+    if c.turns.len() >= chat.max_turns { fail ChatError.ChatIsFull }
+    // A damaged book is refused here, before anything is saved or sent.
+    let _ = book_of(c)?
+    c.turns.push(Turn { user_id, user_text: text, assistant_id: assistant_id.clone() })
+    Claim { conversation: c.clone(), turn: c.turns.len() - 1 }
+}
+
+/// Load the chat, apply the request and save. On return the version of the chat is the stored one.
+priv fn claim(chat: Chat, request: ChatRequest) -> Claim needs { ChatStore, artery.diagnostics.Events, std.sys.Random } fails { ChatError } {
+    if chat.actor_id.is_empty() { fail ChatError.Unauthenticated }
+    let owner = owner_of(chat)
+    let key = chat_key(owner, request.id)
+    let assistant_id = "msg-${new_id()?}"
+    for _ in 0..CLAIM_ATTEMPTS {
+        let c: Conversation = stored(key)? ?? Conversation { id: key.clone(), owner: owner.clone() }
+        if c.owner != owner { fail ChatError.Store }
+        let claimed: Claim = if request.user is .Some(user) {
+            add_turn(mut c, chat, request, user, assistant_id)?
+        } else {
+            decide(mut c, chat, request.answers)?
+        }
+        if !claimed.ask { return claimed }
+        if save(claimed.conversation)? is .Saved {
+            claimed.conversation.version += 1
+            return claimed
+        }
+        // A second message cannot be merged into the first. An answer to an approval is read
+        // again: the other request may have taken it.
+        if request.user.is_some() { fail ChatError.Busy }
+    }
+    fail ChatError.Busy
+}
