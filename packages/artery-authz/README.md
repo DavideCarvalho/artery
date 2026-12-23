@@ -247,6 +247,29 @@ pub fn AuthzService.revoke_subject_permission(mut s, user: SubjectRef, permissio
 pub fn AuthzService.revoke_permission_from_subject(mut s, user: SubjectRef, permission: str) // alias
 ```
 
+## Tools for agents
+
+`tools.blood` offers an `AuthzService` to [`artery.mcp`](../artery-mcp/README.md). Every tool is
+read-only and needs the role `authz:read`; list tools take `page` and `limit` (default 20, at most
+100) and return `{ items, next, total }`.
+
+```blood
+authz_tools() -> artery.mcp.Toolset
+call_authz_tool(mut service: AuthzService<St, P>, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `authz_explain_check` | `permission`, `subject`, `subjectKind`, `tenant`, `claims`, `resource` |
+| `authz_list_roles` | `tenant`, `page`, `limit` |
+| `authz_list_effective_permissions` | `subject`, `subjectKind`, `tenant`, `claims`, `resource`, `page`, `limit` |
+
+- They publish no `decided` event, read the store rather than the cache and leave the cache and
+  its counters as they were, so an answer can differ from a check served from a stale cache.
+- `authz_explain_check` still asks the decision provider, if there is one.
+- Added to `AuthzService`: `explain_check`, `explain_grants`, `all_role_names`,
+  `all_role_permissions`.
+
 ## Events
 
 The checks, mutations and cache drops below need `artery.diagnostics.Events`.

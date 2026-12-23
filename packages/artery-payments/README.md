@@ -274,6 +274,30 @@ payment.
 `artery.app` can do the repeating for you. In tests, `MemoryDriver.outages` and
 `lose_answers` simulate both cases.
 
+## Tools for agents
+
+`tools.blood` offers a `BillingStore` to [`artery.mcp`](../artery-mcp/README.md). Every tool is
+read-only and needs the role `payments:read`; list tools take `page` and `limit` (default 20, at most
+100) and return `{ items, next, total }`.
+
+```blood
+payments_tools() -> artery.mcp.Toolset
+call_payments_tool(store: BillingStore, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `payments_list_payments` | `status`, `provider`, `customerId`, `page`, `limit` |
+| `payments_get_payment` | `id` |
+| `payments_list_subscriptions` | `status`, `provider`, `customerId`, `page`, `limit` |
+| `payments_get_subscription` | `id` (local or gateway) |
+| `payments_list_customers` | `provider`, `page`, `limit` |
+
+- A customer is its ids, provider, creation date and masked e-mail: no name, tax id or owner.
+  Payment method ids are never returned, and e-mail addresses in free text are masked.
+- `count_customers` and `count_subscriptions` were added to `BillingStore` for the totals.
+- No `payments_list_webhook_events`: the store keeps no webhook events.
+
 ## Events
 
 Published through `artery.diagnostics.Events` under the module name `payments`. Functions that emit

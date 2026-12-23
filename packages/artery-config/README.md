@@ -224,7 +224,7 @@ envelope `ts` is unset because the store takes no millisecond clock. `read` and
 - Lucid/SQL persistence, audit pagination/seek, and database-backed stores.
 - Config file `upsert_config_block` / Sail block and `ensure_gitignore`;
   only the safe quoting/value subset of `env_file` is ported.
-- FFI and cross-package dependencies other than `artery.diagnostics`: this package is self-contained in
+- FFI and cross-package dependencies other than `artery.diagnostics` and `artery.mcp`: the rest is
   Blood stdlib.
 
 ## Tests

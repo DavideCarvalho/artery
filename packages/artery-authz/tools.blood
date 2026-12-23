@@ -1,0 +1,168 @@
+namespace artery.authz
+
+// Read-only MCP tools over an `AuthzService`. They read the store, publish no decision and leave
+// the permission cache alone. An e-mail address used as a subject id is never echoed.
+
+pub const AUTHZ_READ: str = "authz:read"
+
+/// The tools under their `authz_` names. Each needs the `authz:read` role.
+pub fn authz_tools() -> artery.mcp.Toolset {
+    artery.mcp.Toolset {
+        lib: "authz",
+        title: "Authorization",
+        tools: [
+            authz_tool(
+                "explain_check",
+                "Whether a subject would be allowed a permission, and why: reason, source and the rule that matched. Use it to debug an access problem; it records no check.",
+                subject_input([("permission", artery.mcp.Schema.string().with_description("e.g. posts.edit."))], ["permission"]),
+            ),
+            authz_tool(
+                "list_roles",
+                "Every role with its permissions and how many subjects hold it.",
+                artery.mcp.closed_input([
+                    ("tenant", tenant_schema()),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], []),
+            ),
+            authz_tool(
+                "list_effective_permissions",
+                "Everything one subject may do in a tenant, with the roles it comes from. Returns { roles, items, next, total }.",
+                subject_input([
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], ["subject"]),
+            ),
+        ],
+    }
+}
+
+/// Answer one of `authz_tools`, as JSON. It does not check `Caller` roles: the server or agent
+/// that routes the request does.
+pub fn call_authz_tool<St: PermissionStore, P: DecisionProvider>(
+    mut service: AuthzService<St, P>,
+    request: artery.mcp.ToolRequest,
+) -> Result<str, artery.mcp.ToolFailure> {
+    let input = request.input.clone()
+    match request.name {
+        "authz_explain_check" => .Ok(tool_explain_json(mut service, input))
+        "authz_list_roles" => .Ok(tool_roles_json(service, input))
+        "authz_list_effective_permissions" => tool_grants_json(mut service, input)
+        _ => artery.mcp.tool_failure("unknown authz tool \"${request.name}\"")
+    }
+}
+
+priv fn authz_tool(name: str, description: str, schema: artery.mcp.Schema) -> artery.mcp.ToolDef {
+    artery.mcp.read_tool(name, description, schema, AUTHZ_READ)
+}
+
+priv fn tenant_schema() -> artery.mcp.Schema {
+    artery.mcp.Schema.string().with_description("Omitted: global assignments only.")
+}
+
+priv fn subject_input(own: Vec<(str, artery.mcp.Schema)>, required: Vec<str>) -> artery.mcp.Schema {
+    let properties: Vec<(str, artery.mcp.Schema)> = [
+        ("subject", artery.mcp.Schema.string().with_description("Subject id. Omitted: an anonymous caller.")),
+        ("subjectKind", artery.mcp.Schema.string().with_description("Default 'user'.")),
+        ("tenant", tenant_schema()),
+        ("claims", artery.mcp.Schema.array(artery.mcp.Schema.string()).with_description("Roles the subject's token carries.")),
+        ("resource", artery.mcp.Schema.string().with_description("For the decision provider.")),
+    ]
+    for pair in own {
+        properties.push((pair.0.clone(), pair.1.clone()))
+    }
+    artery.mcp.closed_input(properties, required)
+}
+
+priv fn tool_subject(input: std.json.Value) -> Option<SubjectRef> {
+    let .Some(id) = artery.mcp.text_argument(input, "subject") else { return .None }
+    .Some(SubjectRef.new(artery.mcp.text_argument(input, "subjectKind") ?? "user", id))
+}
+
+priv fn tool_options(input: std.json.Value) -> CheckOptions {
+    let claims: Vec<str> = []
+    if input.get_view("claims") is .Some(value) {
+        match value.to_owned() {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if items[i].as_str() is .Some(claim) {
+                        claims.push(claim.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    CheckOptions {
+        claims,
+        tenant: artery.mcp.text_argument(input, "tenant") ?? GLOBAL_TENANT.clone(),
+        resource: artery.mcp.text_argument(input, "resource") ?? "",
+    }
+}
+
+priv fn tool_explain_json<St: PermissionStore, P: DecisionProvider>(
+    mut service: AuthzService<St, P>,
+    input: std.json.Value,
+) -> str {
+    let permission = artery.mcp.text_argument(input, "permission") ?? ""
+    let decision = service.explain_check(tool_subject(input), permission, tool_options(input))
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_bool("allowed", decision.allowed)
+        w.field_str("permission", decision.permission)
+        w.field_str("tenant", decision.tenant)
+        w.field_str("reason", reason_name(decision.reason))
+        w.field_str("source", source_name(decision.source))
+        w.field_opt("matched", decision.matched.clone())
+        if !decision.message.is_empty() {
+            w.field_str("message", artery.mcp.mask_emails(decision.message))
+        }
+    })
+    w.finish()
+}
+
+priv fn tool_roles_json<St: PermissionStore, P: DecisionProvider>(
+    service: AuthzService<St, P>,
+    input: std.json.Value,
+) -> str {
+    let names = service.all_role_names()
+    let tenant = artery.mcp.text_argument(input, "tenant") ?? GLOBAL_TENANT.clone()
+    let page = artery.mcp.page_of(input, names.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for i in page.start..page.end {
+                w.object({ w =>
+                    w.field_str("role", names[i])
+                    w.field("permissions", service.all_role_permissions(names[i]))
+                    w.field_u64("subjects", service.count_subjects_for_role(names[i], tenant))
+                })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, names.len())
+    })
+    w.finish()
+}
+
+priv fn tool_grants_json<St: PermissionStore, P: DecisionProvider>(
+    mut service: AuthzService<St, P>,
+    input: std.json.Value,
+) -> Result<str, artery.mcp.ToolFailure> {
+    let .Some(subject) = tool_subject(input) else { return artery.mcp.tool_failure("subject is required") }
+    let (roles, permissions) = service.explain_grants(subject, tool_options(input))
+    permissions.sort()
+    let page = artery.mcp.page_of(input, permissions.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field("roles", roles)
+        w.key("items")
+        w.array({ w =>
+            for i in page.start..page.end {
+                w.str(permissions[i])
+            }
+        })
+        artery.mcp.write_paging(mut w, page, permissions.len())
+    })
+    .Ok(w.finish())
+}

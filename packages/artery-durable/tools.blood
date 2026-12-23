@@ -1,0 +1,182 @@
+namespace artery.durable
+
+// Read-only MCP tools over a `MemoryRunStore`. Inputs, outputs, signal payloads and idempotency
+// keys are application data and never leave: only their sizes do. Error messages do leave, with
+// e-mail addresses masked and cut at `MAX_ERROR_BYTES`.
+
+pub const DURABLE_READ: str = "durable:read"
+
+priv const MAX_ERROR_BYTES: u64 = 500
+
+/// The tools under their `durable_` names. Each needs the `durable:read` role.
+pub fn durable_tools() -> artery.mcp.Toolset {
+    artery.mcp.Toolset {
+        lib: "durable",
+        title: "Durable workflows",
+        tools: [
+            durable_tool(
+                "list_runs",
+                "Workflow runs with status, current step and error, newest first. Use it to find stuck or failed runs.",
+                artery.mcp.closed_input([
+                    ("status", artery.mcp.Schema.string().with_enum(["pending", "running", "waiting", "completed", "failed", "cancelled"])),
+                    ("workflow", artery.mcp.Schema.string()),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], []),
+            ),
+            durable_tool(
+                "get_run",
+                "One run and its checkpointed steps: status, attempts, timings and errors, without their data. Use it to see where a run stopped and why.",
+                artery.mcp.closed_input([
+                    ("id", artery.mcp.Schema.string().with_description("Run id.")),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], ["id"]),
+            ),
+        ],
+    }
+}
+
+/// Answer one of `durable_tools`, as JSON. It publishes no events and does not check `Caller`
+/// roles: the server or agent that routes the request does.
+pub fn call_durable_tool(
+    store: MemoryRunStore,
+    request: artery.mcp.ToolRequest,
+) -> Result<str, artery.mcp.ToolFailure> {
+    let input = request.input.clone()
+    match request.name {
+        "durable_list_runs" => .Ok(tool_runs_json(store, input))
+        "durable_get_run" => tool_run_json(store, input)
+        _ => artery.mcp.tool_failure("unknown durable tool \"${request.name}\"")
+    }
+}
+
+priv fn durable_tool(name: str, description: str, schema: artery.mcp.Schema) -> artery.mcp.ToolDef {
+    artery.mcp.read_tool(name, description, schema, DURABLE_READ)
+}
+
+priv fn tool_status_name(status: RunStatus) -> str {
+    match status {
+        .Pending => "pending"
+        .Running => "running"
+        .Waiting => "waiting"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn tool_step_status_name(status: StepStatus) -> str {
+    match status {
+        .Pending => "pending"
+        .Running => "running"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Waiting => "waiting"
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn tool_step_kind_name(kind: StepKind) -> str {
+    match kind {
+        .Step => "step"
+        .Sleep => "sleep"
+        .WaitSignal => "wait_signal"
+        .Now => "now"
+    }
+}
+
+priv fn write_error(mut w: std.json.Writer, error: str) {
+    if error.is_empty() {
+        return
+    }
+    let masked = artery.mcp.mask_emails(error)
+    if masked.len() <= MAX_ERROR_BYTES {
+        w.field_str("error", masked)
+        return
+    }
+    // Back off a cut that lands inside a UTF-8 sequence.
+    let end = MAX_ERROR_BYTES
+    while end > 0 && masked.byte(end) >= 128 && masked.byte(end) < 192 {
+        end -= 1
+    }
+    w.field_str("error", "${masked[0..end]}…")
+}
+
+priv fn write_run_fields(mut w: std.json.Writer, run: RunRecord) {
+    w.field_str("id", run.id)
+    w.field_str("workflow", run.workflow)
+    w.field_str("status", tool_status_name(run.status))
+    w.field_str("currentStep", run.current_step)
+    w.field_u64("attempts", run.attempts.to_u64())
+    w.field_i64("createdAt", run.created_at)
+    w.field_i64("updatedAt", run.updated_at)
+    w.field("wakeAt", run.wake_at)
+    w.field_u64("steps", run.steps.len())
+    write_error(mut w, run.error)
+}
+
+priv fn tool_runs_json(store: MemoryRunStore, input: std.json.Value) -> str {
+    let workflow = artery.mcp.text_argument(input, "workflow")
+    let status = artery.mcp.text_argument(input, "status")
+    let found: Vec<u64> = []
+    let i = store.runs.len()
+    while i > 0 {
+        i -= 1
+        let other_workflow = workflow is .Some(wanted) && store.runs[i].workflow != wanted
+        let other_status = status is .Some(wanted) && tool_status_name(store.runs[i].status) != wanted
+        if !other_workflow && !other_status {
+            found.push(i)
+        }
+    }
+    let page = artery.mcp.page_of(input, found.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for at in page.start..page.end {
+                w.object({ w => write_run_fields(mut w, store.runs[found[at]]) })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, found.len())
+    })
+    w.finish()
+}
+
+priv fn write_step(mut w: std.json.Writer, step: StepRecord) {
+    w.field_u64("seq", step.seq)
+    w.field_str("name", step.name)
+    w.field_str("kind", tool_step_kind_name(step.kind))
+    w.field_str("status", tool_step_status_name(step.status))
+    w.field_u64("attempt", step.attempt.to_u64())
+    w.field_u64("maxAttempts", step.max_attempts.to_u64())
+    w.field_i64("startedAt", step.started_at)
+    w.field_i64("finishedAt", step.finished_at)
+    w.field("wakeAt", step.wake_at)
+    w.field_u64("inputBytes", step.input_json.len())
+    w.field_u64("outputBytes", step.output_json.len())
+    write_error(mut w, step.error)
+}
+
+priv fn tool_run_json(store: MemoryRunStore, input: std.json.Value) -> Result<str, artery.mcp.ToolFailure> {
+    let id = artery.mcp.text_argument(input, "id") ?? ""
+    let .Some(run) = store.find(id) else { return artery.mcp.tool_failure("no run \"$id\"") }
+    let page = artery.mcp.page_of(input, run.steps.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("run")
+        w.object({ w =>
+            write_run_fields(mut w, run)
+            w.field_u64("inputBytes", run.input_json.len())
+            w.field_u64("outputBytes", run.output_json.len())
+        })
+        w.key("items")
+        w.array({ w =>
+            for i in page.start..page.end {
+                w.object({ w => write_step(mut w, run.steps[i]) })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, run.steps.len())
+    })
+    .Ok(w.finish())
+}

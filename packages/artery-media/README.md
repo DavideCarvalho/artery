@@ -387,6 +387,32 @@ pub fn Attachments.delete(mut a: Attachments, att: Attachment)
   fails `ImageProcessorMissing` before writing. `from_upload` runs the converter
   for every requested variant.
 
+## Tools for agents
+
+`tools.blood` offers a `MediaLibrary`, ported from the dev tools of `adonis-media`, to [`artery.mcp`](../artery-mcp/README.md). Every tool is
+read-only and needs the role `media:read`; list tools take `page` and `limit` (default 20, at most
+100) and return `{ items, next, total }`.
+
+```blood
+media_tools() -> artery.mcp.Toolset
+call_media_tool(library: MediaLibrary, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `media_list_disks` | none |
+| `media_list_objects` | `disk`, `prefix`, `page`, `limit` |
+| `media_get_object` | `disk`, `key` |
+| `media_list_collections` | `collection`, `ownerType`, `ownerId`, `prefix`, `page`, `limit` |
+| `media_get_collections_summary` | `page`, `limit` |
+| `media_get_media` | `id` |
+
+- No URL, file content or custom property is returned. E-mail addresses in names and paths are
+  masked, so such a masked key cannot be passed back to `media_get_object`.
+- `media_get_object` names the records that point at the object.
+- Added: `MemoryStore.list_all`, `MemoryDisk.size`, `MediaLibrary.disk_names`.
+- Not ported: the resumable upload tools (there are no upload sessions here) and the write tools.
+
 ## Events
 
 Published through `artery.diagnostics.Events` under the module name `media`. Functions that emit

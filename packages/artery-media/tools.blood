@@ -1,0 +1,303 @@
+namespace artery.media
+
+// Read-only MCP tools over a `MediaLibrary`, ported from the dev tools of @adonis-agora/media.
+// No URL, file content or custom property leaves, and e-mail addresses in names and paths are
+// masked.
+
+pub const MEDIA_READ: str = "media:read"
+
+/// The tools under their `media_` names. Each needs the `media:read` role.
+pub fn media_tools() -> artery.mcp.Toolset {
+    artery.mcp.Toolset {
+        lib: "media",
+        title: "Media library",
+        tools: [
+            media_tool(
+                "list_disks",
+                "The disks of the library, which is the default and how many objects each holds.",
+                artery.mcp.closed_input([], []),
+            ),
+            media_tool(
+                "list_objects",
+                "The folders and files of a disk under a prefix, folders rolled up on \"/\". Use it to see what is really stored.",
+                artery.mcp.closed_input([
+                    ("disk", disk_schema()),
+                    ("prefix", artery.mcp.Schema.string().with_description("e.g. \"User/42/\". Default: the root.")),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], ["disk"]),
+            ),
+            media_tool(
+                "get_object",
+                "One stored object: size, content type and the media records that point at it. An object with none is an orphan.",
+                artery.mcp.closed_input([("disk", disk_schema()), ("key", artery.mcp.Schema.string().with_description("Full object key."))], ["disk", "key"]),
+            ),
+            media_tool(
+                "list_collections",
+                "Media records across owners, newest first, filtered by collection, owner or path prefix.",
+                artery.mcp.closed_input([
+                    ("collection", artery.mcp.Schema.string()),
+                    ("ownerType", artery.mcp.Schema.string().with_description("e.g. \"User\".")),
+                    ("ownerId", artery.mcp.Schema.string()),
+                    ("prefix", artery.mcp.Schema.string().with_description("Stored path prefix.")),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], []),
+            ),
+            media_tool(
+                "get_collections_summary",
+                "Record count and total bytes of each collection.",
+                artery.mcp.closed_input([("page", artery.mcp.page_schema()), ("limit", artery.mcp.limit_schema())], []),
+            ),
+            media_tool(
+                "get_media",
+                "One media record: owner, collection, file, size, disk, path and generated conversions.",
+                artery.mcp.closed_input([("id", artery.mcp.Schema.string().with_description("Media record id."))], ["id"]),
+            ),
+        ],
+    }
+}
+
+/// Answer one of `media_tools`, as JSON. It publishes no events and does not check `Caller`
+/// roles: the server or agent that routes the request does.
+pub fn call_media_tool(
+    library: MediaLibrary,
+    request: artery.mcp.ToolRequest,
+) -> Result<str, artery.mcp.ToolFailure> {
+    let input = request.input.clone()
+    match request.name {
+        "media_list_disks" => .Ok(tool_disks_json(library))
+        "media_list_objects" => tool_objects_json(library, input)
+        "media_get_object" => tool_object_json(library, input)
+        "media_list_collections" => .Ok(tool_records_json(library, input))
+        "media_get_collections_summary" => .Ok(tool_summary_json(library, input))
+        "media_get_media" => tool_media_json(library, input)
+        _ => artery.mcp.tool_failure("unknown media tool \"${request.name}\"")
+    }
+}
+
+priv fn media_tool(name: str, description: str, schema: artery.mcp.Schema) -> artery.mcp.ToolDef {
+    artery.mcp.read_tool(name, description, schema, MEDIA_READ)
+}
+
+priv fn disk_schema() -> artery.mcp.Schema {
+    artery.mcp.Schema.string().with_description("Disk name, see media_list_disks.")
+}
+
+priv fn tool_disks_json(library: MediaLibrary) -> str {
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for name in library.disk_names() {
+                w.object({ w =>
+                    w.field_str("name", name)
+                    w.field_bool("default", name == library.default_disk)
+                    w.field_u64("objects", library.disk_count(name))
+                })
+            }
+        })
+    })
+    w.finish()
+}
+
+/// One row of a listing: a folder, or a file with its key.
+priv struct ObjectRow {
+    path: str
+    folder: bool
+}
+
+priv fn object_rows(disk: MemoryDisk, prefix: str) -> Vec<ObjectRow> {
+    let paths: Vec<str> = []
+    let folders: Set<str> = Set.new()
+    for key in disk.keys() {
+        if !key.starts_with(prefix) {
+            continue
+        }
+        let rest = key[prefix.len()..key.len()]
+        let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound => .None }
+        if slash is .Some(at) {
+            let folder = "${key[0..prefix.len() + at + 1]}"
+            if folders.insert(folder.clone()) {
+                paths.push(folder)
+            }
+        } else {
+            paths.push(key.clone())
+        }
+    }
+    paths.sort()
+    let rows: Vec<ObjectRow> = []
+    for path in paths {
+        rows.push(ObjectRow { path: path.clone(), folder: folders.contains(path) })
+    }
+    rows
+}
+
+priv fn write_object_fields(mut w: std.json.Writer, disk: MemoryDisk, key: str) {
+    w.field_str("key", artery.mcp.mask_emails(key))
+    w.field("sizeBytes", disk.size(key))
+    w.field_opt("contentType", disk.content_type(key))
+}
+
+priv fn tool_objects_json(library: MediaLibrary, input: std.json.Value) -> Result<str, artery.mcp.ToolFailure> {
+    let name = artery.mcp.text_argument(input, "disk") ?? ""
+    if !library.disk_names().contains(name) {
+        return artery.mcp.tool_failure("no disk \"$name\"")
+    }
+    // The default disk exists before anything is written to it.
+    let empty = MemoryDisk.new("")
+    let w = std.json.Writer.new()
+    if library.disks.get_view(name) is .Some(disk) {
+        write_object_page(mut w, disk, input)
+    } else {
+        write_object_page(mut w, empty, input)
+    }
+    .Ok(w.finish())
+}
+
+priv fn write_object_page(mut w: std.json.Writer, disk: MemoryDisk, input: std.json.Value) {
+    let rows = object_rows(disk, artery.mcp.text_argument(input, "prefix") ?? "")
+    let page = artery.mcp.page_of(input, rows.len())
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for i in page.start..page.end {
+                w.object({ w =>
+                    w.field_str("type", if rows[i].folder { "folder" } else { "file" })
+                    if rows[i].folder {
+                        w.field_str("prefix", artery.mcp.mask_emails(rows[i].path))
+                    } else {
+                        write_object_fields(mut w, disk, rows[i].path)
+                    }
+                })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, rows.len())
+    })
+}
+
+/// Whether the record's file or one of its conversions is the object `key` of `disk`.
+priv fn points_at(record: MediaRecord, disk: str, key: str) -> bool {
+    if record.disk == disk && record.path == key {
+        return true
+    }
+    for conversion in record.conversions {
+        if conversion.disk == disk && conversion.path == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tool_object_json(library: MediaLibrary, input: std.json.Value) -> Result<str, artery.mcp.ToolFailure> {
+    let name = artery.mcp.text_argument(input, "disk") ?? ""
+    let key = artery.mcp.text_argument(input, "key") ?? ""
+    if !library.file_exists(name, key) {
+        return artery.mcp.tool_failure("no object \"$key\" on disk \"$name\"")
+    }
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        if library.disks.get_view(name) is .Some(disk) {
+            write_object_fields(mut w, disk, key)
+        }
+        w.key("records")
+        w.array({ w =>
+            for record in library.store.list_all() {
+                if points_at(record, name, key) {
+                    w.str(record.id)
+                }
+            }
+        })
+    })
+    .Ok(w.finish())
+}
+
+priv fn write_record(mut w: std.json.Writer, record: MediaRecord) {
+    w.field_str("id", record.id)
+    w.field_str("ownerType", record.owner_type)
+    w.field_str("ownerId", artery.mcp.mask_emails(record.owner_id))
+    w.field_str("collection", record.collection)
+    w.field_str("name", artery.mcp.mask_emails(record.name))
+    w.field_str("fileName", artery.mcp.mask_emails(record.file_name))
+    w.field_str("mimeType", record.mime_type)
+    w.field_u64("sizeBytes", record.size)
+    w.field_str("disk", record.disk)
+    w.field_str("path", artery.mcp.mask_emails(record.path))
+    w.field("width", record.width)
+    w.field("height", record.height)
+    w.key("conversions")
+    w.array({ w =>
+        for conversion in record.conversions {
+            w.str(conversion.name)
+        }
+    })
+    w.field_u64("createdAt", record.created_at)
+    w.field_u64("updatedAt", record.updated_at)
+}
+
+priv fn tool_records_json(library: MediaLibrary, input: std.json.Value) -> str {
+    let collection = artery.mcp.text_argument(input, "collection")
+    let owner_type = artery.mcp.text_argument(input, "ownerType")
+    let owner_id = artery.mcp.text_argument(input, "ownerId")
+    let prefix = artery.mcp.text_argument(input, "prefix")
+    let records: Vec<MediaRecord> = []
+    for record in library.store.list_all() {
+        let other = (collection is .Some(wanted) && record.collection != wanted)
+            || (owner_type is .Some(wanted) && record.owner_type != wanted)
+            || (owner_id is .Some(wanted) && record.owner_id != wanted)
+            || (prefix is .Some(wanted) && !record.path.starts_with(wanted))
+        if !other {
+            records.push(record.clone())
+        }
+    }
+    let page = artery.mcp.page_of(input, records.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for i in page.start..page.end {
+                w.object({ w => write_record(mut w, records[i]) })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, records.len())
+    })
+    w.finish()
+}
+
+priv fn tool_summary_json(library: MediaLibrary, input: std.json.Value) -> str {
+    let counts: Map<str, u64> = Map.new()
+    let sizes: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    for record in library.store.list_all() {
+        if !names.contains(record.collection) {
+            names.push(record.collection.clone())
+        }
+        counts.insert(record.collection.clone(), (counts.lookup(record.collection) ?? 0) + 1)
+        sizes.insert(record.collection.clone(), (sizes.lookup(record.collection) ?? 0) + record.size)
+    }
+    names.sort()
+    let page = artery.mcp.page_of(input, names.len())
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("items")
+        w.array({ w =>
+            for i in page.start..page.end {
+                w.object({ w =>
+                    w.field_str("key", names[i])
+                    w.field_u64("count", counts.lookup(names[i]) ?? 0)
+                    w.field_u64("sumSize", sizes.lookup(names[i]) ?? 0)
+                })
+            }
+        })
+        artery.mcp.write_paging(mut w, page, names.len())
+    })
+    w.finish()
+}
+
+priv fn tool_media_json(library: MediaLibrary, input: std.json.Value) -> Result<str, artery.mcp.ToolFailure> {
+    let id = artery.mcp.text_argument(input, "id") ?? ""
+    let .Some(record) = library.store.find(id) else { return artery.mcp.tool_failure("no media \"$id\"") }
+    let w = std.json.Writer.new()
+    w.object({ w => write_record(mut w, record) })
+    .Ok(w.finish())
+}

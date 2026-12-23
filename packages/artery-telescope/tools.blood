@@ -1,0 +1,195 @@
+namespace artery.telescope
+
+// Read-only MCP tools over what a `Telescope` recorded. Every entry goes through the telescope's
+// redaction again on the way out, so one written straight to the store is covered too, and
+// e-mail addresses are masked.
+
+pub const TELESCOPE_READ: str = "telescope:read"
+
+/// The tools under their `telescope_` names. Each needs the `telescope:read` role.
+pub fn telescope_tools() -> artery.mcp.Toolset {
+    artery.mcp.Toolset {
+        lib: "telescope",
+        title: "Telescope",
+        tools: [
+            telescope_tool(
+                "list_entries",
+                "Recorded requests, queries, exceptions, jobs and other entries, newest first and without their content. Use it to find what happened, then get_entry or get_trace.",
+                artery.mcp.closed_input([
+                    ("type", artery.mcp.Schema.string().with_description("e.g. request, query, exception.")),
+                    ("tag", artery.mcp.Schema.string()),
+                    ("familyHash", artery.mcp.Schema.string().with_description("Entries of one kind of event.")),
+                    ("traceId", artery.mcp.Schema.string()),
+                    ("search", artery.mcp.Schema.string().with_description("Text in the redacted content or tags, any case.")),
+                    ("before", artery.mcp.Schema.integer().with_description("Created before this epoch millisecond.")),
+                    ("after", artery.mcp.Schema.integer().with_description("Created after this epoch millisecond.")),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], []),
+            ),
+            telescope_tool(
+                "get_entry",
+                "One entry with its redacted content.",
+                artery.mcp.closed_input([("id", artery.mcp.Schema.string().with_description("Entry id."))], ["id"]),
+            ),
+            telescope_tool(
+                "get_trace",
+                "Every entry of one trace, oldest first. Use it to follow what a single request or job did.",
+                artery.mcp.closed_input([
+                    ("traceId", artery.mcp.Schema.string()),
+                    ("page", artery.mcp.page_schema()),
+                    ("limit", artery.mcp.limit_schema()),
+                ], ["traceId"]),
+            ),
+            telescope_tool(
+                "get_stats",
+                "How many entries are held, recorded and dropped, the errors, the slowest duration and counts by type and origin.",
+                artery.mcp.closed_input([], []),
+            ),
+        ],
+    }
+}
+
+/// Answer one of `telescope_tools`, as JSON. It publishes no events and does not check `Caller`
+/// roles: the server or agent that routes the request does.
+pub fn call_telescope_tool(
+    telescope: Telescope,
+    request: artery.mcp.ToolRequest,
+) -> Result<str, artery.mcp.ToolFailure> {
+    let input = request.input.clone()
+    match request.name {
+        "telescope_list_entries" => .Ok(tool_list_json(telescope, input))
+        "telescope_get_entry" => tool_entry_json(telescope, input)
+        "telescope_get_trace" => .Ok(tool_trace_json(telescope, input))
+        "telescope_get_stats" => .Ok(tool_stats_json(telescope))
+        _ => artery.mcp.tool_failure("unknown telescope tool \"${request.name}\"")
+    }
+}
+
+priv fn telescope_tool(name: str, description: str, schema: artery.mcp.Schema) -> artery.mcp.ToolDef {
+    artery.mcp.read_tool(name, description, schema, TELESCOPE_READ)
+}
+
+/// The content as it may leave: redacted, masked, and nothing at all when it is not JSON, which
+/// the redactor cannot read.
+priv fn shown_content(entry: Entry, options: RedactOptions) -> Option<str> {
+    if artery.mcp.parse_json_opt(entry.content).is_none() {
+        return .None
+    }
+    .Some(artery.mcp.mask_emails(redact_json_with(entry.content, options)))
+}
+
+priv fn shown_tags(entry: Entry, options: RedactOptions) -> Vec<str> {
+    let tags: Vec<str> = []
+    for tag in redact_tags(entry.tags, options) {
+        tags.push(artery.mcp.mask_emails(tag))
+    }
+    tags
+}
+
+priv fn write_entry_summary(mut w: std.json.Writer, entry: Entry, options: RedactOptions) {
+    w.field_str("id", entry.id)
+    w.field_str("type", entry.entry_type)
+    w.field_u64("createdAt", entry.created_at)
+    w.field_u64("sequence", entry.sequence)
+    w.field_str("origin", entry.origin)
+    w.field("durationMs", entry.duration_ms)
+    w.field_opt("traceId", entry.trace_id.clone())
+    w.field_opt("familyHash", entry.family_hash.clone())
+    w.field("tags", shown_tags(entry, options))
+}
+
+/// Search what a caller can see, so that a hit cannot reveal what was masked.
+priv fn found_in_shown(entry: Entry, options: RedactOptions, needle: str) -> bool {
+    for tag in shown_tags(entry, options) {
+        if lower_ascii(tag).contains(needle) {
+            return true
+        }
+    }
+    lower_ascii(shown_content(entry, options) ?? "").contains(needle)
+}
+
+priv fn write_entry_page(mut w: std.json.Writer, entries: Vec<Entry>, options: RedactOptions, input: std.json.Value) {
+    let page = artery.mcp.page_of(input, entries.len())
+    w.key("items")
+    w.array({ w =>
+        for i in page.start..page.end {
+            w.object({ w => write_entry_summary(mut w, entries[i], options) })
+        }
+    })
+    artery.mcp.write_paging(mut w, page, entries.len())
+}
+
+priv fn tool_list_json(telescope: Telescope, input: std.json.Value) -> str {
+    let filter = EntryFilter {
+        entry_type: artery.mcp.text_argument(input, "type"),
+        tag: artery.mcp.text_argument(input, "tag"),
+        family_hash: artery.mcp.text_argument(input, "familyHash"),
+        trace_id: artery.mcp.text_argument(input, "traceId"),
+        before: artery.mcp.number_argument(input, "before"),
+        after: artery.mcp.number_argument(input, "after"),
+    }
+    let options = telescope.redaction()
+    let needle = lower_ascii(artery.mcp.text_argument(input, "search") ?? "")
+    let entries: Vec<Entry> = []
+    for entry in telescope.list(filter) {
+        if needle.is_empty() || found_in_shown(entry, options, needle) {
+            entries.push(entry.clone())
+        }
+    }
+    let w = std.json.Writer.new()
+    w.object({ w => write_entry_page(mut w, entries, options, input) })
+    w.finish()
+}
+
+priv fn tool_entry_json(telescope: Telescope, input: std.json.Value) -> Result<str, artery.mcp.ToolFailure> {
+    let id = artery.mcp.text_argument(input, "id") ?? ""
+    let .Some(entry) = telescope.find(id) else { return artery.mcp.tool_failure("no entry \"$id\"") }
+    let options = telescope.redaction()
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        write_entry_summary(mut w, entry, options)
+        w.key("content")
+        match shown_content(entry, options) {
+            .Some(json) => try { w.raw(json)? } catch { std.json.Bad { .. } => w.null() }
+            .None => w.null()
+        }
+    })
+    .Ok(w.finish())
+}
+
+priv fn tool_trace_json(telescope: Telescope, input: std.json.Value) -> str {
+    let trace_id = artery.mcp.text_argument(input, "traceId") ?? ""
+    let entries = telescope.by_trace(trace_id)
+    let options = telescope.redaction()
+    let w = std.json.Writer.new()
+    w.object({ w => write_entry_page(mut w, entries, options, input) })
+    w.finish()
+}
+
+priv fn write_buckets(mut w: std.json.Writer, name: str, buckets: Vec<CountBucket>) {
+    w.key(name)
+    w.array({ w =>
+        for bucket in buckets {
+            w.object({ w =>
+                w.field_str("key", bucket.key)
+                w.field_u64("count", bucket.count)
+            })
+        }
+    })
+}
+
+priv fn tool_stats_json(telescope: Telescope) -> str {
+    let stats = telescope.stats()
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_u64("total", stats.total)
+        w.field_u64("recorded", stats.recorded)
+        w.field_u64("dropped", stats.dropped)
+        w.field_u64("errorCount", stats.error_count)
+        w.field("slowestMs", stats.slowest_ms)
+        write_buckets(mut w, "byType", stats.by_type)
+        write_buckets(mut w, "byOrigin", stats.by_origin)
+    })
+    w.finish()
+}

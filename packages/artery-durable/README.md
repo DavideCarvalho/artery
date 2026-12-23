@@ -4,7 +4,7 @@ A deterministic, in-process port of the core durable-workflow engine from
 [`@adonis-agora/durable`](../../../adonis/adonis-durable/packages/adonis/src)
 to Blood 0.0.19.
 
-The package is self-contained (only `std` and `artery.diagnostics`) and synchronous. Time is never read
+The package is self-contained (only `std`, `artery.diagnostics` and, for its tools, `artery.mcp`) and synchronous. Time is never read
 from a clock, timers never sleep, and no threads/IO are used: callers pass an
 explicit `now_ms: i64` to every time-dependent operation and drive progress with
 `tick(now_ms)` plus `run`/`resume`.
@@ -243,6 +243,26 @@ control plane/run gateway/HTTP endpoints, dashboards and React UI, the Adonis
 IoC provider, OpenTelemetry/Telescope/diagnostics bridges, event triggers and
 fan-out subscribers, child workflows/entities/webhooks, the ESLint plugin and
 Python/JS SDKs.
+
+## Tools for agents
+
+`tools.blood` offers a `MemoryRunStore` (`Engine.store`) to [`artery.mcp`](../artery-mcp/README.md). Every tool is
+read-only and needs the role `durable:read`; list tools take `page` and `limit` (default 20, at most
+100) and return `{ items, next, total }`.
+
+```blood
+durable_tools() -> artery.mcp.Toolset
+call_durable_tool(store: MemoryRunStore, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `durable_list_runs` | `status`, `workflow`, `page`, `limit` |
+| `durable_get_run` | `id`, `page`, `limit` (of its steps, returned as `items`) |
+
+- Inputs, outputs, signal payloads and idempotency keys never leave; only byte sizes do.
+- Error messages do, with e-mail addresses masked and cut at 500 bytes. They are written by the
+  application: one that puts a secret in an error exposes it here.
 
 ## Events
 

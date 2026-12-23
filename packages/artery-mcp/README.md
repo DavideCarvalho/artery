@@ -13,6 +13,7 @@ Depends on `artery.diagnostics` and Blood's `jsonrpc`.
 | `json_schema.blood` | `Schema.to_json_schema`, the standard form |
 | `registry.blood` | `ToolKind`, `ToolDef`, `ToolRequest`, `ToolRegistry`, `ToolError` |
 | `toolset.blood` | `Toolset`, `ToolFailure` |
+| `arguments.blood` | What library tools repeat: declaration, arguments, paging |
 | `server.blood` | `McpServer`, `McpServerInfo`, `McpConfig`, `Caller`, the protocol revisions |
 | `http.blood` | `McpServer.handle_http`, `McpHttpRequest`, `McpHttpReply`, `is_allowed_origin` |
 | `json.blood` | `parse_json_opt` |
@@ -47,6 +48,21 @@ pub fn call_notes_tool(
   `ToolRequest.name` holds.
 - Give every tool `roles`. A tool with none is open to every caller.
 - Read `request.input`, which passed the schema. Keep secrets out of the output.
+
+`arguments.blood` has what toolsets repeat:
+
+```blood
+read_tool(name, description, input: Schema, role) -> ToolDef
+closed_input(properties: Vec<(str, Schema)>, required: Vec<str>) -> Schema
+text_argument(input, name) -> Option<str>      // "" counts as absent
+number_argument(input, name) -> Option<u64>
+flag_argument(input, name) -> Option<bool>
+tool_failure(message) -> Result<str, ToolFailure>
+page_schema() / limit_schema() -> Schema
+page_of(input, total) -> Page                  // { start, end, page, size, next }
+write_paging(mut w, page, total)               // the `next` and `total` fields
+mask_emails(text) -> str                       // "ana@x.com" -> "***@x.com"
+```
 
 ## Serving them
 
