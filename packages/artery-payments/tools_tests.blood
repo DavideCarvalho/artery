@@ -59,3 +59,139 @@ test "subscriptions never show the payment method id" {
     assert payments_ask("payments_get_subscription", "{\"id\":\"nope\"}") == "ERR no subscription \"nope\""
     assert payments_ask("payments_nope", "{}").starts_with("ERR unknown payments tool")
 }
+
+priv fn gate_payments(store: BillingStore, name: str, arguments: str) -> artery.mcp.ToolAnswer needs { artery.diagnostics.Events } {
+    let gate = artery.mcp.ToolGate.new([payments_tools()])
+    let caller = artery.mcp.Caller { id: "ana", roles: ["payments:read"] }
+    let input = artery.mcp.parse_json_opt(arguments) ?? std.json.Value.Null
+    gate.call(name, "", input, caller, { request => call_payments_tool(store, request) })
+}
+
+/// The data the gate let through, which it only does when it fits the declared output.
+priv fn data_of(answer: artery.mcp.ToolAnswer) -> std.json.Value {
+    match answer {
+        .Ok { text: _, value } => (value ?? std.json.Value.Null).clone()
+        _ => std.json.Value.Null
+    }
+}
+
+priv fn failure_of(answer: artery.mcp.ToolAnswer) -> str {
+    match answer {
+        .Failed { message } => message.clone()
+        _ => ""
+    }
+}
+
+priv fn field_of(value: std.json.Value, name: str) -> std.json.Value {
+    match value.get_view(name) {
+        .Some(found) => found.to_owned()
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn rows_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if field_of(value, "items") is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+/// The declared fields of `schema` that `value` leaves out or null.
+priv fn unfilled(schema: artery.mcp.Schema, value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in schema.properties.keys_view() {
+        if field_of(value, key).is_null() { out.push(key.clone()) }
+    }
+    out
+}
+
+/// The output that `tool` declares.
+priv fn declared(tool: str) -> artery.mcp.Schema {
+    let found = payments_tools().definitions()
+    let at = found.find_index({ def => def.name == tool }) ?? 0
+    (found[at].output ?? artery.mcp.Schema.null()).clone()
+}
+
+test "every payments tool declares what it answers" {
+    for def in payments_tools().definitions() {
+        assert def.output.is_some()
+    }
+}
+
+/// A customer, a payment and a subscription with every optional field, and one of each with none.
+priv fn gate_billing() -> BillingStore {
+    let store = BillingStore.new()
+    let _ = store.upsert_customer(Customer { email: .Some("ana@shop.com"), ..st_customer("cus_full", "stripe", 10) })
+    let _ = store.upsert_customer(st_customer("cus_bare", "asaas", 20))
+    let _ = store.save_payment(Payment {
+        customer_id: .Some("cus_full"),
+        subscription_id: .Some("sub_full"),
+        external_reference: .Some("order-1"),
+        method: .Some(.Pix),
+        description: .Some("an order"),
+        ..st_payment("ch_full", Money.new(500, "BRL"), "stripe", 30)
+    })
+    let _ = store.save_payment(Payment { paid_at_ms: .None, ..st_payment("ch_bare", Money.new(700, "BRL"), "asaas", 40) })
+    let _ = store.save_gateway_subscription(Subscription {
+        method: .Some("pix"),
+        description: .Some("a plan"),
+        external_reference: .Some("order-2"),
+        current_period_start_ms: .Some(1),
+        current_period_end_ms: .Some(2),
+        next_charge_at_ms: .Some(3),
+        trial_end_ms: .Some(4),
+        cancel_at_period_end: true,
+        ends_at_ms: .Some(5),
+        last_renewal_error: .Some("declined for ana@shop.com"),
+        last_renewal_attempt_at_ms: .Some(6),
+        renewal_failure_count: 1,
+        ..st_subscription(.Some("sub_full"), "stripe", "cus_full", .PastDue, "monthly", 900, false)
+    })
+    let _ = store.create_managed_subscription(Subscription { amount: .None, ..st_subscription(.None, "asaas", "cus_bare", .Active, "yearly", 1, true) })
+    store
+}
+
+test "payments tools fit their output, filled and empty" {
+    provide { artery.diagnostics.Events.Silent } {
+        let store = gate_billing()
+        for pair in [("payments_list_payments", "payments_get_payment"), ("payments_list_subscriptions", "payments_get_subscription"), ("payments_list_customers", "")] {
+            let listed = data_of(gate_payments(store, pair.0, "{}"))
+            let rows = rows_of(listed)
+            assert rows.len() == 2
+            let item = (declared(pair.0).properties.get_cloned("items") ?? artery.mcp.Schema.null()).items[0].clone()
+            assert unfilled(item, rows[0]).is_empty()
+            assert !unfilled(item, rows[1]).is_empty()
+            let none = data_of(gate_payments(store, pair.0, "{\"provider\":\"absent\"}"))
+            assert !none.is_null() && rows_of(none).is_empty()
+            if !pair.1.is_empty() {
+                for row in rows {
+                    let id = field_of(row, "id").as_str() ?? ""
+                    assert data_of(gate_payments(store, pair.1, "{\"id\":\"$id\"}")) == row
+                }
+            }
+        }
+        assert failure_of(gate_payments(store, "payments_get_payment", "{\"id\":\"nope\"}")) == "no payment \"nope\""
+        assert failure_of(gate_payments(store, "payments_get_subscription", "{\"id\":\"nope\"}")) == "no subscription \"nope\""
+    }
+}
+
+test "every payment status, method and subscription status is declared" {
+    provide { artery.diagnostics.Events.Silent } {
+        let store = BillingStore.new()
+        let statuses: Vec<BillingStatus> = [.Pending, .Authorized, .Paid, .Failed, .Refunded, .Canceled, .Disputed]
+        for i in 0..statuses.len() {
+            let _ = store.save_payment(Payment { status: statuses[i], ..st_payment("s$i", Money.new(1, "BRL"), "stripe", i) })
+        }
+        let methods: Vec<PaymentMethod> = [.Card, .Pix, .Boleto, .DebitCard, .Wallet, .BankTransfer, .BankDebit, .Upi, .Bnpl, .Voucher, .Unknown]
+        for i in 0..methods.len() {
+            let _ = store.save_payment(Payment { method: .Some(methods[i]), ..st_payment("m$i", Money.new(1, "BRL"), "stripe", i) })
+        }
+        let states: Vec<SubscriptionStatus> = [.Trialing, .Active, .Paused, .PastDue, .Incomplete, .Canceled, .Ended]
+        for i in 0..states.len() {
+            let _ = store.create_managed_subscription(st_subscription(.None, "stripe", "cus_1", states[i], "monthly", 1, true))
+        }
+        assert rows_of(data_of(gate_payments(store, "payments_list_payments", "{\"limit\":100}"))).len() == 18
+        assert rows_of(data_of(gate_payments(store, "payments_list_subscriptions", "{}"))).len() == 7
+    }
+}

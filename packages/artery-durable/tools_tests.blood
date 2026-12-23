@@ -63,3 +63,137 @@ test "get_run shows steps with sizes and a cut, masked error" {
     assert durable_ask("durable_get_run", "{\"id\":\"run-9\"}")? == "ERR no run \"run-9\""
     assert durable_ask("durable_nope", "{}")?.starts_with("ERR unknown durable tool")
 }
+
+priv fn gate_durable(store: MemoryRunStore, name: str, arguments: str) -> artery.mcp.ToolAnswer needs { artery.diagnostics.Events } {
+    let gate = artery.mcp.ToolGate.new([durable_tools()])
+    let caller = artery.mcp.Caller { id: "ana", roles: ["durable:read"] }
+    let input = artery.mcp.parse_json_opt(arguments) ?? std.json.Value.Null
+    gate.call(name, "", input, caller, { request => call_durable_tool(store, request) })
+}
+
+/// The data the gate let through, which it only does when it fits the declared output.
+priv fn data_of(answer: artery.mcp.ToolAnswer) -> std.json.Value {
+    match answer {
+        .Ok { text: _, value } => (value ?? std.json.Value.Null).clone()
+        _ => std.json.Value.Null
+    }
+}
+
+priv fn failure_of(answer: artery.mcp.ToolAnswer) -> str {
+    match answer {
+        .Failed { message } => message.clone()
+        _ => ""
+    }
+}
+
+priv fn field_of(value: std.json.Value, name: str) -> std.json.Value {
+    match value.get_view(name) {
+        .Some(found) => found.to_owned()
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn rows_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if field_of(value, "items") is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+/// The declared fields of `schema` that `value` leaves out or null.
+priv fn unfilled(schema: artery.mcp.Schema, value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in schema.properties.keys_view() {
+        if field_of(value, key).is_null() { out.push(key.clone()) }
+    }
+    out
+}
+
+/// The output that `tool` declares.
+priv fn declared(tool: str) -> artery.mcp.Schema {
+    let found = durable_tools().definitions()
+    let at = found.find_index({ def => def.name == tool }) ?? 0
+    (found[at].output ?? artery.mcp.Schema.null()).clone()
+}
+
+test "every durable tool declares what it answers" {
+    for def in durable_tools().definitions() {
+        assert def.output.is_some()
+    }
+}
+
+priv fn gate_step(seq: u64, kind: StepKind, status: StepStatus) -> StepRecord {
+    StepRecord {
+        seq,
+        name: "s",
+        kind,
+        status,
+        attempt: 1,
+        max_attempts: 1,
+        retryable: true,
+        backoff_ms: 0,
+        backoff_max_ms: 0,
+        jitter: false,
+        input_json: "",
+        output_json: "",
+        error: "",
+        started_at: 1,
+        finished_at: 2,
+        wake_at: .None,
+    }
+}
+
+/// A run with every optional field, and one with none and no steps.
+priv fn gate_runs() -> MemoryRunStore fails { WorkflowError } {
+    let store = MemoryRunStore.new()
+    let _ = store.create("bare", "{}", 10, "")
+    let full = store.create("full", "{}", 20, "")
+    let step = StepRecord { error: "no", wake_at: .Some(5), ..gate_step(0, .Sleep, .Waiting) }
+    let _ = store.save(RunRecord { status: .Waiting, current_step: "s", error: "boom", wake_at: .Some(5), steps: [step], ..full }, 1)?
+    store
+}
+
+test "durable tools fit their output, filled and empty" {
+    provide { artery.diagnostics.Events.Silent } {
+        let store = gate_runs()?
+        let runs = rows_of(data_of(gate_durable(store, "durable_list_runs", "{}")))
+        let run = (declared("durable_list_runs").properties.get_cloned("items") ?? artery.mcp.Schema.null()).items[0].clone()
+        assert runs.len() == 2 && unfilled(run, runs[0]).is_empty()
+        assert unfilled(run, runs[1]) == ["wakeAt", "error"]
+        let none = data_of(gate_durable(store, "durable_list_runs", "{\"workflow\":\"absent\"}"))
+        assert !none.is_null() && rows_of(none).is_empty()
+
+        let shape = declared("durable_get_run")
+        let detail = shape.properties.get_cloned("run") ?? artery.mcp.Schema.null()
+        let step = (shape.properties.get_cloned("items") ?? artery.mcp.Schema.null()).items[0].clone()
+        let full = data_of(gate_durable(store, "durable_get_run", "{\"id\":\"run-2\"}"))
+        assert unfilled(detail, field_of(full, "run")).is_empty()
+        assert rows_of(full).len() == 1 && unfilled(step, rows_of(full)[0]).is_empty()
+        let bare = data_of(gate_durable(store, "durable_get_run", "{\"id\":\"run-1\"}"))
+        assert unfilled(detail, field_of(bare, "run")) == ["wakeAt", "error"]
+        assert !bare.is_null() && rows_of(bare).is_empty()
+        assert failure_of(gate_durable(store, "durable_get_run", "{\"id\":\"run-9\"}")) == "no run \"run-9\""
+    }
+}
+
+test "every run status, step kind and step status is declared" {
+    provide { artery.diagnostics.Events.Silent } {
+        let store = MemoryRunStore.new()
+        let kinds: Vec<StepKind> = [.Step, .Sleep, .WaitSignal, .Now]
+        let states: Vec<StepStatus> = [.Pending, .Running, .Completed, .Failed, .Waiting, .Cancelled]
+        let steps: Vec<StepRecord> = []
+        for kind in kinds {
+            for state in states { steps.push(gate_step(steps.len(), kind, state)) }
+        }
+        let statuses: Vec<RunStatus> = [.Pending, .Running, .Waiting, .Completed, .Failed, .Cancelled]
+        for status in statuses {
+            let run = store.create("w", "{}", 1, "")
+            let _ = store.save(RunRecord { status, steps: steps.clone(), ..run }, 1)?
+        }
+        assert rows_of(data_of(gate_durable(store, "durable_list_runs", "{}"))).len() == 6
+        for i in 1..=6 {
+            assert rows_of(data_of(gate_durable(store, "durable_get_run", "{\"id\":\"run-$i\",\"limit\":100}"))).len() == 24
+        }
+    }
+}
