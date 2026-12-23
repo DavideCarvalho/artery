@@ -105,7 +105,7 @@ which includes every test that records events.
 
 | Module | Package | Tests (native) | VM | Lint | Deliberately left out (see README) |
 | --- | --- | --- | --- | --- | --- |
-| App | `artery.app` | 0 | 0 | 0 | tenant and control-plane layers (need a network) |
+| App | `artery.app` | 14 | 0, 14 refused | 0 | tenant and control-plane layers (need a network) |
 | Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
@@ -127,12 +127,12 @@ which includes every test that records events.
 | Crypto | `artery.crypto` | 55 | 51, 4 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 42 | 38, 4 refused | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
-| Payments | `artery.payments` | 71 | 63, 8 refused | 0 | vendor drivers (HTTP), persistence, IoC |
+| Payments | `artery.payments` | 75 | 66, 9 refused | 0 | vendor drivers (HTTP), persistence, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Agent | `artery.agent` | 77 | 73, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| **Total** | **27 modules** | **1,191** | **996, 195 refused** | **0** | |
+| **Total** | **27 modules** | **1,209** | **999, 210 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
