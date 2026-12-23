@@ -103,7 +103,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         try {
             provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } {
-                provide { artery.payments.Gateway.None, artery.payments.Gateway.Stripe(config) } {
+                provide { artery.payments.Gateway.None, artery.payments.stripe.Stripe(config) } {
                     let _ = sql.migrate(artery.payments.sql.migrations(1, sql.Db.dialect()))?
                     let store = artery.payments.sql.SqlStore.new()
                     let customer = store.create_customer("stripe", artery.payments.CreateCustomerInput {
@@ -244,7 +244,7 @@ made through your database.
 | | |
 |---|---|
 | `Config.new(key)`, `with_webhook_secret`, `problem()`, `usable()` | fields: `base_url`, `allow_live`, `key_namespace`, `timeout_ms` (25 s for one operation, at most 55 s), `connect_timeout_ms`, `max_retries` (2), `max_response_bytes`, `max_pages` (10 pages of 100), `webhook_tolerance_seconds` (300) |
-| `artery.payments.Gateway.Stripe(config)` | every `Gateway` operation; other names go to the layer below |
+| `artery.payments.stripe.Stripe(config)` | every `Gateway` operation; other names go to the layer below |
 | `read_webhook(config, raw_body, signature, now_ms)` | `Delivery { id, kind, occurred_at_ms, effect }`, `delivery.event()` |
 | `verify_signature(raw_body, signature, secrets, tolerance_seconds, now_ms)` | `bool` |
 | `find_charge`, `find_refund` | by your key |
