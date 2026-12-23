@@ -265,7 +265,9 @@ ran and the app stops with `MigrationMismatch`. Before changing the model, write
    column was spelled another way (`@sql.Table(unique: true)`, a default, your own type),
    `db:status` shows it as `CHANGED`: then keep it as a `sql.Migration` holding the old text,
    given to `with_library` when it is older than the written ones.
-3. To get `db:*`, copy `db_commands.blood`, `seeders.blood` and the two lines in `main` from
+3. A library you add now, such as `artery.queue.sql.migrations(4, dialect)`, takes a number after
+   your last migration. `with_library` puts the list in order.
+4. To get `db:*`, copy `db_commands.blood`, `seeders.blood` and the two lines in `main` from
    `examples/starter`.
 
 ## Factories and seeders
