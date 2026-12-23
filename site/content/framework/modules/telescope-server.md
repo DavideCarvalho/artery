@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.telescope.server` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Central ingest, app registry, querying and retention.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-telescope-server` (implementation in `server.blood`; tests in `server_tests.blood`).
-
 ## What is ported
 
 - **Wire protocol** — `DEFAULT_INGEST_PATH = "/_telescope/v1"`,
@@ -171,3 +163,7 @@ blood lint packages/artery-telescope-server
 The native test lane links under the system temp directory; if `/tmp` is
 tight, set `TMPDIR` to a directory on a larger filesystem. The VM lane has no
 native linker dependency.
+
+## Module layout
+
+Package `artery-telescope-server` (implementation in `server.blood`; tests in `server_tests.blood`).

@@ -1,7 +1,3 @@
-> **Built into Artery.** `artery.cms` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Schema-first collections, drafts, localization and versions.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
 ## Public API
 
 | TypeScript | Blood |
@@ -67,3 +63,7 @@ blood lint packages/artery-cms
 
 The suite covers config validation, document validation, preview tokens and repository
 CRUD/drafts/versions/globals/localization/relations (39 tests).
+
+## Module layout
+
+Package `artery-cms` (implementation in `errors.blood`, `preview.blood`, `repository.blood`, `schema.blood`, `validate.blood`, `value.blood`; tests in `cms_test_support.blood`, `config_tests.blood`, `preview_tests.blood`, `repository_tests.blood`, `validation_tests.blood`).

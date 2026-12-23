@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.telescope` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Entry store, sampling, redaction, fingerprints and alerts.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-telescope` (implementation in `alerts.blood`, `diagnostics.blood`, `fingerprint.blood`, `json.blood`, `redact.blood`, `sampling.blood`, `store.blood`, `telescope.blood`; tests in `telescope_tests.blood`).
-
 ## Public API
 
 ### Entry and store
@@ -278,3 +270,7 @@ cap eviction/sequence/clear, prune with `keep_last`, new-exception tracker
 window/resolve/cap, `scan_new_exception_families` (server + client exceptions,
 since, re-alert), threshold firing/resolution/out-of-window behavior, request/
 query/exception recording, and summary stats.
+
+## Module layout
+
+Package `artery-telescope` (implementation in `alerts.blood`, `diagnostics.blood`, `fingerprint.blood`, `json.blood`, `redact.blood`, `sampling.blood`, `store.blood`, `telescope.blood`; tests in `telescope_tests.blood`).

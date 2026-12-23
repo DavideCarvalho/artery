@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.session` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Session store, rotation, flash data and cookie binding.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-session` (implementation in `session.blood`; tests in `session_tests.blood`).
-
 ## Quick example
 
 ```blood
@@ -298,3 +290,7 @@ blood lint packages/artery-session
 ```
 
 47 tests cover values store methods (get/has/set/unset/pull/increment/decrement/update/merge/clear/from_json, nested keys, errors), the full flash lifecycle (next-request-only visibility, reflash variants, flash_all/except/only/map, falsy filter, aging/discard on commit), session state flags and readonly/uninitiated errors, regenerate/migrate/discard, TTL and explicit-`now` expiry, `update_expiry`, touch-on-unchanged, record and cookie codecs (round-trip, expiry, malformed inputs), `MemoryStore` operations, and `SessionManager` round-trip and tagging.
+
+## Module layout
+
+Package `artery-session` (implementation in `session.blood`; tests in `session_tests.blood`).

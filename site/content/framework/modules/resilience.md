@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.resilience` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Retry with backoff, circuit breakers, timeouts and bulkheads.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-resilience` (implementation in `resilience.blood`; tests in `resilience_tests.blood`).
-
 ## Public API
 
 ```blood
@@ -336,3 +328,7 @@ blood lint packages/artery-resilience
 
 Last verified status: `blood check` ok; 43/43 tests passed on native and VM engines;
 `blood lint` reported 0 findings; no `dbg(...)` calls and no `let mut` in the package.
+
+## Module layout
+
+Package `artery-resilience` (implementation in `resilience.blood`; tests in `resilience_tests.blood`).

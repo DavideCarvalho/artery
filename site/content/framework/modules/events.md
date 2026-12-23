@@ -1,7 +1,3 @@
-> **Built into Artery.** `artery.diagnostics` is not a separate library to install or version: it ships inside Artery, the framework for Blood. The built-in event bus every module publishes to.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
 ## Public API
 
 | TypeScript | Blood |
@@ -152,3 +148,7 @@ blood test packages/artery-diagnostics
 blood test --engine vm packages/artery-diagnostics
 blood lint packages/artery-diagnostics
 ```
+
+## Module layout
+
+Package `artery-diagnostics` (implementation in `diagnostics.blood`; tests in `diagnostics_tests.blood`).

@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.agent` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Tool registry, agent loop, governance and guardrails.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-agent` (implementation in `governance.blood`, `guardrails.blood`, `history.blood`, `registry.blood`, `runner.blood`, `schema.blood`, `structured.blood`, `types.blood`; tests in `governance_tests.blood`, `guardrails_tests.blood`, `history_tests.blood`, `registry_tests.blood`, `runner_tests.blood`, `schema_tests.blood`, `structured_tests.blood`, `types_tests.blood`).
-
 ## Public API
 
 ### Messages and tools (`types.blood`, `registry.blood`, `schema.blood`)
@@ -290,3 +282,7 @@ blood test --engine vm packages/artery-agent
 
 The suite is pure (no `dbg`, no host services) and currently has 73 tests passing
 on both native and VM engines.
+
+## Module layout
+
+Package `artery-agent` (implementation in `governance.blood`, `guardrails.blood`, `history.blood`, `registry.blood`, `runner.blood`, `schema.blood`, `structured.blood`, `types.blood`; tests in `governance_tests.blood`, `guardrails_tests.blood`, `history_tests.blood`, `registry_tests.blood`, `runner_tests.blood`, `schema_tests.blood`, `structured_tests.blood`, `types_tests.blood`).

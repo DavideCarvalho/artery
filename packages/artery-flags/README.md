@@ -44,7 +44,7 @@ and returns `hash % BUCKET_COUNT`. `pick_variant` walks arms in order, accumulat
 positive weight returns `Option.None`.
 
 > `BUCKET_COUNT` is **10 000**, matching the TypeScript source and its tests (boundary and
-> quartile expectations). The initial brief mentioned 100 000; the port follows the TS engine.
+> quartile expectations).
 
 ### Value model (`value.blood`)
 

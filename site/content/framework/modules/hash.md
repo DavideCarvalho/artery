@@ -1,10 +1,6 @@
-> **Built into Artery.** `artery.hash` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Password hashing, verification and rehash checks.
-
 > **Warning:** this package calls Blood's `std.crypto` module (Argon2, SHA-256/HMAC,
 > constant-time compare). Blood is pre-alpha and `std.crypto` is **unaudited**.
 > Do not use this package in production.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
 
 ## Public API
 
@@ -188,3 +184,7 @@ blood lint packages/artery-hash
 27 tests pass natively (0 refused). Under `--engine vm`, tests touching
 `std.crypto`, randomness or host effects are refused by the VM engine
 (`host effects require native execution`); the remaining pure tests pass.
+
+## Module layout
+
+Package `artery-hash` (implementation in `hash.blood`; tests in `hash_tests.blood`).

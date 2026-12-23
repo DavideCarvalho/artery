@@ -1,15 +1,7 @@
-> **Built into Artery.** `artery.crypto` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Versioned keys, encrypt/sign/HMAC and sealed envelopes.
-
 > **Warning:** Blood's `std.crypto` implementation is **unaudited pre-alpha** software, and
 > this package is an early port built on it. Do not use it to protect production secrets
 > until both the language runtime's cryptography and this package have been independently
 > reviewed.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-crypto` (implementation in `crypto.blood`; tests in `crypto_tests.blood`).
 
 ## Tests
 
@@ -293,3 +285,7 @@ wave (core library only):
   `CryptoServer` directly with an explicit actor/capabilities/seed and `now_ms`.
 - Exact AdonisJS ciphertext payload compatibility (this package uses the documented
   `artery:ct1` / `artery:pk1` formats above).
+
+## Module layout
+
+Package `artery-crypto` (implementation in `crypto.blood`; tests in `crypto_tests.blood`).

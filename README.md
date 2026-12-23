@@ -6,8 +6,11 @@ flags, authorization, configuration, resilience, durable workflows, payments,
 media, CMS, collaboration, agents, Sail and the Telescope observability stack —
 all written natively in Blood and all sharing one event bus.
 
-Events are not an add-on package and not something you opt into. Every module
-emits an event for what it does on `artery:<module>:<event>` (and `:start` /
+> **Status.** The bus is implemented in `artery.diagnostics`. The other modules
+> have reserved channels but do not publish on them yet.
+
+Events are not an add-on package and not something you opt into. By design,
+every module emits an event for what it does on `artery:<module>:<event>` (and `:start` /
 `:end` / `:error` for spans), and **anyone who wants to can read them**:
 Diagnostics, Telescope, an audit log, a metrics exporter or a test double are
 all just `Handler`s on the same bus.
@@ -146,11 +149,12 @@ node site/serve.mjs          # preview at http://127.0.0.1:4173/
   `site/content/framework/events.md`, `site/content/framework/modules.md` are
   written by hand.
 - The social card is `site/og-card.html`, rendered to
-  `site/assets/img/card.png` (1200x630) with headless Chrome:
+  `site/assets/img/card.jpg` (1200x630) with headless Chrome:
 
 ```sh
 google-chrome --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
-  --window-size=1200,630 --screenshot=site/assets/img/card.png "file://$PWD/site/og-card.html"
+  --window-size=1200,630 --screenshot=/tmp/card.png "file://$PWD/site/og-card.html"
+magick /tmp/card.png -quality 86 site/assets/img/card.jpg
 ```
 
 Push to `main` and the `Deploy Artery site to GitHub Pages` workflow runs

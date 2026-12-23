@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.payments` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Money, customers, subscriptions, invoices and webhooks.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-payments` (implementation in `domain.blood`, `driver.blood`, `managed.blood`, `manager.blood`, `money.blood`, `period.blood`, `webhook.blood`; tests in `lifecycle_tests.blood`, `manager_tests.blood`, `money_tests.blood`, `store_tests.blood`, `webhook_tests.blood`).
-
 ## Quick start
 
 ```blood
@@ -298,3 +290,7 @@ blood check
 In this package: 62 tests across five test files, 0 lint findings, `blood check` ok
 (see the package delivery notes for isolated-workspace verification when a sibling package blocks
 workspace-wide commands).
+
+## Module layout
+
+Package `artery-payments` (implementation in `domain.blood`, `driver.blood`, `managed.blood`, `manager.blood`, `money.blood`, `period.blood`, `webhook.blood`; tests in `lifecycle_tests.blood`, `manager_tests.blood`, `money_tests.blood`, `store_tests.blood`, `webhook_tests.blood`).

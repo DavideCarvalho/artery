@@ -33,6 +33,7 @@ if (!existsSync(ROOT)) {
 const server = createServer((req, res) => {
   let pathname
   try { pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname) } catch { pathname = '/' }
+  pathname = pathname.replace(/^\/artery\//, '/') // same base path as GitHub Pages
   const rel = normalize(pathname).replace(/^(\.\.[/\\])+/, '').replace(/^[/\\]+/, '')
   let file = join(ROOT, rel)
   if (!file.startsWith(ROOT)) { res.writeHead(403); res.end('Forbidden'); return }

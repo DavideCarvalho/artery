@@ -14,13 +14,13 @@ exact list of what was intentionally left out.
 
 Each module page follows the same structure:
 
-- **Module layout** — the files that make up the package (implementation and tests).
 - **Public API** — signatures as they exist in Blood (`blood map --sig '<ns>.*'`
   prints the live version).
 - **Behaviour** — the details that matter: ordering, error variants, limits,
   round-tripping.
 - **Deliberately left out** — transports, databases, dashboards, vendor SDKs and anything
   else that needs a host or a network, so you know exactly what is built in.
+- **Module layout** — the files that make up the package (implementation and tests).
 
 ## Design rules shared by every module
 
@@ -30,5 +30,5 @@ Each module page follows the same structure:
 | **Explicit randomness** | Nonces, seeds and ids come from the caller, so tests are deterministic. |
 | **Traits for pluggable stores** | A contract (`Store`, `Disk`, `Driver`, `Repository`) plus an in-memory implementation; swap the implementation, keep the logic. |
 | **Typed errors** | Each module has one error enum with `fail`-compatible variants and `?` propagation. |
-| **Events built in** | Modules publish typed events for the operations they perform (`artery:<module>:<event>`). |
+| **Events built in** | Each module has reserved channels (`artery:<module>:<event>`). Publishing on them is [in progress](/docs/events/). |
 | **Honest omissions** | Network transports, ORM/Redis/Lucid stores, React dashboards and vendor drivers are documented as left out rather than stubbed. |

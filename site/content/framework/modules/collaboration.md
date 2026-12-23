@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.collaboration` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Documents, access rules, versions, comments and presence.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-collaboration` (implementation in `auth.blood`, `comments.blood`, `documents.blood`, `presence.blood`, `storage.blood`, `types.blood`; tests in `collaboration_tests.blood`).
-
 ## Public API
 
 | TypeScript | Blood |
@@ -122,3 +114,7 @@ rather than through the async storage interface.
 blood test packages/artery-collaboration
 blood test --engine vm packages/artery-collaboration
 ```
+
+## Module layout
+
+Package `artery-collaboration` (implementation in `auth.blood`, `comments.blood`, `documents.blood`, `presence.blood`, `storage.blood`, `types.blood`; tests in `collaboration_tests.blood`).

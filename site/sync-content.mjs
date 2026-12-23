@@ -87,14 +87,9 @@ function presentAsBuiltIn(body, m) {
     }
   }
 
-  const intro = [
-    '> **Built into Artery.** `' + m.ns + '` is not a separate library to install or version: it ships inside Artery, the framework for Blood. ' + m.blurb,
-    '',
-    callouts,
-    callouts ? '' : null,
-    'Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module\'s contracts.',
-    '',
-  ].filter((x) => x !== null).join('\n')
+  // The page header (title, blurb, namespace, package) is rendered by build.mjs
+  // from index.json, so only real callouts survive from the preface.
+  const intro = callouts ? callouts + '\n' : ''
 
   const renames = [
     [/^##\s+(Source|Files|Package)\b.*$/i, '## Module layout'],
@@ -129,15 +124,15 @@ function presentAsBuiltIn(body, m) {
       }
       out.push(renamed)
       if (isLayout) {
-        out.push('')
-        out.push(layout)
-        out.push('')
+        out.pop()
         skippingLayout = true
       }
       continue
     }
     out.push(line)
   }
+  // File layout is reference trivia: it closes the page instead of opening it.
+  out.push('', '## Module layout', '', layout, '')
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n'
 }
 
@@ -156,7 +151,7 @@ for (const m of modules) {
   body = body.replace(/`\/home\/dudousxd\/personal\/oss\/adonis-blood\/([^`]+)`/g, '`$1`')
   const out = join(moduleDir, `${m.id}.md`)
   writeFileSync(out, body)
-  index.push({ id: m.id, title: m.title, group: m.group, ns: m.ns, blurb: m.blurb })
+  index.push({ id: m.id, title: m.title, group: m.group, ns: m.ns, folder: m.folder, blurb: m.blurb })
 }
 writeFileSync(join(moduleDir, 'index.json'), JSON.stringify(index, null, 2) + '\n')
 console.log(`synced ${index.length} built-in modules -> ${resolve(moduleDir)}`)
