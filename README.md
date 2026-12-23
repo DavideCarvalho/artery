@@ -59,6 +59,7 @@ packages/
   artery-broadcast/          artery.broadcast           topics, permissions and replay
   artery-sse/                artery.sse                 server-sent events
   artery-websocket/          artery.websocket           WebSocket
+  artery-api/                artery.api                 the libraries over REST and GraphQL
   artery-graphql/            artery.graphql             a GraphQL API from structs and services
   artery-http/               artery.http                router, request/response, middleware
   artery-inertia/            artery.inertia             Inertia.js pages, partial reloads, deferred props
@@ -150,6 +151,7 @@ which includes every test that records events.
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
 | GraphQL | `artery.graphql` | 86 | 83, 3 refused | 0 | subscriptions, interfaces and unions from derives, uploads |
+| Library API | `artery.api` | 5 | 0 | 0 | writes, CORS, an OpenAPI page |
 | MCP | `artery.mcp` | 43 | 41, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 14 | 14 | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 52 | 48, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |

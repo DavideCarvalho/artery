@@ -7,7 +7,7 @@ const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/i
 const NEEDS = [
   ['A database', ['orm', 'config-sql']],
   ['A server', ['server', 'http', 'inertia']],
-  ['An API', ['graphql', 'filter']],
+  ['An API', ['graphql', 'api', 'filter']],
   ['Login', ['authkit', 'session', 'hash']],
   ['Permissions', ['authz']],
   ['Payments', ['payments']],
