@@ -9,21 +9,23 @@ retries.
 
 ## Install
 
-```sh
-blood pkg add github:DavideCarvalho/artery@v0.8.0 --name artery.ai.openai --path packages/artery-ai-openai
-blood pkg add http
-```
+It is not part of the `artery` package, because it needs the network. In `package.blood`, then run
+`blood pkg lock`:
 
-Your program needs both: this package, and `http` to provide a client. In `package.blood`, both
-take `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` on their `Dep`. In
-`workspace.blood`:
-
-```text
-grants: [
-    Grant { via: ["http", "schedule"], caps: [.Clock] }
-    Grant { via: ["http", "tls"], caps: [.Fs] }
-    Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-]
+```blood
+Package {
+    name: "app"
+    deps: [
+        Dep { name: "artery.ai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery-ai" } }
+        Dep { name: "artery.ai.openai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery-ai-openai" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
 ```
 
 ## Usage
