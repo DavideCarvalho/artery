@@ -64,6 +64,16 @@ semantics** faithfully, do not invent a different behaviour.
    borrowed parameter needs `.clone()`, or return `view str` when lifetime is
    obvious. `Vec.push` takes ownership (`push(x)` / `push(x.clone())`).
 
+Traps met by `artery.state`:
+
+- The failures a closure forwards are not a generic parameter: write `fn f<T>(body: () -> T fails E)
+  -> T fails { E }`. With `<T, E>` every call is refused for its type arguments.
+- A generic function that returns what its closure made needs `() -> T from {}`, or a closure
+  that captures a parameter is refused (`view_escapes`).
+- Under `sql.sqlite`, SQLite's `'now'` stays at one moment (seen on 0.0.19): bind the time.
+- The bundled SQLite refused a subquery inside `VALUES`, and reads a whole table for
+  `IN (SELECT ..)`.
+
 ## Events
 
 Every module publishes what it does through the `Events` service of

@@ -1,5 +1,7 @@
 # artery.limiter
 
+Limits that every process shares and that survive a restart: [`artery.state`](../artery-state).
+
 Blood port of `@adonisjs/limiter` (and the `rate-limiter-flexible` memory
 semantics it wraps).
 

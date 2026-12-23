@@ -1,0 +1,143 @@
+namespace artery.state
+
+/// Values that several processes share and that outlive them.
+///
+/// Controllers call `Cache.remember` and its neighbours; the operations here are what a
+/// store implements. Layers: `Cache.Sql` and `Cache.Memory`.
+pub service Cache {
+    /// The value under `key`, or the right to compute it. A store that finds another
+    /// caller computing answers the old value, or waits up to `lease_ms`.
+    fn begin(key: str, tags: [str], lease_ms: u64) -> Begun fails { artery.Failure }
+    /// Store what was computed, unless the key was forgotten or taken over meanwhile.
+    fn fill(key: str, token: str, value: str, ttl_ms: u64, stale_ms: u64) -> bool fails { artery.Failure }
+    /// Give up computing, so that the next caller can try at once.
+    fn abandon(key: str, token: str) -> () fails { artery.Failure }
+    fn read(key: str) -> Option<str> fails { artery.Failure }
+    fn write(key: str, value: str, ttl_ms: u64, tags: [str]) -> () fails { artery.Failure }
+    fn drop_key(key: str) -> () fails { artery.Failure }
+    fn drop_tag(tag: str) -> u64 fails { artery.Failure }
+    fn drop_all() -> () fails { artery.Failure }
+}
+
+/// What `Cache.begin` answers.
+pub enum Begun {
+    /// A stored value, fresh or old while somebody else computes a new one.
+    Hit(str)
+    /// Compute it, then `fill` or `abandon` with this token.
+    Mine(str)
+    /// The other caller took longer than the lease: compute, and store nothing.
+    Bypass
+}
+
+/// How long one caller may take to compute a value before another one starts too.
+pub const COMPUTE_LEASE_MS: u64 = 30_000
+
+/// The longest an expired value is still served while somebody computes the new one.
+pub const STALE_MS: u64 = 60_000
+
+/// No time to live, window or lease is longer than about 300 years, so that adding one to the
+/// time stays a number every database holds.
+fn milliseconds(seconds: u64) -> u64 { std.num.min<u64>(seconds, 10_000_000_000) * 1000 }
+
+fn cache_event(event: str, key: str) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("cache", event, .None) { => [artery.diagnostics.text("key", key)] }
+}
+
+/// The value stored under `key`, or what `make` answers, stored for `ttl_s` seconds.
+///
+/// ```blood
+/// let posts = artery.state.Cache.remember("posts", 60, { => Post.newest(20)? })?
+/// ```
+///
+/// Among all processes on the same database one computes. While it does, the others get
+/// the value that just expired, if it did so less than a minute (or `ttl_s`) ago, and wait
+/// for it otherwise. A failure of `make` is passed on and nothing is stored.
+pub fn Cache.remember<T: std.Json>(key: str, ttl_s: u64, make: () -> T from {} fails E) -> T
+    needs { Cache, artery.diagnostics.Events } fails { E, artery.Failure } {
+    let none: Vec<str> = []
+    Cache.remember_tagged(key, ttl_s, none.view_of(), { => make()? })?
+}
+
+/// `remember`, with tags: `Cache.forget_tag` removes every value stored with one.
+pub fn Cache.remember_tagged<T: std.Json>(key: str, ttl_s: u64, tags: [str], make: () -> T from {} fails E) -> T
+    needs { Cache, artery.diagnostics.Events } fails { E, artery.Failure } {
+    let ttl_ms = milliseconds(ttl_s)
+    // A second round only after a stored value that no longer reads as `T`.
+    for round in 0..2 {
+        match Cache.begin(key, tags, COMPUTE_LEASE_MS)? {
+            .Hit(text) => {
+                let read: Result<T, std.json.Bad> = try std.json.decode<T>(text)
+                if read is .Ok(value) {
+                    cache_event("hit", key)
+                    return move value
+                }
+                if round == 0 { Cache.drop_key(key)? }
+            }
+            .Mine(token) => {
+                cache_event("miss", key)
+                errdefer give_back(key, token)
+                let made = make()?
+                if Cache.fill(key, token, std.json.encode(made), ttl_ms, std.num.min<u64>(ttl_ms, STALE_MS))? {
+                    cache_event("set", key)
+                }
+                return made
+            }
+            .Bypass => break
+        }
+    }
+    cache_event("miss", key)
+    make()?
+}
+
+fn give_back(key: str, token: str) -> () needs { Cache } {
+    // The failure that brought us here is the one to report; the claim also ends by itself.
+    let given: Result<(), artery.Failure> = try Cache.abandon(key, token)
+    let _ = given.is_ok()
+}
+
+/// The value stored under `key` that has not expired. One that no longer reads as `T` is
+/// `.None`.
+pub fn Cache.get<T: std.Json>(key: str) -> Option<T> needs { Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    if Cache.read(key)? is .Some(text) {
+        let read: Result<T, std.json.Bad> = try std.json.decode<T>(text)
+        if read is .Ok(value) {
+            cache_event("hit", key)
+            return .Some(move value)
+        }
+    }
+    cache_event("miss", key)
+    .None
+}
+
+/// Store a value for `ttl_s` seconds, in place of what was there.
+pub fn Cache.put<T: std.Json>(key: str, ttl_s: u64, value: T) -> () needs { Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    let none: Vec<str> = []
+    Cache.write(key, std.json.encode(value), milliseconds(ttl_s), none.view_of())?
+    cache_event("set", key)
+}
+
+/// `put`, with tags.
+pub fn Cache.put_tagged<T: std.Json>(key: str, ttl_s: u64, tags: [str], value: T) -> ()
+    needs { Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    Cache.write(key, std.json.encode(value), milliseconds(ttl_s), tags)?
+    cache_event("set", key)
+}
+
+/// Remove one value. A computation of it that is under way stores nothing.
+pub fn Cache.forget(key: str) -> () needs { Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    Cache.drop_key(key)?
+    cache_event("forget", key)
+}
+
+/// Remove every value stored with `tag`, and those being computed with it. Call it after the
+/// change that made them old is committed.
+pub fn Cache.forget_tag(tag: str) -> u64 needs { Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    let removed = Cache.drop_tag(tag)?
+    artery.diagnostics.emit("cache", "forget", .None) { => [artery.diagnostics.text("tag", tag), artery.diagnostics.uint("removed", removed)] }
+    removed
+}
+
+/// Remove everything.
+pub fn Cache.clear() -> () needs { Cache } fails { artery.Failure } {
+    Cache.drop_all()?
+}

@@ -1,0 +1,243 @@
+namespace artery.state
+
+/// Sessions kept on the server, in a cookie that only names them. The store keeps the
+/// SHA-256 of the name, so reading the database gives nobody a session.
+///
+/// Controllers call `Sessions.open`, `Sessions.sign_in` and `Sessions.reply`. Layers:
+/// `Sessions.Sql` and `Sessions.Memory`.
+pub service Sessions {
+    fn settings() -> SessionSettings
+    /// A new random session id: 256 bits in hexadecimal.
+    fn mint() -> str fails { artery.Failure }
+    fn find(hash: str) -> Option<Found> fails { artery.Failure }
+    fn insert(hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> () fails { artery.Failure }
+    /// False when the session is gone, and then nothing is written.
+    fn update(hash: str, data: str, user: str, ttl_ms: u64) -> bool fails { artery.Failure }
+    /// Give a session another id. False when the old one is gone, and then nothing is written.
+    fn move_to(old: str, hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> bool fails { artery.Failure }
+    fn extend(hash: str, ttl_ms: u64) -> () fails { artery.Failure }
+    fn drop_one(hash: str) -> bool fails { artery.Failure }
+    fn drop_user(user: str) -> u64 fails { artery.Failure }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SessionSettings {
+    /// A session not used for this long ends.
+    pub ttl_s: u64 = 7200
+    /// A session ends this long after it began, however much it is used.
+    pub max_s: u64 = 2_592_000
+    /// The cookie is `__Host-session; Secure`. Turn off only for plain HTTP on your machine,
+    /// where it is `session`.
+    pub secure: bool = true
+}
+
+/// A stored session.
+pub struct Found {
+    pub data: str
+    pub left_ms: u64
+}
+
+/// The header of a request that holds the cookies, to name in a controller.
+///
+/// ```blood
+/// fn log_in(headers: artery.state.Cookies, body: Credentials) -> artery.Reply<Me> fails { artery.Failure }
+/// ```
+@derive(artery.Input)
+pub struct Cookies {
+    pub cookie: str = ""
+}
+
+/// The session data key that names who is signed in.
+const USER_KEY: str = "user_id"
+
+fn cookie_name(settings: SessionSettings) -> str {
+    if settings.secure { "__Host-session" } else { "session" }
+}
+
+/// The id in a `Cookie` header, when it has the shape of one of ours.
+fn read_cookie(header: str, settings: SessionSettings) -> Option<str> {
+    let name = cookie_name(settings)
+    for part in header.split(";") {
+        let pair: str = part.trim().clone()
+        let at: u64 = pair.find("=") ?? 0
+        if at == 0 || pair[0..at].clone() != name { continue }
+        let value: str = pair[at + 1..pair.len()].clone()
+        if value.len() != 64 { return .None }
+        for c in value.chars() {
+            if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return .None }
+        }
+        return .Some(value)
+    }
+    .None
+}
+
+fn set_cookie(id: str, max_age: u64, settings: SessionSettings) -> str {
+    let secure = if settings.secure { "; Secure" } else { "" }
+    "${cookie_name(settings)}=$id; Path=/; Max-Age=$max_age; HttpOnly; SameSite=Lax$secure"
+}
+
+fn hashed(id: str) -> str {
+    let bytes = std.bytes.of_str(id)
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+fn session_event(event: str) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("session", event, .None) { => [] }
+}
+
+fn stored_data(text: str) -> Option<Map<str, std.json.Value>> {
+    let read: Result<artery.session.SessionRecord, artery.session.SessionError> = try artery.session.decode_record(text)
+    match read {
+        .Ok(record) => .Some(record.data.clone())
+        .Err(_) => .None
+    }
+}
+
+/// The session of this request: the stored one its cookie names, or a new empty one. An id
+/// that is not stored is never taken over.
+///
+/// Opening keeps a stored session alive. A new one is stored only by `save` or `reply`, and
+/// only when something was put in it.
+pub fn Sessions.open(headers: Cookies) -> artery.session.Session needs { Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    let settings = Sessions.settings()
+    let ttl_ms = milliseconds(settings.ttl_s)
+    if read_cookie(headers.cookie, settings) is .Some(id) {
+        let hash = hashed(id)
+        if Sessions.find(hash)? is .Some(found) {
+            if stored_data(found.data) is .Some(data) {
+                // Not written on every request: only when a tenth of the time has gone.
+                if found.left_ms < ttl_ms - ttl_ms / 10 { Sessions.extend(hash, ttl_ms)? }
+                session_event("loaded")
+                return artery.session.Session.restore(id, data, .Some(ttl_ms))
+            }
+        }
+        session_event("invalid")
+    }
+    let id = Sessions.mint()?
+    let session = artery.session.Session.create(id)
+    session.ttl_ms = .Some(ttl_ms)
+    session_event("created")
+    session
+}
+
+fn user_in(data: Map<str, std.json.Value>) -> str {
+    if data.get_cloned(USER_KEY) is .Some(.Str { value }) { return value.clone() }
+    ""
+}
+
+/// Who is signed in.
+pub fn Sessions.user(session: artery.session.Session) -> Option<str> {
+    let read: Result<Option<std.json.Value>, artery.session.SessionError> = try artery.session.Session.get_option(session, USER_KEY)
+    if read is .Ok(value) {
+        if value is .Some(.Str { value }) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+/// Who is signed in, or `Unauthorized` (401).
+pub fn Sessions.require_user(session: artery.session.Session) -> str fails { artery.Failure } {
+    match Sessions.user(session) {
+        .Some(user) => user
+        .None => fail artery.Failure.Unauthorized { message: "sign in first" }
+    }
+}
+
+/// Sign `user` in: the session gets a new id, so that one planted before is worthless, and
+/// what another user left in it is removed. The old one ends at once. `save` or `reply`
+/// after this.
+pub fn Sessions.sign_in(mut session: artery.session.Session, user: str) -> ()
+    needs { Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    if user.is_empty() { fail artery.Failure.Broken }
+    if session.id_from_cookie is .Some(old) {
+        let _ = Sessions.drop_one(hashed(old))?
+        session_event("rotated")
+    }
+    if Sessions.user(session) is .Some(before) {
+        if before != user { artery.state.clear_values(mut session)? }
+    }
+    let id = Sessions.mint()?
+    session.regenerate_with(id)
+    // From here it is a new session: it is inserted, not moved.
+    session.id_from_cookie = .None
+    put_user(mut session, user)?
+}
+
+fn clear_values(mut session: artery.session.Session) -> () fails { artery.Failure } {
+    let done: Result<(), artery.session.SessionError> = try artery.session.Session.clear(mut session)
+    if done.is_err() { fail artery.Failure.Broken }
+}
+
+fn put_user(mut session: artery.session.Session, user: str) -> () fails { artery.Failure } {
+    let done: Result<(), artery.session.SessionError> = try artery.session.Session.put(mut session, USER_KEY, artery.session.json_str(user))
+    if done.is_err() { fail artery.Failure.Broken }
+}
+
+/// End this session, at once. `reply` also removes the cookie.
+pub fn Sessions.sign_out(mut session: artery.session.Session) -> ()
+    needs { Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    if session.id_from_cookie is .Some(old) {
+        if Sessions.drop_one(hashed(old))? { session_event("destroyed") }
+    }
+    session.discard()
+}
+
+/// End every session of `user`, on every machine. A request of theirs that is under way
+/// cannot bring one back. Answers how many ended.
+pub fn Sessions.sign_out_everywhere(user: str) -> u64 needs { Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    if user.is_empty() { return 0 }
+    let ended = Sessions.drop_user(user)?
+    artery.diagnostics.emit("session", "destroyed", .None) { => [artery.diagnostics.uint("count", ended)] }
+    ended
+}
+
+/// Store what changed. Answers the `set-cookie` header to send, when there is one.
+///
+/// Two requests of one session at once: the one that saves last wins.
+pub fn Sessions.save(mut session: artery.session.Session) -> Option<str>
+    needs { Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    let settings = Sessions.settings()
+    let ttl_ms = milliseconds(settings.ttl_s)
+    let max_ms = milliseconds(settings.max_s)
+    let commit = session.commit(0)
+    let data = artery.session.encode_record(artery.session.SessionRecord { data: commit.data.clone(), expires_at: .None })
+    let user = user_in(commit.data)
+    let gone = set_cookie("", 0, settings)
+    let fresh = set_cookie(commit.id, settings.max_s, settings)
+    match commit.action {
+        .None => .None
+        .Touched => .None
+        .Written => {
+            if session.id_from_cookie is .None {
+                Sessions.insert(hashed(commit.id), data, user, ttl_ms, max_ms)?
+                return .Some(fresh)
+            }
+            if Sessions.update(hashed(commit.id), data, user, ttl_ms)? { .None } else { .Some(gone) }
+        }
+        .Migrated => {
+            let old: str = session.id_from_cookie.clone() ?? ""
+            if Sessions.move_to(hashed(old), hashed(commit.id), data, user, ttl_ms, max_ms)? {
+                session_event("rotated")
+                .Some(fresh)
+            } else {
+                .Some(gone)
+            }
+        }
+        .Discarded => {
+            if session.id_from_cookie is .Some(old) {
+                if Sessions.drop_one(hashed(old))? { session_event("destroyed") }
+                return .Some(gone)
+            }
+            .None
+        }
+    }
+}
+
+/// `value` as the answer of an action, with the session saved and its cookie set.
+pub fn Sessions.reply<T>(move value: T, mut session: artery.session.Session) -> artery.Reply<T>
+    needs { Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    let reply = artery.Reply.new<T>(move value)
+    match Sessions.save(mut session)? {
+        .Some(cookie) => reply.header("set-cookie", cookie)
+        .None => move reply
+    }
+}

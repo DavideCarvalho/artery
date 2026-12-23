@@ -1,0 +1,566 @@
+namespace artery.state
+
+// The same behaviour in memory, on SQLite and, with `PG_URL`, on PostgreSQL.
+
+struct Boom { why: str }
+
+fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+fn refused(result: Result<(), artery.Failure>) -> u64 {
+    match result {
+        .Err(.TooMany { retry_after, .. }) => retry_after
+        _ => 999
+    }
+}
+
+fn conflicted<T>(result: Result<T, artery.Failure>) -> bool {
+    match result {
+        .Err(.Conflict { .. }) => true
+        _ => false
+    }
+}
+
+fn counted_make(runs: std.sync.Atomic<u64>) -> u64 { runs.fetch_add(1, .Relaxed) + 1 }
+
+fn boom() -> u64 fails { Boom } { fail Boom { why: "no" } }
+
+fn check_cache() -> () needs { Cache, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    let runs = std.sync.Atomic.new<u64>(0)
+    assert Cache.remember("a", 60, { => counted_make(runs) })? == 1
+    assert Cache.remember("a", 60, { => counted_make(runs) })? == 1
+    assert Cache.get<u64>("a")? == .Some(1)
+    Cache.forget("a")?
+    assert Cache.get<u64>("a")? == .None
+    assert Cache.remember("a", 60, { => counted_make(runs) })? == 2
+
+    // Tags.
+    let posts: Vec<str> = ["posts"]
+    let both: Vec<str> = ["posts", "users"]
+    Cache.put_tagged("one", 60, posts.view_of(), 1u64)?
+    Cache.put_tagged("two", 60, both.view_of(), 2u64)?
+    Cache.put("three", 60, 3u64)?
+    assert Cache.forget_tag("posts")? == 2
+    assert Cache.get<u64>("one")? == .None && Cache.get<u64>("two")? == .None
+    assert Cache.get<u64>("three")? == .Some(3)
+    assert Cache.forget_tag("users")? == 0
+
+    // What is computed while its tag or key is forgotten is not stored.
+    let during: u64 = Cache.remember_tagged("late", 60, posts.view_of(), { => forget_then(7)? })?
+    assert during == 7
+    assert Cache.get<u64>("late")? == .None
+    assert Cache.remember("gone", 60, { => forget_key_then("gone")? })? == 8
+    assert Cache.get<u64>("gone")? == .None
+
+    // A failure stores nothing, and the next caller computes at once.
+    let failed: u64 = try { Cache.remember("bad", 60, { => boom()? })? } catch { Boom { .. } => 0, _ => ? }
+    assert failed == 0
+    assert Cache.remember("bad", 60, { => 5u64 })? == 5
+
+    // A stored value of another shape is computed again.
+    Cache.put("shape", 60, "text")?
+    assert Cache.remember("shape", 60, { => 9u64 })? == 9
+    assert Cache.get<u64>("shape")? == .Some(9)
+
+    // Expiry.
+    let none: Vec<str> = []
+    Cache.write("short", "1", 40, none.view_of())?
+    assert Cache.get<u64>("short")? == .Some(1)
+    pause(70)
+    assert Cache.get<u64>("short")? == .None
+    Cache.clear()?
+    assert Cache.get<u64>("three")? == .None
+}
+
+fn forget_then(n: u64) -> u64 needs { Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    let _ = Cache.forget_tag("posts")?
+    n
+}
+
+fn forget_key_then(key: str) -> u64 needs { Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    Cache.forget(key)?
+    8
+}
+
+fn token_of(begun: Begun) -> str {
+    match begun {
+        .Mine(token) => token.clone()
+        _ => ""
+    }
+}
+
+fn hit_of(begun: Begun) -> str {
+    match begun {
+        .Hit(value) => value.clone()
+        _ => "not a hit"
+    }
+}
+
+/// The protocol under `remember`: who computes, who is served the old value, who waits.
+fn check_one_computes() -> () needs { Cache, std.sys.Clock } fails { artery.Failure } {
+    let none: Vec<str> = []
+    let first = token_of(Cache.begin("k", none.view_of(), 5_000)?)
+    assert !first.is_empty()
+    // Nothing stored yet: another caller waits its lease out, then computes without storing.
+    assert Cache.begin("k", none.view_of(), 60)? is .Bypass
+    assert Cache.fill("k", first, "old", 30, 10_000)?
+    assert hit_of(Cache.begin("k", none.view_of(), 5_000)?) == "old"
+    pause(60)
+    let second = token_of(Cache.begin("k", none.view_of(), 5_000)?)
+    assert !second.is_empty()
+    assert hit_of(Cache.begin("k", none.view_of(), 5_000)?) == "old"
+    assert Cache.fill("k", second, "new", 10_000, 10_000)?
+    assert hit_of(Cache.begin("k", none.view_of(), 5_000)?) == "new"
+    assert !Cache.fill("k", second, "again", 10_000, 10_000)?
+
+    // Given up: the next one computes at once.
+    let third = token_of(Cache.begin("m", none.view_of(), 5_000)?)
+    Cache.abandon("m", third)?
+    assert !token_of(Cache.begin("m", none.view_of(), 5_000)?).is_empty()
+
+    // A caller that stalls past its lease is replaced, and may not store.
+    let stalled = token_of(Cache.begin("s", none.view_of(), 30)?)
+    pause(60)
+    let taker = token_of(Cache.begin("s", none.view_of(), 5_000)?)
+    assert !taker.is_empty()
+    assert !Cache.fill("s", stalled, "late", 10_000, 0)?
+    assert Cache.fill("s", taker, "right", 10_000, 0)?
+}
+
+fn check_limits() -> () needs { Limit, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    for _ in 0..3 { Limit.allow("comment:1", 3, 60)? }
+    let after: Result<(), artery.Failure> = try Limit.allow("comment:1", 3, 60)
+    assert refused(after) == 60
+    Limit.allow("comment:2", 3, 60)?
+    let stands = Limit.status("comment:1", 3)?
+    assert stands.consumed == 4 && stands.remaining == 0
+    Limit.reset("comment:1")?
+    Limit.allow("comment:1", 3, 60)?
+    assert Limit.status("comment:1", 3)?.remaining == 2
+    assert Limit.status("nobody", 3)?.remaining == 3
+
+    // The window ends.
+    assert Limit.count("w", 1, 1, 40, 0)?.hits == 1
+    assert Limit.count("w", 1, 1, 40, 0)?.hits == 2
+    pause(70)
+    assert Limit.count("w", 1, 1, 40, 0)?.hits == 1
+    // Going over blocks for longer than the window, once: asking again does not push it out.
+    assert Limit.count("b", 1, 1, 40, 5_000)?.left_ms <= 40
+    let blocked = Limit.count("b", 1, 1, 40, 5_000)?
+    assert blocked.left_ms > 4_000
+    pause(70)
+    let still = Limit.count("b", 1, 1, 40, 5_000)?
+    assert still.hits == 3 && still.left_ms < blocked.left_ms
+    assert Limit.count("c", 9, 1, 40, 5_000)?.left_ms > 4_000
+}
+
+fn check_locks() -> () needs { Lock, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    let runs = std.sync.Atomic.new<u64>(0)
+    assert Lock.hold("invoice:7", { => counted_make(runs) })? == 1
+    assert Lock.hold("invoice:7", { => counted_make(runs) })? == 2
+
+    let first = Lock.acquire("a", 30, 0)?
+    let again: Result<Held, artery.Failure> = try Lock.acquire("a", 30, 0)
+    assert conflicted(again)
+    assert Lock.release(first)?
+    assert !Lock.release(first)?
+    let second = Lock.acquire("a", 30, 0)?
+    assert second.fence > first.fence
+    assert Lock.release(second)?
+
+    // A failing body releases.
+    let failed: u64 = try { Lock.hold("f", { => boom()? })? } catch { Boom { .. } => 0, _ => ? }
+    assert failed == 0
+    assert Lock.release(Lock.acquire("f", 30, 0)?)?
+
+    // A holder that stalls past its lease.
+    let stalled: Option<Held> = Lock.take("s", 30, 0)?
+    pause(60)
+    let taker: Option<Held> = Lock.take("s", 10_000, 0)?
+    assert stalled.is_some() && taker.is_some()
+    if stalled is .Some(old) && taker is .Some(new) {
+        assert new.fence > old.fence
+        let renewed: Result<(), artery.Failure> = try Held.renew(old)
+        assert conflicted(renewed)
+        assert !Lock.release(old)?
+        Held.renew(new)?
+        assert Lock.release(new)?
+    }
+
+    // A lease that ran out with nobody waiting is still the holder's to renew.
+    let late: Option<Held> = Lock.take("l", 30, 0)?
+    pause(60)
+    if late is .Some(h) {
+        assert Lock.keep(h.key, h.owner, 10_000)?
+        assert Lock.take("l", 30, 0)?.is_none()
+        assert Lock.release(h)?
+    }
+
+    // Renewal keeps it.
+    let kept: Option<Held> = Lock.take("r", 150, 0)?
+    if kept is .Some(h) {
+        pause(90)
+        Held.renew(h)?
+        pause(90)
+        assert Lock.take("r", 30, 0)?.is_none()
+        assert Lock.release(h)?
+    }
+
+    // Waiting gets it when the lease ends.
+    assert Lock.take("x", 60, 0)?.is_some()
+    assert Lock.take("x", 60, 2_000)?.is_some()
+
+    let overrun: Result<u64, artery.Failure> = try overrun_lock()
+    assert conflicted(overrun)
+}
+
+/// A body that runs past its lease while another takes the lock hears of it at the end.
+fn overrun_lock() -> u64 needs { Lock, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    Lock.hold_for("o", 1, 0, { held => take_over(held.key)? })?
+}
+
+fn take_over(key: str) -> u64 needs { Lock, std.sys.Clock } fails { artery.Failure } {
+    pause(1_100)
+    let taken: Option<Held> = Lock.take(key, 10_000, 0)?
+    assert taken.is_some()
+    1
+}
+
+fn id_in(header: Option<str>) -> Cookies {
+    let text: str = header ?? ""
+    let end: u64 = text.find(";") ?? text.len()
+    Cookies { cookie: "other=1; ${text[0..end].clone()}" }
+}
+
+fn value(s: artery.session.Session, key: str) -> str {
+    let read: Result<Option<std.json.Value>, artery.session.SessionError> = try artery.session.Session.get_option(s, key)
+    if read is .Ok(found) {
+        if found is .Some(.Str { value }) { return value.clone() }
+    }
+    ""
+}
+
+fn put(mut s: artery.session.Session, key: str, text: str) {
+    let done: Result<(), artery.session.SessionError> = try artery.session.Session.put(mut s, key, artery.session.json_str(text))
+    assert done.is_ok()
+}
+
+fn visitor() -> Option<str> needs { Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    let session = Sessions.open(Cookies {})?
+    put(mut session, "cart", "3 books")
+    Sessions.save(mut session)?
+}
+
+fn signed_in(cookies: Cookies, user: str) -> Option<str> needs { Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    let session = Sessions.open(cookies)?
+    Sessions.sign_in(mut session, user)?
+    Sessions.save(mut session)?
+}
+
+fn check_sessions() -> () needs { Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    // An empty one is never stored.
+    let empty = Sessions.open(Cookies {})?
+    assert Sessions.save(mut empty)? == .None
+
+    let cookie: Option<str> = visitor()?
+    let header: str = cookie.clone() ?? ""
+    assert header.starts_with("__Host-session=") && header.contains("; HttpOnly; SameSite=Lax; Secure")
+    let cookies = id_in(cookie)
+    let session = Sessions.open(cookies)?
+    assert value(session, "cart") == "3 books" && Sessions.user(session) == .None
+    assert !session.is_fresh()
+    assert Sessions.save(mut session)? == .None
+
+    // An id we did not store is not taken over.
+    let planted = "__Host-session=0000000000000000000000000000000000000000000000000000000000000000"
+    let other = Sessions.open(Cookies { cookie: planted.clone() })?
+    assert other.is_fresh() && !planted.ends_with(other.id)
+
+    // Signing in changes the id; what was there stays, the old cookie is dead.
+    let after = id_in(signed_in(cookies, "7")?)
+    assert after.cookie != cookies.cookie
+    let ana = Sessions.open(after)?
+    assert Sessions.user(ana) == .Some("7") && value(ana, "cart") == "3 books"
+    assert Sessions.require_user(ana)? == "7"
+    assert Sessions.open(cookies)?.is_fresh()
+
+    // Another user on the same browser gets nothing of the first one.
+    let bob_cookies = id_in(signed_in(after, "8")?)
+    let bob = Sessions.open(bob_cookies)?
+    assert Sessions.user(bob) == .Some("8") && value(bob, "cart") == ""
+    assert Sessions.open(after)?.is_fresh()
+
+    // Sign out everywhere wins over a request that was already running.
+    let second = id_in(signed_in(Cookies {}, "8")?)
+    let running = Sessions.open(second)?
+    assert Sessions.sign_out_everywhere("8")? == 2
+    put(mut running, "cart", "late")
+    let told: str = Sessions.save(mut running)? ?? ""
+    assert told.contains("Max-Age=0")
+    assert Sessions.open(second)?.is_fresh() && Sessions.open(bob_cookies)?.is_fresh()
+
+    // Sign out.
+    let third = id_in(signed_in(Cookies {}, "9")?)
+    let leaving = Sessions.open(third)?
+    Sessions.sign_out(mut leaving)?
+    let gone: str = Sessions.save(mut leaving)? ?? ""
+    assert gone.contains("Max-Age=0")
+    assert Sessions.open(third)?.is_fresh()
+
+    // A regenerated id moves, and cannot be moved twice from the same old one.
+    let fourth = id_in(signed_in(Cookies {}, "10")?)
+    let one = Sessions.open(fourth)?
+    let two = Sessions.open(fourth)?
+    one.regenerate_with(Sessions.mint()?)
+    two.regenerate_with(Sessions.mint()?)
+    let moved = id_in(Sessions.save(mut one)?)
+    let refused_move: str = Sessions.save(mut two)? ?? ""
+    assert refused_move.contains("Max-Age=0")
+    assert Sessions.user(Sessions.open(moved)?) == .Some("10")
+
+    // Flash messages are read once.
+    let flashing = Sessions.open(moved)?
+    flash(mut flashing, "saved")
+    let _ = Sessions.save(mut flashing)?
+    let next = Sessions.open(moved)?
+    assert flashed(next) == "saved"
+    let _ = Sessions.save(mut next)?
+    assert flashed(Sessions.open(moved)?) == ""
+}
+
+fn flash(mut s: artery.session.Session, text: str) {
+    let done: Result<(), artery.session.SessionError> = try artery.session.Session.flash(mut s, "status", artery.session.json_str(text))
+    assert done.is_ok()
+}
+
+fn flashed(s: artery.session.Session) -> str {
+    match artery.session.Session.flash_get(s, "status", artery.session.json_str("")) {
+        .Str { value } => value.clone()
+        _ => ""
+    }
+}
+
+/// Sliding and absolute expiry, at the level of the store.
+fn check_session_expiry() -> () needs { Sessions, std.sys.Clock } fails { artery.Failure } {
+    Sessions.insert("h1", "{}", "1", 60, 10_000)?
+    assert Sessions.find("h1")?.is_some()
+    pause(90)
+    assert Sessions.find("h1")?.is_none()
+    assert !Sessions.update("h1", "{}", "1", 10_000)?
+    Sessions.insert("h2", "{}", "1", 10_000, 60)?
+    pause(90)
+    assert Sessions.find("h2")?.is_none()
+    Sessions.insert("h3", "{}", "1", 150, 10_000)?
+    pause(90)
+    Sessions.extend("h3", 150)?
+    pause(90)
+    assert Sessions.find("h3")?.is_some()
+}
+
+fn check_all() -> () needs { Cache, Limit, Lock, Sessions, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    check_cache()?
+    check_one_computes()?
+    check_limits()?
+    check_locks()?
+    check_sessions()?
+    check_session_expiry()?
+}
+
+fn in_memory(memory: Memory) -> () needs { std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    provide { Cache.Memory(memory), Limit.Memory(memory), Lock.Memory(memory), Sessions.Memory(memory) } { check_all()? }
+}
+
+test "memory: the stores" {
+    provide { std.sys.Host } {
+        provide { artery.diagnostics.Events.Silent } {
+            let memory = Memory.new()
+            let ran: Result<(), artery.Failure> = try in_memory(memory)
+            memory.close()
+            assert ran.is_ok()
+        }
+    }
+}
+
+/// What a thread of a server does: layers of its own over the one `Memory`.
+fn one_thread(memory: Memory, passed: std.sync.Atomic<u64>) -> () needs { std.sys.Clock } {
+    provide { artery.diagnostics.Events.Silent, Cache.Memory(memory), Limit.Memory(memory), Lock.Memory(memory) } {
+        for _ in 0..50 {
+            let asked: Result<(), artery.Failure> = try Limit.allow("shared", 100, 60)
+            if asked.is_ok() { let _ = passed.fetch_add(1, .Relaxed) }
+            let under: Result<(), artery.Failure> = try add_under_lock()
+            assert under.is_ok()
+        }
+    }
+}
+
+/// Read, then write: without the lock, two threads would lose one.
+fn add_under_lock() -> () needs { Cache, Lock, std.sys.Clock, artery.diagnostics.Events } fails { artery.Failure } {
+    Lock.hold("sum", { => add_one()? })?
+}
+
+fn add_one() -> () needs { Cache, std.sys.Clock, artery.diagnostics.Events } fails { artery.Failure } {
+    let before: u64 = Cache.get<u64>("sum")? ?? 0
+    pause(0)
+    Cache.put("sum", 600, before + 1)?
+}
+
+fn read_sum(memory: Memory) -> u64 needs { std.sys.Clock, artery.diagnostics.Events } {
+    provide { Cache.Memory(memory) } {
+        let found: Result<Option<u64>, artery.Failure> = try Cache.get<u64>("sum")
+        match found {
+            .Ok(value) => value ?? 0
+            .Err(_) => 0
+        }
+    }
+}
+
+fn threads(memory: Memory) -> () needs { std.sys.Clock, std.tasks.Tasks, artery.diagnostics.Events } {
+    let passed = std.sync.Atomic.new<u64>(0)
+    let workers: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+    std.tasks.par_for(workers.view_of(), { _ => one_thread(memory, passed) })
+    assert passed.load(.Relaxed) == 100
+    assert read_sum(memory) == 400
+}
+
+test "memory: threads share it, limits are exact and the lock excludes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { artery.diagnostics.Events.Silent } {
+            let memory = Memory.new()
+            threads(memory)
+            memory.close()
+        }
+    }
+}
+
+fn published() -> Vec<str> needs { artery.diagnostics.EventLog } {
+    let names: Vec<str> = []
+    for event in artery.diagnostics.EventLog.drain() { names.push("${event.lib}.${event.event}") }
+    names
+}
+
+fn check_events(memory: Memory) -> () needs { std.sys.Clock, std.sys.Random, artery.diagnostics.Events, artery.diagnostics.EventLog } fails { artery.Failure } {
+    provide { Cache.Memory(memory), Limit.Memory(memory), Lock.Memory(memory), Sessions.Memory(memory) } {
+        let _ = Cache.remember("e", 60, { => 1u64 })?
+        let _ = Cache.remember("e", 60, { => 1u64 })?
+        Cache.forget("e")?
+        assert published() == ["cache.miss", "cache.set", "cache.hit", "cache.forget"]
+        Limit.allow("e", 1, 60)?
+        let over: Result<(), artery.Failure> = try Limit.allow("e", 1, 60)
+        assert over.is_err()
+        assert published() == ["limiter.allowed", "limiter.blocked"]
+        Lock.hold("e", { => counted_make(std.sync.Atomic.new<u64>(0)) })?
+        assert published() == ["lock.acquired", "lock.released"]
+        let cookie: str = visitor()? ?? ""
+        assert published() == ["session.created"]
+        let _ = signed_in(id_in(.Some(cookie)), "1")?
+        assert published() == ["session.loaded", "session.rotated"]
+    }
+}
+
+fn recorded(memory: Memory) -> () needs { std.sys.Clock, std.sys.Random, artery.diagnostics.Events, artery.diagnostics.EventLog } {
+    let ran: Result<(), artery.Failure> = try check_events(memory)
+    assert ran.is_ok()
+}
+
+test "memory: what is published" {
+    provide { std.sys.Host } {
+        provide { artery.diagnostics.Events.Recorded() } {
+            let memory = Memory.new()
+            recorded(memory)
+            memory.close()
+        }
+    }
+}
+
+fn clean() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS artery_cache; DROP TABLE IF EXISTS artery_cache_tags; DROP TABLE IF EXISTS artery_limits; DROP TABLE IF EXISTS artery_locks; DROP TABLE IF EXISTS artery_state_sessions; DROP TABLE IF EXISTS schema_migrations")?
+    if sql.Db.dialect() == .Postgres { sql.exec_script("DROP SEQUENCE IF EXISTS artery_fence")? } else { sql.exec_script("DROP TABLE IF EXISTS artery_fence")? }
+    assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1
+}
+
+fn count_rows(query: sql.Query) -> u64 needs { sql.Db } fails { sql.Error } {
+    query.scalar<u64>()?
+}
+
+/// Only on a database: the hash that is stored, the sweep of old rows, and `guard`.
+fn check_database() -> () needs { sql.Db, Cache, Limit, Lock, Sessions, artery.diagnostics.Events, std.sys.Clock } fails { sql.Error, artery.Failure } {
+    clean()?
+    let cookie: str = visitor()? ?? ""
+    let id: str = cookie[15..79].clone()
+    let stored: str = sql"SELECT id_hash FROM artery_state_sessions".scalar<str>()?
+    assert stored.len() == 64 && stored != id
+    let data: str = sql"SELECT data FROM artery_state_sessions".scalar<str>()?
+    assert !data.contains(id)
+
+    // `guard` passes for the holder, and only for the holder.
+    let held = Lock.acquire("g", 30, 0)?
+    provide { artery.orm.Atomic() } { guard(held)? }
+    assert Lock.release(held)?
+    let lost_it: Result<(), artery.Failure> = try guard(held)
+    assert conflicted(lost_it)
+
+    // Old rows go with later writes: the 101st write of a kind sweeps.
+    let posts: Vec<str> = ["t"]
+    for i in 0..300 {
+        Cache.write("old:$i", "1", 1, posts.view_of())?
+        let _ = Limit.count("old:$i", 1, 1, 1, 0)?
+        Sessions.insert("old:$i", "{}", "u", 1, 1)?
+    }
+    pause(20)
+    let none: Vec<str> = []
+    for i in 0..101 {
+        Cache.write("new:$i", "1", 60_000, none.view_of())?
+        let _ = Limit.count("new:$i", 1, 1, 60_000, 0)?
+        Sessions.insert("new:$i", "{}", "u", 60_000, 60_000)?
+    }
+    assert count_rows(sql"SELECT COUNT(*) FROM artery_cache WHERE name LIKE 'old:%'")? == 0
+    assert count_rows(sql"SELECT COUNT(*) FROM artery_cache_tags")? == 0
+    assert count_rows(sql"SELECT COUNT(*) FROM artery_limits WHERE name LIKE 'old:%'")? == 0
+    assert count_rows(sql"SELECT COUNT(*) FROM artery_state_sessions WHERE id_hash LIKE 'old:%'")? == 0
+    assert count_rows(sql"SELECT COUNT(*) FROM artery_cache")? == 101
+
+    // A lock row is kept for a day after it ends, so its numbers only grow.
+    let _ = sql"UPDATE artery_locks SET expires_at = 0 WHERE name = 'g'".exec()?
+    for i in 0..101 {
+        let h = Lock.acquire("sweep:$i", 30, 0)?
+        assert Lock.release(h)?
+    }
+    assert count_rows(sql"SELECT COUNT(*) FROM artery_locks WHERE name = 'g'")? == 0
+}
+
+fn on_database() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { sql.Error, artery.Failure } {
+    clean()?
+    provide { Cache.Sql, Limit.Sql, Lock.Sql, Sessions.Sql } {
+        check_all()?
+        check_database()?
+    }
+}
+
+test "SQLite: the stores" {
+    provide { std.sys.Host } {
+        provide { artery.diagnostics.Events.Silent, sql.sqlite.Memory } { on_database()? }
+    }
+}
+
+test "PostgreSQL: the stores" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { artery.diagnostics.Events.Silent, sql.pg.Pooled(pool) } { on_database()? }
+        }
+        assert true
+    }
+}
+
+test "a database that fails is a 500, and its cause is an event" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        // Nobody made the tables.
+        provide { Limit.Sql } {
+            let asked: Result<(), artery.Failure> = try Limit.allow("a", 1, 60)
+            assert asked is .Err(.Broken)
+        }
+        let told = artery.diagnostics.EventLog.drain()
+        assert told.len() == 1 && told[0].lib == "state" && told[0].event == "failed"
+        assert artery.diagnostics.encode_event(told[0]).contains("\"error\"")
+    }
+}

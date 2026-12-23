@@ -1,5 +1,7 @@
 # artery-cache (Blood port)
 
+A cache that every process shares and that survive a restart: [`artery.state`](../artery-state).
+
 A Blood 0.0.19 port of the in-memory core of `@adonisjs/cache` (the `bentocache`
 memory driver) from the AdonisJS cache package.
 

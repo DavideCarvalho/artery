@@ -1,0 +1,98 @@
+namespace artery.state
+
+/// Named locks among every process.
+///
+/// Controllers call `Lock.hold`; the operations here are what a store implements. Layers:
+/// `Lock.Sql` and `Lock.Memory`.
+pub service Lock {
+    /// Take the lock for `lease_ms`, waiting up to `wait_ms` for it.
+    fn take(key: str, lease_ms: u64, wait_ms: u64) -> Option<Held> fails { artery.Failure }
+    /// Start the lease again. False when somebody else has taken the lock.
+    fn keep(key: str, owner: str, lease_ms: u64) -> bool fails { artery.Failure }
+    /// Release it. False when somebody else has taken it.
+    fn give(key: str, owner: str) -> bool fails { artery.Failure }
+}
+
+/// A lock that was taken.
+///
+/// `fence` is larger each time the same key is taken. A holder that stalls past its lease
+/// does not know it, so give `fence` to what you write and refuse a smaller one there, or
+/// call `guard` inside the transaction that writes.
+pub struct Held {
+    pub key: str
+    pub owner: str
+    pub fence: u64
+    pub lease_ms: u64
+}
+
+/// The lease of `Lock.hold`.
+pub const LOCK_LEASE_MS: u64 = 30_000
+/// How long `Lock.hold` waits for a lock that is taken.
+pub const LOCK_WAIT_MS: u64 = 5_000
+
+fn lock_event(event: str, key: str) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("lock", event, .None) { => [artery.diagnostics.text("name", key)] }
+}
+
+fn lost() -> artery.Failure {
+    artery.Failure.Conflict { message: "the work took too long and another request started it" }
+}
+
+/// Run `body` while no other process holds `key`.
+///
+/// ```blood
+/// artery.state.Lock.hold("invoice:7") { => send(invoice)? }?
+/// ```
+///
+/// Fails `Conflict` (409) when the lock is not free within 5 s. The lease is 30 s: a body
+/// that may take longer uses `hold_for` and calls `renew`. When the lease ran out and
+/// somebody else took the lock, this fails `Conflict` after the body: what it did was not
+/// done alone. A process that dies frees the lock when its lease ends.
+pub fn Lock.hold<T>(key: str, body: () -> T from {} fails E) -> T
+    needs { Lock, artery.diagnostics.Events } fails { E, artery.Failure } {
+    Lock.hold_for(key, LOCK_LEASE_MS / 1000, LOCK_WAIT_MS / 1000, { _ => body()? })?
+}
+
+/// `hold` with your own lease and wait, in seconds. `body` gets the lock, for its fence and
+/// to renew it.
+pub fn Lock.hold_for<T>(key: str, lease_s: u64, wait_s: u64, body: Held -> T from {} fails E) -> T
+    needs { Lock, artery.diagnostics.Events } fails { E, artery.Failure } {
+    let held = Lock.acquire(key, lease_s, wait_s)?
+    errdefer let_go(held.key, held.owner)
+    let out = body(held)?
+    if !Lock.release(held)? { fail lost() }
+    out
+}
+
+/// Take a lock to release yourself. Fails `Conflict` when it is not free within `wait_s`.
+pub fn Lock.acquire(key: str, lease_s: u64, wait_s: u64) -> Held needs { Lock, artery.diagnostics.Events } fails { artery.Failure } {
+    match Lock.take(key, milliseconds(lease_s), milliseconds(wait_s))? {
+        .Some(held) => {
+            lock_event("acquired", key)
+            held
+        }
+        .None => {
+            lock_event("conflict", key)
+            fail artery.Failure.Conflict { message: "somebody else is doing this, try again" }
+        }
+    }
+}
+
+/// Release a lock. False when it was lost: somebody else has taken it since.
+pub fn Lock.release(held: Held) -> bool needs { Lock, artery.diagnostics.Events } fails { artery.Failure } {
+    let was_mine = Lock.give(held.key, held.owner)?
+    lock_event(if was_mine { "released" } else { "expired" }, held.key)
+    was_mine
+}
+
+/// Start the lease again, from now. Fails `Conflict` when somebody else has taken the lock:
+/// stop what you are doing.
+pub fn Held.renew(held: Held) -> () needs { Lock } fails { artery.Failure } {
+    if !Lock.keep(held.key, held.owner, held.lease_ms)? { fail lost() }
+}
+
+fn let_go(key: str, owner: str) -> () needs { Lock } {
+    // The lease frees it anyway.
+    let given: Result<bool, artery.Failure> = try Lock.give(key, owner)
+    let _ = given.is_ok()
+}

@@ -1,0 +1,69 @@
+namespace artery.examples.state
+
+// The app's own tables. `computes` and `sends` are only there so that proof.py can check
+// what happened.
+
+/// The app's tables first, so that the store's migration keeps its number.
+fn migrations(dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let id: str = if dialect == .Postgres { "BIGSERIAL PRIMARY KEY" } else { "INTEGER PRIMARY KEY AUTOINCREMENT" }
+    let up: str = "CREATE TABLE posts (id $id, title TEXT NOT NULL)"
+    up.push("; CREATE TABLE computes (id $id, at BIGINT NOT NULL)")
+    up.push("; CREATE TABLE invoices (id BIGINT PRIMARY KEY, sent BIGINT NOT NULL)")
+    up.push("; CREATE TABLE sends (id $id, invoice BIGINT NOT NULL, fence BIGINT NOT NULL)")
+    let out: Vec<sql.Migration> = [sql.Migration { version: 1, name: "app", up }]
+    for m in artery.state.migrations(2, dialect) { out.push(m.clone()) }
+    out
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+fn newest(ms: u64) -> Vec<Post> needs { sql.Db, std.sys.Clock } fails { artery.Failure } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    artery.or_broken({ => try read_posts() })?
+}
+
+fn read_posts() -> Vec<Post> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now_ms()
+    let _ = sql"INSERT INTO computes (at) VALUES ($at)".exec()?
+    let rows = sql"SELECT title FROM posts ORDER BY id DESC LIMIT 20".query_as<PostRow>()?
+    let out: Vec<Post> = []
+    for row in rows { out.push(Post { title: row.title.clone() }) }
+    out
+}
+
+@derive(sql.Row)
+struct PostRow { title: str }
+
+fn add_post(title: str) -> () needs { sql.Db } fails { artery.Failure } {
+    artery.or_broken({ => try insert_post(title) })?
+}
+
+fn insert_post(title: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO posts (title) VALUES ($title)".exec()?
+}
+
+/// The slow work, then the record of it, written only if the lock is still ours.
+fn send(invoice: i64, held: artery.state.Held, ms: u64) -> Sent
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { artery.Failure } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    try {
+        record(invoice, held)?
+    } catch {
+        artery.Failure.Conflict { message } => fail artery.Failure.Conflict { message: message.clone() }
+        _ => fail artery.Failure.Broken
+    }
+    Sent { fence: held.fence }
+}
+
+/// Read, add one and write: two senders at once would lose one.
+fn record(invoice: i64, held: artery.state.Held) -> ()
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, artery.Failure } {
+    provide { artery.orm.Atomic() } {
+        artery.state.guard(held)?
+        let before: i64 = sql"SELECT sent FROM invoices WHERE id = $invoice".scalar_opt<i64>()? ?? 0
+        let after = before + 1
+        let fence = held.fence
+        let _ = sql"INSERT INTO invoices (id, sent) VALUES ($invoice, $after) ON CONFLICT (id) DO UPDATE SET sent = excluded.sent".exec()?
+        let _ = sql"INSERT INTO sends (invoice, fence) VALUES ($invoice, $fence)".exec()?
+    }
+}

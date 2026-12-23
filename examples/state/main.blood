@@ -1,0 +1,99 @@
+namespace artery.examples.state
+
+/// `DATABASE_URL` for PostgreSQL, or `DATABASE` for a SQLite file.
+struct Settings {
+    port: u16
+    url: str
+    file: str
+}
+
+fn settings() -> Settings needs { std.sys.Env } {
+    let port: str = std.sys.Env.var("PORT") ?? "3333"
+    Settings {
+        port: (std.num.parse_u64(port) ?? 3333).to_u16()
+        url: std.sys.Env.var("DATABASE_URL") ?? ""
+        file: std.sys.Env.var("DATABASE") ?? "state.db"
+    }
+}
+
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError, artery.server.CrewError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let config = settings()
+        // `state migrate` once, before the processes that serve.
+        if std.sys.Env.arg(0) == .Some("migrate") {
+            migrate(config)?
+        } else {
+            artery.server.serve_many(config.port, artery.server.Options {}, artery.server.Crew { threads: 8, waiting: 512 }, { port =>
+                std.sys.Stdio.eprintln("http://127.0.0.1:$port")
+            }, { seat => work(seat, config) })?
+        }
+        0
+    }
+}
+
+fn apply() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(migrations(sql.Db.dialect()))?
+}
+
+fn server(url: str) -> sql.pg.PoolConfig fails { sql.Error } {
+    let parsed: Option<pg.Config> = try pg.Config.from_url(url)
+    let .Some(found) = parsed else { fail sql.Error.Usage }
+    sql.pg.PoolConfig { pg: found.clone(), max_size: 1 }
+}
+
+fn migrate(config: Settings) -> () needs { std.sys.Host } fails { sql.Error } {
+    if config.url.is_empty() {
+        provide { sql.sqlite.Open(config.file, sql.sqlite.OpenOptions {}) } { apply()? }
+    } else {
+        provide { sql.pg.Open(server(config.url)?) } { apply()? }
+    }
+}
+
+/// One thread of the server, with a database connection of its own.
+fn work(seat: artery.server.Seat, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let ended: Result<(), sql.Error> = try attend(seat, config)
+    if ended.is_err() { std.sys.Stdio.eprintln("a thread could not open the database") }
+}
+
+fn attend(seat: artery.server.Seat, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error } {
+    if config.url.is_empty() {
+        provide { sql.sqlite.Open(config.file, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { serve(seat) }
+    } else {
+        provide { sql.pg.Open(server(config.url)?) } { serve(seat) }
+    }
+}
+
+fn serve(seat: artery.server.Seat) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    provide { artery.diagnostics.Events.Silent } {
+        // The stores over this thread's connection. `Cache.Memory(..)` and the others take
+        // their place in a test.
+        provide { artery.state.Cache.Sql, artery.state.Limit.Sql, artery.state.Lock.Sql, artery.state.Sessions.Sql } {
+            provide { Site() } { seat.attend() }
+        }
+    }
+}
+
+layer Site: artery.server.Site
+    needs { sql.Db, std.sys.Clock, artery.state.Cache, artery.state.Limit, artery.state.Lock, artery.state.Sessions, artery.diagnostics.Events } {
+    let table: artery.http.RouteTable = routes()
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        table.dispatch_with(request) { ctx => answer_demo(ctx) }.into_response()
+    }
+}
+
+fn answer_demo(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, artery.state.Cache, artery.state.Limit, artery.state.Lock, artery.state.Sessions, artery.diagnostics.Events } {
+    provide { DemoController } {
+        Demo.handle(ctx) ?? artery.not_found()
+    }
+}
+
+fn routes() -> artery.http.RouteTable {
+    let made: Option<artery.http.RouteTable> = try artery.table([Demo.endpoints()])
+    assert made.is_some()
+    made ?? artery.http.RouteTable.new()
+}

@@ -61,6 +61,7 @@ packages/
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits
+  artery-state/              artery.state               cache, limits, locks and sessions in SQLite or PostgreSQL
   artery-login/              artery.login               accounts: sign up, sign in, password reset
   artery-login-sql/          artery.login.sql           accounts in SQLite or PostgreSQL
   artery-session/            artery.session             session store, flash, cookies
@@ -120,6 +121,7 @@ examples/orders/             an API and its workers: orders that survive kill -9
 examples/config-server/      a configuration service over HTTP and SQLite
 examples/starter/            the app `artery new` writes
 examples/tour/               the code shown on the landing page
+examples/state/              cache, limits, locks and sessions among several processes
 tools/starter-postgres/      what `artery new --postgres` writes differently
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
