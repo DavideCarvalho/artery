@@ -1,0 +1,190 @@
+namespace artery.config.sql
+
+// How entries are written to the database: one JSON object per document, with secret
+// values replaced by `{ "cipher": "<payload>" }`.
+
+/// What ties a stored secret to its place, so it cannot be copied to another one.
+fn purpose_of(scope: artery.config.ConfigScope, key: str) -> str {
+    let parts: artery.config.ConfigValue = .Array([.Str("artery.config"), .Str(scope.app.clone()), .Str(scope.environment.clone()), .Str(scope.label.clone()), .Str(key.clone())])
+    artery.config.canonical_json(parts)
+}
+
+fn text_or_null(value: Option<str>) -> artery.config.ConfigValue {
+    match value {
+        .Some(v) => .Str(v.clone())
+        .None => .Null
+    }
+}
+
+/// Everything about an entry except its value.
+fn describe(entry: artery.config.ConfigEntryState) -> Map<str, artery.config.ConfigValue> {
+    let out: Map<str, artery.config.ConfigValue> = Map.new()
+    out.insert("vault", text_or_null(entry.vault))
+    if entry.sealed_to is .Some(sealed) {
+        let to: Map<str, artery.config.ConfigValue> = Map.new()
+        to.insert("app", .Str(sealed.app.clone()))
+        to.insert("kid", .Str(sealed.kid.clone()))
+        out.insert("sealedTo", .Object(to))
+    }
+    out.insert("secret", .Bool(entry.secret))
+    out.insert("reloadable", .Bool(entry.reloadable))
+    out.insert("browser", .Bool(entry.browser))
+    out.insert("description", text_or_null(entry.description))
+    out.insert("createdAt", text_or_null(entry.created_at))
+    out.insert("updatedAt", .Str(entry.updated_at.clone()))
+    out.insert("updatedBy", .Str(entry.updated_by.clone()))
+    out
+}
+
+/// Whether the value itself must not be stored in the clear. A sealed value already is
+/// ciphertext, made by the app it is for.
+fn needs_cipher(entry: artery.config.ConfigEntryState) -> bool {
+    entry.secret && entry.sealed_to.is_none() && entry.value.is_some()
+}
+
+fn encode_entries(
+    encryption: Option<artery.encryption.Encryption>,
+    scope: artery.config.ConfigScope,
+    entries: Map<str, artery.config.ConfigEntryState>,
+) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { StoreError } {
+    let out: Map<str, artery.config.ConfigValue> = Map.new()
+    for key in entries.keys_view() {
+        let .Some(entry) = entries.get_view(key) else { continue }
+        let row = describe(entry)
+        if entry.value is .Some(value) {
+            if needs_cipher(entry) {
+                let .Some(cipher) = encryption else {
+                    fail StoreError.KeyRequired { key: key.clone() }
+                }
+                let payload = try {
+                    cipher.encrypt(artery.config.canonical_json(value), .Some(purpose_of(scope, key)))?
+                } catch {
+                    _ => fail StoreError.NoRandomness
+                }
+                row.insert("cipher", .Str(payload))
+            } else {
+                row.insert("value", value.clone())
+            }
+        }
+        out.insert(key.clone(), .Object(row))
+    }
+    artery.config.canonical_json(.Object(out))
+}
+
+fn parse(text: str) -> artery.config.ConfigValue fails { StoreError } {
+    try {
+        artery.config.config_value_from_json_text(text)?
+    } catch {
+        _ => fail StoreError.Corrupt
+    }
+}
+
+fn text_field(row: Map<str, artery.config.ConfigValue>, key: str) -> Option<str> {
+    match row.get_view(key) {
+        .Some(.Str(v)) => .Some(v.clone())
+        _ => .None
+    }
+}
+
+fn flag_field(row: Map<str, artery.config.ConfigValue>, key: str) -> bool {
+    match row.get_view(key) {
+        .Some(.Bool(v)) => v
+        _ => false
+    }
+}
+
+fn entry_of(row: Map<str, artery.config.ConfigValue>, value: Option<artery.config.ConfigValue>) -> artery.config.ConfigEntryState {
+    let sealed_to: Option<artery.config.ConfigSealedTo> = match row.get_view("sealedTo") {
+        .Some(.Object(to)) => .Some(artery.config.ConfigSealedTo { app: text_field(to, "app") ?? "", kid: text_field(to, "kid") ?? "" })
+        _ => .None
+    }
+    artery.config.ConfigEntryState {
+        value: value.clone()
+        vault: text_field(row, "vault")
+        sealed_to
+        secret: flag_field(row, "secret")
+        reloadable: flag_field(row, "reloadable")
+        browser: flag_field(row, "browser")
+        description: text_field(row, "description")
+        created_at: text_field(row, "createdAt")
+        updated_at: text_field(row, "updatedAt") ?? ""
+        updated_by: text_field(row, "updatedBy") ?? ""
+    }
+}
+
+fn decode_entries(
+    encryption: Option<artery.encryption.Encryption>,
+    scope: artery.config.ConfigScope,
+    text: str,
+) -> Map<str, artery.config.ConfigEntryState> needs { artery.diagnostics.Events } fails { StoreError } {
+    let out: Map<str, artery.config.ConfigEntryState> = Map.new()
+    let .Object(rows) = parse(text)? else {
+        fail StoreError.Corrupt
+    }
+    for key in rows.keys_view() {
+        let .Some(.Object(row)) = rows.get_view(key) else {
+            fail StoreError.Corrupt
+        }
+        let value: Option<artery.config.ConfigValue> = match text_field(row, "cipher") {
+            .Some(payload) => {
+                let .Some(cipher) = encryption else {
+                    fail StoreError.KeyRequired { key: key.clone() }
+                }
+                let opened = try {
+                    cipher.decrypt(payload, .Some(purpose_of(scope, key)))?
+                } catch {
+                    _ => fail StoreError.Undecryptable { key: key.clone() }
+                }
+                .Some(parse(opened)?)
+            }
+            .None => row.get_cloned("value")
+        }
+        out.insert(key.clone(), entry_of(row, value))
+    }
+    out
+}
+
+/// An entry as the audit trail keeps it. The value of a secret is left out.
+fn audit_entry(entry: Option<artery.config.ConfigEntryState>) -> Option<str> {
+    match entry {
+        .Some(e) => {
+            let row = describe(e)
+            if e.value is .Some(value) && !e.secret {
+                row.insert("value", value.clone())
+            }
+            .Some(artery.config.canonical_json(.Object(row)))
+        }
+        .None => .None
+    }
+}
+
+fn read_audit_entry(text: Option<str>) -> Option<artery.config.ConfigEntryState> fails { StoreError } {
+    match text {
+        .Some(t) => {
+            let .Object(row) = parse(t)? else {
+                fail StoreError.Corrupt
+            }
+            .Some(entry_of(row, row.get_cloned("value")))
+        }
+        .None => .None
+    }
+}
+
+fn action_name(action: artery.config.ConfigAuditAction) -> str {
+    match action {
+        .Set => "set"
+        .Unset => "unset"
+        .Rollback => "rollback"
+        .Reveal => "reveal"
+    }
+}
+
+fn action_of(name: str) -> artery.config.ConfigAuditAction fails { StoreError } {
+    match name {
+        "set" => .Set
+        "unset" => .Unset
+        "rollback" => .Rollback
+        "reveal" => .Reveal
+        _ => fail StoreError.Corrupt
+    }
+}

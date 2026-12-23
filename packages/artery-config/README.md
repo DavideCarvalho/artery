@@ -124,6 +124,14 @@ pub fn shell_quote(value: str) -> str
 pub fn dotenv_value(value: str) -> str fails { ConfigError }
 ```
 
+## Other stores
+
+`plan_write`, `plan_rollback`, `PlannedWrite.publish`, `reveal_record`,
+`publish_reveal`, `publish_secrets_read`, `resolve_document` and `summary_of` hold
+the rules without the storage. `MemoryStore` uses them, and so does
+[`artery.config.sql`](/docs/modules/config-sql/), which keeps the versions in a
+database.
+
 ## Events
 
 `MemoryStore.write`, `put`, `delete`, `rollback`, `record_reveal`, `read`,

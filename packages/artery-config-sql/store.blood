@@ -1,0 +1,293 @@
+namespace artery.config.sql
+
+/// Failures of the store itself. Database failures come as `sql.Error` and refused
+/// changes as `artery.config.ConfigError`.
+@derive(Eq, Show)
+pub enum StoreError {
+    /// The document has a secret value and the store has no key to encrypt it with.
+    KeyRequired { key: str }
+    /// A stored secret does not open with this store's keys, or was tampered with.
+    Undecryptable { key: str }
+    /// A stored document is not in the expected format.
+    Corrupt
+    /// Somebody else kept writing the same scope.
+    Conflict
+    /// The system gave no randomness to encrypt with.
+    NoRandomness
+}
+
+/// How many times a write starts over after losing a race for the next version.
+pub const WRITE_ATTEMPTS: u64 = 5
+
+/// Config versions and their audit trail in a SQL database.
+///
+/// Secret values are encrypted before they reach the database, each bound to its app,
+/// environment, label and key. The audit trail records that a secret changed, never
+/// its value. Create the tables with `sql.migrate(migrations())`.
+pub struct SqlStore {
+    encryption: Option<artery.encryption.Encryption>
+}
+
+/// A store that refuses secret values.
+pub fn SqlStore.without_secrets() -> SqlStore {
+    SqlStore { encryption: .None }
+}
+
+/// A store that encrypts secret values. Put a new key first to rotate: old keys still
+/// open what they wrote.
+pub fn SqlStore.new(encryption: artery.encryption.Encryption) -> SqlStore {
+    SqlStore { encryption: .Some(encryption.clone()) }
+}
+
+/// The tables, for `sql.migrate`. Written for SQLite and PostgreSQL, tested on SQLite.
+pub fn migrations() -> Vec<sql.Migration> {
+    [sql.Migration {
+        version: 1
+        name: "artery_config"
+        up: "CREATE TABLE config_versions (app TEXT NOT NULL, environment TEXT NOT NULL, label TEXT NOT NULL, version BIGINT NOT NULL, entries TEXT NOT NULL, message TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (app, environment, label, version)); CREATE TABLE config_audit (app TEXT NOT NULL, environment TEXT NOT NULL, label TEXT NOT NULL, seq BIGINT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, entry_key TEXT, version BIGINT NOT NULL, message TEXT, before_entry TEXT, after_entry TEXT, at TEXT NOT NULL, PRIMARY KEY (app, environment, label, seq))"
+    }]
+}
+
+@derive(sql.Row)
+struct VersionRow {
+    version: u64
+    entries: str
+    message: Option<str>
+    created_by: str
+    created_at: str
+}
+
+@derive(sql.Row)
+struct ScopeRow {
+    app: str
+    environment: str
+    label: str
+}
+
+@derive(sql.Row)
+struct AuditRow {
+    seq: u64
+    actor: str
+    action: str
+    entry_key: Option<str>
+    version: u64
+    message: Option<str>
+    before_entry: Option<str>
+    after_entry: Option<str>
+    at: str
+}
+
+fn SqlStore.document(s: SqlStore, scope: artery.config.ConfigScope, row: VersionRow) -> artery.config.ConfigDocument
+    needs { artery.diagnostics.Events } fails { StoreError } {
+    let entries = decode_entries(s.encryption, scope, row.entries)?
+    let fingerprint = artery.config.fingerprint_of(entries)
+    artery.config.ConfigDocument {
+        app: scope.app.clone()
+        environment: scope.environment.clone()
+        label: scope.label.clone()
+        version: row.version
+        entries
+        created_at: row.created_at.clone()
+        created_by: row.created_by.clone()
+        message: row.message.clone()
+        fingerprint
+    }
+}
+
+fn SqlStore.load(s: SqlStore, scope: artery.config.ConfigScope, version: Option<u64>) -> Option<artery.config.ConfigDocument>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    let row: Option<VersionRow> = match version {
+        .Some(v) => sql"SELECT version, entries, message, created_by, created_at FROM config_versions WHERE app = ${scope.app} AND environment = ${scope.environment} AND label = ${scope.label} AND version = $v".query_opt<VersionRow>()?
+        .None => sql"SELECT version, entries, message, created_by, created_at FROM config_versions WHERE app = ${scope.app} AND environment = ${scope.environment} AND label = ${scope.label} ORDER BY version DESC LIMIT 1".query_opt<VersionRow>()?
+    }
+    match row {
+        .Some(found) => .Some(s.document(scope, found)?)
+        .None => .None
+    }
+}
+
+/// The current document with its secret values, publishing `secret_read` for each one.
+/// Use `resolve(scope, false)` for a masked view.
+pub fn SqlStore.read(s: SqlStore, scope: artery.config.ConfigScope) -> Option<artery.config.ConfigDocument>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    let found = s.load(scope, .None)?
+    if found is .Some(doc) {
+        artery.config.publish_secrets_read(doc, "read")
+    }
+    found
+}
+
+/// One stored version with its secret values, publishing `secret_read` for each one.
+pub fn SqlStore.read_version(s: SqlStore, scope: artery.config.ConfigScope, version: u64) -> Option<artery.config.ConfigDocument>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    let found = s.load(scope, .Some(version))?
+    if found is .Some(doc) {
+        artery.config.publish_secrets_read(doc, "read_version")
+    }
+    found
+}
+
+/// The current document as a consumer gets it, with secrets masked unless allowed.
+pub fn SqlStore.resolve(s: SqlStore, scope: artery.config.ConfigScope, can_read_secrets: bool) -> Option<artery.config.ResolvedConfig>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    match s.load(scope, .None)? {
+        .Some(doc) => .Some(artery.config.resolve_document(doc, can_read_secrets))
+        .None => .None
+    }
+}
+
+/// The version number of a scope, `0` when it has none. Cheap: opens no document.
+pub fn SqlStore.latest_version(_s: SqlStore, scope: artery.config.ConfigScope) -> u64
+    needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(version), 0) FROM config_versions WHERE app = ${scope.app} AND environment = ${scope.environment} AND label = ${scope.label}".scalar<u64>()?
+}
+
+/// The history of a scope, newest first.
+pub fn SqlStore.list_versions(s: SqlStore, scope: artery.config.ConfigScope) -> Vec<artery.config.VersionSummary>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    let rows = sql"SELECT version, entries, message, created_by, created_at FROM config_versions WHERE app = ${scope.app} AND environment = ${scope.environment} AND label = ${scope.label} ORDER BY version DESC".query_as<VersionRow>()?
+    let out: Vec<artery.config.VersionSummary> = []
+    for row in rows {
+        out.push(artery.config.summary_of(s.document(scope, row)?))
+    }
+    out
+}
+
+/// Every scope with a version.
+pub fn SqlStore.list_scopes(_s: SqlStore) -> Vec<artery.config.ConfigScope> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT DISTINCT app, environment, label FROM config_versions ORDER BY app, environment, label".query_as<ScopeRow>()?
+    let out: Vec<artery.config.ConfigScope> = []
+    for row in rows {
+        out.push(artery.config.ConfigScope { app: row.app.clone(), environment: row.environment.clone(), label: row.label.clone() })
+    }
+    out
+}
+
+/// Insert audit rows. Each takes the next number of its scope.
+fn insert_audit(tx: sql.Tx, rows: [artery.config.ConfigAuditRecord]) -> () needs { sql.Db } fails { sql.Error } {
+    for row in rows {
+        let action = action_name(row.action)
+        let before = audit_entry(row.before)
+        let after = audit_entry(row.after)
+        let next = tx.scalar<u64>(sql"SELECT coalesce(max(seq), 0) + 1 FROM config_audit WHERE app = ${row.app} AND environment = ${row.environment} AND label = ${row.label}")?
+        let _ = tx.exec(sql"INSERT INTO config_audit (app, environment, label, seq, actor, action, entry_key, version, message, before_entry, after_entry, at) VALUES (${row.app}, ${row.environment}, ${row.label}, $next, ${row.actor}, $action, ${row.key}, ${row.version}, ${row.message}, $before, $after, ${row.at})")?
+    }
+}
+
+/// Store a planned write. Answers false when another writer took the version first.
+fn SqlStore.commit(s: SqlStore, scope: artery.config.ConfigScope, planned: artery.config.PlannedWrite) -> bool
+    needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    if !planned.result.changed {
+        return true
+    }
+    let doc = planned.result.document.clone()
+    let entries = encode_entries(s.encryption, scope, doc.entries)?
+    try {
+        sql.tx_write({ mut tx =>
+            let _ = tx.exec(sql"INSERT INTO config_versions (app, environment, label, version, entries, message, created_by, created_at) VALUES (${scope.app}, ${scope.environment}, ${scope.label}, ${doc.version}, $entries, ${doc.message}, ${doc.created_by}, ${doc.created_at})")?
+            insert_audit(tx, planned.audit)?
+        })?
+        true
+    } catch {
+        sql.Error.UniqueViolation => false
+        _ => ?
+    }
+}
+
+/// Apply changes atomically and store the next version. A write that changes nothing
+/// stores nothing. When another writer gets there first, it starts over from the
+/// version that writer stored, so no change is lost.
+pub fn SqlStore.write(
+    s: SqlStore,
+    scope: artery.config.ConfigScope,
+    changes: [artery.config.ConfigEntryInput],
+    context: artery.config.WriteContext,
+) -> artery.config.WriteResult
+    needs { sql.Db, std.sys.Random, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.config.ConfigError } {
+    for _ in 0..WRITE_ATTEMPTS {
+        let planned = artery.config.plan_write(s.load(scope, .None)?, scope, changes, context)?
+        if s.commit(scope, planned)? {
+            planned.publish()
+            return planned.result.clone()
+        }
+    }
+    fail StoreError.Conflict
+}
+
+/// Write one entry.
+pub fn SqlStore.put(
+    s: SqlStore,
+    scope: artery.config.ConfigScope,
+    key: str,
+    value: artery.config.ConfigValue,
+    flags: artery.config.PutFlags,
+    context: artery.config.WriteContext,
+) -> artery.config.WriteResult
+    needs { sql.Db, std.sys.Random, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.config.ConfigError } {
+    let changes: Vec<artery.config.ConfigEntryInput> = [artery.config.ConfigEntryInput {
+        key: key.clone()
+        value: .Some(value.clone())
+        secret: .Some(flags.secret)
+        reloadable: .Some(flags.reloadable)
+    }]
+    s.write(scope, changes, context)?
+}
+
+/// Remove one entry.
+pub fn SqlStore.delete(s: SqlStore, scope: artery.config.ConfigScope, key: str, context: artery.config.WriteContext) -> artery.config.WriteResult
+    needs { sql.Db, std.sys.Random, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.config.ConfigError } {
+    let changes: Vec<artery.config.ConfigEntryInput> = [artery.config.ConfigEntryInput { key: key.clone() }]
+    s.write(scope, changes, context)?
+}
+
+/// Store a new version with the entries of an old one.
+pub fn SqlStore.rollback(s: SqlStore, scope: artery.config.ConfigScope, to_version: u64, context: artery.config.WriteContext) -> artery.config.WriteResult
+    needs { sql.Db, std.sys.Random, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.config.ConfigError } {
+    let .Some(target) = s.load(scope, .Some(to_version))? else {
+        fail artery.config.ConfigError.VersionNotFound
+    }
+    for _ in 0..WRITE_ATTEMPTS {
+        let planned = artery.config.plan_rollback(s.load(scope, .None)?, target, scope, context)?
+        if s.commit(scope, planned)? {
+            planned.publish()
+            return planned.result.clone()
+        }
+    }
+    fail StoreError.Conflict
+}
+
+/// Record that somebody read a secret value in a console.
+pub fn SqlStore.record_reveal(_s: SqlStore, scope: artery.config.ConfigScope, key: str, version: u64, actor: str, now: str) -> ()
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let row = artery.config.reveal_record(scope, key, version, actor, now)
+    sql.tx_write({ mut tx => insert_audit(tx, [row.clone()])? })?
+    artery.config.publish_reveal(row)
+}
+
+/// The audit trail of a scope, newest first. Secret values are not in it.
+pub fn SqlStore.list_audit(_s: SqlStore, scope: artery.config.ConfigScope) -> Vec<artery.config.ConfigAuditRecord>
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    let rows = sql"SELECT seq, actor, action, entry_key, version, message, before_entry, after_entry, at FROM config_audit WHERE app = ${scope.app} AND environment = ${scope.environment} AND label = ${scope.label} ORDER BY seq DESC".query_as<AuditRow>()?
+    let out: Vec<artery.config.ConfigAuditRecord> = []
+    for row in rows {
+        out.push(artery.config.ConfigAuditRecord {
+            id: "audit-${row.seq}"
+            app: scope.app.clone()
+            environment: scope.environment.clone()
+            label: scope.label.clone()
+            actor: row.actor.clone()
+            action: action_of(row.action)?
+            key: row.entry_key.clone()
+            version: row.version
+            message: row.message.clone()
+            at: row.at.clone()
+            before: read_audit_entry(row.before_entry)?
+            after: read_audit_entry(row.after_entry)?
+        })
+    }
+    out
+}
