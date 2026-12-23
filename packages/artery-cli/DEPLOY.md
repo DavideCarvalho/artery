@@ -187,8 +187,8 @@ sudo systemctl enable shop@3334
 
 Next time, the other way round. For a moment both copies run on one database, so a change to the
 tables must be one the old copy can live with: add a column in one release, remove the old one in
-a later release. What a copy holds in memory, such as the dashboard's records and the counts of
-wrong passwords, starts empty.
+a later release. What a copy holds in memory, such as the dashboard's records, starts empty. Accounts,
+sessions and the counts of wrong passwords are in the database.
 
 With Docker the same works with two containers on two ports and one volume.
 
