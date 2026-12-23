@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.context` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Request-scoped values, baggage and W3C trace parents.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-context` (implementation in `context.blood`; tests in `context_tests.blood`).
-
 ## Public API
 
 ### Context store and carrier
@@ -249,3 +241,7 @@ builders/setters/clearers, carrier JSON (including aliases, malformed input and
 missing-trace-id synthesis), `ensure_trace_id`, `Scope.With`/`Scope.Empty` and
 nested shadowing, `run_with` (including failure forwarding), pure middleware
 binding and diagnostics fields.
+
+## Module layout
+
+Package `artery-context` (implementation in `context.blood`; tests in `context_tests.blood`).

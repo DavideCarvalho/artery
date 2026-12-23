@@ -1,7 +1,3 @@
-> **Built into Artery.** `artery.filter` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Typed queries and list filters with pagination.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
 ## Quick example
 
 ```blood
@@ -291,3 +287,7 @@ search, stable sorting, distinct, offset pagination/clamping, cursor codec,
 forward/backward/malformed/filtered cursor paging, keyset helpers) and 12 client
 tests (URL encoding, builder serialization/validation, builder → parser → engine
 round trips flat and grouped).
+
+## Module layout
+
+Package `artery-filter` (implementation in `client.blood`, `engine.blood`, `policy.blood`, `query.blood`, `types.blood`; tests in `client_tests.blood`, `engine_tests.blood`, `parser_tests.blood`, `policy_tests.blood`).

@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.authkit` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Personal access tokens, PKCE, password policy and lockout.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-authkit` (implementation in `authkit.blood`, `lockout.blood`, `pagination.blood`, `password.blood`, `pkce.blood`; tests in `authkit_tests.blood`, `lockout_tests.blood`, `pagination_tests.blood`, `password_tests.blood`, `pkce_tests.blood`).
-
 ## What's inside
 
 | Primitive | TypeScript source |
@@ -358,3 +350,7 @@ Expected: 64 tests pass on both engines, `blood check` ok, 0 lint findings.
 Argon2id tests use deliberately tiny parameters (`mem_kib: 8`, `iterations: 1`,
 `parallelism: 1`) so they stay within the VM byte budget; production callers
 should choose stronger parameters in `Argon2idParams`.
+
+## Module layout
+
+Package `artery-authkit` (implementation in `authkit.blood`, `lockout.blood`, `pagination.blood`, `password.blood`, `pkce.blood`; tests in `authkit_tests.blood`, `lockout_tests.blood`, `pagination_tests.blood`, `password_tests.blood`, `pkce_tests.blood`).

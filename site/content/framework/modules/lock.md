@@ -1,7 +1,3 @@
-> **Built into Artery.** `artery.lock` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Named mutexes and leases with TTL and ownership tokens.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
 ## Public API
 
 | TypeScript / verrou | Blood |
@@ -36,3 +32,7 @@ and retry/backoff acquisition (`attempts`/`delay`/`timeout`) — the manager's
 ```sh
 blood test packages/artery-lock
 ```
+
+## Module layout
+
+Package `artery-lock` (implementation in `lock.blood`; tests in `lock_tests.blood`).

@@ -1,7 +1,3 @@
-> **Built into Artery.** `artery.authz` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Roles, capabilities, policy evaluation and decision cache.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
 ## Public API
 
 ### Types (`types.blood`)
@@ -311,3 +307,7 @@ blood test packages/artery-authz
 blood test --engine vm packages/artery-authz
 blood lint packages/artery-authz
 ```
+
+## Module layout
+
+Package `artery-authz` (implementation in `cache.blood`, `matcher.blood`, `provider.blood`, `service.blood`, `store.blood`, `types.blood`; tests in `matcher_tests.blood`, `provider_tests.blood`, `service_tests.blood`, `store_tests.blood`).

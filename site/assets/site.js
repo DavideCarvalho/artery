@@ -420,4 +420,9 @@
   initMenu()
   initSearch()
   initToc()
+
+  /* keep the current page visible in a long sidebar, without moving the page */
+  const side = $('.sidebar')
+  const here = $('.sidebar a.is-active')
+  if (side && here && here.offsetTop > side.clientHeight * 0.7) side.scrollTop = here.offsetTop - side.clientHeight / 2
 })()

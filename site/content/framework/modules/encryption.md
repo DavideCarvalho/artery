@@ -1,11 +1,7 @@
-> **Built into Artery.** `artery.encryption` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Authenticated encryption with key rotation.
-
 > **Warning:** this package calls Blood's `std.crypto` module (AES-GCM,
 > ChaCha20-Poly1305, SHA-256/HKDF/HMAC, constant-time compare). Blood is
 > pre-alpha and `std.crypto` is **unaudited**. Do not use this package in
 > production.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
 
 ## Public API
 
@@ -155,3 +151,7 @@ blood lint packages/artery-encryption
 AES-256-GCM/ChaCha20-Poly1305/HMAC vectors. Under `--engine vm`, tests touching
 `std.crypto` or randomness are refused by the VM engine
 (`host effects require native execution`); the remaining pure tests pass.
+
+## Module layout
+
+Package `artery-encryption` (implementation in `encryption.blood`; tests in `encryption_tests.blood`).

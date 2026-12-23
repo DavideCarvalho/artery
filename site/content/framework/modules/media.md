@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.media` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Collections, disks, conversions and attachments.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-media` (implementation in `media.blood`; tests in `media_tests.blood`).
-
 ## Public API
 
 ### Errors
@@ -455,3 +447,7 @@ The test suite (`media_tests.blood`) has 38 tests covering:
 > standalone by copying `package.blood`, `media.blood`, and `media_tests.blood`
 > into an isolated directory and running `blood test media_tests.blood` and
 > `blood test --engine vm media_tests.blood`.
+
+## Module layout
+
+Package `artery-media` (implementation in `media.blood`; tests in `media_tests.blood`).

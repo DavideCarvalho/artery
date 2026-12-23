@@ -1,11 +1,3 @@
-> **Built into Artery.** `artery.flags` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Feature flags, targeting rules, rollouts and evaluations.
-
-Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
-
-## Module layout
-
-Package `artery-flags` (implementation in `bucket.blood`, `evaluate.blood`, `regex.blood`, `ruleset.blood`, `validate.blood`, `value.blood`; tests in `bucket_tests.blood`, `evaluate_tests.blood`, `json_tests.blood`, `regex_tests.blood`, `validate_tests.blood`).
-
 ## Public API
 
 ### Bucketing (`bucket.blood`)
@@ -24,7 +16,7 @@ and returns `hash % BUCKET_COUNT`. `pick_variant` walks arms in order, accumulat
 positive weight returns `Option.None`.
 
 > `BUCKET_COUNT` is **10 000**, matching the TypeScript source and its tests (boundary and
-> quartile expectations). The initial brief mentioned 100 000; the port follows the TS engine.
+> quartile expectations).
 
 ### Value model (`value.blood`)
 
@@ -253,3 +245,7 @@ Intentionally not ported (out of scope for the self-contained core engine):
 
 Everything needed to evaluate a decoded ruleset deterministically, validate it before saving
 and serialize it/its results with plain `std.json` is included.
+
+## Module layout
+
+Package `artery-flags` (implementation in `bucket.blood`, `evaluate.blood`, `regex.blood`, `ruleset.blood`, `validate.blood`, `value.blood`; tests in `bucket_tests.blood`, `evaluate_tests.blood`, `json_tests.blood`, `regex_tests.blood`, `validate_tests.blood`).

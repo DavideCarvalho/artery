@@ -9,6 +9,11 @@ config store, the flags evaluator, the authorization service, the workflow
 engine, the payment manager and every other module publish on the same bus,
 with the same envelope, in the same process.
 
+> **Status.** The bus, handlers, spans, relays and replay described here are
+> implemented and tested in `artery.diagnostics`. The other modules do not
+> publish to it yet: the [event catalog](#event-catalog) is the contract they
+> are being wired to. Until then, emit from your own code at the call site.
+
 ## The shape of an event
 
 Every event is a `DiagnosticEvent`:
@@ -136,6 +141,9 @@ your store, a metrics exporter is a `Handler` incrementing counters, and a
 test assertion is a `Handler` asserting the event happened.
 
 ## Event catalog
+
+The channel names reserved for each module. See the status note at the top of
+this page: these are not published by the modules yet.
 
 {{EVENT_CATALOG}}
 

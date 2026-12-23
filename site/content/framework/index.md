@@ -11,6 +11,10 @@ vocabulary: the event bus.
 
 ## Three rules
 
+These are the rules Artery is built around. Rule 3 holds today. For rules 1 and
+2 the bus and its readers exist, and wiring each module to publish on it is
+[still in progress](/docs/events/).
+
 1. **Events are the core, not a plugin.** Every module publishes typed events
    for everything it does — a cache hit, a lock taken, a route matched, a
    policy decision, a workflow step persisted, a charge settled. Emitting is a
