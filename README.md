@@ -244,7 +244,7 @@ modules have been independently reviewed.
 ## Where this came from
 
 The modules implement the pure cores of the AdonisJS packages and the Agora
-library family (`/home/dudousxd/personal/oss/adonis`) in idiomatic Blood. The
+library family (`adonis`) in idiomatic Blood. The
 mapping and porting playbook are in `PORTING.md`; provenance for each module
 lives in its README. In the public docs they are presented as what they are
 here: built-in Artery modules.

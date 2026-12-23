@@ -5,10 +5,10 @@ Self-contained Blood 0.0.19 port of the core and client of
 
 Sources read:
 
-- `/home/dudousxd/personal/oss/adonis/adonis-filter/packages/core/src/`
+- `adonis-filter/packages/core/src/`
   (`in_memory.ts`, `lucid_adapter.ts`, `runner.ts`, `cursor.ts`, `query_parser.ts`,
   `filter_input.ts`, `policy.ts`, `operators.ts`, `errors.ts`, …)
-- `/home/dudousxd/personal/oss/adonis/adonis-filter/packages/client/src/`
+- `adonis-filter/packages/client/src/`
   (`filter-query-builder.ts`, `to-query-string.ts`, `validate-operator-value.ts`)
 
 Files: `package.blood`, `types.blood`, `query.blood`, `policy.blood`,

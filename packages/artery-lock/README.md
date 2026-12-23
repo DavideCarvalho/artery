@@ -2,7 +2,7 @@
 
 Blood port of `@adonisjs/lock` and the `@verrou/core` lock semantics it wraps.
 
-Source: `/home/dudousxd/personal/oss/adonis/lock` (`src/*.ts`) and
+Source: `lock` (`src/*.ts`) and
 `node_modules/@verrou/core/build/src/{types/main,drivers/memory}.d.ts`.
 
 ## Ported API

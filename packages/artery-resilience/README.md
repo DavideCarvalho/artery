@@ -13,7 +13,7 @@ registry with no framework binding.
 
 ## Source
 
-Ported from `/home/dudousxd/personal/oss/adonis/adonis-resilience/packages/core/src`:
+Ported from `adonis-resilience/packages/core/src`:
 
 - `errors.ts`, `events.ts`, `policy.ts`, `resilience_service.ts`, `clock.ts`
 - `policies/retry.ts`, `policies/timeout.ts`, `policies/circuit_breaker.ts`,

@@ -2,7 +2,7 @@
 
 Blood port of `@adonis-agora/diagnostics` (core, synchronous, in-process).
 
-Source: `/home/dudousxd/personal/oss/adonis/adonis-diagnostics/packages/core/src/`
+Source: `adonis-diagnostics/packages/core/src/`
 (`types.ts`, `channel.ts`, `trace.ts`, `registry.ts`, `subscriber.ts`,
 `listeners.ts`, `relay.ts`, `conformance.ts`) and its `docs/` / `test/`.
 

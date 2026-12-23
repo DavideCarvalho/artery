@@ -18,7 +18,7 @@ explicit `now_ms: i64` to every time-dependent operation and drive progress with
 
 ## Source mapping
 
-Ported from `/home/dudousxd/personal/oss/adonis/adonis-durable/packages/adonis/src`:
+Ported from `adonis-durable/packages/adonis/src`:
 
 - `engine.ts` — run lifecycle, `start`/`run`/`resume`/`signal`/`cancel`,
   `settleRun`/`runExecution`, retry scheduling, events, pruning.

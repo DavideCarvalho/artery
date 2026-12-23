@@ -5,7 +5,7 @@ subsystem of Agora): document registry, fail-closed authorization policy,
 HMAC-signed tokens, in-memory document storage with version history, anchored
 comments, and presence rosters.
 
-Source: `/home/dudousxd/personal/oss/adonis/adonis-collaboration/packages/adonis/src/`
+Source: `adonis-collaboration/packages/adonis/src/`
 (`types.ts`, `documents.ts`, `versioning.ts`, `services/comment_service.ts`,
 `services/presence_service.ts`, `storage/in_memory_storage.ts`,
 `storage/shared.ts`, `auth/token.ts`).

@@ -8,7 +8,7 @@ response/stat helpers.
 ## Source
 
 - TypeScript package:
-  `/home/dudousxd/personal/oss/adonis/adonis-telescope-server/packages/telescope-server`
+  `adonis-telescope-server/packages/telescope-server`
   (`src/`, `test/`).
 - Sibling Blood package reference for Entry/Store shapes:
   `packages/artery-telescope/store.blood`.

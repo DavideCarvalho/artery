@@ -5,7 +5,7 @@ references, env mapping and coercion, canonical JSON, flatten/unflatten,
 fingerprints and ETags, masking, diffing, capability wildcards, and the
 in-memory versioned store with rollback, resolution and audit rows.
 
-Source: `/home/dudousxd/personal/oss/adonis/adonis-config` (`packages/core/src/{keys,json,version,mask,diff,capabilities,types}.ts`,
+Source: `adonis-config` (`packages/core/src/{keys,json,version,mask,diff,capabilities,types}.ts`,
 `packages/adonis/src/store/{store,memory_store}.ts`, `packages/adonis/src/{define_config,env_file}.ts`).
 
 ## Package

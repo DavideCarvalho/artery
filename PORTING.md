@@ -1,7 +1,7 @@
 # Porting playbook: AdonisJS + Agora → Blood (Artery)
 
 Artery is a native **Blood** port of the AdonisJS packages and the Agora
-libraries kept under `/home/dudousxd/personal/oss/adonis`.
+libraries kept under `adonis`.
 
 Read this before writing a package. It records the Blood 0.0.19 rules and pitfalls
 that were verified while building the reference package `packages/artery-lock`.
@@ -28,7 +28,7 @@ blood lint packages/<folder>
 
 ## Where the source lives
 
-`/home/dudousxd/personal/oss/adonis/<repo>/packages/<pkg>/src/**` is the
+`<repo>/packages/<pkg>/src/**` is the
 TypeScript source. Each repo usually has `docs/` and `tests/` too. Read the TS
 code and its docs/tests before designing the Blood API; port the **core
 semantics** faithfully, do not invent a different behaviour.

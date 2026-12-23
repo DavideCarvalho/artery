@@ -5,7 +5,7 @@ memory driver) from the AdonisJS cache package.
 
 ## Source
 
-- TypeScript package: `/home/dudousxd/personal/oss/adonis/cache`
+- TypeScript package: `cache`
   (`src/`, `index.ts`, `tests/`).
 - In-memory semantics reference: `bentocache` (`build/index.js`,
   `build/src/drivers/memory.js`, `base_driver.js`, tag system, namespaces).

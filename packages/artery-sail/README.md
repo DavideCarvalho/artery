@@ -5,7 +5,7 @@ stack-information core of Adonis Sail (`@adonisjs/sail`).
 
 ## Source
 
-- TypeScript package: `/home/dudousxd/personal/oss/adonis/adonis-sail/packages/core`
+- TypeScript package: `adonis-sail/packages/core`
   (`src/`, `test/`).
 - Blood package files:
   - `package.blood` — package `artery.sail` (`version: "0.7.0"`).

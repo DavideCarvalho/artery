@@ -3,7 +3,7 @@
 Blood port of the pure, synchronous core of the AdonisJS Agora agent package
 (`agora-agent/packages/adonis/src`).
 
-Source: `/home/dudousxd/personal/oss/adonis/adonis-agent/packages/adonis/src`
+Source: `adonis-agent/packages/adonis/src`
 (`types.ts`, `agent-loop.ts`, `confirm-token.ts`, `action-proposal-*.ts`,
 `guardrails/*`).
 

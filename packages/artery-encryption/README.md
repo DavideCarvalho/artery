@@ -10,7 +10,7 @@ encrypter manager.
 > pre-alpha and `std.crypto` is **unaudited**. Do not use this package in
 > production.
 
-Source: `/home/dudousxd/personal/oss/adonis/adonis-core/node_modules/@boringnode/encryption/build/`
+Source: `adonis-core/node_modules/@boringnode/encryption/build/`
 (`aes_256_gcm.js`, `chunk-*.js`, HMAC and encrypter-manager modules).
 
 ## Ported API

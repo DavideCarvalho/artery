@@ -1,7 +1,7 @@
 # artery-crypto
 
 Blood port of the Agora crypto server/client core from
-`/home/dudousxd/personal/oss/adonis/adonis-crypto` (core catalogues and capabilities,
+`adonis-crypto` (core catalogues and capabilities,
 `Envelope`, the in-memory key store, and the server-side operations).
 
 > **Warning:** Blood's `std.crypto` implementation is **unaudited pre-alpha** software, and
