@@ -1,3 +1,74 @@
+## Tools from a service
+
+```blood
+@derive(artery.validate.Input)
+struct City {
+    /// Which city.
+    @artery.validate.Input(min: 2, max: 40, trim: true) name: str
+}
+
+@derive(artery.validate.Input)
+struct Umbrella { @artery.validate.Input(one_of: "red,black") colour: str }
+
+@derive(std.Json)
+struct Forecast { rain: bool }
+
+@derive(std.Json)
+struct Order { colour: str, buyer: str }
+
+@derive(artery.mcp.Tools)
+service Weather {
+    /// The weather in a city, now.
+    @artery.mcp.read fn weather(input: City) -> Forecast fails { artery.mcp.ToolFailure }
+    /// Order an umbrella. A person has to approve it.
+    @artery.mcp.action(roles: "customer") fn order(input: Umbrella, request: artery.mcp.ToolRequest) -> Order
+}
+
+layer Weather.Fixed(): Weather {
+    fn weather(input: City) -> Forecast fails { artery.mcp.ToolFailure } {
+        if input.name == "Atlantis" { fail artery.mcp.ToolFailure.new("no such city") }
+        Forecast { rain: true }
+    }
+    fn order(input: Umbrella, request: artery.mcp.ToolRequest) -> Order {
+        Order { colour: input.colour.clone(), buyer: request.actor_id.clone() }
+    }
+}
+```
+
+This writes `Weather.tools() -> Vec<ToolDef>` and
+`Weather.call(request) -> Result<str, str>`, which `artery.agent.run_agent`, `generate_text` and
+`ToolRegistry.call` take.
+
+- A marked operation takes at most one input, a struct that derives `artery.validate.Input`, and
+  may also take the `artery.mcp.ToolRequest`: `actor_id`, `roles` and `tenant_ref` say who asks.
+  A server fills them from its `Caller`, an agent run from its actor; a direct registry call
+  leaves them empty.
+- It answers any `std.Json` type and may fail with `artery.mcp.ToolFailure` only. An answer that
+  is an object is declared as the tool's `output`.
+- Its doc comment is the description and is required. Keys: `name`, `roles` (`"admin,support"`)
+  and `confirm`. An `action` is always confirmed.
+- The input's rules become the schema the model sees. The input is read with the same rules,
+  `check` function included, and every problem is said at once, without the values.
+- The descriptions of answers do not see `std.Json` attributes (`rename`, `rename_all`,
+  `omit_empty`, `raw`). Do not use them on a tool's answer: an MCP server refuses an answer that
+  does not fit what was declared.
+
+An MCP server takes the same service. `Toolset.unprefixed` keeps the names as they are, and
+`served` turns the failure's text into a `ToolFailure`:
+
+```blood
+fn answer_mcp(body: str, caller: artery.mcp.Caller) -> Option<str>
+    needs { Weather, artery.diagnostics.Events } fails { artery.mcp.ToolError } {
+    let server = artery.mcp.McpServer.new(
+        artery.mcp.McpServerInfo { name: "weather", version: "1.0.0" },
+        [artery.mcp.Toolset.unprefixed("Weather", Weather.tools())],
+    )?
+    server.handle(body, caller, { request => artery.mcp.served(Weather.call(request)) })
+}
+```
+
+As for every server here, `order` is only served with `allow_actions`.
+
 ## Offering tools from a library
 
 A library exposes two functions. `artery.config` (`tools.blood`) is the example to copy.
@@ -225,10 +296,23 @@ To give an agent a library's tools, register `toolset.definitions()`, which carr
 
 Types `object`, `array`, `string`, `number`, `integer`, `boolean`, `null` and `any`, with
 `properties`, `required`, `additionalProperties`, `items`, `enum`, numeric and length bounds.
-Lengths count bytes, not characters. A served tool's input must be an object.
+Lengths count characters. A served tool's input must be an object.
 
 Use `to_json_schema` to send a schema to a peer: `std.json.encode` writes `min_length`,
 `max_length` and `"type":"any"`, which JSON Schema does not know.
+
+`Schema.of<T>()` is the schema of a type that derives `artery.validate.Input`, with its limits,
+formats, defaults and `$defs` for types that repeat or hold themselves.
+`Schema.from_json_schema(value)` reads a JSON Schema; keywords outside the subset are kept in
+`keywords` and written out again, but `validate_schema` does not check them. A custom `check`
+function has no schema: only reading the input applies it.
+
+```blood
+@derive(artery.validate.Input)
+struct Node { name: str, children: Vec<Node> = [] }
+
+fn tree_schema() -> str { artery.mcp.Schema.of<Node>().to_json_schema() }
+```
 
 ## Tests
 
@@ -239,4 +323,4 @@ blood test --engine vm packages/artery-mcp   # tests that record events are refu
 
 ## Module layout
 
-Package `artery-mcp` (implementation in `arguments.blood`, `gate.blood`, `http.blood`, `json.blood`, `json_schema.blood`, `registry.blood`, `schema.blood`, `server.blood`, `toolset.blood`; tests in `arguments_tests.blood`, `events_tests.blood`, `gate_tests.blood`, `http_tests.blood`, `registry_tests.blood`, `schema_tests.blood`, `server_tests.blood`).
+Package `artery-mcp` (implementation in `arguments.blood`, `derive.blood`, `gate.blood`, `http.blood`, `json.blood`, `json_schema.blood`, `narrow.blood`, `registry.blood`, `schema.blood`, `server.blood`, `tools.blood`, `toolset.blood`; tests in `arguments_tests.blood`, `events_tests.blood`, `gate_tests.blood`, `http_tests.blood`, `of_tests.blood`, `registry_tests.blood`, `schema_tests.blood`, `server_tests.blood`, `tools_tests.blood`).

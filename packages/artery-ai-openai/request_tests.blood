@@ -1,0 +1,144 @@
+namespace artery.ai.openai
+
+fn sent(config: Config, request: artery.ai.ModelRequest) -> std.json.Value {
+    let body = body_of(config, request, Sending {}) ?? ""
+    parsed(body) ?? std.json.Value.Null
+}
+
+fn weather() -> artery.mcp.ToolDef {
+    let map: Map<str, artery.mcp.Schema> = Map.new()
+    map.insert("city", artery.mcp.Schema.string())
+    artery.mcp.ToolDef.read("weather.get", "Weather", artery.mcp.Schema.closed_object(map, ["city"]))
+}
+
+fn asked(replay: Option<artery.ai.Replay>) -> artery.ai.Message {
+    artery.ai.Message {
+        role: .Assistant,
+        content: "looking",
+        tool_calls: .Some([
+            artery.ai.ToolCall.new("c1", "weather.get", "{\"city\":\"Recife\"}"),
+            artery.ai.ToolCall.new("c2", "weather.get", "{\"city\":\"Natal\"}"),
+        ]),
+        tool_results: .Some([
+            artery.ai.ToolResult.ok("c1", "weather.get", "{\"c\":30}"),
+            artery.ai.ToolResult.failed("c2", "weather.get", "no such city"),
+        ]),
+        replay: replay.clone(),
+    }
+}
+
+fn kinds(body: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for item in list_at(body, "input") {
+        let kind = text_at(item, "type")
+        out.push(if kind.is_empty() { text_at(item, "role") } else { kind })
+    }
+    std.text.join(out, " ")
+}
+
+test "a request to the Responses API" {
+    let request = artery.ai.ModelRequest.chat(
+        "be brief",
+        [artery.ai.Message.system("note"), artery.ai.Message.user("hi"), asked(.None)],
+        [weather(), artery.mcp.ToolDef.read("count", "Count", artery.mcp.Schema.object())],
+    )
+    let body = sent(Config.new("k"), request)
+    assert text_at(body, "model") == "gpt-6.3-astra"
+    assert text_at(body, "instructions") == "be brief"
+    assert member(body, "store").as_bool() == .Some(false)
+    assert member(body, "stream").is_null()
+    assert member(body, "reasoning").is_null()
+    assert member(body, "include").encode() == "[\"reasoning.encrypted_content\"]"
+    assert count_at(body, "max_output_tokens") == 32_000
+    assert kinds(body) == "developer user assistant function_call function_call function_call_output function_call_output"
+    let input = list_at(body, "input")
+    assert text_at(input[3], "name") == wire_name("weather.get")
+    assert text_at(input[3], "arguments") == "{\"city\":\"Recife\"}"
+    assert text_at(input[5], "call_id") == "c1" && text_at(input[5], "output") == "{\"c\":30}"
+    assert text_at(input[6], "call_id") == "c2" && text_at(input[6], "output") == "{\"error\":\"no such city\"}"
+    let tools = list_at(body, "tools")
+    assert member(tools[0], "strict").as_bool() == .Some(true)
+    // An open object is not forced into strict mode, and says so.
+    assert member(tools[1], "strict").as_bool() == .Some(false)
+}
+
+test "a replay of this provider goes back byte for byte" {
+    let content = "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"abc==\"},{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"w\",\"arguments\":\"{\\\"n\\\":1.50}\"},{\"type\":\"future_item\",\"x\":[ 1 ]}]"
+    let request = artery.ai.ModelRequest.chat("", [asked(.Some(artery.ai.Replay { provider: "openai", content }))], [])
+    let body = body_of(Config.new("k"), request, Sending { streamed: true })?
+    assert body.contains("{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"abc==\"},{\"id\":\"fc_1\"")
+    assert body.contains("\"arguments\":\"{\\\"n\\\":1.50}\"},{\"type\":\"future_item\",\"x\":[ 1 ]}")
+    // Outputs answer the calls of the replay, and no others.
+    let value = sent(Config.new("k"), request)
+    assert kinds(value) == "reasoning function_call future_item function_call_output"
+    assert body.contains("\"stream\":true")
+    let dropped = body_of(Config.new("k"), request, Sending { drop_replay: true })?
+    assert !dropped.contains("rs_1")
+}
+
+test "a replay that cannot be found again, or of another provider, is rebuilt" {
+    for replay in [
+        artery.ai.Replay { provider: "anthropic", content: "[{\"type\":\"thinking\"}]" },
+        artery.ai.Replay { provider: "openai", content: "[{\"type\":\"reasoning\",\"id\":\"rs_1\"}]" },
+        artery.ai.Replay { provider: "openai", content: "{}" },
+    ] {
+        let request = artery.ai.ModelRequest.chat("", [asked(.Some(replay.clone()))], [])
+        assert kinds(sent(Config.new("k"), request)) == "assistant function_call function_call function_call_output function_call_output"
+    }
+}
+
+test "a trimmed or edited history stays answerable" {
+    let unanswered = artery.ai.Message.assistant_with_calls("", [artery.ai.ToolCall.new("c9", "a", "{}")])
+    let request = artery.ai.ModelRequest.chat(
+        "",
+        [artery.ai.Message.tool_result("gone", "a", "1"), artery.ai.Message.user("go"), unanswered],
+        [],
+    )
+    let body = sent(Config.new("k"), request)
+    // The result whose call was trimmed is left out, the call with none is answered.
+    assert kinds(body) == "user function_call function_call_output"
+    assert text_at(list_at(body, "input")[2], "output").contains("never completed")
+}
+
+test "results on Tool messages answer the calls before them" {
+    let call = artery.ai.Message.assistant_with_calls("", [artery.ai.ToolCall.new("c1", "a", "{}")])
+    let request = artery.ai.ModelRequest.chat("", [call, artery.ai.Message.tool_result("c1", "a", "\"done\"")], [])
+    let body = sent(Config.new("k"), request)
+    assert kinds(body) == "function_call function_call_output"
+    assert text_at(list_at(body, "input")[1], "output") == "\"done\""
+}
+
+test "structured output, effort and summaries" {
+    let request = artery.ai.ModelRequest.structured("json", [artery.ai.Message.user("x")], weather().input)
+    let config = Config { reasoning_effort: .Some(.Low), reasoning_summary: true, max_output_tokens: 0, ..Config.new("k") }
+    let body = sent(config, request)
+    let format = member(member(body, "text"), "format")
+    assert text_at(format, "type") == "json_schema" && text_at(format, "name") == "answer"
+    assert member(format, "strict").as_bool() == .Some(true)
+    assert member(body, "reasoning").encode() == "{\"effort\":\"low\",\"summary\":\"auto\"}"
+    assert member(body, "max_output_tokens").is_null()
+    let other = sent(Config { model: "gpt-4.1", ..config }, request)
+    assert member(other, "reasoning").is_null() && member(other, "include").is_null()
+}
+
+test "a request to Chat Completions, for OpenAI and for another server" {
+    let request = artery.ai.ModelRequest.chat("be brief", [artery.ai.Message.user("hi"), asked(.None)], [weather()])
+    let config = Config { api: .Chat, reasoning_effort: .Some(.High), ..Config.new("k") }
+    let body = sent(config, request)
+    let messages = list_at(body, "messages")
+    let roles: Vec<str> = []
+    for message in messages {
+        roles.push(text_at(message, "role"))
+    }
+    assert std.text.join(roles, " ") == "system user assistant tool tool"
+    assert text_at(messages[3], "tool_call_id") == "c1"
+    assert text_at(messages[4], "content") == "{\"error\":\"no such city\"}"
+    assert text_at(body, "reasoning_effort") == "high"
+    assert count_at(body, "max_completion_tokens") == 32_000
+    assert member(body, "store").as_bool() == .Some(false)
+    let function = member(list_at(body, "tools")[0], "function")
+    assert text_at(function, "name") == wire_name("weather.get")
+    let local = sent(Config { base_url: "http://127.0.0.1:1/v1", model: "llama3", ..config }, request)
+    assert count_at(local, "max_tokens") == 32_000
+    assert member(local, "store").is_null() && member(local, "reasoning_effort").is_null()
+}

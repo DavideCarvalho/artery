@@ -21,29 +21,95 @@ struct DueRow {
     workflow: str
     fence: u64
     attempts: u32
+    due_at: i64
+    ordinal: i64
+    stalls: u32
+}
+
+/// A claim, and how many claims in a row had committed nothing, this one included.
+struct Taking {
+    claim: Claim
+    stalls: u32
 }
 
 /// Hand out up to `limit` runs that are due: pending, with a due timer, or whose
 /// lease ended. Each goes to one worker. One query and one for each claim.
 pub fn SqlStore.claim_due(_s: SqlStore, worker: str, limit: u64, lease_ms: i64) -> Vec<Claim>
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
-    let now = now_ms()
+    claims_of(claim_where(worker, [], limit, lease_ms)?)
+}
+
+/// `claim_due` for runs of the named workflows only; no name, every workflow. One query
+/// for each name and one for each claim.
+pub fn SqlStore.claim_due_for(_s: SqlStore, worker: str, workflows: [str], limit: u64, lease_ms: i64) -> Vec<Claim>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    claims_of(claim_where(worker, workflows, limit, lease_ms)?)
+}
+
+fn claims_of(taken: [Taking]) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    for one in taken {
+        let claim = one.claim
+        out.push(Claim { run_id: claim.run_id.clone(), workflow: claim.workflow.clone(), worker: claim.worker.clone(), fence: claim.fence, lease_ms: claim.lease_ms, attempts: claim.attempts })
+    }
+    out
+}
+
+/// The oldest due runs, locked for the transaction. One query for each workflow name,
+/// each a range of `durable_runs_workflow_due`, so that a backlog of one workflow costs
+/// a worker of another nothing.
+fn due_rows(workflows: [str], now: i64, limit: u64) -> Vec<DueRow> needs { sql.Db } fails { sql.Error } {
     let lock = match sql.Db.dialect() {
         // Workers skip the rows another one is claiming instead of waiting for them.
         .Postgres => sql.frag("FOR UPDATE SKIP LOCKED")
         _ => sql.frag("")
     }
+    if workflows.is_empty() {
+        return sql"SELECT id, workflow, fence, attempts, due_at, ordinal, stalls FROM durable_runs WHERE due_at <= $now ORDER BY due_at, ordinal LIMIT $limit $lock".query_as<DueRow>()?
+    }
+    let found: Vec<DueRow> = []
+    let seen: Set<str> = Set.new()
+    for name in workflows {
+        if !seen.insert(name.clone()) { continue }
+        let rows = sql"SELECT id, workflow, fence, attempts, due_at, ordinal, stalls FROM durable_runs WHERE workflow = $name AND due_at <= $now ORDER BY due_at, ordinal LIMIT $limit $lock".query_as<DueRow>()?
+        for row in rows {
+            found.push(DueRow { id: row.id.clone(), workflow: row.workflow.clone(), fence: row.fence, attempts: row.attempts, due_at: row.due_at, ordinal: row.ordinal, stalls: row.stalls })
+        }
+    }
+    found.sort_by { a, b => if a.due_at == b.due_at { a.ordinal.cmp(b.ordinal) } else { a.due_at.cmp(b.due_at) } }
+    found
+}
+
+fn claim_where(worker: str, workflows: [str], limit: u64, lease_ms: i64) -> Vec<Taking>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let now = now_ms()
     let until = now + lease_ms
     provide { artery.orm.Atomic() } {
-        let due = sql"SELECT id, workflow, fence, attempts FROM durable_runs WHERE due_at <= $now ORDER BY due_at, ordinal LIMIT $limit $lock".query_as<DueRow>()?
-        let claims: Vec<Claim> = []
+        let due = due_rows(workflows, now, limit)?
+        let taken: Vec<Taking> = []
         for row in due {
+            if taken.len() >= limit { break }
             let fence = row.fence + 1
-            let _ = sql"UPDATE durable_runs SET fence = $fence, lease_owner = $worker, lease_until = $until, due_at = $until WHERE id = ${row.id}".exec()?
-            claims.push(Claim { run_id: row.id.clone(), workflow: row.workflow.clone(), worker: worker.clone(), fence, lease_ms, attempts: row.attempts })
+            let stalls = row.stalls + 1
+            let _ = sql"UPDATE durable_runs SET fence = $fence, lease_owner = $worker, lease_until = $until, due_at = $until, stalls = $stalls WHERE id = ${row.id}".exec()?
+            taken.push(Taking {
+                claim: Claim { run_id: row.id.clone(), workflow: row.workflow.clone(), worker: worker.clone(), fence, lease_ms, attempts: row.attempts }
+                stalls
+            })
         }
-        claims
+        taken
     }
+}
+
+/// Start the lease of a claim again. False when the claim is no longer held. One query.
+pub fn SqlStore.renew_claim(_s: SqlStore, claim: Claim) -> bool
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    renew(claim)?
+}
+
+fn renew(claim: Claim) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let until = now_ms() + claim.lease_ms
+    sql"UPDATE durable_runs SET lease_until = $until, due_at = $until WHERE id = ${claim.run_id} AND fence = ${claim.fence} AND lease_owner = ${claim.worker}".exec()? == 1
 }
 
 /// Lock the run of a claim, refusing one that no longer holds it. Two queries.
@@ -89,7 +155,7 @@ pub fn SqlStore.release(_s: SqlStore, claim: Claim) -> bool
                 .Some(row) if row.fence == claim.fence => {
                     let run = record_of(row, [])?
                     let due = due_at(run, .None)
-                    let _ = sql"UPDATE durable_runs SET lease_owner = '', lease_until = NULL, due_at = $due WHERE id = ${claim.run_id}".exec()?
+                    let _ = sql"UPDATE durable_runs SET lease_owner = '', lease_until = NULL, due_at = $due, stalls = CASE WHEN stalls > 0 THEN stalls - 1 ELSE 0 END WHERE id = ${claim.run_id}".exec()?
                     true
                 }
                 _ => false
@@ -130,7 +196,7 @@ fn SqlStore.take(s: SqlStore, run_id: str) -> Taken
             }
             let fence = row.fence + 1
             let until = now + s.lease_ms
-            let _ = sql"UPDATE durable_runs SET fence = $fence, lease_owner = 'direct', lease_until = $until, due_at = $until WHERE id = $run_id".exec()?
+            let _ = sql"UPDATE durable_runs SET fence = $fence, lease_owner = 'direct', lease_until = $until, due_at = $until, stalls = 0 WHERE id = $run_id".exec()?
             Taken.Mine(Claim { run_id: run_id.clone(), workflow: run.workflow.clone(), worker: "direct", fence, lease_ms: s.lease_ms, attempts: run.attempts })
         }
     }
@@ -147,7 +213,7 @@ pub fn SqlStore.run<In: std.Json, Out: std.Json, W: ?Discard + artery.durable.Wo
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     match s.take(run_id)? {
         .Unchanged(result) => result.clone()
-        .Mine(claim) => s.execute<In, Out>(claim, false, { mut ctx, input => try workflow.run(mut ctx, input) })?
+        .Mine(claim) => s.execute<In, Out>(claim, false, { mut ctx, input => try workflow.run(mut ctx, input) }, { => false })?
     }
 }
 
@@ -161,7 +227,7 @@ pub fn SqlStore.resume<In: std.Json, Out: std.Json, W: ?Discard + artery.durable
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     match s.take(run_id)? {
         .Unchanged(result) => result.clone()
-        .Mine(claim) => s.execute<In, Out>(claim, true, { mut ctx, input => try workflow.run(mut ctx, input) })?
+        .Mine(claim) => s.execute<In, Out>(claim, true, { mut ctx, input => try workflow.run(mut ctx, input) }, { => false })?
     }
 }
 
@@ -174,7 +240,7 @@ pub fn SqlStore.run_claimed<In: std.Json, Out: std.Json, W: ?Discard + artery.du
 ) -> artery.durable.RunResult
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
-    s.execute<In, Out>(claim, false, { mut ctx, input => try workflow.run(mut ctx, input) })?
+    s.execute<In, Out>(claim, false, { mut ctx, input => try workflow.run(mut ctx, input) }, { => false })?
 }
 
 /// `run_claimed` with the workflow as a closure, whose steps may use the services of the
@@ -186,7 +252,21 @@ pub fn SqlStore.run_claimed_with<In: std.Json, Out: std.Json>(
 ) -> artery.durable.RunResult
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
-    s.execute<In, Out>(claim, false, body)?
+    s.execute<In, Out>(claim, false, body, { => false })?
+}
+
+/// `run_claimed_with` for a worker: when `Stop` is requested, the step in progress
+/// finishes, what it did is committed and the run is given back, still `running` and
+/// due at once. A turn in which a step failed and the body caught it goes on to its
+/// end first.
+pub fn SqlStore.work_claim<In: std.Json, Out: std.Json>(
+    s: SqlStore,
+    claim: Claim,
+    body: (mut artery.durable.WorkflowCtx, In) -> Result<Out, artery.durable.WorkflowError>,
+) -> artery.durable.RunResult
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    s.execute<In, Out>(claim, false, body, { => Stop.requested() })?
 }
 
 /// `run` with the workflow as a closure, as `run_claimed_with`.
@@ -199,7 +279,7 @@ pub fn SqlStore.run_with<In: std.Json, Out: std.Json>(
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     match s.take(run_id)? {
         .Unchanged(result) => result.clone()
-        .Mine(claim) => s.execute<In, Out>(claim, false, body)?
+        .Mine(claim) => s.execute<In, Out>(claim, false, body, { => false })?
     }
 }
 
@@ -213,7 +293,7 @@ pub fn SqlStore.resume_with<In: std.Json, Out: std.Json>(
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     match s.take(run_id)? {
         .Unchanged(result) => result.clone()
-        .Mine(claim) => s.execute<In, Out>(claim, true, body)?
+        .Mine(claim) => s.execute<In, Out>(claim, true, body, { => false })?
     }
 }
 
@@ -233,11 +313,11 @@ fn open<In: std.Json>(claim: Claim, is_resume: bool) -> (Begun, Vec<artery.durab
         let loaded = load(claim.run_id)?
         match loaded.engine.open_turn<In>(claim.run_id, now, is_resume)? {
             .Closed(result) => {
-                save(mut loaded, claim.run_id, released(loaded))?
+                save(mut loaded, claim.run_id, released(loaded), false)?
                 (Begun.Ended(result.clone()), [])
             }
             .Open(running) => {
-                save(mut loaded, claim.run_id, renewed(claim, loaded, now))?
+                save(mut loaded, claim.run_id, renewed(claim, loaded, now), false)?
                 (Begun.Going(running.clone()), loaded.engine.store.signals.clone())
             }
         }
@@ -272,7 +352,7 @@ fn take_late_signal(mut turn: artery.durable.Turn, run: artery.durable.RunRecord
 
 /// Commit what one slice did, if the claim is still held. Three queries and the writes:
 /// the run, each new or changed step, each new event and each consumed signal.
-fn commit(claim: Claim, run: artery.durable.RunRecord, mut turn: artery.durable.Turn) -> Slice
+fn commit(claim: Claim, run: artery.durable.RunRecord, mut turn: artery.durable.Turn, stopping: bool) -> Slice
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     let now = now_ms()
@@ -296,9 +376,10 @@ fn commit(claim: Claim, run: artery.durable.RunRecord, mut turn: artery.durable.
         take_late_signal(mut turn, run, loaded.engine.store.signals)
         let yielded = turn.ctx.yielded
         let result = loaded.engine.close_turn(run, turn, now)?
-        let held = if yielded { renewed(claim, loaded, now) } else { released(loaded) }
-        save(mut loaded, claim.run_id, held)?
-        let next: Option<(artery.durable.RunRecord, Vec<artery.durable.SignalRecord>)> = if yielded {
+        let goes_on = yielded && !stopping
+        let held = if goes_on { renewed(claim, loaded, now) } else { released(loaded) }
+        save(mut loaded, claim.run_id, held, true)?
+        let next: Option<(artery.durable.RunRecord, Vec<artery.durable.SignalRecord>)> = if goes_on {
             .Some((loaded.engine.store.load(claim.run_id)?, loaded.engine.store.signals.clone()))
         } else {
             .None
@@ -312,6 +393,7 @@ fn SqlStore.execute<In: std.Json, Out: std.Json>(
     claim: Claim,
     is_resume: bool,
     body: (mut artery.durable.WorkflowCtx, In) -> Result<Out, artery.durable.WorkflowError>,
+    stopping: () -> bool,
 ) -> artery.durable.RunResult
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
@@ -322,9 +404,13 @@ fn SqlStore.execute<In: std.Json, Out: std.Json>(
     }
     let signals = opened.1.clone()
     loop {
+        if stopping() {
+            let _ = s.release(claim)?
+            return artery.durable.RunResult.from_run(run)
+        }
         // Outside every transaction: this is where steps call the outside world.
         let turn = artery.durable.run_turn_with<In, Out>(run, signals, now_ms(), .Some(s.step_budget), body)
-        let slice = commit(claim, run, mut turn)?
+        let slice = commit(claim, run, mut turn, stopping())?
         match slice.next {
             .Some(next) => {
                 run = next.0.clone()

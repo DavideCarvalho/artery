@@ -9,8 +9,66 @@ The agent is the loop and what governs it. Messages and models are in
 | `types.blood` | `AgentError`, `RunStatus`, `RunMetrics`, `find_opt` |
 | `tool_calls.blood` | `call_result`, `invoke_tool` |
 | `governance.blood` | budgets/policy, confirmation subjects/tokens, proposal book, outcomes |
-| `runner.blood` | `LoopConfig`, `run_agent` |
+| `runner.blood` | `LoopConfig`, `run_agent`, `AgentPart` |
+| `generate.blood` | `Options`, `generate_text`, `stream_text` |
 | `guardrails.blood` | injection/tool-poisoning/PII/secret/keyword detectors, vault, redaction, rule scan |
+
+## A prompt and tools
+
+`generate_text` and `stream_text` run the same loop as `run_agent`, with the same budgets,
+permissions, approvals and events, over tools such as those of a service that derives
+[`artery.mcp.Tools`](../artery-mcp/README.md#tools-from-a-service).
+
+```blood
+@derive(artery.validate.Input)
+struct City { name: str }
+
+@derive(std.Json)
+struct Forecast { rain: bool }
+
+@derive(artery.mcp.Tools)
+service Weather {
+    /// The weather in a city, now.
+    @artery.mcp.read fn weather(input: City) -> Forecast
+}
+
+fn rain_in_porto(now_ms: u64) -> str
+    needs { Weather, artery.ai.Model, artery.diagnostics.Events } fails { artery.agent.AgentError } {
+    let options = artery.agent.Options.new(now_ms)
+    options.actor_id = "ana"
+    let prompt = artery.ai.Prompt { system: "Be brief.", prompt: "Will it rain in Porto?" }
+    let result = artery.agent.generate_text(prompt, Weather.tools(), { request => Weather.call(request) }, mut options)?
+    result.text.clone()
+}
+
+fn watched(now_ms: u64, show: str -> ()) -> artery.agent.AgentRunResult
+    needs { Weather, artery.ai.Model, artery.diagnostics.Events, std.sys.Stdio } fails { artery.agent.AgentError } {
+    let options = artery.agent.Options.new(now_ms).with_max_steps(4)
+    let prompt = artery.ai.Prompt { prompt: "Will it rain in Porto?" }
+    artery.agent.stream_text(prompt, Weather.tools(), { request => Weather.call(request) }, mut options) { part =>
+        match part {
+            .Text { text } => show(text)
+            .ToolCall { name, .. } => std.sys.Stdio.eprintln("calling $name")
+            .ToolResult { result } => std.sys.Stdio.eprintln("${result.name} answered")
+            .StepFinished { step, .. } => std.sys.Stdio.eprintln("step $step done")
+            .Thinking { .. } => {}
+        }
+        true
+    }?
+}
+```
+
+The result is an `AgentRunResult`: `text`, `usage` (all model calls added up), `stop`,
+`messages`, `status`, `proposal_id`, `receipts` and `metrics`.
+
+- `Options.new(now_ms)` allows 8 steps and, unlike `Policy.new`, refuses a tool with `roles` to
+  an actor with none. Set `actor_id`, `actor_roles`, `tenant_ref`, `policy` as you need.
+- An action is not run: the status is `AwaitingConfirmation` and the proposal waits in
+  `options.proposals`, to approve and execute as with `run_agent`. Keep the `options`.
+- When the function given to `stream_text` answers `false`, the status is `Canceled`: a turn
+  being written is canceled, and no further tool runs.
+- A run that still wants tools after its last step fails `MaxStepsExceeded`, as `run_agent`
+  does, and what it wrote is not returned.
 
 ## Changed in 0.7.0
 
@@ -321,4 +379,4 @@ record events or use `artery.ai.Model.Scripted`, whose state needs the native en
 
 ## Module layout
 
-Package `artery-agent` (implementation in `governance.blood`, `guardrails.blood`, `runner.blood`, `tool_calls.blood`, `types.blood`; tests in `events_tests.blood`, `governance_tests.blood`, `guardrails_tests.blood`, `runner_tests.blood`, `tool_calls_tests.blood`, `types_tests.blood`).
+Package `artery-agent` (implementation in `generate.blood`, `governance.blood`, `guardrails.blood`, `runner.blood`, `tool_calls.blood`, `types.blood`; tests in `events_tests.blood`, `generate_tests.blood`, `governance_tests.blood`, `guardrails_tests.blood`, `runner_tests.blood`, `stops_tests.blood`, `tool_calls_tests.blood`, `types_tests.blood`).

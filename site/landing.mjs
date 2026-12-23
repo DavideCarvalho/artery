@@ -1,6 +1,6 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.7.0 --name artery.lock --path packages/artery-lock'
+const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.8.0 --name artery.lock --path packages/artery-lock'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 // What an app needs, and the modules that are the answer.
@@ -17,7 +17,7 @@ const NEEDS = [
   ['Real time', ['websocket', 'sse', 'broadcast', 'collaboration']],
   ['Files and content', ['media', 'cms']],
   ['Safe releases', ['flags', 'flags-sql', 'config']],
-  ['AI', ['agent', 'mcp', 'ai']],
+  ['AI', ['ai', 'ai-anthropic', 'ai-openai', 'agent', 'mcp']],
   ['Answers at 3 a.m.', ['telescope', 'events']],
 ]
 
@@ -150,6 +150,22 @@ ${film}
       <a class="more" href="docs/modules/app/">App reference</a>
     </div>
     ${codeBlock(tour.together, 'blood')}
+  </div>
+</section>
+
+<section class="reader" id="ai" aria-labelledby="ai-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="ai-title">Ask a model. <em>Get your own type.</em></h2>
+      <p>The rules on your struct tell the model what to write, and check what it wrote. An answer that breaks one goes back with the reason.</p>
+      <dl>
+        <div><dt>Any model</dt><dd>Claude, OpenAI, or a local server that speaks its format. Changing one for the other is one line.</dd></div>
+        <div><dt>Tools like controllers</dt><dd>A service becomes tools for your agent and for MCP clients. Permissions, budgets and approvals apply.</dd></div>
+        <div><dt>As it is written</dt><dd>Read text while it arrives, and stop when you have enough. A cut answer never runs a tool.</dd></div>
+      </dl>
+      <a class="more" href="docs/modules/ai/">AI reference</a>
+    </div>
+    ${codeBlock(tour.ai, 'blood')}
   </div>
 </section>
 

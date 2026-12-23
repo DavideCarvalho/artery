@@ -1,0 +1,327 @@
+namespace artery.ai.anthropic
+
+priv fn config() -> Config {
+    Config.new("test-key-not-real")
+}
+
+priv fn city_tool(name: str) -> artery.mcp.ToolDef {
+    let fields: Map<str, artery.mcp.Schema> = Map.new()
+    fields.insert("city", artery.mcp.Schema.string())
+    fields.insert("days", artery.mcp.Schema.integer().with_bounds(1.0, 9.0))
+    artery.mcp.ToolDef.read(name, "Weather of a city", artery.mcp.Schema.closed_object(fields, ["city"]))
+}
+
+priv fn chat(messages: Vec<artery.ai.Message>) -> artery.ai.ModelRequest {
+    artery.ai.ModelRequest.chat("be brief", messages, [city_tool("weather")])
+}
+
+priv fn body(request: artery.ai.ModelRequest) -> std.json.Value {
+    let built = build(config(), request, false, false) ?? fake()
+    std.json.Value.parse(built.body) ?? std.json.Value.Null
+}
+
+priv fn fake() -> Built {
+    Built { body: "null", after: "", thinking_sent: false, fallback_block: false, names: [] }
+}
+
+priv fn built(request: artery.ai.ModelRequest) -> Built {
+    build(config(), request, false, false) ?? fake()
+}
+
+/// The value at a path such as `messages.1.content.0.type`, as JSON text.
+priv fn at(value: std.json.Value, path: str) -> str {
+    let here = value.clone()
+    for part in path.split(".") {
+        let index: Option<u64> = try {
+            Option.Some(std.num.parse_u64(part)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        }
+        let next: Option<std.json.Value> = match index {
+            .Some(i) => try { Option.Some(here.at(i)?) } catch { std.NotFound { .. } => Option.None }
+            .None => try { Option.Some(here.get(part)?) } catch { std.NotFound { .. } => Option.None }
+        }
+        let .Some(found) = next else { return "(none)" }
+        here = found.clone()
+    }
+    here.encode()
+}
+
+priv fn answer_of(json: str) -> Answer {
+    read_message(std.bytes.of_str(json).view_of()) ?? Answer {}
+}
+
+priv const THOUGHT: str = "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig-1\",\"extra\":[1.50]}"
+priv const CALL: str = "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"weather\",\"input\":{\"city\": \"Rio\"}}"
+
+priv fn tool_turn(after: str) -> artery.ai.ModelTurn {
+    let answer = answer_of(
+        "{\"type\":\"message\",\"content\":[$THOUGHT,$CALL],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":7,\"cache_read_input_tokens\":100,\"output_tokens\":3}}",
+    )
+    turn_of(answer, [], after, false)
+}
+
+priv fn with_results(turn: artery.ai.ModelTurn, results: Vec<artery.ai.ToolResult>) -> artery.ai.Message {
+    artery.ai.Message { tool_results: .Some(results.clone()), ..turn.message() }
+}
+
+test "the request says what the API needs and nothing it refuses" {
+    let sent = body(chat([artery.ai.Message.user("hi")]))
+    assert at(sent, "model") == "\"claude-opus-5-6\""
+    assert at(sent, "max_tokens") == "16000"
+    assert at(sent, "system") == "\"be brief\""
+    assert at(sent, "output_config.effort") == "\"medium\""
+    assert at(sent, "cache_control.type") == "\"ephemeral\""
+    assert at(sent, "fallbacks") == "\"default\""
+    for refused in ["temperature", "top_p", "top_k", "tool_choice", "thinking", "stream"] {
+        assert at(sent, refused) == "(none)"
+    }
+    assert at(sent, "messages.0.content.0.text") == "\"hi\""
+    assert at(sent, "tools.0.strict") == "true"
+    assert at(sent, "tools.0.eager_input_streaming") == "false"
+    assert at(sent, "tools.0.input_schema.additionalProperties") == "false"
+    assert at(sent, "tools.0.input_schema.properties.days.minimum") == "(none)"
+    assert at(sent, "tools.0.input_schema.properties.days.description") == "\"Minimum: 1.0. Maximum: 9.0.\""
+}
+
+test "thinking summaries, no cache and no fallback are choices" {
+    let chosen = Config {
+        reasoning_summary: true,
+        prompt_caching: false,
+        refusal_fallback: false,
+        reasoning_effort: .None,
+        strict_tools: false,
+        ..config()
+    }
+    let out = build(chosen, chat([artery.ai.Message.user("hi")]), true, false)?
+    let sent = std.json.Value.parse(out.body)?
+    assert at(sent, "thinking.type") == "\"adaptive\""
+    assert at(sent, "thinking.display") == "\"summarized\""
+    assert at(sent, "stream") == "true"
+    assert at(sent, "cache_control") == "(none)"
+    assert at(sent, "fallbacks") == "(none)"
+    assert at(sent, "output_config") == "(none)"
+    assert at(sent, "tools.0.strict") == "(none)"
+    assert at(sent, "tools.0.input_schema.properties.days.minimum") == "1.0" || at(sent, "tools.0.input_schema.properties.days.minimum") == "1"
+}
+
+test "a turn is read with its calls, its usage and what to send back" {
+    let turn = tool_turn("abc")
+    assert turn.stop == .ToolUse
+    assert turn.tool_calls.len() == 1
+    assert turn.tool_calls[0].id == "toolu_1"
+    assert turn.tool_calls[0].arguments == "{\"city\": \"Rio\"}"
+    assert turn.usage.input_tokens == 112
+    assert turn.usage.cache_read_tokens == 100
+    assert turn.usage.cache_write_tokens == 7
+    let replay = turn.replay.clone() ?? artery.ai.Replay { provider: "", content: "" }
+    assert replay.provider == "anthropic"
+    assert replay.content == "{\"after\":\"abc\",\"blocks\":[$THOUGHT,$CALL]}"
+}
+
+test "a replayed turn goes back byte for byte, with its results together and failures marked" {
+    let first = chat([artery.ai.Message.user("weather?")])
+    let turn = tool_turn(built(first).after)
+    let next = chat([
+        artery.ai.Message.user("weather?"),
+        with_results(turn, [artery.ai.ToolResult.failed("toolu_1", "weather", "no such city")]),
+    ])
+    let out = built(next)
+    assert out.body.contains("{\"role\":\"assistant\",\"content\":[$THOUGHT,$CALL]}")
+    assert out.thinking_sent
+    let sent = std.json.Value.parse(out.body)?
+    assert at(sent, "messages.2.role") == "\"user\""
+    assert at(sent, "messages.2.content.0.tool_use_id") == "\"toolu_1\""
+    assert at(sent, "messages.2.content.0.is_error") == "true"
+}
+
+test "thinking is left out when what it followed has changed" {
+    let turn = tool_turn(built(chat([artery.ai.Message.user("weather?")])).after)
+    let results: Vec<artery.ai.ToolResult> = [artery.ai.ToolResult.ok("toolu_1", "weather", "21")]
+    let trimmed = chat([artery.ai.Message.user("something else"), with_results(turn, results)])
+    let out = built(trimmed)
+    assert !out.thinking_sent
+    assert !out.body.contains("sig-1")
+    assert out.body.contains(CALL)
+    let other_system = artery.ai.ModelRequest {
+        system: "be long",
+        ..chat([artery.ai.Message.user("weather?"), with_results(turn, results)])
+    }
+    assert !built(other_system).body.contains("sig-1")
+    let other_tools = artery.ai.ModelRequest {
+        tools: [],
+        ..chat([artery.ai.Message.user("weather?"), with_results(turn, results)])
+    }
+    assert !built(other_tools).body.contains("sig-1")
+}
+
+test "a turn made after the thinking was left out keeps its own" {
+    let results: Vec<artery.ai.ToolResult> = [artery.ai.ToolResult.ok("toolu_1", "weather", "21")]
+    let old = tool_turn("a-history-that-is-gone")
+    let messages: Vec<artery.ai.Message> = [artery.ai.Message.user("q"), with_results(old, results)]
+    let made = built(chat(messages))
+    assert !made.thinking_sent
+    let newer = turn_of(
+        answer_of("{\"type\":\"message\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig-2\"},{\"type\":\"text\",\"text\":\"21\"}],\"stop_reason\":\"end_turn\",\"usage\":{}}"),
+        [],
+        made.after,
+        false,
+    )
+    messages.push(newer.message())
+    messages.push(artery.ai.Message.user("and tomorrow?"))
+    let out = built(chat(messages))
+    assert out.body.contains("sig-2")
+    assert !out.body.contains("sig-1")
+}
+
+test "messages without a replay are built, with ids the API takes and that do not repeat" {
+    let call = artery.ai.ToolCall.new("structured-run 1", "orders.list", "{\"a\":1}")
+    let asked = artery.ai.Message {
+        role: .Assistant,
+        tool_calls: .Some([call]),
+        tool_results: .Some([artery.ai.ToolResult.ok("structured-run 1", "orders.list", "[]")]),
+    }
+    let out = built(artery.ai.ModelRequest.chat("", [artery.ai.Message.user("a"), asked.clone(), asked.clone()], []))
+    let sent = std.json.Value.parse(out.body)?
+    let first = at(sent, "messages.1.content.0.id")
+    let second = at(sent, "messages.3.content.0.id")
+    assert first != second
+    assert !first.contains(" ")
+    assert at(sent, "messages.2.content.0.tool_use_id") == first
+    assert at(sent, "messages.4.content.0.tool_use_id") == second
+    assert at(sent, "messages.1.content.0.name") != "\"orders.list\""
+    assert at(sent, "tool_choice.type") == "\"none\""
+    assert at(sent, "tools.0.name") == at(sent, "messages.1.content.0.name")
+    assert at(sent, "tools.1") == "(none)"
+}
+
+test "results in tool messages are gathered, and a call with none is answered as unfinished" {
+    let calls: Vec<artery.ai.ToolCall> = [artery.ai.ToolCall.new("a", "weather", "{}"), artery.ai.ToolCall.new("b", "weather", "not json")]
+    let out = built(chat([
+        artery.ai.Message.tool_result("orphan", "weather", "1"),
+        artery.ai.Message.assistant_with_calls("", calls),
+        artery.ai.Message.tool_result("a", "weather", "2"),
+    ]))
+    let sent = std.json.Value.parse(out.body)?
+    // A history that starts with the model gets a user message before it.
+    assert at(sent, "messages.0.role") == "\"user\""
+    assert at(sent, "messages.1.content.1.input") == "{}"
+    assert at(sent, "messages.2.content.0.content") == "\"2\""
+    assert at(sent, "messages.2.content.1.is_error") == "true"
+    assert at(sent, "messages.2.content.2") == "(none)"
+    assert !out.body.contains("orphan")
+}
+
+test "the request never ends with the model's turn" {
+    let out = body(chat([artery.ai.Message.user("a"), artery.ai.Message.assistant("b")]))
+    assert at(out, "messages.2.role") == "\"user\""
+}
+
+test "system messages go to the system prompt, or stay where they may" {
+    let out = body(chat([
+        artery.ai.Message.system("one"),
+        artery.ai.Message.user("a"),
+        artery.ai.Message.system("two"),
+    ]))
+    assert at(out, "system") == "\"be brief\\n\\none\""
+    assert at(out, "messages.1.role") == "\"system\""
+    let early = body(chat([artery.ai.Message.user("a"), artery.ai.Message.system("x"), artery.ai.Message.user("b")]))
+    assert at(early, "messages.1.role") == "\"user\""
+}
+
+test "a tool name the API refuses is renamed, and read back" {
+    let request = artery.ai.ModelRequest.chat("", [artery.ai.Message.user("x")], [city_tool("geo:weather"), city_tool("geo.weather")])
+    let out = built(request)
+    assert out.names.len() == 2
+    assert out.names[0].wire != out.names[1].wire
+    assert original_name(out.names, out.names[1].wire) == "geo.weather"
+    assert wire_name("a-b_C9") == "a-b_C9"
+    let long = std.text.join(["abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij", "abcdefghij"], "")
+    assert wire_name(long).len() <= 128
+}
+
+test "open objects make a tool not strict, and a schema with them is asked for in words" {
+    let open = artery.mcp.ToolDef.read("free", "", artery.mcp.Schema.object())
+    let out = body(artery.ai.ModelRequest.chat("", [artery.ai.Message.user("x")], [open]))
+    assert at(out, "tools.0.strict") == "(none)"
+    assert at(out, "tools.0.input_schema.type") == "\"object\""
+    let asked = body(artery.ai.ModelRequest.structured("s", [artery.ai.Message.user("x")], artery.mcp.Schema.object()))
+    assert at(asked, "output_config.format") == "(none)"
+    assert at(asked, "system").contains("JSON Schema")
+}
+
+test "structured output closes objects and writes a nullable enum as anyOf" {
+    let fields: Map<str, artery.mcp.Schema> = Map.new()
+    fields.insert("mood", artery.mcp.Schema.string().with_enum(["up", "down"]).or_null())
+    fields.insert("tags", artery.mcp.Schema.array(artery.mcp.Schema.string()))
+    let schema = artery.mcp.Schema.object().with_properties(fields, ["mood"])
+    let out = body(artery.ai.ModelRequest.structured("s", [artery.ai.Message.user("x")], schema))
+    assert at(out, "output_config.format.type") == "\"json_schema\""
+    assert at(out, "output_config.format.schema.additionalProperties") == "false"
+    assert at(out, "output_config.format.schema.properties.mood.anyOf.1.type") == "\"null\""
+}
+
+test "each stop reason is read, and calls are kept only when the loop must see them" {
+    let reasons: Vec<(str, artery.ai.StopReason, u64)> = [
+        ("end_turn", artery.ai.StopReason.Done, 0),
+        ("stop_sequence", artery.ai.StopReason.Done, 0),
+        ("tool_use", artery.ai.StopReason.ToolUse, 1),
+        ("max_tokens", artery.ai.StopReason.MaxTokens, 1),
+        ("model_context_window_exceeded", artery.ai.StopReason.MaxTokens, 1),
+        ("refusal", artery.ai.StopReason.Refused, 0),
+        ("schema_enforcement_failed", artery.ai.StopReason.SchemaFailed, 1),
+        ("pause_turn", artery.ai.StopReason.Other, 0),
+        ("something_new", artery.ai.StopReason.Other, 0),
+    ]
+    for case in reasons {
+        let answer = answer_of(
+            "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"t\"},$CALL],\"stop_reason\":\"${case.0}\",\"usage\":{}}",
+        )
+        let turn = turn_of(answer, [], "h", false)
+        assert turn.stop == case.1
+        assert turn.tool_calls.len() == case.2
+        assert turn.replay.is_some() == (case.1 != .Refused && case.1 != .SchemaFailed)
+        assert turn.text == if case.1 == .Refused { "" } else { "t" }
+    }
+}
+
+test "after a fallback the first model's calls and thinking are not kept, and each attempt is counted" {
+    let mark = "{\"type\":\"fallback\",\"from\":{\"model\":\"a\"},\"to\":{\"model\":\"b\"}}"
+    let answer = answer_of(
+        "{\"type\":\"message\",\"content\":[$THOUGHT,$CALL,$mark,{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":2,\"output_tokens\":2,\"iterations\":[{\"input_tokens\":10,\"output_tokens\":1},{\"input_tokens\":2,\"output_tokens\":2}]}}",
+    )
+    let turn = turn_of(answer, [], "h", false)
+    assert turn.tool_calls.is_empty()
+    assert turn.usage.input_tokens == 12
+    assert turn.usage.output_tokens == 3
+    let replay = turn.replay.clone() ?? artery.ai.Replay { provider: "", content: "" }
+    assert !replay.content.contains("sig-1")
+    assert replay.content.contains(mark)
+}
+
+test "a structured answer is read from the text" {
+    let answer = answer_of("{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"total\\\":7}\"}],\"stop_reason\":\"end_turn\",\"usage\":{}}")
+    let turn = turn_of(answer, [], "h", true)
+    assert turn.structured.is_some()
+}
+
+test "what is not a message is a bad answer" {
+    for text in ["", "null", "[]", "{}", "{\"type\":\"error\"}", "{\"type\":\"message\"}", "{\"type\":\"message\",\"content\":[1],\"usage\":{}}", "<html>"] {
+        let read = try read_message(std.bytes.of_str(text).view_of())
+        assert read is .Err(_)
+    }
+    let huge = answer_of("{\"type\":\"message\",\"content\":[],\"usage\":{\"input_tokens\":18446744073709551615,\"cache_read_input_tokens\":18446744073709551615}}")
+    assert huge.usage.input_tokens == 2 * MOST_TOKENS
+}
+
+test "only https, or http to this machine, and the key does not show" {
+    assert Config { base_url: "https://api.anthropic.com/", ..config() }.endpoint().is_some()
+    assert Config { base_url: "http://127.0.0.1:8080", ..config() }.endpoint().is_some()
+    assert Config { base_url: "http://localhost:8080", ..config() }.endpoint().is_some()
+    for url in ["http://api.anthropic.com", "http://127.0.0.1.example.com", "http://10.0.0.1", "ftp://x", "nonsense"] {
+        assert Config { base_url: url.clone(), ..config() }.endpoint().is_none()
+    }
+    let shown = std.text.show(config().key)
+    assert shown == "ApiKey(***)"
+}

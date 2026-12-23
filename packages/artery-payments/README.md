@@ -8,14 +8,14 @@ Standard Webhooks signature verification.
 **No gateway for a real provider is shipped**, and nothing here has run against one. You write it:
 see [Writing a gateway](#writing-a-gateway).
 
-Package: `artery.payments` (`0.7.0`). Namespace: `artery.payments`. No external Blood dependencies
+Package: `artery.payments` (`0.8.0`). Namespace: `artery.payments`. No external Blood dependencies
 beyond `std` (time formatting, crypto HMAC-SHA256, hex/base64 encoding).
 
 ## Files
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | Package manifest (`name: "artery.payments"`, `version: "0.7.0"`). |
+| `package.blood` | Package manifest (`name: "artery.payments"`, `version: "0.8.0"`). |
 | `money.blood` | `Money`, `MoneyError`, ISO 4217 exponent table, decimal format/parse, arithmetic, comparisons, allocation. |
 | `domain.blood` | Errors, statuses, payment methods, domain records, inputs, `SubscriptionsConfig`, `BillingStore`. |
 | `period.blood` | `DAY_MS`, retry backoff table, UTC date formatting, cycle period arithmetic, cycle idempotency key. |

@@ -1,0 +1,143 @@
+namespace artery.ai.openai
+
+/// Feed `wire` in two pieces cut at `cut`, or byte by byte when `cut` is 0, and describe what
+/// came out.
+fn run(api: Api, request: artery.ai.ModelRequest, wire: str, cut: u64) -> str {
+    let r = StreamReader.new(api, request)
+    let bytes = std.bytes.of_str(wire)
+    if cut == 0 {
+        for i in 0..bytes.len() {
+            r.feed(bytes.view_of()[i..i + 1])
+        }
+    } else {
+        r.feed(bytes.view_of()[0..cut])
+        r.feed(bytes.view_of()[cut..bytes.len()])
+    }
+    r.end()
+    seen(r)
+}
+
+fn seen(r: StreamReader) -> str {
+    let out: Vec<str> = []
+    for piece in r.queue {
+        match piece {
+            .Text { text } => out.push("t:$text")
+            .Thinking { text } => out.push("th:$text")
+            .ToolCall { id, name } => out.push("call:$id:$name")
+            .Finished { turn } => {
+                let calls: Vec<str> = []
+                for call in turn.tool_calls {
+                    calls.push("${call.id}=${call.arguments}")
+                }
+                let structured = (turn.structured.clone() ?? std.json.Value.Null).encode()
+                out.push("end:${turn.stop}:${turn.text}:${std.text.join(calls, ",")}:$structured:${turn.usage.input_tokens}/${turn.usage.output_tokens}")
+            }
+        }
+    }
+    if r.failed is .Some(error) {
+        out.push("err:$error")
+    }
+    std.text.join(out, "|")
+}
+
+/// The same result however the bytes are cut.
+fn every_cut(api: Api, request: artery.ai.ModelRequest, wire: str) -> str {
+    let whole = run(api, request, wire, 0)
+    for cut in 1..wire.len() {
+        assert run(api, request, wire, cut) == whole
+    }
+    whole
+}
+
+fn event(json: str) -> str {
+    "data: $json\n\n"
+}
+
+fn hi() -> artery.ai.ModelRequest {
+    let tool = artery.mcp.ToolDef.read("files.read", "Read", artery.mcp.Schema.object())
+    artery.ai.ModelRequest.chat("", [artery.ai.Message.user("hi")], [tool])
+}
+
+fn responses_wire() -> str {
+    let name = wire_name("files.read")
+    let call = "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"$name\",\"arguments\":\"{}\"}"
+    let message = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"olá 🙂\"}]}"
+    let reasoning = "{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[],\"encrypted_content\":\"E\"}"
+    ": a comment\r\nevent: response.created\r\n${event("{\"type\":\"response.created\",\"response\":{}}")}${event("{\"type\":\"ping\"}")}${event("{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"hm\"}")}${event("{\"type\":\"response.output_text.delta\",\"delta\":\"olá \"}")}event: x\rdata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"🙂\"}\r\n\r\n${event("{\"type\":\"response.output_item.added\",\"item\":$call}")}${event("{\"type\":\"response.some_future_event\"}")}id: 7\n${event("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[$reasoning,$message,$call],\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}")}"
+}
+
+test "a Responses stream cut at every byte, with comments, pings, CR and unknown events" {
+    let name = "files.read"
+    let got = every_cut(.Responses, hi(), responses_wire())
+    assert got == "th:hm|t:olá |t:🙂|call:c1:$name|end:StopReason.ToolUse:olá 🙂:c1={}:null:3/4"
+}
+
+test "the output items finished on the way stand in for a last event without them" {
+    let item = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"a\"}]}"
+    let wire = "${event("{\"type\":\"response.output_item.done\",\"item\":$item}")}${event("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}")}"
+    let r = StreamReader.new(.Responses, hi())
+    r.feed(wire)
+    assert seen(r) == "end:StopReason.Done:a::null:0/0"
+    let .Some(last) = r.queue.get_cloned(0) else { return }
+    if last is .Finished { turn } {
+        assert turn.replay == .Some(artery.ai.Replay { provider: "openai", content: "[$item]" })
+    }
+}
+
+test "errors in the middle of a stream, and streams that stop short" {
+    let delta = event("{\"type\":\"response.output_text.delta\",\"delta\":\"a\"}")
+    let cases: Vec<(str, str)> = [
+        (event("{\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"m\"}"), "err:AiError.Busy { retry_after_s: 0 }"),
+        (event("{\"type\":\"error\",\"error\":{\"type\":\"server_error\"}}"), "err:AiError.Status { status: 500 }"),
+        (event("{\"type\":\"error\",\"code\":\"insufficient_quota\"}"), "err:AiError.Status { status: 429 }"),
+        (event("{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\"}}}"), "err:AiError.Status { status: 500 }"),
+        (event("{broken"), "err:AiError.BadAnswer"),
+        ("", "err:AiError.Unreachable"),
+        ("data: {\"type\":\"response.completed\",", "err:AiError.Unreachable"),
+        (event("[DONE]"), "err:AiError.BadAnswer"),
+    ]
+    for (tail, end) in cases {
+        assert run(.Responses, hi(), "$delta$tail", 0) == "t:a|$end"
+    }
+    let r = StreamReader.new(.Responses, hi())
+    r.feed([0x64, 0x61, 0x74, 0x61, 0x3a, 0xff, 0x0a, 0x0a])
+    assert seen(r) == "err:AiError.BadAnswer"
+}
+
+fn chunk(delta: str, finish: str) -> str {
+    event("{\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]}")
+}
+
+fn chat_wire() -> str {
+    let name = wire_name("files.read")
+    let first = "{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"$name\",\"arguments\":\"{\\\"p\\\":\"}}]}"
+    let rest = "{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}},{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"$name\",\"arguments\":\"{}\"}}]}"
+    "${chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null")}${chunk("{\"content\":\"é\"}", "null")}: ping\n\n${chunk(first, "null")}${chunk(rest, "null")}${chunk("{}", "\"tool_calls\"")}${event("{\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}")}data: [DONE]\n\n"
+}
+
+test "a Chat Completions stream cut at every byte" {
+    let got = every_cut(.Chat, hi(), chat_wire())
+    assert got == "t:é|call:c1:files.read|call:c2:files.read|end:StopReason.ToolUse:é:c1={\"p\":1},c2={}:null:5/6"
+}
+
+test "a Chat stream with an error, without DONE, or cut short" {
+    let text = chunk("{\"content\":\"a\"}", "null")
+    assert run(.Chat, hi(), "$text${event("{\"error\":{\"type\":\"server_error\"}}")}", 0) == "t:a|err:AiError.Status { status: 500 }"
+    assert run(.Chat, hi(), "$text${chunk("{}", "\"stop\"")}", 0) == "t:a|end:StopReason.Done:a::null:0/0"
+    assert run(.Chat, hi(), "$text${chunk("{}", "\"length\"")}data: [DONE]\n\n", 0) == "t:a|end:StopReason.MaxTokens:a::null:0/0"
+    assert run(.Chat, hi(), text, 0) == "t:a|err:AiError.Unreachable"
+    assert run(.Chat, hi(), "${text}data: [DONE]\n\n", 0) == "t:a|err:AiError.BadAnswer"
+}
+
+test "a line without end stops at its limit" {
+    let r = StreamReader.new(.Responses, hi())
+    let block = std.bytes.Bytes.new()
+    for _ in 0..65536 {
+        block.push_byte('a')
+    }
+    for _ in 0..300 {
+        r.feed(block.view_of())
+    }
+    assert r.failed == .Some(.BadAnswer)
+    assert r.line.len() <= MAX_EVENT_BYTES
+}

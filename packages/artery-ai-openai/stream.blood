@@ -1,0 +1,300 @@
+namespace artery.ai.openai
+
+/// The most one line or one event may hold. The last event of a response holds all of it.
+const MAX_EVENT_BYTES: u64 = 16_777_216
+/// The most a whole stream may hold.
+const MAX_STREAM_BYTES: u64 = 67_108_864
+
+/// A tool call of a chat stream, put together from its pieces.
+struct PartialCall {
+    index: u64
+    id: str = ""
+    name: str = ""
+    arguments: str = ""
+    announced: bool = false
+}
+
+/// Server-sent events in, `ModelDelta`s out. Bytes may be cut anywhere. It reads no network, so
+/// the same reader serves the layer and the tests.
+struct StreamReader {
+    api: Api
+    request: artery.ai.ModelRequest
+    line: std.bytes.Bytes
+    data: std.bytes.Bytes
+    has_data: bool = false
+    after_cr: bool = false
+    first_line: bool = true
+    seen: u64 = 0
+    queue: Vec<artery.ai.ModelDelta>
+    /// Set once; the pieces queued before it still go out.
+    failed: Option<artery.ai.AiError> = .None
+    done: bool = false
+    /// Responses: the output items finished so far, as written.
+    items: Vec<str>
+    /// Chat: the turn so far.
+    text: str = ""
+    refusal: str = ""
+    finish: str = ""
+    calls: Vec<PartialCall>
+    usage: artery.ai.MessageUsage = artery.ai.MessageUsage { input_tokens: 0, output_tokens: 0 }
+}
+
+fn StreamReader.new(api: Api, request: artery.ai.ModelRequest) -> StreamReader {
+    StreamReader {
+        api,
+        request: request.clone(),
+        line: std.bytes.Bytes.new(),
+        data: std.bytes.Bytes.new(),
+        queue: [],
+        items: [],
+        calls: [],
+    }
+}
+
+fn StreamReader.take_piece(mut r: StreamReader) -> Option<artery.ai.ModelDelta> {
+    if r.queue.is_empty() {
+        return .None
+    }
+    .Some(r.queue.remove(0) ?? return .None)
+}
+
+fn StreamReader.feed(mut r: StreamReader, bytes: [u8]) {
+    if r.done || r.failed.is_some() {
+        return
+    }
+    r.seen += bytes.len()
+    if r.seen > MAX_STREAM_BYTES {
+        r.failed = .Some(.BadAnswer)
+        return
+    }
+    let at: u64 = 0
+    while at < bytes.len() && !r.done && r.failed.is_none() {
+        if r.after_cr {
+            r.after_cr = false
+            if bytes[at] == '\n' {
+                at += 1
+                continue
+            }
+        }
+        let end = std.bytes.find_byte2(bytes, at, bytes.len(), '\r', '\n')
+        if r.line.len() + (end - at) > MAX_EVENT_BYTES {
+            r.failed = .Some(.BadAnswer)
+            return
+        }
+        r.line.push_bytes(bytes[at..end])
+        if end == bytes.len() {
+            return
+        }
+        r.after_cr = bytes[end] == '\r'
+        at = end + 1
+        r.end_line()
+    }
+}
+
+fn StreamReader.end_line(mut r: StreamReader) {
+    let line: std.bytes.Bytes = std.mem.replace(mut r.line, std.bytes.Bytes.new())
+    let view = line.view_of()
+    let start: u64 = if r.first_line && view.len() >= 3 && view[0] == 0xef && view[1] == 0xbb && view[2] == 0xbf {
+        3
+    } else {
+        0
+    }
+    r.first_line = false
+    if start == view.len() {
+        r.dispatch()
+        return
+    }
+    // Only `data` matters: each event says its type inside. Comments and other fields are skipped.
+    if view.len() - start < 5 || view[start] != 'd' || view[start + 1] != 'a' || view[start + 2] != 't'
+        || view[start + 3] != 'a' || view[start + 4] != ':' {
+        return
+    }
+    let from = start + 5
+    if from < view.len() && view[from] == ' ' {
+        from += 1
+    }
+    if r.data.len() + (view.len() - from) + 1 > MAX_EVENT_BYTES {
+        r.failed = .Some(.BadAnswer)
+        return
+    }
+    if r.has_data {
+        r.data.push_byte('\n')
+    }
+    r.data.push_bytes(view[from..view.len()])
+    r.has_data = true
+}
+
+fn StreamReader.dispatch(mut r: StreamReader) {
+    if !r.has_data {
+        return
+    }
+    let data: std.bytes.Bytes = std.mem.replace(mut r.data, std.bytes.Bytes.new())
+    r.has_data = false
+    let text: str = data.to_str() ?? {
+        r.failed = .Some(.BadAnswer)
+        return
+    }
+    if text == "[DONE]" {
+        r.finish_chat()
+        if !r.done && r.failed.is_none() {
+            r.failed = .Some(.BadAnswer)
+        }
+        return
+    }
+    let event = parsed(text) ?? {
+        r.failed = .Some(.BadAnswer)
+        return
+    }
+    match r.api {
+        .Responses => r.responses_event(event, text)
+        .Chat => r.chat_event(event)
+    }
+}
+
+/// The connection ended.
+fn StreamReader.end(mut r: StreamReader) {
+    if r.done || r.failed.is_some() {
+        return
+    }
+    // Some servers close after the last chunk without `[DONE]`.
+    if !r.finish.is_empty() {
+        r.finish_chat()
+        return
+    }
+    r.failed = .Some(.Unreachable)
+}
+
+fn StreamReader.finished(mut r: StreamReader, move turn: artery.ai.ModelTurn) {
+    r.queue.push(.Finished { turn })
+    r.done = true
+}
+
+fn StreamReader.responses_event(mut r: StreamReader, event: std.json.Value, text: str) {
+    match text_at(event, "type") {
+        "response.output_text.delta" | "response.refusal.delta" => {
+            r.queue.push(.Text { text: text_at(event, "delta") })
+        }
+        "response.reasoning_summary_text.delta" => r.queue.push(.Thinking { text: text_at(event, "delta") })
+        "response.output_item.added" => {
+            let item = member(event, "item")
+            if text_at(item, "type") == "function_call" {
+                let name = tool_name(r.request, text_at(item, "name"))
+                r.queue.push(.ToolCall { id: text_at(item, "call_id"), name })
+            }
+        }
+        "response.output_item.done" => {
+            if field_raw(text, "item") is .Some(item) {
+                r.items.push(item.clone())
+            }
+        }
+        "response.completed" | "response.incomplete" | "response.failed" => {
+            let response = member(event, "response")
+            let raw = field_raw(text, "response") ?? "{}"
+            // The finished items stand in for a last event that came without them.
+            let output = if list_at(response, "output").is_empty() {
+                "[${std.text.join(r.items, ",")}]"
+            } else {
+                field_raw(raw, "output") ?? "[]"
+            }
+            try {
+                let turn = read_response(r.request, response, output)?
+                r.finished(move turn)
+            } catch {
+                e => r.failed = .Some(e)
+            }
+        }
+        "error" => {
+            let nested = member(event, "error")
+            let failure = if nested.is_null() { event.clone() } else { nested }
+            let kind = if nested.is_null() { "" } else { text_at(failure, "type") }
+            r.failed = .Some(coded_error(text_at(failure, "code"), kind))
+        }
+        _ => {}
+    }
+}
+
+fn StreamReader.chat_event(mut r: StreamReader, event: std.json.Value) {
+    let failure = member(event, "error")
+    if !failure.is_null() {
+        r.failed = .Some(coded_error(text_at(failure, "code"), text_at(failure, "type")))
+        return
+    }
+    if member(event, "usage").is_object() {
+        r.usage = chat_usage(event)
+    }
+    let choices = list_at(event, "choices")
+    if choices.is_empty() {
+        return
+    }
+    let delta = member(choices[0], "delta")
+    let text = text_at(delta, "content")
+    if !text.is_empty() {
+        r.text.push(text)
+        r.queue.push(.Text { text })
+    }
+    let refusal = text_at(delta, "refusal")
+    if !refusal.is_empty() {
+        r.refusal.push(refusal)
+        r.queue.push(.Text { text: refusal })
+    }
+    for piece in list_at(delta, "tool_calls") {
+        r.chat_call(piece)
+    }
+    let finish = text_at(choices[0], "finish_reason")
+    if !finish.is_empty() {
+        r.finish = finish
+    }
+}
+
+fn StreamReader.chat_call(mut r: StreamReader, piece: std.json.Value) {
+    let index = count_at(piece, "index")
+    let at: u64 = 0
+    while at < r.calls.len() && r.calls[at].index != index {
+        at += 1
+    }
+    if at == r.calls.len() {
+        if at == 128 {
+            r.failed = .Some(.BadAnswer)
+            return
+        }
+        r.calls.push(PartialCall { index })
+    }
+    let function = member(piece, "function")
+    let id = text_at(piece, "id")
+    if !id.is_empty() {
+        r.calls[at].id = id
+    }
+    let name = text_at(function, "name")
+    if !name.is_empty() {
+        r.calls[at].name = name
+    }
+    r.calls[at].arguments.push(text_at(function, "arguments"))
+    if !r.calls[at].announced && !r.calls[at].name.is_empty() {
+        r.calls[at].announced = true
+        if r.calls[at].id.is_empty() {
+            r.calls[at].id = "call_$at"
+        }
+        let original = tool_name(r.request, r.calls[at].name)
+        r.queue.push(.ToolCall { id: r.calls[at].id.clone(), name: original })
+    }
+}
+
+fn StreamReader.finish_chat(mut r: StreamReader) {
+    if r.api != .Chat || r.finish.is_empty() {
+        return
+    }
+    let answer = Answer {
+        text: if r.text.is_empty() { r.refusal.clone() } else { r.text.clone() },
+        stop: chat_stop(r.finish, !r.refusal.is_empty()),
+        usage: r.usage,
+    }
+    for call in r.calls {
+        if call.name.is_empty() {
+            r.failed = .Some(.BadAnswer)
+            return
+        }
+        answer.calls.push(WrittenCall { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
+    }
+    let turn = turn_of(r.request, move answer)
+    r.finished(move turn)
+}

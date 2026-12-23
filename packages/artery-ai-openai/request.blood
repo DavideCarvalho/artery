@@ -1,0 +1,334 @@
+namespace artery.ai.openai
+
+/// How one request is sent.
+@derive(Copy)
+struct Sending {
+    streamed: bool = false
+    /// Build the history from the neutral fields alone.
+    drop_replay: bool = false
+}
+
+/// The JSON to POST.
+fn body_of(config: Config, request: artery.ai.ModelRequest, how: Sending) -> str
+    fails { std.json.Bad } {
+    match config.api {
+        .Responses => responses_body(config, request, how)?
+        .Chat => chat_body(config, request, how.streamed)?
+    }
+}
+
+/// A call of an assistant turn, as sent, with what it came to.
+struct SentCall {
+    id: str
+    name: str
+    arguments: str
+}
+
+fn neutral_calls(message: artery.ai.Message) -> Vec<SentCall> {
+    let out: Vec<SentCall> = []
+    if message.tool_calls is .Some(calls) {
+        for call in calls {
+            out.push(SentCall { id: call.id.clone(), name: wire_name(call.name), arguments: call.arguments.clone() })
+        }
+    }
+    out
+}
+
+/// What the model is told a call came to. The result is looked for on the message that asked and
+/// on the `Tool` messages after it; a call with none, in a trimmed or edited history, is
+/// answered as never completed, because the API refuses a call without an output.
+fn output_of(messages: Vec<artery.ai.Message>, at: u64, id: str) -> str {
+    let i = at
+    while i < messages.len() {
+        if i > at && messages[i].role == .Assistant {
+            break
+        }
+        if messages[i].tool_results is .Some(results) {
+            for result in results {
+                if result.tool_call_id == id || wire_call_id(result.tool_call_id) == id {
+                    return result_text(result)
+                }
+            }
+        }
+        i += 1
+    }
+    failure_text(artery.ai.UNFINISHED_TOOL_CALL)
+}
+
+fn result_text(result: artery.ai.ToolResult) -> str {
+    match result.error {
+        .Some(message) => failure_text(message)
+        .None => result.output.clone()
+    }
+}
+
+/// Neither API has a flag for a failed call, so the output says it.
+fn failure_text(message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", message)
+    w.end_object()
+    w.finish()
+}
+
+fn replayable(message: artery.ai.Message) -> Option<Vec<str>> {
+    let .Some(replay) = message.replay.clone() else { return .None }
+    if replay.provider != "openai" {
+        return .None
+    }
+    let items = raw_items(replay.content) ?? return .None
+    if items.is_empty() {
+        return .None
+    }
+    for item in items {
+        let value = parsed(item) ?? return .None
+        // Nothing is stored at OpenAI, so reasoning without its content cannot be found again.
+        if text_at(value, "type") == "reasoning" && text_at(value, "encrypted_content").is_empty() {
+            return .None
+        }
+    }
+    .Some(items)
+}
+
+/// The elements of a JSON array, each exactly as written.
+fn raw_items(json: str) -> Option<Vec<str>> {
+    try {
+        let list = std.json.Cursor.new(json)
+        let out: Vec<str> = []
+        while list.next_elem()? is .Some(item) {
+            out.push(std.text.from_utf8_slice(item.raw()?)?)
+        }
+        Option.Some(out)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+fn responses_body(config: Config, request: artery.ai.ModelRequest, how: Sending) -> str
+    fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", config.model)
+    if !request.system.is_empty() {
+        w.field_str("instructions", request.system)
+    }
+    w.key("input")
+    w.begin_array()
+    for i in 0..request.messages.len() {
+        let message = request.messages[i].clone()
+        match message.role {
+            .System => write_message(mut w, "developer", message.content)
+            .User => write_message(mut w, "user", message.content)
+            .Assistant => {
+                let calls: Vec<SentCall> = []
+                let replay = if how.drop_replay { Option<Vec<str>>.None } else { replayable(message) }
+                match replay {
+                    .Some(items) => {
+                        for item in items {
+                            w.raw(item)?
+                            let value = parsed(item) ?? std.json.Value.Null
+                            if text_at(value, "type") == "function_call" {
+                                calls.push(SentCall { id: text_at(value, "call_id"), name: "", arguments: "" })
+                            }
+                        }
+                    }
+                    .None => {
+                        if !message.content.is_empty() {
+                            write_message(mut w, "assistant", message.content)
+                        }
+                        for call in neutral_calls(message) {
+                            w.begin_object()
+                            w.field_str("type", "function_call")
+                            w.field_str("call_id", wire_call_id(call.id))
+                            w.field_str("name", call.name)
+                            w.field_str("arguments", call.arguments)
+                            w.end_object()
+                            calls.push(call.clone())
+                        }
+                    }
+                }
+                for call in calls {
+                    w.begin_object()
+                    w.field_str("type", "function_call_output")
+                    w.field_str("call_id", wire_call_id(call.id))
+                    w.field_str("output", output_of(request.messages, i, call.id))
+                    w.end_object()
+                }
+            }
+            // Written with the assistant turn that asked. One whose turn is gone is left out.
+            .Tool => {}
+        }
+    }
+    w.end_array()
+    if !request.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for tool in request.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            write_function(mut w, tool)?
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if request.output_schema is .Some(schema) {
+        let format = format_of(schema)
+        w.key("text")
+        w.begin_object()
+        w.key("format")
+        w.begin_object()
+        w.field_str("type", "json_schema")
+        w.field_str("name", "answer")
+        w.field_raw("schema", format.schema)?
+        w.field_bool("strict", format.strict)
+        w.end_object()
+        w.end_object()
+    }
+    if takes_effort(config) {
+        if config.reasoning_effort.is_some() || config.reasoning_summary {
+            w.key("reasoning")
+            w.begin_object()
+            if config.reasoning_effort is .Some(effort) {
+                w.field_str("effort", effort_name(effort))
+            }
+            if config.reasoning_summary {
+                w.field_str("summary", "auto")
+            }
+            w.end_object()
+        }
+        w.key("include")
+        w.begin_array()
+        w.str("reasoning.encrypted_content")
+        w.end_array()
+    }
+    if config.max_output_tokens > 0 {
+        w.field_u64("max_output_tokens", config.max_output_tokens)
+    }
+    w.field_bool("store", false)
+    if how.streamed {
+        w.field_bool("stream", true)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// `name`, `description`, `parameters` and `strict` of one tool.
+fn write_function(mut w: std.json.Writer, tool: artery.mcp.ToolDef) fails { std.json.Bad } {
+    let strict = tool.input.ty == "object" && !tool.input.nullable && strict_ok(tool.input)
+    w.field_str("name", wire_name(tool.name))
+    w.field_str("description", tool.description)
+    w.field_raw("parameters", if strict { strict_text(tool.input) } else { tool.input.to_json_schema() })?
+    // Said either way: left out, the Responses API turns strict on by itself.
+    w.field_bool("strict", strict)
+}
+
+fn write_message(mut w: std.json.Writer, role: str, content: str) {
+    w.begin_object()
+    w.field_str("role", role)
+    w.field_str("content", content)
+    w.end_object()
+}
+
+fn chat_body(config: Config, request: artery.ai.ModelRequest, streamed: bool) -> str fails { std.json.Bad } {
+    let openai = is_openai(config)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", config.model)
+    w.key("messages")
+    w.begin_array()
+    if !request.system.is_empty() {
+        write_message(mut w, "system", request.system)
+    }
+    for i in 0..request.messages.len() {
+        let message = request.messages[i].clone()
+        match message.role {
+            .System => write_message(mut w, "system", message.content)
+            .User => write_message(mut w, "user", message.content)
+            .Assistant => {
+                let calls = neutral_calls(message)
+                if calls.is_empty() {
+                    if !message.content.is_empty() {
+                        write_message(mut w, "assistant", message.content)
+                    }
+                    continue
+                }
+                w.begin_object()
+                w.field_str("role", "assistant")
+                w.field_str("content", message.content)
+                w.key("tool_calls")
+                w.begin_array()
+                for call in calls {
+                    w.begin_object()
+                    w.field_str("id", wire_call_id(call.id))
+                    w.field_str("type", "function")
+                    w.key("function")
+                    w.begin_object()
+                    w.field_str("name", call.name)
+                    w.field_str("arguments", call.arguments)
+                    w.end_object()
+                    w.end_object()
+                }
+                w.end_array()
+                w.end_object()
+                for call in calls {
+                    w.begin_object()
+                    w.field_str("role", "tool")
+                    w.field_str("tool_call_id", wire_call_id(call.id))
+                    w.field_str("content", output_of(request.messages, i, call.id))
+                    w.end_object()
+                }
+            }
+            .Tool => {}
+        }
+    }
+    w.end_array()
+    if !request.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for tool in request.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            write_function(mut w, tool)?
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if request.output_schema is .Some(schema) {
+        let format = format_of(schema)
+        w.key("response_format")
+        w.begin_object()
+        w.field_str("type", "json_schema")
+        w.key("json_schema")
+        w.begin_object()
+        w.field_str("name", "answer")
+        w.field_raw("schema", format.schema)?
+        w.field_bool("strict", format.strict)
+        w.end_object()
+        w.end_object()
+    }
+    if takes_effort(config) && config.reasoning_effort.is_some() {
+        if config.reasoning_effort is .Some(effort) {
+            w.field_str("reasoning_effort", effort_name(effort))
+        }
+    }
+    if config.max_output_tokens > 0 {
+        // Other servers mostly know only the older name.
+        w.field_u64(if openai { "max_completion_tokens" } else { "max_tokens" }, config.max_output_tokens)
+    }
+    if openai {
+        w.field_bool("store", false)
+    }
+    if streamed {
+        w.field_bool("stream", true)
+        w.key("stream_options")
+        w.begin_object()
+        w.field_bool("include_usage", true)
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}

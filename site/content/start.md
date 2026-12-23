@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, an HTTP server, auth, sessions, payments, cache, locks, rate
-limits, feature flags, durable workflows, media, a CMS, agents and more: 44 modules
+limits, feature flags, durable workflows, media, a CMS, agents and more: 46 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -37,7 +37,7 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery" }
             caps: [.Clock, .Random]
         }
     ]
@@ -64,7 +64,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.7.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.8.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -85,10 +85,11 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.7.0 is.** The logic of each module, running in memory. The ORM, the
+> **What 0.8.0 is.** The logic of each module, running in memory. The ORM, the
 > server, and config, flags, permissions, workflows and payments in SQL go further and use a
 > real database or port. The other modules have no database store yet, and there are no
-> Redis, payment gateway or AI model drivers and no dashboards.
+> Redis or payment gateway drivers and no dashboards. The drivers for Claude and OpenAI have
+> not talked to the real APIs yet.
 > The server answers one request at a time and has no TLS. Each module page lists what is
 > left out. Expect breaking changes between versions.
 
@@ -160,8 +161,22 @@ to add its tables to yours, and several processes may share the database:
 | [Flags in SQL](/docs/modules/flags-sql/) | Every version of your feature flags, and who changed what |
 | [Config in SQL](/docs/modules/config-sql/) | Every version of your configuration, secrets encrypted |
 
-`examples/orders` puts three of them in one file, and its script kills the program in the
-middle of an order.
+`examples/orders` puts three of them in one file, and its script kills a worker in the middle
+of an order.
+
+## Run the API and the workers apart
+
+With [Durable in SQL](/docs/modules/durable-sql/), one program can be the API, a worker or both,
+as an environment variable says. The API only starts, signals and reads workflows; workers
+execute them. Start as many as you like, say which workflows each takes, and stop them with
+SIGTERM: another goes on at once. `examples/orders` does this.
+
+## Use a model
+
+[AI](/docs/modules/ai/) asks for text, for a stream, or for a value of your own type, checked with
+its own rules. The model is a layer: [Claude](/docs/modules/ai-anthropic/) or
+[OpenAI](/docs/modules/ai-openai/). [Agent](/docs/modules/agent/) adds tools, written as a service
+like a controller, with permissions and approvals.
 
 ## Work on Artery itself
 
@@ -180,7 +195,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   44 modules in total
+  ...                   46 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

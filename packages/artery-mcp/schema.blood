@@ -2,8 +2,9 @@ namespace artery.mcp
 
 /// A JSON-Schema subset used to validate tool arguments and structured output.
 /// Supports: type (`object`, `array`, `string`, `number`, `integer`, `boolean`, `null`, `any`),
-/// `properties` + `required` + `additionalProperties`, `items`, string `enum`, numeric bounds and
-/// string length bounds. Unknown keywords are ignored.
+/// `properties` + `required` + `additionalProperties`, `items`, string `enum`, numeric bounds,
+/// lengths in characters, list and map sizes, the formats `email` and `uri`, `default` and
+/// `$$ref` to `$$defs`. Other keywords are kept in `keywords`, written out, and not checked.
 @derive(Eq, Show, std.Json)
 pub struct Schema {
     @std.Json(rename: "type") pub ty: str = "object"
@@ -21,6 +22,163 @@ pub struct Schema {
     @std.Json(omit_empty: true) pub title: str = ""
     /// Whether `null` is a value too.
     pub nullable: bool = false
+    @std.Json(omit_empty: true) pub min_items: Option<u64> = .None
+    @std.Json(omit_empty: true) pub max_items: Option<u64> = .None
+    @std.Json(omit_empty: true) pub min_properties: Option<u64> = .None
+    @std.Json(omit_empty: true) pub max_properties: Option<u64> = .None
+    /// The schema of every property that `properties` does not name, for a map. At most one.
+    @std.Json(omit_empty: true) pub map_values: Vec<Schema> = []
+    /// `email` and `uri` are checked; any other format is only written.
+    @std.Json(omit_empty: true) pub format: str = ""
+    /// The value taken when the property is left out, as JSON text.
+    @std.Json(omit_empty: true) pub default_json: str = ""
+    /// Check a text with the spaces around it taken away. JSON Schema has no word for it.
+    @std.Json(omit_empty: true) pub trim: Option<bool> = .None
+    /// The name of an entry of `defs` that this schema stands for.
+    @std.Json(omit_empty: true) pub reference: str = ""
+    /// The `$$defs` of the whole schema, on its root.
+    @std.Json(omit_empty: true) pub defs: Map<str, Schema> = Map.new()
+    /// Keywords outside this subset, each with its value as JSON text.
+    @std.Json(omit_empty: true) pub keywords: Map<str, str> = Map.new()
+}
+
+/// How many `$$ref` and nested values `validate_schema` follows before it gives up.
+priv const MAX_SCHEMA_DEPTH: u64 = 128
+
+/// The schema of a type that derives `artery.validate.Input`, with every rule it writes. The
+/// reader of `artery.validate` stays the judge: a `check` function cannot be written as a schema.
+pub fn Schema.of<T: artery.validate.Input>() -> Schema {
+    let doc = artery.validate.Schemas.with_hints()
+    let root = artery.validate.derived_describe<T>(artery.validate.Rule {}, mut doc)
+    Schema.from_json_schema(doc.document(root))
+}
+
+/// Reads a JSON Schema into the subset. Nothing is dropped: what the subset has no field for is
+/// kept in `keywords`. A root that is only a `$$ref` is written in its place, so that a type that
+/// holds itself is still an `object` at the top.
+pub fn Schema.from_json_schema(value: std.json.Value) -> Schema {
+    let schema = read_schema(value, 0)
+    if schema.reference.is_empty() || schema.nullable { return schema }
+    let .Some(found) = schema.defs.get_view(schema.reference) else { return schema }
+    Schema { defs: schema.defs.clone(), ..found.to_owned() }
+}
+
+/// The schema a `$$ref` of `defs` stands for, keeping what is written beside the reference. It
+/// is called by the name it has in `defs` when it has no title. A schema that is not a reference
+/// is answered as it is.
+pub fn Schema.resolved(s: Schema, defs: Map<str, Schema>) -> Schema {
+    if s.reference.is_empty() { return s.clone() }
+    let .Some(found) = defs.get_view(s.reference) else { return s.clone() }
+    let target: Schema = found.to_owned()
+    let parts = s.reference.split(".")
+    Schema {
+        title: if target.title.is_empty() { parts[parts.len() - 1].clone() } else { target.title.clone() }
+        nullable: s.nullable || target.nullable
+        description: if s.description is .Some(_) { s.description.clone() } else { target.description.clone() }
+        ..target.clone()
+    }
+}
+
+priv fn keyword(mut s: Schema, key: str, value: std.json.Value) { s.keywords.insert(key.clone(), value.encode()) }
+
+priv fn is_null_type(value: std.json.Value) -> bool {
+    value.get_view("type") is .Some(.Str { value: name }) && name == "null"
+}
+
+/// The other side of `{"anyOf": [x, {"type": "null"}]}`.
+priv fn nullable_side(value: std.json.Value) -> Option<std.json.Value> {
+    let .Some(.List { items }) = value.get_view("anyOf") else { return .None }
+    if items.len() != 2 || !is_null_type(items.get(1)) { return .None }
+    .Some(items.get(0).clone())
+}
+
+/// A bound that an `f64` holds exactly.
+priv fn exact_bound(value: std.json.Value) -> Option<f64> {
+    if value.as_i64() is .Some(n) && (n > 9_007_199_254_740_992 || n < -9_007_199_254_740_992) { return .None }
+    if value.as_i64() is .None && value.as_u64() is .Some(_) { return .None }
+    value.as_f64()
+}
+
+priv fn read_schema(value: std.json.Value, depth: u64) -> Schema {
+    let .Object { keys, values } = value else { return Schema.any() }
+    let inner = nullable_side(value)
+    let s: Schema = match inner {
+        .Some(side) if depth < MAX_SCHEMA_DEPTH => Schema { nullable: true, ..read_schema(side, depth + 1) }
+        _ => Schema { ty: "any" }
+    }
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        let held = values.get(i)
+        if depth >= MAX_SCHEMA_DEPTH { keyword(mut s, key, held); continue }
+        match key {
+            "anyOf" => { if inner is .None { keyword(mut s, key, held) } }
+            "type" => match held {
+                .Str { value: name } => s.ty = name.clone()
+                .List { items } if items.len() == 2 && items.get(1).as_str() == Option.Some("null") && items.get(0).as_str() is .Some(_) => {
+                    s.ty = items.get(0).as_str().unwrap_or("any").clone()
+                    s.nullable = true
+                }
+                _ => keyword(mut s, key, held)
+            }
+            "$$ref" => match held {
+                .Str { value: name } if name.starts_with("#/$$defs/") => {
+                    s.ty = ""
+                    s.reference = name[8..name.len()].clone()
+                }
+                _ => keyword(mut s, key, held)
+            }
+            "title" => match held { .Str { value: text } => s.title = text.clone(), _ => keyword(mut s, key, held) }
+            "description" => match held { .Str { value: text } => s.description = .Some(text.clone()), _ => keyword(mut s, key, held) }
+            "format" => match held { .Str { value: text } => s.format = text.clone(), _ => keyword(mut s, key, held) }
+            "default" => s.default_json = held.encode()
+            "x-trim" => s.trim = .Some(held == std.json.Value.Bool { value: true })
+            "properties" => match held {
+                .Object { keys: names, values: parts } => {
+                    for j in 0..names.len() { s.properties.insert(names.get(j).clone(), read_schema(parts.get(j), depth + 1)) }
+                }
+                _ => keyword(mut s, key, held)
+            }
+            "$$defs" => match held {
+                .Object { keys: names, values: parts } => {
+                    for j in 0..names.len() { s.defs.insert(names.get(j).clone(), read_schema(parts.get(j), depth + 1)) }
+                }
+                _ => keyword(mut s, key, held)
+            }
+            "required" => match held {
+                .List { items } => {
+                    for j in 0..items.len() { if items.get(j).as_str() is .Some(name) { s.required.push(name.clone()) } }
+                }
+                _ => keyword(mut s, key, held)
+            }
+            "enum" => {
+                let names: Vec<str> = []
+                let text_only = match held {
+                    .List { items } => {
+                        for j in 0..items.len() { if items.get(j).as_str() is .Some(name) { names.push(name.clone()) } }
+                        names.len() == items.len()
+                    }
+                    _ => false
+                }
+                if text_only { s.enum_values = names } else { keyword(mut s, key, held) }
+            }
+            "additionalProperties" => match held {
+                .Bool { value: open } => s.additional_properties = open
+                .Object { .. } => s.map_values = [read_schema(held, depth + 1)]
+                _ => keyword(mut s, key, held)
+            }
+            "items" => match held { .Object { .. } => s.items = [read_schema(held, depth + 1)], _ => keyword(mut s, key, held) }
+            "minimum" => match exact_bound(held) { .Some(n) => s.minimum = .Some(n), .None => keyword(mut s, key, held) }
+            "maximum" => match exact_bound(held) { .Some(n) => s.maximum = .Some(n), .None => keyword(mut s, key, held) }
+            "minLength" => match held.as_u64() { .Some(n) => s.min_length = .Some(n), .None => keyword(mut s, key, held) }
+            "maxLength" => match held.as_u64() { .Some(n) => s.max_length = .Some(n), .None => keyword(mut s, key, held) }
+            "minItems" => match held.as_u64() { .Some(n) => s.min_items = .Some(n), .None => keyword(mut s, key, held) }
+            "maxItems" => match held.as_u64() { .Some(n) => s.max_items = .Some(n), .None => keyword(mut s, key, held) }
+            "minProperties" => match held.as_u64() { .Some(n) => s.min_properties = .Some(n), .None => keyword(mut s, key, held) }
+            "maxProperties" => match held.as_u64() { .Some(n) => s.max_properties = .Some(n), .None => keyword(mut s, key, held) }
+            _ => keyword(mut s, key, held)
+        }
+    }
+    s
 }
 
 /// Accepts any JSON value.
@@ -122,7 +280,7 @@ pub fn ValidationIssue.new(path: str, message: str) -> ValidationIssue {
 /// Validate `value` against `schema`; an empty result means valid.
 pub fn validate_schema(schema: Schema, value: std.json.Value) -> Vec<ValidationIssue> {
     let issues: Vec<ValidationIssue> = []
-    validate_at(schema, value, "$", mut issues)
+    validate_at(schema, schema.defs, value, "$", 0, mut issues)
     issues
 }
 
@@ -164,14 +322,65 @@ pub fn issues_summary(issues: Vec<ValidationIssue>) -> str {
     }
 }
 
+priv fn check_count(count: u64, least: Option<u64>, most: Option<u64>, what: str, path: str, mut issues: Vec<ValidationIssue>) -> bool {
+    if least is .Some(n) && count < n { issues.push(ValidationIssue.new(path, "must have at least $n $what")) }
+    if most is .Some(n) && count > n {
+        issues.push(ValidationIssue.new(path, "must have at most $n $what"))
+        return false
+    }
+    true
+}
+
+priv fn characters(text: str) -> u64 {
+    let count: u64 = 0
+    for _c in text.chars() { count += 1 }
+    count
+}
+
+priv fn check_text(schema: Schema, given: str, path: str, mut issues: Vec<ValidationIssue>) {
+    let text: str = if schema.trim == Option.Some(true) { given.trim().clone() } else { given.clone() }
+    if schema.enum_values.len() > 0 && !schema.enum_values.contains(text) {
+        issues.push(ValidationIssue.new(path, "must be one of the allowed values"))
+    }
+    let size = characters(text)
+    if schema.min_length is .Some(min) && size < min {
+        issues.push(ValidationIssue.new(path, "must be at least $min characters"))
+    }
+    if schema.max_length is .Some(max) && size > max {
+        issues.push(ValidationIssue.new(path, "must be at most $max characters"))
+    }
+    if schema.format == "email" && !artery.validate.is_email(text) {
+        issues.push(ValidationIssue.new(path, "must be an e-mail address"))
+    }
+    if schema.format == "uri" && !artery.validate.is_web_url(text) {
+        issues.push(ValidationIssue.new(path, "must be a web address"))
+    }
+}
+
 priv fn validate_at(
     schema: Schema,
+    defs: Map<str, Schema>,
     value: std.json.Value,
     path: str,
+    depth: u64,
     mut issues: Vec<ValidationIssue>,
 ) {
     let ty = schema.ty.clone()
-    if ty == "any" || ty == "" || schema.nullable && value.is_null() {
+    if schema.nullable && value.is_null() {
+        return
+    }
+    if depth > MAX_SCHEMA_DEPTH {
+        issues.push(ValidationIssue.new(path, "is nested too deeply"))
+        return
+    }
+    if !schema.reference.is_empty() {
+        match defs.get_view(schema.reference) {
+            .Some(found) => validate_at(found, defs, value, path, depth + 1, mut issues)
+            .None => issues.push(ValidationIssue.new(path, "refers to a schema that is not defined"))
+        }
+        return
+    }
+    if ty == "any" || ty == "" {
         return
     }
     if ty == "object" {
@@ -188,14 +397,17 @@ priv fn validate_at(
                     }
                 }
                 let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                if !check_count(n, schema.min_properties, schema.max_properties, "properties", path, mut issues) { return }
                 for i in 0..n {
                     let key = keys[i].clone()
                     let child_path = "${path}.${key}"
                     let child = values[i].clone()
                     match schema.properties.get_view(key.clone()) {
-                        .Some(child_schema) => validate_at(child_schema, child, child_path, mut issues),
+                        .Some(child_schema) => validate_at(child_schema, defs, child, child_path, depth + 1, mut issues),
                         .None => {
-                            if !schema.additional_properties {
+                            if !schema.map_values.is_empty() {
+                                validate_at(schema.map_values[0], defs, child, child_path, depth + 1, mut issues)
+                            } else if !schema.additional_properties {
                                 issues.push(ValidationIssue.new(
                                     child_path,
                                     "unexpected property \"${key}\"",
@@ -212,11 +424,11 @@ priv fn validate_at(
     if ty == "array" {
         match value.clone() {
             .List { items } => {
+                if !check_count(items.len(), schema.min_items, schema.max_items, "items", path, mut issues) { return }
                 if schema.items.len() > 0 {
-                    let item_schema = schema.items[0].clone()
                     for i in 0..items.len() {
                         let child_path = "${path}[$i]"
-                        validate_at(item_schema, items[i].clone(), child_path, mut issues)
+                        validate_at(schema.items[0], defs, items[i].clone(), child_path, depth + 1, mut issues)
                     }
                 }
             }
@@ -226,36 +438,7 @@ priv fn validate_at(
     }
     if ty == "string" {
         match value.clone() {
-            .Str { value: s } => {
-                if schema.enum_values.len() > 0 && !schema.enum_values.contains(s.clone()) {
-                    issues.push(ValidationIssue.new(
-                        path,
-                        "must be one of the allowed values",
-                    ))
-                }
-                match schema.min_length {
-                    .Some(min) => {
-                        if s.len() < min {
-                            issues.push(ValidationIssue.new(
-                                path,
-                                "must be at least $min characters",
-                            ))
-                        }
-                    }
-                    .None => {}
-                }
-                match schema.max_length {
-                    .Some(max) => {
-                        if s.len() > max {
-                            issues.push(ValidationIssue.new(
-                                path,
-                                "must be at most $max characters",
-                            ))
-                        }
-                    }
-                    .None => {}
-                }
-            }
+            .Str { value: s } => check_text(schema, s, path, mut issues)
             _ => issues.push(ValidationIssue.new(path, "expected string")),
         }
         return
@@ -277,7 +460,7 @@ priv fn validate_at(
             issues.push(ValidationIssue.new(path, "expected ${ty}"))
             return
         }
-        if ty == "integer" && value.as_i64().is_none() {
+        if ty == "integer" && value.as_i64().is_none() && value.as_u64().is_none() {
             issues.push(ValidationIssue.new(path, "expected integer"))
             return
         }

@@ -1,0 +1,155 @@
+namespace artery.agent
+
+@derive(artery.validate.Input)
+struct City { @artery.validate.Input(min: 2) name: str }
+
+@derive(artery.validate.Input)
+struct Umbrella { colour: str }
+
+@derive(std.Json)
+struct Forecast { rain: bool, asked_by: str }
+
+@derive(std.Json)
+struct Receipt { colour: str, by: str }
+
+@derive(artery.mcp.Tools)
+service Weather {
+    /// The weather in a city, now.
+    @artery.mcp.read fn weather(input: City, request: artery.mcp.ToolRequest) -> Forecast fails { artery.mcp.ToolFailure }
+    /// Order an umbrella. A person has to approve it.
+    @artery.mcp.action(roles: "customer") fn order(input: Umbrella, request: artery.mcp.ToolRequest) -> Receipt
+}
+
+layer Weather.Fixed(): Weather {
+    fn weather(input: City, request: artery.mcp.ToolRequest) -> Forecast fails { artery.mcp.ToolFailure } {
+        if input.name == "Atlantis" { fail artery.mcp.ToolFailure.new("no such city") }
+        Forecast { rain: true, asked_by: request.actor_id.clone() }
+    }
+    fn order(input: Umbrella, request: artery.mcp.ToolRequest) -> Receipt {
+        Receipt { colour: input.colour.clone(), by: request.actor_id.clone() }
+    }
+}
+
+fn ask_tool(id: str, name: str, arguments: str) -> artery.ai.ModelTurn {
+    artery.ai.ModelTurn.new("").with_calls([artery.ai.ToolCall.new(id, name, arguments)]).with_usage(10, 2)
+}
+
+fn plain_turn(text: str) -> artery.ai.ModelTurn { artery.ai.ModelTurn.new(text).with_usage(20, 3) }
+
+fn kind(part: AgentPart) -> str {
+    match part {
+        .Text { text } => "text:$text"
+        .Thinking { .. } => "thinking"
+        .ToolCall { name, .. } => "call:$name"
+        .ToolResult { result } => "result:${result.name}:${result.error is .None}"
+        .StepFinished { step, .. } => "step:$step"
+    }
+}
+
+test "a typed tool runs under the loop, knowing who asks, and the usage is added up" {
+    provide { Weather.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.ai.Model.Scripted([ask_tool("c1", "weather", "{\"name\":\"Porto\"}"), plain_turn("Take an umbrella.")]) } {
+            let options = Options.new(1000)
+            options.actor_id = "ana"
+            let result = generate_text(artery.ai.Prompt { system: "Be brief.", prompt: "Rain?" }, Weather.tools(), { r => Weather.call(r) }, mut options)?
+            assert result.status == .Completed && result.text == "Take an umbrella." && result.stop == .Done
+            assert result.usage.input_tokens == 30 && result.usage.output_tokens == 5 && result.metrics.steps == 2
+            assert result.messages.len() == 3
+            let results = result.messages[1].tool_results ?? []
+            assert results[0].output == "{\"rain\":true,\"asked_by\":\"ana\"}"
+            // A tool with roles is not offered to an actor who has none.
+            let offered = artery.ai.ModelScript.requests()[0].tools.clone()
+            assert offered.len() == 1 && offered[0].name == "weather"
+        }
+    }
+}
+
+test "an action waits in the proposals of the options and runs as who asked for it" {
+    provide { Weather.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.ai.Model.Scripted([ask_tool("c1", "order", "{\"colour\":\"red\"}")]) } {
+            let options = Options.new(1000)
+            options.actor_id = "ana"
+            options.actor_roles = ["customer"]
+            let result = generate_text(artery.ai.Prompt { prompt: "Order one" }, Weather.tools(), { r => Weather.call(r) }, mut options)?
+            assert result.status == .AwaitingConfirmation && options.proposals.len() == 1
+            let id: str = result.proposal_id ?? ""
+            let subject = ConfirmSubject.from_args_text("order", ConfirmActor.new("ana", ""), "{\"colour\":\"red\"}")?
+            let token = sign_confirm_token(subject, "secret", 900_000)?
+            let _ = options.proposals.approve(id, "ana", ConfirmProof.new(token, "secret"), 2000)?
+            let registry = artery.mcp.ToolRegistry.new()
+            for def in Weather.tools() { registry.register(def)? }
+            let outcome = options.proposals.execute(id, registry, { r => Weather.call(r) }, 3000)?
+            assert outcome.result == Option.Some("{\"colour\":\"red\",\"by\":\"ana\"}")
+        }
+    }
+}
+
+test "stream_text gives text, calls as they start, results and the end of each step" {
+    provide { Weather.Fixed, artery.diagnostics.Events.Silent } {
+        let first = ask_tool("c1", "weather", "{\"name\":\"Atlantis\"}")
+        let turns: Vec<artery.ai.ModelTurn> = [artery.ai.ModelTurn { text: "Looking.", ..first }, plain_turn("No idea.")]
+        provide { artery.ai.Model.Scripted(turns) } {
+            let heard: Vec<str> = []
+            let options = Options.new(1000)
+            let result = stream_text(artery.ai.Prompt { prompt: "Rain?" }, Weather.tools(), { r => Weather.call(r) }, mut options) { part =>
+                heard.push(kind(part))
+                true
+            }?
+            assert heard == ["text:Looking.", "call:weather", "result:weather:false", "step:1", "text:No", "text: idea.", "step:2"]
+            assert result.text == "No idea." && result.metrics.tool_errors == 1
+        }
+    }
+}
+
+test "saying no while the model writes runs no tool; saying no after a result runs no further one" {
+    provide { Weather.Fixed, artery.diagnostics.Events.Silent } {
+        let two = artery.ai.ModelTurn.new("Both.").with_calls([
+            artery.ai.ToolCall.new("c1", "weather", "{\"name\":\"Porto\"}"),
+            artery.ai.ToolCall.new("c2", "weather", "{\"name\":\"Faro\"}"),
+        ])
+        provide { artery.ai.Model.Scripted([two.clone(), two]) } {
+            let ran: u64 = 0
+            let options = Options.new(1000)
+            let early: AgentRunResult = stream_text(artery.ai.Prompt { prompt: "Rain?" }, Weather.tools(), { r: artery.mcp.ToolRequest => ran += 1; Weather.call(r) }, mut options) { _ => false }?
+            assert early.status == .Canceled && early.text == "Both." && ran == 0 && early.messages.len() == 2
+
+            let later: AgentRunResult = stream_text(artery.ai.Prompt { prompt: "Rain?" }, Weather.tools(), { r: artery.mcp.ToolRequest => ran += 1; Weather.call(r) }, mut options) { part =>
+                !(part is .ToolResult { .. })
+            }?
+            assert later.status == .Canceled && ran == 1
+            let results = later.messages[1].tool_results ?? []
+            assert results.len() == 2 && results[1].error == Option.Some(SKIPPED_AFTER_CANCEL.clone())
+        }
+    }
+}
+
+test "the steps and the names are limits of a run" {
+    provide { Weather.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.ai.Model.Scripted([ask_tool("c1", "weather", "{\"name\":\"Porto\"}")]) } {
+            let options = Options.new(1000).with_max_steps(1)
+            let spent: Result<AgentRunResult, AgentError> = try generate_text(artery.ai.Prompt { prompt: "Rain?" }, Weather.tools(), { r => Weather.call(r) }, mut options)
+            assert spent is .Err(.MaxStepsExceeded)
+            let twice = Weather.tools()
+            twice.push(artery.mcp.ToolDef.read("weather", "again", artery.mcp.Schema.object()))
+            let refused: Result<AgentRunResult, AgentError> = try generate_text(artery.ai.Prompt { prompt: "Rain?" }, twice, { r => Weather.call(r) }, mut options)
+            assert refused is .Err(.DuplicateTool)
+        }
+    }
+}
+
+test "one service serves an agent and an MCP server" {
+    provide { Weather.Fixed, artery.diagnostics.Events.Silent } {
+        provide { artery.ai.Model.Scripted([ask_tool("c1", "weather", "{\"name\":\"Porto\"}"), plain_turn("Rain.")]) } {
+            let options = Options.new(1000)
+            options.actor_id = "ana"
+            let answered = generate_text(artery.ai.Prompt { prompt: "Rain?" }, Weather.tools(), { r => Weather.call(r) }, mut options)?
+            let results = answered.messages[1].tool_results ?? []
+            assert results[0].output == "{\"rain\":true,\"asked_by\":\"ana\"}"
+
+            let server = artery.mcp.McpServer.new(artery.mcp.McpServerInfo { name: "weather", version: "1" }, [artery.mcp.Toolset.unprefixed("Weather", Weather.tools())])?
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"weather\",\"arguments\":{\"name\":\"Porto\"}}}"
+            let reply = server.handle(body, artery.mcp.Caller { id: "bo" }, { r => artery.mcp.served(Weather.call(r)) }) ?? ""
+            assert reply.contains("\"structuredContent\":{\"rain\":true,\"asked_by\":\"bo\"}")
+        }
+    }
+}

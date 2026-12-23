@@ -1,0 +1,104 @@
+namespace artery.ai
+
+@derive(artery.validate.Input)
+struct Recipe {
+    /// What to call it.
+    @artery.validate.Input(min: 3, max: 80) name: str
+    @artery.validate.Input(min_items: 1) steps: Vec<str>
+}
+
+fn turn(text: str) -> ModelTurn { ModelTurn.new(text).with_usage(10, 5) }
+
+test "generate_text answers the text, its usage and the messages to go on with" {
+    provide { Model.Scripted([turn("Because of iron.")]) } {
+        let answer = generate_text(Prompt { system: "Be brief.", prompt: "Why is blood red?" })?
+        assert answer.text == "Because of iron." && answer.stop == .Done && answer.usage.input_tokens == 10
+        assert answer.messages.len() == 2 && answer.messages[0].role == .User && answer.messages[1].content == "Because of iron."
+        let request = ModelScript.requests()[0].clone()
+        assert request.system == "Be brief." && request.messages.len() == 1
+    }
+}
+
+test "a prompt goes after the messages, and a cut or called turn says so" {
+    let cut = ModelTurn { text: "Half", tool_calls: [ToolCall.new("1", "nothing", "{}")], stop: .MaxTokens }
+    provide { Model.Scripted([cut]) } {
+        let answer = generate_text(Prompt { messages: [Message.user("a"), Message.assistant("b")], prompt: "c" })?
+        assert answer.stop == .MaxTokens && answer.messages.len() == 4
+        // No result will ever come for the call, so it is not kept.
+        assert answer.messages[3].tool_calls is .None
+    }
+}
+
+test "stream_text gives the pieces, then the same result" {
+    provide { Model.Scripted([turn("one two three")]) } {
+        let pieces: Vec<str> = []
+        let answer = stream_text(Prompt { prompt: "count" }) { piece => pieces.push(piece.clone()); true }?
+        assert pieces.len() == 3 && std.text.join(pieces, "") == "one two three" && answer.text == "one two three" && !answer.canceled
+    }
+}
+
+test "stream_text stops when told to" {
+    provide { Model.Scripted([turn("one two three")]) } {
+        let answer = stream_text(Prompt { prompt: "count" }) { _ => false }?
+        assert answer.canceled && answer.text == "one" && answer.messages.len() == 2 && answer.messages[1].content == "one"
+    }
+}
+
+test "generate_object reads with the rules and repairs, adding the usage up" {
+    let bad = turn("{\"name\":\"ab\",\"steps\":[]}")
+    let good = turn("Here: {\"name\":\"Soup\",\"steps\":[\"boil\"]}")
+    provide { Model.Scripted([bad, good]) } {
+        let made = generate_object<Recipe>(Prompt { prompt: "a recipe" })?
+        assert made.object.name == "Soup" && made.object.steps == ["boil"] && made.attempts == 2
+        assert made.usage.input_tokens == 20 && made.usage.output_tokens == 10
+        assert made.messages.len() == 2
+        let requests = ModelScript.requests()
+        assert requests[0].output_schema is .Some(_) && requests[0].purpose == "structured"
+        let again = requests[1].messages[2].content.clone()
+        assert again.contains("name: must have at least 3 characters") && again.contains("steps: must have at least 1 items")
+    }
+}
+
+test "a structured value of the provider is read with the same rules" {
+    let value = artery.mcp.parse_json_opt("{\"name\":\"Soup\",\"steps\":[\"boil\"]}") ?? std.json.Value.Null
+    provide { Model.Scripted([ModelTurn.new("").with_structured(value)]) } {
+        let made = generate_object<Recipe>(Prompt { prompt: "a recipe" })?
+        assert made.object.steps.len() == 1 && made.text.contains("Soup") && made.messages[1].content == made.text
+    }
+}
+
+test "after the last repair the failure says which fields were wrong, without their values" {
+    let bad = turn("{\"name\":\"zq\",\"steps\":\"secret\"}")
+    provide { Model.Scripted([bad.clone(), bad.clone(), bad]) } {
+        let failed: Result<ObjectResult<Recipe>, ObjectError> = try generate_object<Recipe>(Prompt { prompt: "x", repairs: 2 })
+        let .Err(.Invalid { problems, attempts, usage }) = failed else { assert false; return }
+        assert attempts == 3 && usage.input_tokens == 30 && problems.len() == 2
+        let said = object_error_message(.Invalid { problems, attempts, usage })
+        assert said.contains("name:") && said.contains("steps:") && !said.contains("secret") && !said.contains("zq")
+    }
+}
+
+fn outcome(t: ModelTurn) -> str needs { Model, ModelScript } {
+    ModelScript.push(t)
+    let made: Result<ObjectResult<Recipe>, ObjectError> = try generate_object<Recipe>(Prompt { prompt: "x", repairs: 0 })
+    match made {
+        .Ok(_) => "object"
+        .Err(.Refused { .. }) => "refused"
+        .Err(.Cut { .. }) => "cut"
+        .Err(.Invalid { .. }) => "invalid"
+        .Err(.Model { .. }) => "model"
+    }
+}
+
+test "a turn that was cut, declined or failed its schema is never an object, even when it reads" {
+    let good = "{\"name\":\"Soup\",\"steps\":[\"boil\"]}"
+    provide { Model.Scripted([]) } {
+        assert outcome(ModelTurn { text: good.clone(), stop: .MaxTokens }) == "cut"
+        assert outcome(ModelTurn { text: good.clone(), stop: .Refused }) == "refused"
+        assert outcome(ModelTurn { text: good.clone(), stop: .SchemaFailed }) == "invalid"
+        assert outcome(ModelTurn { text: "no json here" }) == "invalid"
+        assert outcome(ModelTurn { text: good.clone() }) == "object"
+        let failed: Result<ObjectResult<Recipe>, ObjectError> = try generate_object<Recipe>(Prompt { prompt: "x" })
+        assert failed is .Err(.Model { error: .Model })
+    }
+}

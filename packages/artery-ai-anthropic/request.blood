@@ -1,0 +1,522 @@
+namespace artery.ai.anthropic
+
+/// What the model is asked to do when the messages end with its own turn: it takes no prefill.
+priv const GO_ON: str = "Go on."
+priv const ANSWER_NOW: str = "Give the answer now, as instructed."
+priv const EARLIER_OMITTED: str = "(The earlier part of this conversation is not shown.)"
+/// The API takes at most this many strict tools.
+priv const MAX_STRICT_TOOLS: u64 = 256
+
+/// A request as it goes out, and what reading its answer needs.
+priv struct Built {
+    body: str
+    /// A digest of everything sent, kept with the answer to tell later whether it still follows it.
+    after: str
+    /// The messages hold thinking blocks, so there is something to drop if the API refuses them.
+    thinking_sent: bool
+    /// The messages hold a `fallback` block, which needs the beta header.
+    fallback_block: bool
+    /// Each tool name sent in another spelling, and the name it stands for.
+    names: Vec<Renamed>
+}
+
+priv struct Renamed {
+    wire: str
+    name: str
+}
+
+/// One content block.
+priv struct Block {
+    kind: str
+    json: str
+    /// The block arrived to its end.
+    whole: bool = true
+}
+
+/// One message of the API.
+priv struct Wire {
+    role: str
+    blocks: Vec<Block>
+}
+
+priv struct Replayed {
+    after: str
+    blocks: Vec<Block>
+}
+
+/// Build the body of `POST /v1/messages`. With `drop_thinking`, no thinking block is sent.
+priv fn build(config: Config, request: artery.ai.ModelRequest, stream: bool, drop_thinking: bool)
+    -> Built fails { artery.ai.AiError } {
+    try {
+        write_request(config, request, stream, drop_thinking)?
+    } catch {
+        std.json.Bad { .. } => fail artery.ai.AiError.Model,
+    }
+}
+
+priv fn write_request(config: Config, request: artery.ai.ModelRequest, stream: bool, drop_thinking: bool)
+    -> Built fails { std.json.Bad } {
+    let system: str = request.system.clone()
+    let first: u64 = 0
+    while first < request.messages.len() && request.messages[first].role == .System {
+        append_paragraph(mut system, request.messages[first].content)
+        first += 1
+    }
+
+    let format: Option<str> = .None
+    if request.output_schema is .Some(schema) {
+        format = enforceable(schema, true)
+        if format.is_none() {
+            // The API cannot enforce this one, so it is asked for and read from the text.
+            append_paragraph(
+                mut system,
+                "Reply with only a JSON value matching this JSON Schema, with no other text: ${schema.to_json_schema()}",
+            )
+        }
+    }
+
+    let names: Vec<Renamed> = []
+    let messages = wire_messages(request, first)
+    // Calls in the history with no tool to offer, as when an answer is restated: their names are
+    // declared, and calling is turned off.
+    let called: Vec<str> = if request.tools.is_empty() { names_called(messages) } else { [] }
+    let tools = if called.is_empty() {
+        write_tools(config, request.tools, mut names)?
+    } else {
+        write_names(called)
+    }
+
+    // Thinking blocks are tied to everything before them. Each replayed turn says what it was
+    // made after, and its thinking is left out when that is no longer what goes before it.
+    let chain = digest("$system\n$tools")
+    let thinking_sent = false
+    let fallback_block = false
+    let texts: Vec<str> = []
+    for message in messages {
+        let wire: Wire = message.wire.clone()
+        let without = render(wire, false)?
+        let keep = !drop_thinking && message.after == chain
+        let sent = if keep { render(wire, true)? } else { without.clone() }
+        for block in wire.blocks {
+            if keep && is_thinking(block.kind) { thinking_sent = true }
+            if block.kind == "fallback" { fallback_block = true }
+        }
+        if !sent.is_empty() {
+            texts.push(sent)
+        }
+        if !without.is_empty() {
+            chain = digest("$chain\n$without")
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", config.model)
+    w.field_u64("max_tokens", config.max_output_tokens)
+    if !system.is_empty() {
+        w.field_str("system", system)
+    }
+    if !tools.is_empty() {
+        w.field_raw("tools", tools)?
+    }
+    if !called.is_empty() {
+        w.key("tool_choice")
+        w.begin_object()
+        w.field_str("type", "none")
+        w.end_object()
+    }
+    w.key("messages")
+    w.begin_array()
+    for text in texts { w.raw(text)? }
+    w.end_array()
+    if config.reasoning_summary {
+        w.key("thinking")
+        w.begin_object()
+        w.field_str("type", "adaptive")
+        w.field_str("display", "summarized")
+        w.end_object()
+    }
+    if config.reasoning_effort.is_some() || format.is_some() {
+        w.key("output_config")
+        w.begin_object()
+        if config.reasoning_effort is .Some(effort) {
+            w.field_str("effort", effort.wire())
+        }
+        if format is .Some(schema) {
+            w.key("format")
+            w.begin_object()
+            w.field_str("type", "json_schema")
+            w.field_raw("schema", schema)?
+            w.end_object()
+        }
+        w.end_object()
+    }
+    if config.prompt_caching {
+        w.key("cache_control")
+        w.begin_object()
+        w.field_str("type", "ephemeral")
+        w.end_object()
+    }
+    if config.refusal_fallback {
+        w.field_str("fallbacks", "default")
+    }
+    if stream {
+        w.field_bool("stream", true)
+    }
+    w.end_object()
+    Built { body: w.finish(), after: chain, thinking_sent, fallback_block, names }
+}
+
+priv fn append_paragraph(mut text: str, more: str) {
+    if more.is_empty() { return }
+    if !text.is_empty() { text.push("\n\n") }
+    text.push(more)
+}
+
+/// The `tools` array, or nothing when there is no tool to name.
+priv fn write_tools(config: Config, tools: Vec<artery.mcp.ToolDef>, mut names: Vec<Renamed>)
+    -> str fails { std.json.Bad } {
+    if tools.is_empty() {
+        return ""
+    }
+    let w = std.json.Writer.new()
+    let strict: u64 = 0
+    w.begin_array()
+    for tool in tools {
+        let wire = wire_name(tool.name)
+        if wire != tool.name {
+            names.push(Renamed { wire: wire.clone(), name: tool.name.clone() })
+        }
+        let enforced: Option<str> = if config.strict_tools && strict < MAX_STRICT_TOOLS
+            && tool.input.ty == "object" && !tool.input.nullable {
+            enforceable(tool.input, true)
+        } else {
+            .None
+        }
+        w.begin_object()
+        w.field_str("name", wire)
+        if !tool.description.is_empty() {
+            w.field_str("description", tool.description)
+        }
+        match enforced {
+            .Some(schema) => {
+                strict += 1
+                w.field_raw("input_schema", schema)?
+                w.field_bool("strict", true)
+            }
+            .None => w.field_raw("input_schema", loose_input(tool.input))?
+        }
+        w.field_bool("eager_input_streaming", false)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn names_called(messages: Vec<Outgoing>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for message in messages {
+        for block in message.wire.blocks {
+            if block.kind == "tool_use" {
+                let name = string_of(block, "name")
+                if seen.insert(name.clone()) { names.push(name) }
+            }
+        }
+    }
+    names
+}
+
+priv fn write_names(names: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for name in names {
+        w.begin_object()
+        w.field_str("name", name)
+        w.key("input_schema")
+        w.begin_object()
+        w.field_str("type", "object")
+        w.end_object()
+        w.field_bool("eager_input_streaming", false)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+/// A tool name or call id in the letters the API takes. One that already is stays as it is;
+/// another gets a digest of itself, so that two names never become one.
+priv fn wire_name(name: str) -> str {
+    let good = !name.is_empty() && name.len() <= 128
+    for i in 0..name.len() {
+        if !is_name_byte(name.byte(i)) { good = false }
+    }
+    if good {
+        return name.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        if out.len() >= 100 { break }
+        let b = name.byte(i)
+        out.push_byte(if is_name_byte(b) { b } else { '_' })
+    }
+    out.push_byte('_')
+    out.push_str(digest(name))
+    out.to_str() ?? digest(name)
+}
+
+/// 16 hexadecimal digits of BLAKE3.
+priv fn digest(text: str) -> str {
+    let hash = std.hash.blake3(std.bytes.of_str(text).view_of())
+    let digits: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..8 {
+        let b = hash[i]
+        out.push_byte(digits.byte((b / 16).to_u64()))
+        out.push_byte(digits.byte((b % 16).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// A message to send and, for a replayed turn, the digest of what it was made after.
+priv struct Outgoing {
+    wire: Wire
+    after: str = ""
+}
+
+priv fn text_block(text: str) -> Block {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    Block { kind: "text", json: w.finish() }
+}
+
+priv fn user_text(text: str) -> Outgoing {
+    Outgoing { wire: Wire { role: "user", blocks: [text_block(text)] } }
+}
+
+priv fn is_thinking(kind: str) -> bool {
+    kind == "thinking" || kind == "redacted_thinking"
+}
+
+/// The message as JSON, or nothing when no block is left in it.
+priv fn render(wire: Wire, thinking: bool) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("role", wire.role)
+    w.key("content")
+    w.begin_array()
+    let count: u64 = 0
+    for block in wire.blocks {
+        if thinking || !is_thinking(block.kind) {
+            w.raw(block.json)?
+            count += 1
+        }
+    }
+    w.end_array()
+    w.end_object()
+    let text = w.finish()
+    if count == 0 { "" } else { text }
+}
+
+priv fn calls_of(message: artery.ai.Message) -> Vec<artery.ai.ToolCall> {
+    match message.tool_calls.clone() {
+        .Some(calls) => calls,
+        .None => []
+    }
+}
+
+priv fn results_of(message: artery.ai.Message) -> Vec<artery.ai.ToolResult> {
+    match message.tool_results.clone() {
+        .Some(results) => results,
+        .None => []
+    }
+}
+
+/// The turn as this provider wrote it, when the message holds one.
+priv fn replayed(message: artery.ai.Message) -> Option<Replayed> {
+    let .Some(replay) = message.replay.clone() else { return .None }
+    if replay.provider != PROVIDER { return .None }
+    try {
+        let bytes = std.bytes.of_str(replay.content)
+        let root = std.json.Cursor.new(bytes.view_of())
+        let after = root.field("after")?.as_str()?
+        let blocks = blocks_of(root.field("blocks")?)?
+        if blocks.is_empty() { Option.None } else { Option.Some(Replayed { after, blocks }) }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+/// The blocks of a `content` array, each as the bytes it arrived in.
+priv fn blocks_of(array: std.json.Cursor) -> Vec<Block> fails { std.json.Bad } {
+    let blocks: Vec<Block> = []
+    let rest = array
+    while rest.next_elem()? is .Some(element) {
+        let kind = element.field("type")?.as_str()?
+        blocks.push(Block { kind, json: raw_text(element)? })
+    }
+    blocks
+}
+
+/// The JSON of a value as it arrived. The caller has seen that the bytes are UTF-8.
+priv fn raw_text(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(value.raw()?) ?? ""
+}
+
+priv fn string_of(block: Block, key: str) -> str {
+    let bytes = std.bytes.of_str(block.json)
+    std.json.Cursor.new(bytes.view_of()).str_or(key, "") ?? ""
+}
+
+/// A call id that no earlier call of this request has.
+priv fn unused_id(mut used: Set<str>, id: str) -> str {
+    let base = wire_name(id)
+    let candidate = base.clone()
+    let n: u64 = 1
+    while !used.insert(candidate.clone()) {
+        n += 1
+        candidate = "${base}_$n"
+    }
+    candidate
+}
+
+priv fn tool_use_block(id: str, name: str, arguments: str) -> Block {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "tool_use")
+    w.field_str("id", id)
+    w.field_str("name", wire_name(name))
+    let object = try {
+        let value = std.json.Value.parse(arguments)?
+        value.is_object()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    w.key("input")
+    let written = try {
+        w.raw(if object { arguments.clone() } else { "{}" })?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !written { w.null() }
+    w.end_object()
+    Block { kind: "tool_use", json: w.finish() }
+}
+
+priv fn tool_result_block(id: str, content: str, is_error: bool) -> Block {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "tool_result")
+    w.field_str("tool_use_id", id)
+    w.field_str("content", content)
+    if is_error {
+        w.field_bool("is_error", true)
+    }
+    w.end_object()
+    Block { kind: "tool_result", json: w.finish() }
+}
+
+/// The result of the call `original`, sent under the id `sent`.
+priv fn result_for(results: Vec<artery.ai.ToolResult>, original: str, sent: str) -> Block {
+    for result in results {
+        if result.tool_call_id == original {
+            return match result.error {
+                .Some(error) => tool_result_block(sent, error, true)
+                .None => tool_result_block(sent, result.output, result.denied || result.expired)
+            }
+        }
+    }
+    // A call with no result would make every later request fail.
+    tool_result_block(sent, artery.ai.UNFINISHED_TOOL_CALL, true)
+}
+
+/// The messages from `first` on, as the API wants them: the results of one turn together in the
+/// user message after it, failures marked, and the last word the user's.
+priv fn wire_messages(request: artery.ai.ModelRequest, first: u64) -> Vec<Outgoing> {
+    let messages = request.messages.clone()
+    let out: Vec<Outgoing> = []
+    let used: Set<str> = Set.new()
+    let i = first
+    while i < messages.len() {
+        let message = messages[i].clone()
+        i += 1
+        match message.role {
+            .User => {
+                if !message.content.is_empty() { out.push(user_text(message.content)) }
+            }
+            .System => {
+                if !message.content.is_empty() {
+                    // A system message may follow the user and come before the model, only.
+                    let after_user = !out.is_empty() && out[out.len() - 1].wire.role == "user"
+                    let before_model = i >= messages.len() || messages[i].role == .Assistant
+                    if after_user && before_model {
+                        out.push(Outgoing { wire: Wire { role: "system", blocks: [text_block(message.content)] } })
+                    } else {
+                        out.push(user_text(message.content))
+                    }
+                }
+            }
+            // A result with no call before it, such as one a trimmed history starts with.
+            .Tool => {}
+            .Assistant => {
+                let results = results_of(message)
+                while i < messages.len() && messages[i].role == .Tool {
+                    let tool = messages[i].clone()
+                    let more = results_of(tool)
+                    if more.is_empty() {
+                        let id: str = tool.tool_call_id.clone() ?? ""
+                        results.push(artery.ai.ToolResult.ok(id, "", tool.content))
+                    } else {
+                        for result in more { results.push(result.clone()) }
+                    }
+                    i += 1
+                }
+                let asked: Vec<Block> = []
+                let blocks: Vec<Block> = []
+                let after = ""
+                match replayed(message) {
+                    .Some(turn) => {
+                        after = turn.after.clone()
+                        blocks = turn.blocks.clone()
+                        for block in blocks {
+                            if block.kind == "tool_use" {
+                                let id = string_of(block, "id")
+                                used.insert(id.clone())
+                                asked.push(result_for(results, id, id))
+                            }
+                        }
+                    }
+                    .None => {
+                        if !message.content.is_empty() { blocks.push(text_block(message.content)) }
+                        for call in calls_of(message) {
+                            let id = unused_id(mut used, call.id)
+                            blocks.push(tool_use_block(id, call.name, call.arguments))
+                            asked.push(result_for(results, call.id, id))
+                        }
+                    }
+                }
+                if !blocks.is_empty() {
+                    if out.is_empty() { out.push(user_text(EARLIER_OMITTED)) }
+                    out.push(Outgoing { wire: Wire { role: "assistant", blocks }, after })
+                }
+                if !asked.is_empty() {
+                    out.push(Outgoing { wire: Wire { role: "user", blocks: asked } })
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(user_text(GO_ON))
+    } else if out[out.len() - 1].wire.role == "assistant" {
+        out.push(user_text(if request.output_schema.is_some() { ANSWER_NOW } else { GO_ON }))
+    }
+    out
+}

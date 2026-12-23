@@ -1,0 +1,331 @@
+namespace artery.ai.openai
+
+fn parsed(text: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+fn member(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+fn text_at(value: std.json.Value, key: str) -> str {
+    member(value, key).as_str() ?? ""
+}
+
+/// A count, held to what can be added up: the agent loop sums these.
+fn count_at(value: std.json.Value, key: str) -> u64 {
+    let n = member(value, key).as_u64() ?? 0
+    if n > 1_000_000_000_000 { 1_000_000_000_000 } else { n }
+}
+
+fn list_at(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if member(value, key) is .List { items } {
+        for i in 0..items.len() {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+/// The elements of a JSON array, parsed. None for anything else.
+fn elements(json: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for item in raw_items(json) ?? [] {
+        out.push(parsed(item) ?? std.json.Value.Null)
+    }
+    out
+}
+
+/// A call as the model wrote it.
+struct WrittenCall {
+    id: str
+    name: str
+    arguments: str
+}
+
+/// What either API answered, before it is a turn.
+struct Answer {
+    text: str = ""
+    calls: Vec<WrittenCall> = []
+    stop: artery.ai.StopReason = .Done
+    usage: artery.ai.MessageUsage = artery.ai.MessageUsage { input_tokens: 0, output_tokens: 0 }
+    replay: Option<artery.ai.Replay> = .None
+}
+
+fn turn_of(request: artery.ai.ModelRequest, move answer: Answer) -> artery.ai.ModelTurn {
+    let stop = answer.stop
+    let calls: Vec<artery.ai.ToolCall> = []
+    // Only a turn that was cut keeps its calls, so that the loop can say so.
+    if stop == .Done || stop == .ToolUse || stop == .MaxTokens {
+        for call in answer.calls {
+            let name = tool_name(request, call.name)
+            let arguments = arguments_of(request, name, call.arguments, stop == .MaxTokens)
+            calls.push(artery.ai.ToolCall.new(call.id, name, arguments))
+        }
+    }
+    if stop == .Done && !calls.is_empty() {
+        stop = .ToolUse
+    }
+    let structured: Option<std.json.Value> = .None
+    if stop == .Done && request.output_schema is .Some(schema) {
+        structured = structured_of(schema, answer.text)
+        if structured.is_none() {
+            stop = .SchemaFailed
+        }
+    }
+    let replay = if stop == .Done || stop == .ToolUse { answer.replay.clone() } else { Option<artery.ai.Replay>.None }
+    artery.ai.ModelTurn { text: answer.text.clone(), tool_calls: calls, usage: answer.usage, structured, stop, replay }
+}
+
+fn tool_name(request: artery.ai.ModelRequest, wire: str) -> str {
+    for tool in request.tools {
+        if wire_name(tool.name) == wire {
+            return tool.name.clone()
+        }
+    }
+    wire.clone()
+}
+
+/// The arguments as one JSON value. `ToolCall.arguments` is raw JSON, so text that is not goes in
+/// as a JSON string, which the tool's schema then refuses.
+fn arguments_of(request: artery.ai.ModelRequest, name: str, written: str, cut: bool) -> str {
+    let .Some(value) = parsed(written) else {
+        if cut || written.is_empty() {
+            return "{}"
+        }
+        let w = std.json.Writer.new()
+        w.str(written)
+        return w.finish()
+    }
+    for tool in request.tools {
+        if tool.name == name && strict_ok(tool.input) {
+            let kept = drop_nulls(tool.input, value)
+            return if kept == value { written.clone() } else { kept.encode() }
+        }
+    }
+    written.clone()
+}
+
+/// The structured answer, unwrapped and fitting `schema`, or `None`.
+fn structured_of(schema: artery.mcp.Schema, text: str) -> Option<std.json.Value> {
+    let format = format_of(schema)
+    // Servers that only half follow the format put prose or a code fence around the JSON.
+    let value = artery.ai.extract_json(text) ?? return .None
+    if format.wrapped {
+        value = value.get("value") ?? return .None
+    }
+    if format.strict {
+        value = drop_nulls(schema, value)
+    }
+    if !artery.mcp.validate_schema(schema, value).is_empty() {
+        return .None
+    }
+    .Some(value)
+}
+
+/// What an error `code` or `type` means when no HTTP status says it.
+fn coded_error(code: str, kind: str) -> artery.ai.AiError {
+    if is_billing(code, kind) {
+        return .Status { status: 429 }
+    }
+    if code == "rate_limit_exceeded" || code == "slow_down" || code == "server_is_overloaded"
+        || kind == "rate_limit_error" || kind == "service_unavailable_error" {
+        return .Busy { retry_after_s: 0 }
+    }
+    if code == "server_error" || kind == "server_error" {
+        return .Status { status: 500 }
+    }
+    if kind == "invalid_request_error" || code == "context_length_exceeded" || code == "invalid_prompt" {
+        return .Status { status: 400 }
+    }
+    .Model
+}
+
+/// No credit, or a spend or usage limit: asking again does not help.
+fn is_billing(code: str, kind: str) -> bool {
+    kind == "insufficient_quota" || code == "insufficient_quota" || code == "credit_balance_exhausted"
+        || code == "billing_hard_limit_reached" || code.ends_with("_spend_limit_exceeded")
+        || code.ends_with("_usage_limit_exceeded")
+}
+
+/// A policy block is the provider declining, not a failure to repeat.
+fn is_policy(code: str) -> bool {
+    code == "bio_policy" || code == "misalignment_policy_violation" || code == "image_content_policy_violation"
+}
+
+fn responses_usage(response: std.json.Value) -> artery.ai.MessageUsage {
+    let usage = member(response, "usage")
+    let details = member(usage, "input_tokens_details")
+    artery.ai.MessageUsage {
+        input_tokens: count_at(usage, "input_tokens"),
+        output_tokens: count_at(usage, "output_tokens"),
+        cache_read_tokens: count_at(details, "cached_tokens"),
+        cache_write_tokens: count_at(details, "cache_write_tokens"),
+    }
+}
+
+/// A `Response` object. `output` is its output array as written, and is what is read.
+fn read_response(request: artery.ai.ModelRequest, response: std.json.Value, output: str) -> artery.ai.ModelTurn
+    fails { artery.ai.AiError } {
+    let status = text_at(response, "status")
+    let answer = Answer { usage: responses_usage(response) }
+    let failure = member(response, "error")
+    if status == "failed" || status.is_empty() && !failure.is_null() {
+        let code = text_at(failure, "code")
+        if !is_policy(code) {
+            fail coded_error(code, text_at(failure, "type"))
+        }
+        answer.stop = .Refused
+        return turn_of(request, move answer)
+    }
+    if status != "completed" && status != "incomplete" {
+        fail artery.ai.AiError.BadAnswer
+    }
+    let refused = false
+    let cut = false
+    let kept = false
+    for item in elements(output) {
+        match text_at(item, "type") {
+            "message" => {
+                kept = true
+                for part in list_at(item, "content") {
+                    match text_at(part, "type") {
+                        "output_text" => answer.text.push(text_at(part, "text"))
+                        "refusal" => {
+                            refused = true
+                            answer.text.push(text_at(part, "refusal"))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "function_call" => {
+                let id = text_at(item, "call_id")
+                let name = text_at(item, "name")
+                if id.is_empty() || name.is_empty() {
+                    fail artery.ai.AiError.BadAnswer
+                }
+                kept = true
+                cut = cut || text_at(item, "status") == "incomplete"
+                answer.calls.push(WrittenCall { id, name, arguments: text_at(item, "arguments") })
+            }
+            _ => {}
+        }
+    }
+    if status == "incomplete" {
+        answer.stop = match text_at(member(response, "incomplete_details"), "reason") {
+            "max_output_tokens" => .MaxTokens
+            "content_filter" => .Refused
+            _ => .Other
+        }
+    } else if refused {
+        answer.stop = .Refused
+    } else if cut {
+        answer.stop = .MaxTokens
+    }
+    if kept {
+        answer.replay = .Some(artery.ai.Replay { provider: "openai", content: output.clone() })
+    }
+    turn_of(request, move answer)
+}
+
+/// The body of a 200 answer to `POST /responses`.
+fn read_responses_body(request: artery.ai.ModelRequest, body: str) -> artery.ai.ModelTurn
+    fails { artery.ai.AiError } {
+    let response = parsed(body) ?? fail artery.ai.AiError.BadAnswer
+    let output = if list_at(response, "output").is_empty() {
+        "[]"
+    } else {
+        field_raw(body, "output") ?? fail artery.ai.AiError.BadAnswer
+    }
+    read_response(request, response, output)?
+}
+
+/// A field of a JSON object, exactly as written.
+fn field_raw(json: str, key: str) -> Option<str> {
+    try {
+        let raw = std.json.Cursor.new(json).field(key)?.raw()?
+        Option.Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+fn chat_usage(reply: std.json.Value) -> artery.ai.MessageUsage {
+    let usage = member(reply, "usage")
+    let details = member(usage, "prompt_tokens_details")
+    artery.ai.MessageUsage {
+        input_tokens: count_at(usage, "prompt_tokens"),
+        output_tokens: count_at(usage, "completion_tokens"),
+        cache_read_tokens: count_at(details, "cached_tokens"),
+        cache_write_tokens: count_at(details, "cache_write_tokens"),
+    }
+}
+
+fn chat_stop(finish: str, refused: bool) -> artery.ai.StopReason {
+    if refused {
+        return .Refused
+    }
+    match finish {
+        "" | "stop" => .Done
+        "tool_calls" => .ToolUse
+        "length" => .MaxTokens
+        "content_filter" => .Refused
+        _ => .Other
+    }
+}
+
+/// The body of a 200 answer to `POST /chat/completions`.
+fn read_chat_body(request: artery.ai.ModelRequest, body: str) -> artery.ai.ModelTurn fails { artery.ai.AiError } {
+    let reply = parsed(body) ?? fail artery.ai.AiError.BadAnswer
+    let choices = list_at(reply, "choices")
+    if choices.is_empty() {
+        let failure = member(reply, "error")
+        if failure.is_null() {
+            fail artery.ai.AiError.BadAnswer
+        }
+        fail coded_error(text_at(failure, "code"), text_at(failure, "type"))
+    }
+    let message = member(choices[0], "message")
+    if !message.is_object() {
+        fail artery.ai.AiError.BadAnswer
+    }
+    let refusal = text_at(message, "refusal")
+    let answer = Answer {
+        text: text_at(message, "content"),
+        stop: chat_stop(text_at(choices[0], "finish_reason"), !refusal.is_empty()),
+        usage: chat_usage(reply),
+    }
+    if answer.text.is_empty() {
+        answer.text = refusal
+    }
+    let calls = list_at(message, "tool_calls")
+    for i in 0..calls.len() {
+        let function = member(calls[i], "function")
+        let name = text_at(function, "name")
+        if name.is_empty() {
+            fail artery.ai.AiError.BadAnswer
+        }
+        let id = text_at(calls[i], "id")
+        answer.calls.push(WrittenCall {
+            id: if id.is_empty() { "call_$i" } else { id },
+            name,
+            arguments: text_at(function, "arguments"),
+        })
+    }
+    turn_of(request, move answer)
+}
+
+fn read_body_of(api: Api, request: artery.ai.ModelRequest, body: str) -> artery.ai.ModelTurn
+    fails { artery.ai.AiError } {
+    match api {
+        .Responses => read_responses_body(request, body)?
+        .Chat => read_chat_body(request, body)?
+    }
+}

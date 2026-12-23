@@ -1,0 +1,191 @@
+namespace artery.ai.anthropic
+
+/// The most turns that may be open at once, each with its connection.
+priv const MOST_OPEN_TURNS: u64 = 256
+/// The most asked of one read of a stream.
+priv const READ_BYTES: u64 = 16_384
+
+/// A turn that is being read.
+priv linear struct OpenTurn {
+    id: u64
+    body: http.BodyHandle
+    /// Bytes of the body read so far.
+    read: u64
+    reader: Reader
+    /// Pieces read and not yet given out.
+    ready: Vec<artery.ai.ModelDelta>
+}
+
+priv linear struct Turns {
+    open: Vec<OpenTurn>
+    started: u64
+    /// Turns that `next` holds while it reads, and those of them canceled meanwhile.
+    reading: Set<u64> = Set.new()
+    canceled: Set<u64> = Set.new()
+}
+
+priv fn turns_cell() -> std.sync.Mutex<Turns> {
+    std.sync.Mutex.new(Turns { open: Vec.new_linear<OpenTurn>(), started: 0 })
+}
+
+fn Turns.read(mut t: Turns, id: u64) -> Option<OpenTurn> {
+    let found = t.take(id)
+    if found.is_some() { t.reading.insert(id) }
+    found
+}
+
+/// Put back a turn that was read. It comes back to the caller when it is to be closed.
+fn Turns.give_back(mut t: Turns, move turn: OpenTurn, over: bool) -> Option<OpenTurn> {
+    let id = turn.id
+    t.reading.remove(id)
+    if t.canceled.remove(id) || over {
+        return .Some(move turn)
+    }
+    t.open.push_linear(move turn)
+    .None
+}
+
+/// Take a turn to close it, or mark it for the reader that holds it.
+fn Turns.stop(mut t: Turns, id: u64) -> Option<OpenTurn> {
+    if t.reading.contains(id) {
+        t.canceled.insert(id)
+    }
+    t.take(id)
+}
+
+/// Take a turn out of the table, so that it is read without holding the lock.
+fn Turns.take(mut t: Turns, id: u64) -> Option<OpenTurn> {
+    let found: Option<u64> = .None
+    for i in 0..t.open.len() {
+        if t.open[i].id == id { found = .Some(i) }
+    }
+    let .Some(i) = found else { return .None }
+    try {
+        let last = t.open.pop_linear()?
+        if i == t.open.len() {
+            Option.Some(move last)
+        } else {
+            Option.Some(std.mem.replace<OpenTurn>(mut t.open[i], move last))
+        }
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+priv fn close_turn(move turn: OpenTurn) needs { http.Client } {
+    let OpenTurn { body, .. } = move turn
+    http.Client.close_body_quiet(move body)
+}
+
+priv fn close_all(move turns: std.sync.Mutex<Turns>) needs { http.Client } {
+    let Turns { open, .. } = turns.into_inner()
+    open.drain_with { move turn => close_turn(move turn) }
+}
+
+/// The next piece of an open turn, reading from the connection until there is one.
+priv fn next_piece(mut turn: OpenTurn, max_bytes: u64) -> artery.ai.ModelDelta
+    needs { http.Client }
+    fails { artery.ai.AiError } {
+    while turn.ready.is_empty() {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut turn.body, READ_BYTES)?
+        } catch {
+            e => fail read_failure(e).error,
+        }
+        // The client has the same limit; this holds whatever the client is.
+        turn.read += chunk.data.len()
+        if turn.read > max_bytes { fail artery.ai.AiError.BadAnswer }
+        // A stream that ends before `message_stop` was cut.
+        if chunk.data.is_empty() && chunk.done { fail artery.ai.AiError.Unreachable }
+        Reader.feed(mut turn.reader, chunk.data.view_of(), mut turn.ready)?
+    }
+    turn.ready.remove(0) ?? fail artery.ai.AiError.BadAnswer
+}
+
+priv fn complete_call(config: Config, request: artery.ai.ModelRequest) -> artery.ai.ModelTurn
+    needs { http.Client, std.sys.Clock }
+    fails { artery.ai.AiError } {
+    let (reply, built) = call(config, request, false)?
+    match move reply {
+        .Whole { body } => {
+            let answer = read_message(body.view_of())?
+            turn_of(answer, built.names, built.after, request.output_schema.is_some())
+        }
+        .Streaming { body } => {
+            http.Client.close_body_quiet(move body)
+            fail artery.ai.AiError.BadAnswer
+        }
+    }
+}
+
+/// Claude over the Messages API, as `artery.ai.Model`.
+///
+/// A stream is as live as the `http.Client` under it: `http.Client.Live` and
+/// `http.Client.Reactor` give bytes as they arrive; `http.ClientFetch` reads the whole answer
+/// before the first piece.
+///
+/// `https` goes through the client's TLS; Blood's is early and unaudited.
+pub layer Claude(config: Config): artery.ai.Model needs { http.Client, std.sys.Clock } {
+    let turns: std.sync.Mutex<Turns> = turns_cell()
+    defer close_all(move turns)
+
+    fn name() -> str {
+        "anthropic/${config.model}"
+    }
+    fn complete(request: artery.ai.ModelRequest) -> artery.ai.ModelTurn fails { artery.ai.AiError } {
+        complete_call(config, request)?
+    }
+    fn begin(request: artery.ai.ModelRequest) -> u64 fails { artery.ai.AiError } {
+        if turns.with({ mut t => t.open.len() >= MOST_OPEN_TURNS }) {
+            fail artery.ai.AiError.Model
+        }
+        let (reply, built) = call(config, request, true)?
+        match move reply {
+            .Whole { .. } => fail artery.ai.AiError.BadAnswer
+            .Streaming { body } => {
+                let reader = Reader {
+                    names: built.names.clone(),
+                    after: built.after.clone(),
+                    structured: request.output_schema.is_some(),
+                }
+                let id = turns.with({ mut t => {
+                    t.started += 1
+                    t.started
+                } })
+                let turn = OpenTurn { id, body: move body, read: 0, reader, ready: [] }
+                turns.with({ mut t => t.open.push_linear(move turn) })
+                id
+            }
+        }
+    }
+    fn next(turn: u64) -> artery.ai.ModelDelta fails { artery.ai.AiError } {
+        let found: Option<OpenTurn> = turns.with({ mut t => t.read(turn) })
+        match move found {
+            .None => fail artery.ai.AiError.Model
+            .Some(open) => {
+                let held = move open
+                let piece: Result<artery.ai.ModelDelta, artery.ai.AiError> = try next_piece(mut held, config.max_response_bytes)
+                let over = match piece {
+                    .Ok(delta) => delta is artery.ai.ModelDelta.Finished { .. }
+                    .Err(_) => true
+                }
+                let done: Option<OpenTurn> = turns.with({ mut t => t.give_back(move held, over) })
+                match move done {
+                    .None => ()
+                    .Some(last) => close_turn(move last)
+                }
+                match piece {
+                    .Ok(delta) => delta.clone()
+                    .Err(error) => fail error
+                }
+            }
+        }
+    }
+    fn cancel(turn: u64) {
+        let found: Option<OpenTurn> = turns.with({ mut t => t.stop(turn) })
+        match move found {
+            .None => ()
+            .Some(open) => close_turn(move open)
+        }
+    }
+}

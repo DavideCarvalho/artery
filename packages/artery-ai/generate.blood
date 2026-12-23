@@ -1,0 +1,197 @@
+namespace artery.ai
+
+// One call for one answer: text, text as it is written, or a value of your own type.
+
+/// What to ask. Give `prompt`, or `messages`, or both: `prompt` is then the next message of the
+/// user after them.
+pub struct Prompt {
+    pub system: str = ""
+    pub prompt: str = ""
+    pub messages: Vec<Message> = []
+    /// How many times `generate_object` sends the problems of an answer back for another try.
+    pub repairs: u64 = 1
+}
+
+/// The messages a prompt stands for.
+pub fn Prompt.history(p: Prompt) -> Vec<Message> {
+    let out: Vec<Message> = p.messages.clone()
+    if !p.prompt.is_empty() { out.push(Message.user(p.prompt)) }
+    out
+}
+
+/// A text the model wrote.
+@derive(Eq, Show)
+pub struct TextResult {
+    pub text: str
+    pub usage: MessageUsage
+    /// Look at it: `MaxTokens` means the text is cut, `Refused` that the model declined.
+    pub stop: StopReason
+    /// The messages of the prompt and the answer, to go on with.
+    pub messages: Vec<Message>
+    /// `stream_text` was told to stop: `text` is what had arrived.
+    pub canceled: bool = false
+}
+
+/// A value the model wrote, read with the rules of its type.
+pub struct ObjectResult<T> {
+    pub object: T
+    /// The answer as the model wrote it.
+    pub text: str
+    /// Of every try, added up.
+    pub usage: MessageUsage
+    pub stop: StopReason
+    /// The messages of the prompt and the answer that was accepted, without the repairs.
+    pub messages: Vec<Message>
+    /// How many times the model was asked.
+    pub attempts: u64
+}
+
+/// Why there is no object. No variant repeats what the model wrote.
+@derive(Eq, Show)
+pub enum ObjectError {
+    /// The model did not answer.
+    Model { error: AiError }
+    /// The model declined to answer.
+    Refused { usage: MessageUsage }
+    /// The model ran out of tokens, so what it wrote is cut. Another try would be cut too.
+    Cut { usage: MessageUsage }
+    /// The last answer still did not fit: where, and by which rule.
+    Invalid { problems: Vec<artery.validate.Problem>, attempts: u64, usage: MessageUsage }
+}
+
+/// What to say of an `ObjectError`.
+pub fn object_error_message(err: ObjectError) -> str {
+    match err {
+        .Model { error } => error_message(error)
+        .Refused { .. } => "the model declined to answer"
+        .Cut { .. } => "the model ran out of tokens before it finished"
+        .Invalid { problems, attempts, .. } => {
+            let wrong: Vec<str> = []
+            for p in problems { wrong.push(if p.field.is_empty() { p.message.clone() } else { "${p.field}: ${p.message}" }) }
+            "the model did not produce a valid answer in $attempts tries: ${std.text.join(wrong, "; ")}"
+        }
+    }
+}
+
+/// `a` and `b` added up.
+pub fn MessageUsage.plus(a: MessageUsage, b: MessageUsage) -> MessageUsage {
+    MessageUsage {
+        input_tokens: a.input_tokens + b.input_tokens
+        output_tokens: a.output_tokens + b.output_tokens
+        cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens
+        cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens
+    }
+}
+
+/// The message that goes on with a conversation when no tool of the turn was run: its calls and
+/// its replay, which holds them, would ask for results that nobody has.
+priv fn closed_message(turn: ModelTurn) -> Message {
+    if turn.tool_calls.is_empty() { return turn.message() }
+    Message { role: .Assistant, content: turn.text.clone(), usage: .Some(turn.usage) }
+}
+
+priv fn text_result(prompt: Prompt, turn: ModelTurn) -> TextResult {
+    let messages = prompt.history()
+    messages.push(closed_message(turn))
+    TextResult { text: turn.text.clone(), usage: turn.usage, stop: turn.stop, messages }
+}
+
+/// Ask for one answer.
+pub fn generate_text(prompt: Prompt) -> TextResult needs { Model } fails { AiError } {
+    let turn = Model.complete(ModelRequest.chat(prompt.system, prompt.history(), []))?
+    text_result(prompt, turn)
+}
+
+/// Ask for one answer and read it as it is written. `on` gets each piece of the text and answers
+/// whether to go on; after a `false` the turn is canceled, and the result holds what had arrived,
+/// with `canceled` set and no usage.
+pub fn stream_text(prompt: Prompt, on: str -> bool) -> TextResult needs { Model } fails { AiError } {
+    let turn = Model.begin(ModelRequest.chat(prompt.system, prompt.history(), []))?
+    let so_far = ""
+    loop {
+        match Model.next(turn)? {
+            .Finished { turn: whole } => return text_result(prompt, whole)
+            .Text { text } => {
+                std.text.push(mut so_far, text)
+                if !on(text) {
+                    Model.cancel(turn)
+                    let messages = prompt.history()
+                    if !so_far.is_empty() { messages.push(Message.assistant(so_far)) }
+                    return TextResult { text: so_far.clone(), usage: MessageUsage {}, stop: .Other, messages, canceled: true }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One try at an object: the value, or what is wrong with it.
+priv fn read_turn<T: artery.validate.Input>(turn: ModelTurn) -> Result<T, Vec<artery.validate.Problem>> {
+    if turn.stop == .SchemaFailed {
+        return .Err([artery.validate.Problem { field: "", rule: "schema", message: "did not fit the schema" }])
+    }
+    let value: std.json.Value = match turn.structured.clone() {
+        .Some(found) => found
+        .None => match extract_json(turn.text) {
+            .Some(found) => found
+            .None => return .Err([artery.validate.Problem { field: "", rule: "json", message: "is not valid JSON" }])
+        }
+    }
+    let read: Result<T, artery.validate.Invalid> = try artery.validate.read_value<T>(value, false)
+    match move read {
+        .Ok(found) => .Ok(move found)
+        .Err(invalid) => .Err(invalid.problems.clone())
+    }
+}
+
+priv fn problem_lines(problems: Vec<artery.validate.Problem>) -> str {
+    let lines: Vec<str> = []
+    for p in problems { lines.push(if p.field.is_empty() { p.message.clone() } else { "${p.field}: ${p.message}" }) }
+    std.text.join(lines, "\n")
+}
+
+/// Ask for a value of `T`. The model is given the JSON Schema of `T` with its rules, and what it
+/// sends back is read with the same rules. Every problem goes back to it for another try,
+/// `prompt.repairs` times. A turn that was cut, declined or failed its schema is never answered
+/// as an object.
+pub fn generate_object<T: artery.validate.Input>(prompt: Prompt) -> ObjectResult<T> needs { Model } fails { ObjectError } {
+    let schema = artery.mcp.Schema.of<T>()
+    let asked = prompt.history()
+    let conversation = asked.clone()
+    let usage = MessageUsage {}
+    let attempts: u64 = 0
+    loop {
+        attempts += 1
+        let request = ModelRequest {
+            system: prompt.system.clone()
+            messages: conversation.clone()
+            output_schema: .Some(schema.clone())
+            purpose: "structured"
+        }
+        let answered: Result<ModelTurn, AiError> = try Model.complete(request)
+        let turn: ModelTurn = match move answered {
+            .Ok(found) => found
+            .Err(error) => fail ObjectError.Model { error }
+        }
+        usage = usage.plus(turn.usage)
+        if turn.stop == .Refused { fail ObjectError.Refused { usage } }
+        if turn.stop == .MaxTokens { fail ObjectError.Cut { usage } }
+        let written: str = if !turn.text.is_empty() { turn.text.clone() }
+            else if turn.structured is .Some(value) { value.encode() }
+            else { "" }
+        match move read_turn<T>(turn) {
+            .Ok(object) => {
+                let messages = asked.clone()
+                let last = closed_message(turn)
+                messages.push(Message { content: written.clone(), ..last })
+                return ObjectResult { object: move object, text: written, usage, stop: turn.stop, messages, attempts }
+            }
+            .Err(problems) => {
+                if attempts > prompt.repairs { fail ObjectError.Invalid { problems: problems.clone(), attempts, usage } }
+                let shown: str = if written.is_empty() { "(no answer)" } else { written.clone() }
+                conversation.push(Message { content: shown, ..closed_message(turn) })
+                conversation.push(Message.user("Your previous reply was rejected:\n${problem_lines(problems)}\nReply again with only the JSON."))
+            }
+        }
+    }
+}

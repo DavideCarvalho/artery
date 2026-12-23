@@ -1,0 +1,297 @@
+namespace artery.ai.openai
+
+// Strict mode takes a subset of JSON Schema: every object closed and every property required. An
+// optional property is sent as a required one that may be `null`, and the `null` is taken out of
+// what comes back. A schema that cannot be said that way goes without strict.
+
+/// The rules on one value that strict mode takes.
+const TAKEN: [str; 18] = [
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "pattern", "minItems",
+    "maxItems", "format:date-time", "format:time", "format:date", "format:duration", "format:email", "format:hostname",
+    "format:ipv4", "format:uuid",
+]
+
+fn strict_takes(rule: str) -> bool {
+    for one in TAKEN {
+        if one == rule {
+            return true
+        }
+    }
+    false
+}
+
+/// The schema with its references written out and what strict mode does not take said in words;
+/// whoever reads the answer checks those. A type that holds itself stays as it is, and is then
+/// not strict.
+fn prepared(schema: artery.mcp.Schema) -> artery.mcp.Schema {
+    match schema.inlined() {
+        .Some(flat) => flat.in_words(TAKEN)
+        .None => schema.clone()
+    }
+}
+
+@derive(Copy)
+struct Size {
+    properties: u64 = 0
+    enum_values: u64 = 0
+}
+
+fn strict_ok(schema: artery.mcp.Schema) -> bool {
+    let size = Size {}
+    fits(prepared(schema), 1, mut size) && size.properties <= 5000 && size.enum_values <= 1000
+}
+
+fn fits(schema: artery.mcp.Schema, depth: u64, mut size: Size) -> bool {
+    if depth > 10 {
+        return false
+    }
+    size.enum_values += schema.enum_values.len()
+    if !schema.reference.is_empty() || !schema.map_values.is_empty() || schema.min_properties.is_some() || schema.max_properties.is_some() {
+        return false
+    }
+    for name in schema.keywords.keys_view() {
+        if !strict_takes(name) {
+            return false
+        }
+    }
+    match schema.ty {
+        "object" => {
+            // An open object with no properties is a free map. One that lists them is closed, which
+            // only narrows what the model may send.
+            if schema.additional_properties && schema.properties.len() == 0 || !schema.enum_values.is_empty() {
+                return false
+            }
+            for name in schema.required {
+                if !schema.properties.contains(name) {
+                    return false
+                }
+            }
+            size.properties += schema.properties.len()
+            for name in schema.properties.keys_view() {
+                if schema.properties.get_view(name) is .Some(child) {
+                    if !fits(child, depth + 1, mut size) {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        "array" => schema.enum_values.is_empty() && schema.items.len() == 1 && fits(schema.items[0], depth + 1, mut size)
+        "string" => true
+        "number" | "integer" | "boolean" | "null" => schema.enum_values.is_empty()
+        _ => false
+    }
+}
+
+/// The schema in strict form. Only for one `strict_ok` accepts.
+fn write_strict(mut w: std.json.Writer, schema: artery.mcp.Schema, or_null: bool) {
+    let nullable = schema.nullable || or_null
+    w.begin_object()
+    if nullable && schema.ty != "null" {
+        w.key("type")
+        w.begin_array()
+        w.str(schema.ty)
+        w.str("null")
+        w.end_array()
+    } else {
+        w.field_str("type", schema.ty)
+    }
+    if schema.description is .Some(text) {
+        w.field_str("description", text)
+    }
+    if schema.ty == "object" {
+        w.key("properties")
+        w.begin_object()
+        for name in schema.properties.keys_view() {
+            if schema.properties.get_view(name) is .Some(child) {
+                w.key(name)
+                write_strict(mut w, child, !schema.required.contains(name.clone()))
+            }
+        }
+        w.end_object()
+        w.key("required")
+        w.begin_array()
+        for name in schema.properties.keys_view() {
+            w.str(name)
+        }
+        w.end_array()
+        w.field_bool("additionalProperties", false)
+    }
+    if !schema.enum_values.is_empty() {
+        w.key("enum")
+        w.begin_array()
+        for value in schema.enum_values {
+            w.str(value)
+        }
+        if nullable {
+            w.null()
+        }
+        w.end_array()
+    }
+    if schema.items.len() > 0 {
+        w.key("items")
+        write_strict(mut w, schema.items[0], false)
+    }
+    if schema.min_items is .Some(n) {
+        w.field_u64("minItems", n)
+    }
+    if schema.max_items is .Some(n) {
+        w.field_u64("maxItems", n)
+    }
+    if !schema.format.is_empty() {
+        w.field_str("format", schema.format)
+    }
+    for name in schema.keywords.keys_view() {
+        if schema.keywords.get_cloned(name) is .Some(value) {
+            w.field(name, std.json.Value.parse(value) ?? std.json.Value.Null)
+        }
+    }
+    if schema.minimum is .Some(n) {
+        w.field_f64("minimum", n)
+    }
+    if schema.maximum is .Some(n) {
+        w.field_f64("maximum", n)
+    }
+    if schema.min_length is .Some(n) {
+        w.field_u64("minLength", n)
+    }
+    if schema.max_length is .Some(n) {
+        w.field_u64("maxLength", n)
+    }
+    w.end_object()
+}
+
+fn strict_text(schema: artery.mcp.Schema) -> str {
+    let w = std.json.Writer.new()
+    write_strict(mut w, prepared(schema), false)
+    w.finish()
+}
+
+/// What the model is told to answer in. The API wants an object at the root, so anything else is
+/// wrapped in one, under `value`.
+struct Format {
+    schema: str
+    strict: bool
+    wrapped: bool
+}
+
+fn format_of(schema: artery.mcp.Schema) -> Format {
+    let wrapped = schema.ty != "object" || schema.nullable
+    let root = if wrapped {
+        let properties: Map<str, artery.mcp.Schema> = Map.new()
+        properties.insert("value", schema.clone())
+        artery.mcp.Schema.closed_object(properties, ["value"])
+    } else {
+        schema.clone()
+    }
+    if strict_ok(root) {
+        return Format { schema: strict_text(root), strict: true, wrapped }
+    }
+    let text = if wrapped {
+        "{\"type\":\"object\",\"properties\":{\"value\":${schema.to_json_schema()}},\"required\":[\"value\"]}"
+    } else {
+        schema.to_json_schema()
+    }
+    Format { schema: text, strict: false, wrapped }
+}
+
+/// `value` without the `null`s that stand for "left out".
+fn drop_nulls(schema: artery.mcp.Schema, value: std.json.Value) -> std.json.Value {
+    let w = std.json.Writer.new()
+    write_kept(mut w, prepared(schema), value)
+    parsed(w.finish()) ?? value.clone()
+}
+
+fn write_kept(mut w: std.json.Writer, schema: artery.mcp.Schema, value: std.json.Value) {
+    match value.clone() {
+        .Object { keys, values } if schema.ty == "object" => {
+            w.begin_object()
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                if left_out(schema, keys[i], values[i]) {
+                    continue
+                }
+                w.key(keys[i])
+                match schema.properties.get_view(keys[i]) {
+                    .Some(child) => write_kept(mut w, child, values[i])
+                    .None => w.value(values[i].clone())
+                }
+            }
+            w.end_object()
+        }
+        .List { items } if schema.items.len() > 0 => {
+            w.begin_array()
+            for i in 0..items.len() {
+                write_kept(mut w, schema.items[0], items[i])
+            }
+            w.end_array()
+        }
+        _ => w.value(value.clone())
+    }
+}
+
+fn left_out(schema: artery.mcp.Schema, name: str, value: std.json.Value) -> bool {
+    match schema.properties.get_view(name) {
+        .Some(child) => value.is_null() && !child.nullable && !schema.required.contains(name.clone())
+        .None => false
+    }
+}
+
+/// A tool name the API takes: 1 to 64 letters, digits, `_` and `-`. Any other name is rewritten,
+/// with a hash of the original so that two names do not meet.
+fn wire_name(name: str) -> str {
+    if name_ok(name) {
+        return name.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        if out.len() == 55 {
+            break
+        }
+        let c = name.byte(i)
+        out.push_byte(if name_byte(c) { c } else { '_' })
+    }
+    out.push_byte('_')
+    push_hash(mut out, name)
+    out.to_str() ?? "tool"
+}
+
+fn name_byte(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+}
+
+fn name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        if !name_byte(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// FNV-1a, 32 bits, as 8 hex digits.
+@overflow(wrap)
+fn push_hash(mut out: std.bytes.Bytes, text: str) {
+    let h: u32 = 2166136261
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u32()) * 16777619
+    }
+    let digits = "0123456789abcdef"
+    for i in 0..8 {
+        out.push_byte(digits.byte(((h >> (28 - 4 * i.to_u32())) & 15).to_u64()))
+    }
+}
+
+/// A call id the API takes: at most 64 bytes. One from elsewhere may be longer.
+fn wire_call_id(id: str) -> str {
+    if !id.is_empty() && id.len() <= 64 {
+        return id.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("call_")
+    push_hash(mut out, id)
+    out.to_str() ?? "call_0"
+}

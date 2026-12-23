@@ -11,7 +11,7 @@ explicit `now_ms: i64` to every time-dependent operation and drive progress with
 
 ## Files
 
-- `package.blood` — package manifest (`artery.durable` `0.7.0`)
+- `package.blood` — package manifest (`artery.durable` `0.8.0`)
 - `durable.blood` — implementation (`namespace artery.durable`)
 - `durable_tests.blood` — 48 tests
 - `README.md` — this file
@@ -265,7 +265,7 @@ Python/JS SDKs.
 ## Keeping runs in a database
 
 [`artery.durable.sql`](../artery-durable-sql/README.md) keeps runs, steps and signals in SQLite or
-PostgreSQL, with leases for several workers. It uses the parts of a turn that `Engine.run` is made
+PostgreSQL, with leases for several workers, a worker loop and roles for API and worker processes. It uses the parts of a turn that `Engine.run` is made
 of: `open_turn` and `close_turn` only change the engine's store, and `run_turn` only executes the
 workflow, stopping after a given number of new steps. `WorkflowCtx.step_key()` is a stable
 idempotency key for the next step.

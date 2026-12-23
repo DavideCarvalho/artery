@@ -99,6 +99,18 @@ and `max_streams` (1000), `max_topics` (64), `stream_queue` (1 MiB),
   Blood's `http` through `Reactor.watch_signal_fd`, the one public call that watches
   a descriptor. It is meant for signals: check this when upgrading Blood.
 
+## Sharing a process
+
+`serve` watches Ctrl+C and SIGTERM itself, and a signal reaches only one watcher. A program that
+also runs something else, such as the worker of `artery.durable.sql`, watches them in one place
+and uses `serve_until`:
+
+```blood
+artery.server.serve_until(3333, artery.server.Options {}, { _ => () }, { => artery.durable.sql.Stop.requested() })?
+```
+
+It has no live streams or sockets.
+
 ## Public API
 
 | Name | What it is |
@@ -106,6 +118,7 @@ and `max_streams` (1000), `max_topics` (64), `stream_queue` (1 MiB),
 | `Site` | The service your layer implements: `answer(request) -> response` |
 | `serve(port, options, ready)` | Serves until Ctrl+C or SIGTERM, then finishes open requests. `ready` gets the port in use |
 | `Options` | `public` (all interfaces, default off), `max_body` (1 MiB), `read_ms`, `drain_ms` |
+| `serve_until(port, options, ready, stop)` | `serve` for a program that watches its own signals: stops when `stop()` answers true, asked every 50 ms |
 | `context_of(request, seed)` | The context for `artery.context.Scope.With`: continues the caller's trace, or starts one |
 | `serve_live(port, options, realtime, ready)` | `serve`, plus event streams and sockets |
 | `Realtime`, `Sockets`, `Peer`, `start_id()` | Its settings and the app's side of sockets |

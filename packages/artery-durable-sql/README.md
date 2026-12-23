@@ -2,7 +2,8 @@
 
 Keeps the runs, steps and signals of `artery.durable` in a SQL database, on Blood's own `sql`
 package, so workflows survive a crash and several workers can share them. Workflows are
-written as before, and the rules are the library's own.
+written as before, and the rules are the library's own. It has a worker loop and roles, so one
+program runs as the API, as a worker, or as both.
 
 ## Install
 
@@ -14,15 +15,15 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.8.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -36,19 +37,27 @@ Package {
 ```
 
 Then run `blood pkg lock`. For PostgreSQL, use `sql.pg` in place of `sql.sqlite`, with the grants
-of Blood's `sql.pg`.
+of Blood's `sql.pg`. **Blood's cryptography and TLS are unaudited**: do not rely on them for a
+connection that crosses a network you do not trust. To serve HTTP from the same program, add
+`artery.server` as its README says.
 
 ## Usage
+
+With `perform` as below:
 
 ```blood
 provide { std.sys.Clock.Live, artery.diagnostics.Events.Silent } {
     provide { sql.sqlite.Memory } {
         let _ = sql.migrate(artery.durable.sql.migrations(1, sql.Db.dialect()))?
+        let _ = sql"CREATE TABLE charges (id TEXT PRIMARY KEY, order_id BIGINT NOT NULL)".exec()?
         let store = artery.durable.sql.SqlStore.new()
         let id = store.start_with_key<u64>("order", 7, artery.durable.sql.now_ms(), "order-7")?
-        let _ = work_once(store, "worker-1")?
-        let _ = store.signal<str>(id, "approve", "ana", artery.durable.sql.now_ms())?
-        let _ = work_once(store, "worker-1")?
+        provide { artery.durable.sql.Stop.Manual } {
+            let config = artery.durable.sql.Worker { name: "w1", until_idle: true }
+            let _ = store.work(config, { claim => try perform(claim) })
+            let _ = store.signal<str>(id, "approve", "ana", artery.durable.sql.now_ms())?
+            let _ = store.work(config, { claim => try perform(claim) })
+        }
     }
 }
 ```
@@ -60,8 +69,7 @@ fn charge(key: str, order: u64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"INSERT INTO charges (id, order_id) VALUES ($key, $order) ON CONFLICT (id) DO NOTHING".exec()?
 }
 
-/// The workflow: an ordinary function. Its steps use what it declares in `needs`: a database,
-/// an HTTP client, a payment gateway.
+/// The workflow: an ordinary function. Its steps use what it declares in `needs`.
 fn fulfil(mut ctx: artery.durable.WorkflowCtx, order: u64) -> str
     needs { sql.Db } fails { artery.durable.WorkflowError } {
     // The same on every execution of this step, so a repeated one changes nothing.
@@ -72,51 +80,265 @@ fn fulfil(mut ctx: artery.durable.WorkflowCtx, order: u64) -> str
     ctx.step<str, artery.durable.WorkflowError>("ship", { => "order $order, approved by $approver" })?
 }
 
-/// Execute what is due now. Answers how many runs were claimed.
-fn work_once(store: artery.durable.sql.SqlStore, worker: str) -> u64
-    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+/// What the worker does with one claim: choose by workflow and execute.
+fn perform(claim: artery.durable.sql.Claim) -> artery.durable.RunResult
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, artery.durable.sql.Stop }
     fails { sql.Error, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
-    let claims = store.claim_due(worker, 5, 60_000)?
-    let taken_over: u64 = 0
-    for claim in claims {
-        // A run that keeps killing its worker never fails by itself.
-        if claim.attempts >= 50 {
-            let _ = store.cancel(claim.run_id, artery.durable.sql.now_ms())?
-            continue
-        }
-        try {
-            let _ = store.run_claimed_with<u64, str>(claim, { mut ctx, order => try fulfil(mut ctx, order) })?
-        } catch {
-            // Cancelled, or somebody else has it now: nothing of ours was written.
-            artery.durable.sql.StoreError.LeaseLost { .. } => taken_over += 1
-            _ => ?
-        }
+    let store = artery.durable.sql.SqlStore.new()
+    if claim.workflow == "order" {
+        store.work_claim<u64, str>(claim, { mut ctx, order => try fulfil(mut ctx, order) })?
+    } else {
+        fail artery.durable.WorkflowError.NotFound { what: "workflow '${claim.workflow}'" }
     }
-    claims.len()
 }
 
-fn serve(store: artery.durable.sql.SqlStore, worker: str) -> ()
-    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
-    fails { sql.Error, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
-    while true {
-        if work_once(store, worker)? == 0 {
-            std.sys.Clock.sleep(std.time.seconds(1))
+/// Returns only when the process is asked to stop.
+fn work(name: str) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, artery.durable.sql.Stop } {
+    let config = artery.durable.sql.Worker { name: name.clone(), workflows: ["order"] }
+    let _ = artery.durable.sql.SqlStore.new().work(config, { claim => try perform(claim) })
+}
+```
+
+`work` claims what is due, hands each claim to the closure, and waits `poll_ms` when there is
+nothing. It returns only when `Stop` is requested (or, with `until_idle`, when nothing is due),
+and answers counts of what it did.
+
+The closure answers the result of `work_claim`, or `.None` when it failed. A failure of one run
+does not stop the others. A run whose handler answered `.None` stays held until its lease ends,
+and is then handed out again.
+
+| `Worker` field | Default | |
+| --- | --- | --- |
+| `name` | required | Written on the runs it holds. Give each process its own |
+| `workflows` | `[]`, all | Claim only runs of these workflows. List exactly what the closure handles |
+| `limit` | 5 | Runs for each claim, executed one after another. The lease of each starts again when its turn comes |
+| `lease_ms` | 30 000 | How long a run stays held without progress. It must exceed the longest step |
+| `poll_ms` | 500 | Wait when nothing is due |
+| `max_attempts` | 10 | Claims in a row that commit nothing before the run is given up |
+| `jobs` | `[]` | `Job { name, every_ms }`, run by `work_with_jobs` |
+| `until_idle` | off | Return when nothing is due, or when the database fails |
+
+**Giving up.** A run that kills its worker, or whose handler never succeeds, commits nothing.
+After `max_attempts` such claims in a row the worker marks it `failed`, with the error
+`given up: 10 claims in a row committed nothing`, records a `RunFailed` event and does not hand
+it out again. `resume` or `resume_with` tries it again. Any committed progress starts the count
+again, so a long run with many waits is never given up for its age.
+
+**A database that is away** does not end the loop: it waits, up to 5 seconds, and tries again.
+Opening the database is outside the loop, in your `main`: see below.
+
+Failures are published as `durable` events, `worker_error` and `run_given_up`.
+
+### Stopping
+
+`Stop.OnSignals` turns Ctrl+C and SIGTERM into a request. The worker then finishes the step it is
+in, commits it, gives that run back, gives back the runs it had claimed and not begun, and
+returns. Another worker can claim them at once, without waiting for a lease.
+
+- This needs `work_claim`. A closure that uses `run_claimed_with` instead finishes the whole run,
+  up to its next wait, before the worker stops.
+- A step cannot be interrupted: stopping takes as long as the step does. Give your supervisor a
+  grace period longer than your longest step. A killed process loses nothing, but its runs wait
+  for their lease.
+- A turn in which a step failed and the body caught it goes on to its end first.
+- A run whose release fails, because the database is away, waits for its lease.
+
+`Stop.Manual` watches no signal: only `Stop.request()` stops.
+
+### Other periodic work
+
+`work_with_jobs` runs `config.jobs` in the same loop, each at the start and then every
+`every_ms`. Every worker runs its own, so a job must be safe to run in several processes at once,
+as the two of `artery.payments.sql` are:
+
+```blood
+/// Finish the charges and refunds that a crash or a silent gateway left open.
+fn settle() -> ()
+    needs { sql.Db, std.sys.Clock, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, artery.payments.sql.StoreError, artery.payments.PaymentError } {
+    let store = artery.payments.sql.SqlStore.new()
+    let now = artery.durable.sql.now_ms().to_u64()
+    for a in store.open_attempts(now, 50)? {
+        if !a.stale {
+            let _ = store.settle(a.provider, a.kind, a.key, now)?
         }
+    }
+}
+
+fn renew() -> ()
+    needs { sql.Db, std.sys.Clock, artery.payments.Gateway, artery.diagnostics.Events }
+    fails { sql.Error, artery.payments.sql.StoreError, artery.payments.PaymentError } {
+    let now = artery.durable.sql.now_ms().to_u64()
+    let _ = artery.payments.sql.SqlStore.new().renew_due("stripe", now, 50)?
+}
+
+/// `.None` when the job failed: the worker reports it and goes on.
+fn run_job(name: str) -> Option<()>
+    needs { sql.Db, std.sys.Clock, artery.payments.Gateway, artery.diagnostics.Events } {
+    if name == "settle" { try settle() } else { try renew() }
+}
+
+fn work_and_bill(name: str) -> ()
+    needs { sql.Db, std.sys.Clock, artery.payments.Gateway, artery.diagnostics.Events, artery.durable.sql.Stop } {
+    let config = artery.durable.sql.Worker {
+        name: name.clone()
+        workflows: ["order"]
+        jobs: [
+            artery.durable.sql.Job { name: "settle", every_ms: 30_000 }
+            artery.durable.sql.Job { name: "renew", every_ms: 3_600_000 }
+        ]
+    }
+    let _ = artery.durable.sql.SqlStore.new().work_with_jobs(config, { claim => try perform(claim) }, { job => run_job(job) })
+}
+```
+
+Jobs run between runs, on the same thread: a long step delays them, and a long job delays runs.
+
+## Roles
+
+`Role.parse` reads a setting: `standalone` (also when unset or empty), `api` or `worker`.
+Anything else fails, so a mistyped role does not start a worker.
+
+| Role | Serves requests | Executes steps |
+| --- | --- | --- |
+| `Api` | yes | **no**: `start`, `signal`, `cancel` and the reads only need the database |
+| `Worker` | no | yes |
+| `Standalone` | yes | yes, in a task of its own |
+
+One `main` for the three. It uses `work` from above and `artery.server.serve_until`:
+
+```blood
+layer Api: artery.server.Site needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let started: Option<str> = try artery.durable.sql.SqlStore.new().start<str>("order", request.raw() ?? "", artery.durable.sql.now_ms())
+        match started {
+            .Some(id) => artery.http.HttpResponse.new().ok(id)
+            .None => artery.http.HttpResponse.new().status(500)
+        }
+    }
+}
+
+/// Starts, signals and reads runs; executes none.
+fn serve() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, artery.diagnostics.Events, artery.durable.sql.Stop }
+    fails { std.sys.IoError } {
+    provide { Api } {
+        artery.server.serve_until(3333, artery.server.Options {}, { _ => () }, { => artery.durable.sql.Stop.requested() })?
+    }
+}
+
+fn run(role: artery.durable.sql.Role) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, artery.diagnostics.Events, artery.durable.sql.Stop }
+    fails { std.sys.IoError } {
+    match role {
+        .Api => serve()?
+        .Worker => work("worker-1")
+        .Standalone => {
+            scope {
+                let worker = fork { work("standalone") }
+                let served: Option<()> = try serve()
+                // A server that could not start must stop the worker too.
+                artery.durable.sql.Stop.request()
+                std.tasks.Task.join_ok(move worker)
+                if served is .None { fail std.sys.io(std.sys.IoKind.Invalid, "the server did not start") }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let role = artery.durable.sql.Role.parse(std.sys.Env.var("APP_ROLE"))?
+        provide { artery.diagnostics.Events.Silent } {
+            // Opening fails `Busy` while another process is opening the same file.
+            let attempts: u64 = 0
+            while attempts < 100 {
+                let ended: bool = try {
+                    provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } {
+                        // The tables are made before the processes start: see below.
+                        provide { artery.durable.sql.Stop.OnSignals } {
+                            provide { std.tasks.PoolTasks } { run(role)? }
+                        }
+                    }
+                    true
+                } catch {
+                    sql.Error.Busy => false
+                    _ => ?
+                }
+                if ended { return 0 }
+                attempts += 1
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        }
+        1
+    } catch {
+        _ => 1
     }
 }
 ```
 
-`run_claimed`, `run` and `resume` take a value that implements `artery.durable.Workflow` instead.
-A trait's function cannot declare `needs` in Blood, so its steps cannot use a service: prefer the
-closure.
+- **One signal watcher.** Use `serve_until`, not `artery.server.serve`: a second watcher takes
+  signals away from `Stop`.
+- Provide `Stop.OnSignals` before `std.tasks.PoolTasks`, so that every thread leaves the signals
+  to it.
+- **Make the tables before the processes start**, in a command of its own: two processes running
+  `sql.migrate` at once are not safe. `Standalone` is one process and may do it at its start.
+- On SQLite, opening can fail `Busy` while another process opens the same file: try again, as
+  above.
 
-**The API and the workers may be different processes.** `start`, `signal`, `cancel` and the reads
-only need the database, so your API never executes a step: give the same binary another entry, or
-an environment variable, that runs `serve` above, and start as many of those as you like.
+### Standalone, honestly
 
-`claim_due` hands out runs of every workflow, so every worker must know every workflow of the
-database. Keep `limit` small: the lease of a claim starts when it is made, so the last of a
-long batch may be taken over before this worker reaches it (safe, but wasted).
+The worker is a task, on a thread of its own, sharing the database handle with the server. A step
+that sleeps, computes or waits for another service holds up no answer. Measured on one machine,
+native, SQLite on disk, while a 5 second step ran:
+
+| | 200 reads of a run | 50 starts |
+| --- | --- | --- |
+| 8 CPUs, sleeping step | p50 0.9 ms, p99 5.4 ms, max 10.7 ms | p99 3.8 ms, max 6.1 ms |
+| 1 CPU, sleeping step | p50 0.8 ms, p99 3.2 ms, max 3.8 ms | p99 3.2 ms, max 4.8 ms |
+| 8 CPUs, busy loop | p50 0.6 ms, p99 1.4 ms, max 1.8 ms | p99 1.1 ms |
+| 1 CPU, busy loop | p50 0.5 ms, p99 2.6 ms, max 3.9 ms | p99 2.1 ms, max 3.6 ms |
+
+What it does not solve:
+
+- **A step that keeps a database transaction open, or runs a slow query, holds up the API too.**
+  SQLite has one writer, and every read of a run takes it. PostgreSQL has a bounded pool.
+- There is one worker task: runs execute one at a time.
+- A step that traps or kills the process takes the API with it.
+
+For anything that matters under load, run `api` and `worker` processes.
+
+## Several workers
+
+Start as many as you like, on one machine or several (on several, use PostgreSQL). Workers may
+take different `workflows`; a backlog of one workflow costs the claims of the others nothing.
+Make sure every workflow has a worker: one that none takes waits forever.
+
+Tested with real processes: 3 starting and signalling 300 runs of 3 workflows, 5 workers with
+different workflows, one of them stopped with SIGTERM or `kill -9` every 0.15 to 0.6 seconds, on
+SQLite and on PostgreSQL, also with PostgreSQL stopped for 4 seconds in the middle. Every run
+completed, no committed step ran again, no step ran in a worker of another workflow, repeated
+executions never outnumbered the `kill -9`s, and a worker stopped with SIGTERM held nothing
+afterwards (except, during the outage, what it could not give back).
+
+## Upgrading from 0.7.0
+
+0.8.0 adds a migration: a column and an index on `durable_runs`. `migrations(first, dialect)` now
+answers two versions.
+
+- If `artery_durable` is the last thing in your list of migrations, nothing changes: run
+  `sql.migrate` before the new processes start.
+- **If other migrations follow it, do not use `migrations`**: their version numbers would move and
+  `sql.migrate` would refuse. Keep the old one in its place and add the new one at the end:
+
+  ```blood
+  let all: Vec<sql.Migration> = [artery.durable.sql.first_migration(1, sql.Db.dialect())]
+  // ... your others, with the versions they always had, then:
+  all.push(artery.durable.sql.upgrade_migration(9))
+  ```
+
+0.7.0 processes keep working on an upgraded database, so they can be replaced one at a time.
 
 ## How a run executes
 
@@ -148,8 +370,8 @@ that turn thrown away.
 - After a step failed and the body caught it, the rest of that turn is not committed step by step,
   but all at its end: a failed step executes again on every replay, so stopping would never end.
   A crash then repeats the steps of that turn.
-- A step that kills the process is never recorded, so its retry policy does not count it. Cap
-  `claim.attempts`, as the worker above does.
+- A step that kills the process is never recorded, so its retry policy does not count it. The
+  worker's `max_attempts` ends it. With `claim_due` and your own loop, cap it yourself.
 - `cancel` cannot interrupt a step: it finishes, and its result is not recorded.
 - A signal of a name whose earlier signal is being consumed by a turn not yet committed is
   answered `Duplicate`. With the default budget that is between the body and its next commit.
@@ -179,10 +401,18 @@ a crash repeats up to the 10 steps since the last commit.
 | Function | What it does |
 | --- | --- |
 | `migrations(first, dialect)`, `MIGRATION_COUNT` | The tables, for `sql.migrate` |
+| `first_migration(version, dialect)`, `upgrade_migration(version)` | The same two, one by one |
+| `work(config, handle)`, `work_with_jobs(config, handle, job)` | The worker loop; answers `Worked` |
+| `work_claim(claim, body)` | `run_claimed_with` that stops between steps when `Stop` is requested |
+| `Worker`, `Job`, `Worked` | Settings and counts of the loop |
+| `Stop`, `Stop.OnSignals`, `Stop.Manual` | `requested()`, `request()` |
+| `Role`, `Role.parse(value)`, `RoleError` | What a process does |
 | `SqlStore.new()`, `with_step_budget(n)`, `with_lease(ms)` | Budget 1 and a 30 s lease unless said otherwise |
 | `start`, `start_with_key` | Create a `pending` run; one run per key, also when raced |
 | `run`, `resume` | Execute one run; `Busy` while somebody holds it |
 | `claim_due(worker, limit, lease_ms)` | Claim runs that are pending, due or abandoned |
+| `claim_due_for(worker, workflows, limit, lease_ms)` | The same, for the named workflows |
+| `renew_claim(claim)` | Start a claim's lease again |
 | `run_claimed(claim, workflow)`, `release(claim)` | Execute a claim, or give it back |
 | `signal`, `cancel` | As in `Engine` |
 | `get_run`, `history`, `events`, `list_runs(filter)` | Read |
@@ -218,4 +448,10 @@ artery.durable.call_durable_tool(store.snapshot(request)?, request)
 blood test packages/artery-durable-sql --engine native
 ```
 
-The same tests were run on PostgreSQL. MySQL is not supported.
+The same tests were run on PostgreSQL. MySQL is not supported. `examples/orders/try.sh` runs an
+API and two workers and kills one.
+
+## Missing
+
+Cron schedules, priorities, concurrency limits for a workflow and more than one run at a time in
+one process. Stopping cannot interrupt a step.
