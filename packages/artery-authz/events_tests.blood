@@ -1,0 +1,110 @@
+namespace artery.authz
+
+/// The events recorded so far as `name key=value ...`, oldest first, emptying the log.
+priv fn ae_events() -> Vec<str> needs { artery.diagnostics.EventLog } {
+    let out: Vec<str> = []
+    for ev in artery.diagnostics.EventLog.drain() {
+        assert ev.lib == "authz"
+        let line = ev.event.clone()
+        if ev.payload is .Map(fields) {
+            for field in fields {
+                let shown = match field.value {
+                    .Text(t) => t.clone()
+                    .Uint(n) => "$n"
+                    .Bool(b) => "$b"
+                    _ => "?"
+                }
+                line.push(" ${field.key}=$shown")
+            }
+        }
+        out.push(line)
+    }
+    out
+}
+
+test "events: check publishes decided for allow and deny" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let svc = AuthzService.new(MemoryStore.new())
+        let user = SubjectRef.user("1")
+        svc.give_subject_permission(user, "posts.edit")
+        assert ae_events().is_empty()
+        assert svc.can(.Some(user.clone()), "posts.edit", CheckOptions {})
+        assert !svc.can(.None, "posts.edit", CheckOptions { tenant: "acme" })
+        assert ae_events() == [
+            "decided permission=posts.edit allowed=true reason=permission source=direct tenant= subject_kind=user subject_id=1",
+            "decided permission=posts.edit allowed=false reason=anonymous source=denied tenant=acme",
+        ]
+    }
+}
+
+test "events: authorize publishes denied when it refuses" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let svc = AuthzService.new(MemoryStore.new())
+        let user = SubjectRef.user("1")
+        let refused = try {
+            let _ = svc.authorize(.Some(user.clone()), "posts.edit", CheckOptions {})?
+            false
+        } catch {
+            Forbidden { .. } => true
+        }
+        assert refused
+        assert ae_events() == [
+            "decided permission=posts.edit allowed=false reason=no-grant source=denied tenant= subject_kind=user subject_id=1",
+            "denied permission=posts.edit allowed=false reason=no-grant source=denied tenant= subject_kind=user subject_id=1",
+        ]
+    }
+}
+
+test "events: the role gate publishes its verdict" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let svc = AuthzService.new(MemoryStore.new())
+        let user = SubjectRef.user("1")
+        let options = CheckOptions { claims: ["admin"] }
+        assert svc.authorize_roles(.Some(user.clone()), ["admin", "ops"], options) == RoleGate.Allowed
+        assert ae_events() == ["decided roles=admin,ops allowed=true reason=allowed source=role-gate tenant= subject_kind=user subject_id=1"]
+        assert svc.authorize_roles(.None, ["ops"], options) == RoleGate.Denied { reason: RoleGateReason.Unauthenticated }
+        assert ae_events() == [
+            "decided roles=ops allowed=false reason=unauthenticated source=role-gate tenant=",
+            "denied roles=ops allowed=false reason=unauthenticated source=role-gate tenant=",
+        ]
+    }
+}
+
+test "events: cache_hit fires only when the store was not read" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let svc = AuthzService.with_cache_ttl(MemoryStore.new(), 100)
+        let user = SubjectRef.user("1")
+        let hits: Vec<u64> = []
+        for now in [0u64, 50, 200] {
+            let _ = svc.can(.Some(user.clone()), "posts.edit", CheckOptions { now_ms: now })
+            for ev in artery.diagnostics.EventLog.drain() {
+                if ev.event == "cache_hit" { hits.push(ev.ts) }
+            }
+        }
+        assert hits == [50]
+        let _ = svc.can(.Some(user.clone()), "posts.edit", CheckOptions { now_ms: 210 })
+        assert ae_events()[0] == "cache_hit permission=posts.edit tenant= reads=3"
+    }
+}
+
+test "events: cache_invalidated fires when cached entries are dropped" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let svc = AuthzService.with_cache(MemoryStore.new())
+        let user = SubjectRef.user("1")
+        svc.give_subject_permission(user, "posts.edit")
+        svc.clear_cache()
+        assert ae_events().is_empty()
+        let _ = svc.can(.Some(user.clone()), "nope", CheckOptions {})
+        let _ = ae_events()
+        svc.give_subject_permission(user, "posts.view")
+        assert ae_events() == ["cache_invalidated scope=all entries=2"]
+
+        let store = MemoryStore.new()
+        let cache = PermissionCache.new()
+        let _ = cache.get_roles(store, user, "acme")
+        cache.invalidate(user, "other")
+        assert ae_events().is_empty()
+        cache.invalidate(user, "acme")
+        assert ae_events() == ["cache_invalidated scope=subject subject_kind=user subject_id=1 tenant=acme entries=1"]
+    }
+}

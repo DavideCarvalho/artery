@@ -13,7 +13,7 @@ Sources read:
 
 Files: `package.blood`, `types.blood`, `query.blood`, `policy.blood`,
 `engine.blood`, `client.blood`, plus `parser_tests.blood`, `policy_tests.blood`,
-`engine_tests.blood`, `client_tests.blood` (59 tests total).
+`engine_tests.blood`, `client_tests.blood`, `events_tests.blood` (63 tests total).
 
 ## Quick example
 
@@ -254,6 +254,22 @@ pub fn encode_uri_component(s: str) -> str
   conditions.
 - Client-side validation failures use `Error.Definition`; server-side paths use
   `Error.Invalid` / `Error.Unsupported`.
+
+## Events
+
+`parse_filter_request`, `parse_spatie_request`, `prune_filter`, `apply` and
+`apply_cursor` need `artery.diagnostics.Events`. Events are published under
+`filter`:
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `query_parsed` | A request parser finished | `format` (`plain` or `spatie`), `filters`, `sorts`, `search` |
+| `invalid` | In `Drop` mode, a filter or sort was dropped by the allow-list, or a filter value by coercion | `kind` (`filter` or `sort`), `field`, `reason` |
+| `sorted` | `apply` or `apply_cursor` ran with at least one allow-listed sort | `sort` (`-age,name`), `rows` |
+
+Filter values and the search term are never published. In `Reject` mode the
+call fails with `Error.Invalid` and publishes no `invalid`, because nothing fell
+back. Dropped `distinct` fields publish nothing.
 
 ## Behaviour notes and deliberate deviations from the TS original
 

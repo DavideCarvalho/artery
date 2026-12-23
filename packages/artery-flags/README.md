@@ -2,7 +2,7 @@
 
 Self-contained Blood 0.0.19 port of the AdonisJS/Agora `artery-flags` core engine:
 deterministic bucketing, the ruleset model with JSON round-trips, the fail-closed
-evaluation engine, regex safety/matching and ruleset validation. No dependencies beyond
+evaluation engine, regex safety/matching and ruleset validation. Depends only on `artery.diagnostics` and
 `std`, no FFI, no `let mut`, no `dbg`.
 
 ## Files
@@ -16,7 +16,7 @@ evaluation engine, regex safety/matching and ruleset validation. No dependencies
 | `regex.blood` | Byte-oriented regex parser, Thompson-NFA matcher and the `unsafe_regex_reason` guard. |
 | `evaluate.blood` | `EvaluationContext`, `EvaluationDetails`, `EvaluateOptions`, `evaluate` / `evaluate_with`, operators, semver and ISO date helpers. |
 | `validate.blood` | `validate_ruleset` and `validate_ruleset_with_metrics`, including prerequisite-cycle detection. |
-| `bucket_tests.blood`, `evaluate_tests.blood`, `regex_tests.blood`, `validate_tests.blood`, `json_tests.blood` | 62 tests covering all of the above. |
+| `bucket_tests.blood`, `evaluate_tests.blood`, `regex_tests.blood`, `validate_tests.blood`, `json_tests.blood`, `events_tests.blood` | 65 tests covering all of the above. |
 
 Run the suite from the workspace root:
 
@@ -239,6 +239,20 @@ definitions (`kind`, `event`, `windowMs`, `cupedMs`, `direction`); experiment me
 references (only when `validate_ruleset_with_metrics` supplies the external list, mirroring TS's
 optional `options.metrics`); experiment control/confidence; and flag declarations against the
 flag's variants. Messages and paths follow the TS format.
+
+## Events
+
+`evaluate` and `evaluate_with` need `artery.diagnostics.Events`. Each call
+publishes exactly one event under `flags`:
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `evaluated` | A variant was served (including off variants) | `key`, `variant`, `reason`, `ruleset_version` |
+| `error` | The evaluation fell back to the code default | `key`, `code`, `message`, `ruleset_version` |
+
+Prerequisite flags resolved on the way publish nothing of their own. The served
+value, the targeting key and the context are never published. `changed` is not
+emitted: this package holds no ruleset store, so it never sees a rule change.
 
 ## Design choices and differences from TypeScript
 

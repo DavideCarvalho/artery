@@ -124,6 +124,26 @@ pub fn shell_quote(value: str) -> str
 pub fn dotenv_value(value: str) -> str fails { ConfigError }
 ```
 
+## Events
+
+`MemoryStore.write`, `put`, `delete`, `rollback` and `record_reveal` need
+`artery.diagnostics.Events`. Events are published under `config`. Every one
+carries `app`, `environment`, `label`, `version`, `actor` and `at`, plus:
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `entry_changed` | Once per key that differs in a newly stored version | `key`, `change` (`added`, `changed` or `removed`), `secret` |
+| `published` | A new version was stored, by a write or a rollback; follows its `entry_changed` events | `entries` |
+| `rolled_back` | A rollback stored a new version; follows `published` | `to_version` |
+| `secret_read` | `record_reveal` recorded that a secret was read | `key` |
+
+`secret` is true when the entry is or was secret, vault-backed or sealed.
+Values, vault references and commit messages are never published, and neither is
+the fingerprint, because it hashes secret values without a salt. No-op writes
+and failed writes publish nothing. `at` is the caller's timestamp string; the
+envelope `ts` is unset because the store takes no millisecond clock. `read` and
+`resolve` publish nothing, even for a reader allowed to see secrets.
+
 ## Design notes
 
 - `ConfigValue` is an affine recursive enum (no implicit sharing); helpers take
@@ -164,12 +184,12 @@ pub fn dotenv_value(value: str) -> str fails { ConfigError }
 - Lucid/SQL persistence, audit pagination/seek, and database-backed stores.
 - Config file `upsert_config_block` / Sail block and `ensure_gitignore`;
   only the safe quoting/value subset of `env_file` is ported.
-- FFI and cross-package dependencies: this package is self-contained in
+- FFI and cross-package dependencies other than `artery.diagnostics`: this package is self-contained in
   Blood stdlib.
 
 ## Tests
 
-46 tests cover key/scope matrix, env mapping and coercion, vault references,
+50 tests cover key/scope matrix, env mapping and coercion, vault references,
 canonical JSON vectors, flatten/unflatten, fingerprints/ETags, masking,
 diffing, capability wildcards, store lifecycle (write/put/delete/rollback/
 resolve/audit/scopes/isolation), browser values, and env helpers.

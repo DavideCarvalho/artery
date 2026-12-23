@@ -1525,8 +1525,69 @@ fn MemoryStore.append_write_audit(mut store: MemoryStore, scope: ConfigScope, ve
     }
 }
 
+/// The fields every config event carries. Values, vault references and commit messages stay out.
+/// So does the fingerprint: it hashes secret values without a salt.
+fn scope_fields(scope: ConfigScope, version: u64, actor: str, at: str) -> Vec<artery.diagnostics.Field> {
+    [
+        artery.diagnostics.text("app", scope.app),
+        artery.diagnostics.text("environment", scope.environment),
+        artery.diagnostics.text("label", scope.label),
+        artery.diagnostics.uint("version", version),
+        artery.diagnostics.text("actor", actor),
+        artery.diagnostics.text("at", at),
+    ]
+}
+
+fn emit_entry_changed(document: ConfigDocument, key: str, change: str, hidden: bool) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("config", "entry_changed", .None) { =>
+        let fields = scope_fields(scope_of(document), document.version, document.created_by, document.created_at)
+        fields.push(artery.diagnostics.text("key", key))
+        fields.push(artery.diagnostics.text("change", change))
+        fields.push(artery.diagnostics.flag("secret", hidden))
+        fields
+    }
+}
+
+fn scope_of(document: ConfigDocument) -> ConfigScope {
+    ConfigScope { app: document.app.clone(), environment: document.environment.clone(), label: document.label.clone() }
+}
+
+/// Publish a stored version: one `entry_changed` per key that differs from `previous`, then `published`.
+fn emit_published(previous: Option<ConfigDocument>, document: ConfigDocument) -> () needs { artery.diagnostics.Events } {
+    if !artery.diagnostics.Events.listening("config") {
+        return
+    }
+    let before = entries_clone_of(previous)
+    for key in document.entries.keys_view() {
+        let old: Option<ConfigEntryState> = before.get_cloned(key)
+        let new: Option<ConfigEntryState> = document.entries.get_cloned(key)
+        if entries_same(old, new) {
+            continue
+        }
+        let change = if old.is_some() { "changed" } else { "added" }
+        emit_entry_changed(document, key, change, hidden_opt(old) || hidden_opt(new))
+    }
+    for key in before.keys_view() {
+        if !document.entries.contains(key) {
+            emit_entry_changed(document, key, "removed", hidden_opt(before.get_cloned(key)))
+        }
+    }
+    artery.diagnostics.emit("config", "published", .None) { =>
+        let fields = scope_fields(scope_of(document), document.version, document.created_by, document.created_at)
+        fields.push(artery.diagnostics.uint("entries", document.entries.len()))
+        fields
+    }
+}
+
+fn hidden_opt(entry: Option<ConfigEntryState>) -> bool {
+    match entry {
+        .Some(e) => is_hidden_entry(e)
+        .None => false
+    }
+}
+
 /// Applies changes atomically and produces the next immutable version (no-op writes keep the version).
-pub fn MemoryStore.write(mut store: MemoryStore, scope: ConfigScope, changes: [ConfigEntryInput], context: WriteContext) -> WriteResult fails { ConfigError } {
+pub fn MemoryStore.write(mut store: MemoryStore, scope: ConfigScope, changes: [ConfigEntryInput], context: WriteContext) -> WriteResult needs { artery.diagnostics.Events } fails { ConfigError } {
     validate_scope(scope)?
     let current = store.read(scope)
     let result = apply_changes(current, changes, context)?
@@ -1534,6 +1595,7 @@ pub fn MemoryStore.write(mut store: MemoryStore, scope: ConfigScope, changes: [C
     if result.changed {
         store.push_version(scope, document)
         store.append_write_audit(scope, document.version, result.touched, context)
+        emit_published(current, document)
     }
     WriteResult { document, changed: result.changed, touched: result.touched }
 }
@@ -1546,7 +1608,7 @@ pub fn MemoryStore.put(
     value: ConfigValue,
     flags: PutFlags,
     context: WriteContext,
-) -> WriteResult fails { ConfigError } {
+) -> WriteResult needs { artery.diagnostics.Events } fails { ConfigError } {
     let changes: Vec<ConfigEntryInput> = [ConfigEntryInput {
         key: key.clone(),
         value: Option<ConfigValue>.Some(value.clone()),
@@ -1557,7 +1619,7 @@ pub fn MemoryStore.put(
 }
 
 /// Convenience: remove one entry.
-pub fn MemoryStore.delete(mut store: MemoryStore, scope: ConfigScope, key: str, context: WriteContext) -> WriteResult fails { ConfigError } {
+pub fn MemoryStore.delete(mut store: MemoryStore, scope: ConfigScope, key: str, context: WriteContext) -> WriteResult needs { artery.diagnostics.Events } fails { ConfigError } {
     let changes: Vec<ConfigEntryInput> = [ConfigEntryInput { key: key.clone() }]
     store.write(scope, changes, context)?
 }
@@ -1577,7 +1639,7 @@ fn with_scope(document: ConfigDocument, scope: ConfigScope) -> ConfigDocument {
 }
 
 /// Copies a past version's entries into a new version.
-pub fn MemoryStore.rollback(mut store: MemoryStore, scope: ConfigScope, to_version: u64, context: WriteContext) -> WriteResult fails { ConfigError } {
+pub fn MemoryStore.rollback(mut store: MemoryStore, scope: ConfigScope, to_version: u64, context: WriteContext) -> WriteResult needs { artery.diagnostics.Events } fails { ConfigError } {
     validate_scope(scope)?
     let target = match store.read_version(scope, to_version) {
         .Some(d) => d
@@ -1639,11 +1701,17 @@ pub fn MemoryStore.rollback(mut store: MemoryStore, scope: ConfigScope, to_versi
         before: .None,
         after: .None,
     })
+    emit_published(current, document)
+    artery.diagnostics.emit("config", "rolled_back", .None) { =>
+        let fields = scope_fields(scope, version, context.actor, context.now)
+        fields.push(artery.diagnostics.uint("to_version", to_version))
+        fields
+    }
     WriteResult { document, changed: true, touched: [] }
 }
 
 /// Records that somebody read a secret value (the console's reveal).
-pub fn MemoryStore.record_reveal(mut store: MemoryStore, scope: ConfigScope, key: str, version: u64, actor: str, now: str) {
+pub fn MemoryStore.record_reveal(mut store: MemoryStore, scope: ConfigScope, key: str, version: u64, actor: str, now: str) -> () needs { artery.diagnostics.Events } {
     let id = "audit-${store.audit.len() + 1}"
     store.audit.push(ConfigAuditRecord {
         id,
@@ -1659,6 +1727,11 @@ pub fn MemoryStore.record_reveal(mut store: MemoryStore, scope: ConfigScope, key
         before: .None,
         after: .None,
     })
+    artery.diagnostics.emit("config", "secret_read", .None) { =>
+        let fields = scope_fields(scope, version, actor, now)
+        fields.push(artery.diagnostics.text("key", key))
+        fields
+    }
 }
 
 /// Audit rows of a scope, newest first.
