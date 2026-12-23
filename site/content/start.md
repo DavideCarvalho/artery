@@ -37,7 +37,7 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.3.0", path: "packages/artery" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.4.0", path: "packages/artery" }
             caps: [.Clock, .Random]
         }
     ]
@@ -64,7 +64,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.3.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.4.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -85,7 +85,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.3.0 is.** The logic of each module, running in memory. Three
+> **What 0.4.0 is.** The logic of each module, running in memory. Three
 > go further: the ORM, the HTTP server and config in SQL use a real database or port. The other
 > modules have no database store yet, and there are no Redis or payment gateway drivers
 > and no dashboards. Each module page lists what is left out. Expect breaking changes

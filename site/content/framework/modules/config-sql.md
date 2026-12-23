@@ -26,7 +26,22 @@ provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } {
 | `write`, `put`, `delete`, `rollback` | Store the next version and its audit rows together |
 | `read`, `read_version`, `resolve` | Documents, with `resolve` masking secrets unless allowed |
 | `latest_version` | The version number alone, cheap enough to poll |
+| `snapshot(request)` | A `MemoryStore` for one of the config MCP tools |
 | `list_versions`, `list_scopes`, `list_audit`, `record_reveal` | History and audit |
+
+## MCP tools
+
+`artery.config.config_tools` answer from a `MemoryStore`. `snapshot` copies into one what a
+request reads:
+
+```blood
+artery.config.call_config_tool(store.snapshot(request)?, request)
+```
+
+For `config_list_scopes` that is each scope's current version; for the other tools, the
+whole history and audit of the named scope, so a long history costs on every call. Secret
+values are opened into the copy and the tools mask them; no `secret_read` is published, so
+do not use the copy for anything else.
 
 ## Secrets
 

@@ -35,7 +35,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.3.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.4.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see
@@ -56,6 +56,7 @@ packages/
   artery-server/             artery.server              serves the router over HTTP
   artery-config-sql/         artery.config.sql          config versions in a database
   artery-orm/                artery.orm                 models, relations and transactions on SQL
+  artery-graphql/            artery.graphql             a GraphQL API from structs and services
   artery-http/               artery.http                router, request/response, middleware
   artery-inertia/            artery.inertia             Inertia.js pages, partial reloads, deferred props
   artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
@@ -141,7 +142,8 @@ which includes every test that records events.
 | Payments | `artery.payments` | 75 | 66, 9 refused | 0 | vendor drivers (HTTP), persistence, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
-| MCP | `artery.mcp` | 28 | 26, 2 refused | 0 | resources, prompts, sessions, streaming, protocol 2026-07-28 |
+| GraphQL | `artery.graphql` | 84 | 0 | 0 | subscriptions, interfaces and unions from derives, uploads |
+| MCP | `artery.mcp` | 28 | 26, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 14 | 14 | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 52 | 48, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |

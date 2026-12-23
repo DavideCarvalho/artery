@@ -38,6 +38,7 @@ const modules = [
   // Web
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             group: 'Web',                   ns: 'artery.http',            blurb: 'Router, request, response and cookies.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          group: 'Web',                   ns: 'artery.inertia',         blurb: 'Inertia.js pages, partial reloads, deferred props and scroll.' },
+  { id: 'graphql',   folder: 'artery-graphql',         title: 'GraphQL',          group: 'Web',                   ns: 'artery.graphql',         blurb: 'A GraphQL API from your structs and services, without N+1.' },
   // Security
   { id: 'hash',      folder: 'artery-hash',            title: 'Hash',             group: 'Security',              ns: 'artery.hash',            blurb: 'Password hashing, verification and rehash checks.' },
   { id: 'encryption',folder: 'artery-encryption',      title: 'Encryption',       group: 'Security',              ns: 'artery.encryption',      blurb: 'Authenticated encryption with key rotation.' },
@@ -54,7 +55,9 @@ const modules = [
   // Realtime
   { id: 'collaboration', folder: 'artery-collaboration', title: 'Collaboration',  group: 'Realtime',              ns: 'artery.collaboration',   blurb: 'Documents, access rules, versions, comments and presence.' },
   // Agent
-  { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'Agent',                 ns: 'artery.agent',           blurb: 'Tool registry, agent loop, governance and guardrails.' },
+  { id: 'mcp',       folder: 'artery-mcp',             title: 'MCP',              group: 'AI',                    ns: 'artery.mcp',             blurb: 'Tools for agents, and a server that speaks the Model Context Protocol.' },
+  { id: 'ai',        folder: 'artery-ai',              title: 'AI',               group: 'AI',                    ns: 'artery.ai',              blurb: 'Messages, model providers, structured output and history.' },
+  { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'AI',                    ns: 'artery.agent',           blurb: 'The agent loop, with budgets, approvals and guardrails.' },
   // Ops
   { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },
 ]

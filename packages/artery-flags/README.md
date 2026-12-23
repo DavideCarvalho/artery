@@ -9,7 +9,7 @@ evaluation engine, regex safety/matching and ruleset validation. Depends only on
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | Package manifest (`artery.flags`, 0.3.0). |
+| `package.blood` | Package manifest (`artery.flags`, 0.4.0). |
 | `value.blood` | `Value` JSON value wrapper, constructors, accessors and type helpers. |
 | `ruleset.blood` | `Ruleset` / flag / rule / condition / segment / layer / metric structs, operators and builders. |
 | `bucket.blood` | MurmurHash3 x86 32-bit, `BUCKET_COUNT`, `bucket_of`, `pick_variant`. |
