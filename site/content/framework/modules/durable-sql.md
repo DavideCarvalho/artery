@@ -6,18 +6,31 @@ It is not part of the `artery` package.
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.diagnostics" }
-        Dep { name: "artery.durable" }
-        Dep { name: "artery.durable.sql", caps: [.Clock] }
+        Dep {
+            name: "artery.diagnostics"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery-diagnostics" }
+        }
+        Dep {
+            name: "artery.durable"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery-durable" }
+        }
+        Dep {
+            name: "artery.durable.sql"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery-durable-sql" }
+            caps: [.Clock]
+        }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["artery.durable.sql", "artery.orm"], caps: [.Clock] }
     ]
 }
 ```
 
-The workspace needs `Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }`
-for SQLite; for PostgreSQL use `sql.pg` and `pg` and grant what they ask for. Then run
-`blood pkg lock`.
+Then run `blood pkg lock`. For PostgreSQL, use `sql.pg` in place of `sql.sqlite`, with the grants
+of Blood's `sql.pg`.
 
 ## Usage
 
