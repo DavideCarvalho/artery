@@ -111,20 +111,34 @@ fn Post.author() -> artery.orm.BelongsTo<Post, User> { artery.orm.belongs_to("us
 fn Post.tags() -> artery.orm.ManyToMany<Post, Tag> { artery.orm.many_to_many("post_tag", "post_id", "tag_id") }
 ```
 
-Nothing loads by itself. You load a relation for a whole list, in one query per 500 rows
-(two for many to many), so there is no N+1 to find later:
+Ask for relations in the query, at as many levels as you need:
 
 ```blood
-let posts = User.posts().load(users.view_of())?
-for user in users {
-    let theirs = posts.of(user)?
+let users = artery.orm.query<User>()
+    .preload_where(User.posts(), artery.orm.query<Post>().preload(Post.tags()))
+    .paginate(1, 20)?
+
+for user in users.rows {
+    let email = user.row.email.clone()
+    for post in User.posts().of(user)? {
+        let tags = Post.tags().of(post)?
+    }
 }
 ```
+
+Each relation costs one query per 500 rows (two through a middle table), so there is no
+N+1. Nothing loads by itself: reading a relation you did not ask for fails with
+`sql.Error.Usage`.
 
 | Function | What it does |
 | --- | --- |
 | `has_one`, `has_many`, `belongs_to`, `many_to_many`, `has_many_through` | Declare a relation |
-| `load`, `load_where` | Load it for a list. `rows()` gives all of them, to load the next level |
+| `preload(relation)` | Bring every related row along |
+| `preload_where(relation, query)` | Bring some, in an order, with relations of their own |
+| `preload_count(relation)` | Bring only how many. Read it with `count_of(row)` |
+| `load_for(rows)` | Run the preloads of a query for rows you already have |
+| `relation.of(row)` | Read what was preloaded: an `Option` or a `Vec` |
+| `load`, `load_where` | Load one relation for a list, without `preload` |
 | `query_for(row)` | The related rows of one row, as a query |
 | `load_count` | How many each row has |
 | `where_has`, `where_missing` | A filter: rows with, or without, a related row |
@@ -184,7 +198,9 @@ transaction: see the comment in `seeder.blood`.
 | `class User extends BaseModel` | A struct with `sql.Table` and `artery.orm.Model` |
 | `await user.save()` | `artery.orm.save(user)?` returns the stored row |
 | `user.$dirty` | `changed_columns(before, after)` |
-| `User.query().preload('posts')` | `User.posts().load(users.view_of())?` |
+| `User.query().preload('posts')` | `query<User>().preload(User.posts())` |
+| `user.posts` | `User.posts().of(user)?` |
+| `.withCount('posts')` | `.preload_count(User.posts())` |
 | `user.related('posts').query()` | `User.posts().query_for(user)?` |
 | `whereHas('posts')` | `.where(User.posts().where_has(query<Post>()))` |
 | `db.transaction(...)` | `provide { artery.orm.Atomic() } { ... }` |

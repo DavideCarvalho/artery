@@ -97,7 +97,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <h2 id="orm-title">Your data, <em>as plain structs.</em></h2>
       <p>The ORM turns a struct into a model. The compiler checks the columns you filter by, and no query runs behind your back.</p>
       <dl>
-        <div><dt>Relations without N+1</dt><dd>A relation loads for a whole list: the posts of 20 users, or 500, in one query.</dd></div>
+        <div><dt>Relations without N+1</dt><dd>Ask with <code>preload</code>, at as many levels as you need. The posts of 20 users, or 500, are one query.</dd></div>
         <div><dt>All or nothing</dt><dd>Put <code>provide { Atomic() }</code> around the work. A failure undoes the rows, and their events are never sent.</dd></div>
         <div><dt>The rest of the job</dt><dd>Migrations, soft deletes, hooks, pagination, factories and seeders.</dd></div>
       </dl>
