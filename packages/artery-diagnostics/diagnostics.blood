@@ -1,0 +1,854 @@
+namespace artery.diagnostics
+
+/// Prefix shared by every diagnostics channel name.
+pub const CHANNEL_PREFIX: str = "artery"
+
+/// Schema version stamped on point events.
+pub const SCHEMA_VERSION: u64 = 1
+
+/// Schema version stamped on span phase events.
+pub const SPAN_SCHEMA_VERSION: u64 = 1
+
+/// Failures of channel name validation.
+@derive(Copy, Eq, Show)
+pub enum ChannelError {
+    EmptyLib
+    EmptyEvent
+    LibHasColon
+}
+
+/// The phase of a traced operation, mirroring Node's tracingChannel phases.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Phase {
+    Start
+    End
+    AsyncStart
+    AsyncEnd
+    Error
+}
+
+/// The lowercase wire name of a span phase.
+pub fn Phase.name(p: Phase) -> str {
+    match p {
+        .Start => "start"
+        .End => "end"
+        .AsyncStart => "asyncStart"
+        .AsyncEnd => "asyncEnd"
+        .Error => "error"
+    }
+}
+
+/// Parse a phase wire name.
+pub fn Phase.parse(name: str) -> Option<Phase> {
+    match name {
+        "start" => .Some(.Start)
+        "end" => .Some(.End)
+        "asyncStart" => .Some(.AsyncStart)
+        "asyncEnd" => .Some(.AsyncEnd)
+        "error" => .Some(.Error)
+        _ => .None
+    }
+}
+
+/// Build the canonical point channel name `artery:<lib>:<event>`.
+pub fn channel_name(lib: str, event: str) -> str {
+    "artery:$lib:$event"
+}
+
+/// Build the span phase channel name `artery:<lib>:<event>:<phase>`.
+pub fn span_channel_name(lib: str, event: str, phase: Phase) -> str {
+    let base = channel_name(lib, event)
+    "$base:${phase.name()}"
+}
+
+/// The five span sub-channel names for a `(lib, event)` pair.
+@derive(Eq, Show)
+pub struct TraceChannelNames {
+    pub start: str
+    pub end: str
+    pub async_start: str
+    pub async_end: str
+    pub error: str
+}
+
+/// Build all five span sub-channel names for a pair.
+pub fn trace_channel_names(lib: str, event: str) -> TraceChannelNames {
+    TraceChannelNames {
+        start: span_channel_name(lib, event, .Start)
+        end: span_channel_name(lib, event, .End)
+        async_start: span_channel_name(lib, event, .AsyncStart)
+        async_end: span_channel_name(lib, event, .AsyncEnd)
+        error: span_channel_name(lib, event, .Error)
+    }
+}
+
+/// Validate a `(lib, event)` pair against the wire convention.
+///
+/// A lib must be non-empty and must not contain `:`, so `parse_channel_name`
+/// recovers the exact boundary. An event must be non-empty; it may contain `.`
+/// and `:` (everything after the first lib separator is the event).
+pub fn validate_channel(lib: str, event: str) -> () fails { ChannelError } {
+    if lib.is_empty() {
+        fail ChannelError.EmptyLib
+    }
+    if lib.contains(":") {
+        fail ChannelError.LibHasColon
+    }
+    if event.is_empty() {
+        fail ChannelError.EmptyEvent
+    }
+}
+
+/// Whether a `(lib, event)` pair is a valid diagnostics channel.
+pub fn is_valid_channel(lib: str, event: str) -> bool {
+    try {
+        validate_channel(lib, event)?
+        true
+    } catch {
+        ChannelError.EmptyLib => false
+        ChannelError.LibHasColon => false
+        ChannelError.EmptyEvent => false
+    }
+}
+
+/// A parsed `artery:<lib>:<event>` channel reference.
+@derive(Eq, Show)
+pub struct ChannelRef {
+    pub lib: str
+    pub event: str
+}
+
+/// Parse `artery:<lib>:<event>` into its lib and event parts.
+///
+/// Splits on the first `:` after the prefix, so later colons and dots stay in
+/// the event (`artery:billing:invoice:paid` -> lib `billing`, event `invoice:paid`).
+/// Returns `None` for a wrong prefix, empty lib, missing separator or empty event.
+pub fn parse_channel_name(name: str) -> Option<ChannelRef> {
+    if !name.starts_with("artery:") {
+        return .None
+    }
+    let rest: view str = name[7..]
+    let idx = rest.find(":") ?? 0
+    if idx == 0 || idx + 1 >= rest.len() {
+        return .None
+    }
+    .Some(ChannelRef { lib: rest[..idx].clone(), event: rest[idx + 1..].clone() })
+}
+
+/// A structured payload carried by a diagnostic event.
+@derive(Eq, Show, std.Json)
+pub enum Payload {
+    Null
+    Bool(bool)
+    Int(i64)
+    Uint(u64)
+    Text(str)
+    List(Vec<Payload>)
+    Map(Vec<Field>)
+}
+
+/// One key/value entry of a `Payload.Map`.
+@derive(Eq, Show, std.Json)
+pub struct Field {
+    pub key: str
+    pub value: Payload
+}
+
+/// The envelope published for both point events and span phases.
+///
+/// Point events have `phase = None` and `span_id = None`. Span phase events
+/// have `phase = Some(..)`, share a `span_id` across start/end/error, and carry
+/// `duration_ms` on end/error.
+@derive(Eq, Show, std.Json)
+pub struct DiagnosticEvent {
+    pub v: u64
+    pub ts: u64
+    pub lib: str
+    pub event: str
+    pub trace_id: Option<str>
+    pub payload: Payload
+    pub duration_ms: Option<u64>
+    pub span_id: Option<str>
+    pub phase: Option<Phase>
+}
+
+/// The wire channel an envelope was published on.
+pub fn DiagnosticEvent.channel(ev: DiagnosticEvent) -> str {
+    match ev.phase {
+        .Some(p) => span_channel_name(ev.lib, ev.event, p)
+        .None => channel_name(ev.lib, ev.event)
+    }
+}
+
+/// Per-emit overrides for point events.
+pub struct EmitOptions {
+    pub trace_id: Option<str> = .None
+    pub duration_ms: Option<u64> = .None
+}
+
+/// How many subscribers matched, ran successfully, or failed for one publish.
+@derive(Copy, Eq, Show)
+pub struct EmitReport {
+    pub matched: u64
+    pub delivered: u64
+    pub failed: u64
+}
+
+pub fn EmitReport.none() -> EmitReport {
+    EmitReport { matched: 0, delivered: 0, failed: 0 }
+}
+
+/// Whether any subscriber was listening for the event.
+pub fn EmitReport.listened(r: EmitReport) -> bool {
+    r.matched > 0
+}
+
+pub fn EmitReport.merge(mut r: EmitReport, other: EmitReport) {
+    r.matched += other.matched
+    r.delivered += other.delivered
+    r.failed += other.failed
+}
+
+/// Cumulative counters for a bus.
+@derive(Copy, Eq, Show)
+pub struct BusStats {
+    pub published: u64
+    pub skipped: u64
+    pub delivered: u64
+    pub handler_errors: u64
+}
+
+/// Failure reported by a handler. The bus catches it, records it and keeps
+/// delivering to the other subscribers.
+@derive(Copy, Eq, Show)
+pub enum HandlerError {
+    Failed
+}
+
+/// A subscriber's event handler. Implement it on a struct and store that struct
+/// in a `Bus<H>`; Blood closures cannot be stored in fields, so handlers are
+/// concrete types monomorphized through this trait.
+pub trait Handler {
+    fn on_event(mut h: Self, event: DiagnosticEvent) -> () fails { HandlerError }
+}
+
+/// Which events a subscription receives.
+@derive(Eq, Show)
+pub enum Filter {
+    /// One exact wire channel (`artery:lib:event` for a point or
+    /// `artery:lib:event:phase` for a span phase).
+    Channel { name: str }
+    /// Every channel of one lib, point and span phases.
+    Lib { lib: str }
+    /// Every event with this event name, across libs and span phases.
+    Event { event: str }
+    /// Every span phase channel of one `(lib, event)` pair.
+    Span { lib: str, event: str }
+    /// Every `artery:*` channel handled by this bus.
+    All
+}
+
+/// A subscription handle returned by `Bus.subscribe*`.
+@derive(Copy, Eq, Show)
+pub struct Subscription {
+    pub id: u64
+}
+
+/// Internal subscriber slot: filter, handler state and per-subscriber counters.
+pub struct Subscriber<H> {
+    pub id: u64
+    pub filter: Filter
+    pub handler: H
+    pub delivered: u64
+    pub errors: u64
+}
+
+/// The in-process diagnostics bus.
+///
+/// `H` is the handler type stored by this bus. `emit` is free when no
+/// subscriber matches: it gates before building an envelope and only counts the
+/// skipped emit. Handler failures are caught per subscriber and never escape
+/// `emit` or disturb other subscribers.
+pub struct Bus<H> {
+    subs: Vec<Subscriber<H>>
+    next_id: u64
+    span_counter: u64
+    channels: Vec<str>
+    published: u64
+    skipped: u64
+    delivered: u64
+    errors: u64
+}
+
+/// An empty bus with no subscribers.
+pub fn Bus.new<H: Handler>() -> Bus<H> {
+    Bus {
+        subs: []
+        next_id: 1
+        span_counter: 0
+        channels: []
+        published: 0
+        skipped: 0
+        delivered: 0
+        errors: 0
+    }
+}
+
+/// Number of active subscriptions.
+pub fn Bus.subscriber_count<H: Handler>(b: Bus<H>) -> u64 {
+    b.subs.len()
+}
+
+/// Cumulative bus counters.
+pub fn Bus.stats<H: Handler>(b: Bus<H>) -> BusStats {
+    BusStats {
+        published: b.published
+        skipped: b.skipped
+        delivered: b.delivered
+        handler_errors: b.errors
+    }
+}
+
+/// Every channel name touched by emit/start_span on this bus, in first-seen order.
+pub fn Bus.channels<H: Handler>(b: Bus<H>) -> Vec<str> {
+    b.channels.clone()
+}
+
+fn register_channel_name<H: Handler>(mut b: Bus<H>, name: str) {
+    if !b.channels.contains(name) {
+        b.channels.push(name.clone())
+    }
+}
+
+/// Whether any subscriber matches a channel described by `(lib, event, phase)`.
+fn has_match<H: Handler>(b: Bus<H>, lib: str, event: str, phase: Option<Phase>) -> bool {
+    for s in b.subs {
+        if filter_matches_parts(s.filter, lib, event, phase) {
+            return true
+        }
+    }
+    false
+}
+
+fn filter_matches_parts(f: Filter, lib: str, event: str, phase: Option<Phase>) -> bool {
+    match f {
+        .All => true
+        .Lib { lib: l } => lib == l
+        .Event { event: e } => event == e
+        .Span { lib: l, event: e } => lib == l && event == e && phase.is_some()
+        .Channel { name } => {
+            let wire = match phase {
+                .Some(p) => span_channel_name(lib, event, p)
+                .None => channel_name(lib, event)
+            }
+            wire == name
+        }
+    }
+}
+
+fn filter_matches_event(f: Filter, ev: DiagnosticEvent) -> bool {
+    filter_matches_parts(f, ev.lib, ev.event, ev.phase)
+}
+
+fn attach_subscriber<H: Handler>(mut b: Bus<H>, filter: Filter, move handler: H) -> Subscription {
+    let id = b.next_id
+    b.next_id += 1
+    b.subs.push(Subscriber { id, filter: filter.clone(), handler, delivered: 0, errors: 0 })
+    Subscription { id }
+}
+
+/// Subscribe a handler to the exact point channel `artery:<lib>:<event>`.
+pub fn Bus.subscribe<H: Handler>(mut b: Bus<H>, lib: str, event: str, move handler: H) -> Subscription {
+    attach_subscriber(mut b, Filter.Channel { name: channel_name(lib, event) }, move handler)
+}
+
+/// Subscribe a handler to one exact wire channel (point or span phase).
+pub fn Bus.subscribe_channel<H: Handler>(mut b: Bus<H>, name: str, move handler: H) -> Subscription {
+    attach_subscriber(mut b, Filter.Channel { name: name.clone() }, move handler)
+}
+
+/// Subscribe a handler to one exact span phase channel.
+pub fn Bus.subscribe_phase<H: Handler>(
+    mut b: Bus<H>,
+    lib: str,
+    event: str,
+    phase: Phase,
+    move handler: H,
+) -> Subscription {
+    attach_subscriber(mut b, Filter.Channel { name: span_channel_name(lib, event, phase) }, move handler)
+}
+
+/// Subscribe a handler to every span phase channel of a `(lib, event)` pair.
+pub fn Bus.subscribe_span<H: Handler>(mut b: Bus<H>, lib: str, event: str, move handler: H) -> Subscription {
+    attach_subscriber(mut b, Filter.Span { lib: lib.clone(), event: event.clone() }, move handler)
+}
+
+/// Subscribe a handler to every event of `lib` (point and span phases).
+pub fn Bus.subscribe_lib<H: Handler>(mut b: Bus<H>, lib: str, move handler: H) -> Subscription {
+    attach_subscriber(mut b, Filter.Lib { lib: lib.clone() }, move handler)
+}
+
+/// Subscribe a handler to every event named `event`, across libs and phases.
+pub fn Bus.subscribe_event<H: Handler>(mut b: Bus<H>, event: str, move handler: H) -> Subscription {
+    attach_subscriber(mut b, Filter.Event { event: event.clone() }, move handler)
+}
+
+/// Subscribe a handler to every `artery:*` event on this bus.
+pub fn Bus.subscribe_all<H: Handler>(mut b: Bus<H>, move handler: H) -> Subscription {
+    attach_subscriber(mut b, Filter.All, move handler)
+}
+
+/// Remove a subscription. Returns false when it was already removed.
+pub fn Bus.unsubscribe<H: Handler>(mut b: Bus<H>, sub: Subscription) -> bool {
+    let before = b.subs.len()
+    b.subs.retain { s => s.id != sub.id }
+    b.subs.len() < before
+}
+
+/// Borrow the handler stored for a subscription, to inspect its state.
+pub fn Bus.handler_view<H: Handler>(b: Bus<H>, sub: Subscription) -> Option<view H> {
+    for i in 0..b.subs.len() {
+        if b.subs[i].id == sub.id {
+            return .Some(b.subs[i].handler)
+        }
+    }
+    .None
+}
+
+/// Remove a subscription and return its handler, so a `Relay` log can be
+/// drained or replayed and the handler state inspected or reused.
+pub fn Bus.take_handler<H: Handler>(mut b: Bus<H>, sub: Subscription) -> Option<H> {
+    let total = b.subs.len()
+    let kept: Vec<Subscriber<H>> = []
+    let found: Option<H> = .None
+    let i: u64 = 0
+    while i < total {
+        let item = try {
+            b.subs.pop()?
+        } catch {
+            NotFound {} => break
+        }
+        if item.id == sub.id {
+            found = .Some(item.handler)
+        } else {
+            kept.push(item)
+        }
+        i += 1
+    }
+    kept.reverse()
+    for item in move kept {
+        b.subs.push(item)
+    }
+    found
+}
+
+/// Per-subscriber delivery and error counts.
+pub fn Bus.subscriber_counts<H: Handler>(b: Bus<H>, sub: Subscription) -> Option<(u64, u64)> {
+    for i in 0..b.subs.len() {
+        if b.subs[i].id == sub.id {
+            return .Some((b.subs[i].delivered, b.subs[i].errors))
+        }
+    }
+    .None
+}
+
+/// Publish a pre-built envelope untouched (used by replay). Registers the base
+/// channel and dispatches to matching subscribers.
+pub fn Bus.publish_event<H: Handler>(mut b: Bus<H>, ev: DiagnosticEvent) -> EmitReport {
+    register_channel_name(mut b, channel_name(ev.lib, ev.event))
+    publish_envelope(mut b, ev)
+}
+
+/// Replay envelopes onto this bus, preserving `v`, `ts`, `payload`, trace id,
+/// duration, span id and phase. Returns the summed report.
+pub fn Bus.replay<H: Handler>(mut b: Bus<H>, events: Vec<DiagnosticEvent>) -> EmitReport {
+    let total = EmitReport.none()
+    for ev in events {
+        let report = publish_envelope(mut b, ev)
+        total.merge(report)
+    }
+    total
+}
+
+fn publish_envelope<H: Handler>(mut b: Bus<H>, ev: DiagnosticEvent) -> EmitReport {
+    let matched: u64 = 0
+    for s in b.subs {
+        if filter_matches_event(s.filter, ev) {
+            matched += 1
+        }
+    }
+    if matched == 0 {
+        b.skipped += 1
+        return EmitReport.none()
+    }
+    let delivered: u64 = 0
+    let failed: u64 = 0
+    for s in mut b.subs {
+        if filter_matches_event(s.filter, ev) {
+            let ok = try {
+                s.handler.on_event(ev)?
+                true
+            } catch {
+                HandlerError.Failed => false
+            }
+            if ok {
+                s.delivered += 1
+                delivered += 1
+            } else {
+                s.errors += 1
+                failed += 1
+            }
+        }
+    }
+    b.published += 1
+    b.delivered += delivered
+    b.errors += failed
+    EmitReport { matched, delivered, failed }
+}
+
+/// Emit a point event on `artery:<lib>:<event>` with an explicit trace id and clock.
+/// Returns a zero report without building an envelope when nothing matches.
+pub fn Bus.emit<H: Handler>(
+    mut b: Bus<H>,
+    lib: str,
+    event: str,
+    payload: Payload,
+    trace_id: Option<str>,
+    now_ms: u64,
+) -> EmitReport {
+    b.emit_with(lib, event, payload, EmitOptions { trace_id: trace_id.clone() }, now_ms)
+}
+
+/// Emit a point event with full options (`trace_id`, optional `duration_ms`).
+pub fn Bus.emit_with<H: Handler>(
+    mut b: Bus<H>,
+    lib: str,
+    event: str,
+    payload: Payload,
+    opts: EmitOptions,
+    now_ms: u64,
+) -> EmitReport {
+    register_channel_name(mut b, channel_name(lib, event))
+    let no_phase: Option<Phase> = .None
+    if !has_match(b, lib, event, no_phase) {
+        b.skipped += 1
+        return EmitReport.none()
+    }
+    let ev = DiagnosticEvent {
+        v: SCHEMA_VERSION
+        ts: now_ms
+        lib: lib.clone()
+        event: event.clone()
+        trace_id: opts.trace_id.clone()
+        payload: payload.clone()
+        duration_ms: opts.duration_ms
+        span_id: .None
+        phase: no_phase
+    }
+    publish_envelope(mut b, ev)
+}
+
+/// A started span handle. Obtain one from `Bus.start_span`; consume it with
+/// `Span.finish`, `Span.finish_with` or `Span.fail` on the same bus.
+///
+/// Finishing or failing deactivates the handle, so a second terminal call is a
+/// no-op and a span publishes at most one end or error phase. An inactive span
+/// (no span subscriber at start) makes finish/fail free no-ops.
+@derive(Eq, Show)
+pub struct Span {
+    pub lib: str
+    pub event: str
+    pub span_id: str
+    pub trace_id: Option<str>
+    pub started_ms: u64
+    pub payload: Payload
+    pub active: bool
+}
+
+/// The five phases checked by `start_span`'s "is anything listening?" gate.
+fn span_observed<H: Handler>(b: Bus<H>, lib: str, event: str) -> bool {
+    let phases: [Phase; 5] = [.Start, .End, .AsyncStart, .AsyncEnd, .Error]
+    for p in phases {
+        let phase: Option<Phase> = .Some(p)
+        if has_match(b, lib, event, phase) {
+            return true
+        }
+    }
+    false
+}
+
+/// Start a span: publishes `start` on `artery:<lib>:<event>:start` and returns a
+/// handle whose `finish`/`fail` publishes the terminal phase with the same
+/// `span_id`, `trace_id` and `duration_ms`.
+///
+/// When no span phase channel has a subscriber, returns an inactive handle
+/// without allocating a span id or publishing anything.
+pub fn Bus.start_span<H: Handler>(
+    mut b: Bus<H>,
+    lib: str,
+    event: str,
+    payload: Payload,
+    trace_id: Option<str>,
+    now_ms: u64,
+) -> Span {
+    register_channel_name(mut b, channel_name(lib, event))
+    if !span_observed(b, lib, event) {
+        b.skipped += 1
+        return Span {
+            lib: lib.clone()
+            event: event.clone()
+            span_id: ""
+            trace_id: trace_id.clone()
+            started_ms: now_ms
+            payload: payload.clone()
+            active: false
+        }
+    }
+    b.span_counter += 1
+    let span_id = "${now_ms}-${b.span_counter}"
+    let ev = DiagnosticEvent {
+        v: SPAN_SCHEMA_VERSION
+        ts: now_ms
+        lib: lib.clone()
+        event: event.clone()
+        trace_id: trace_id.clone()
+        payload: payload.clone()
+        duration_ms: .None
+        span_id: .Some(span_id.clone())
+        phase: .Some(.Start)
+    }
+    let _ = publish_envelope(mut b, ev)
+    Span {
+        lib: lib.clone()
+        event: event.clone()
+        span_id
+        trace_id: trace_id.clone()
+        started_ms: now_ms
+        payload: payload.clone()
+        active: true
+    }
+}
+
+fn elapsed_ms(started_ms: u64, now_ms: u64) -> u64 {
+    if now_ms >= started_ms { now_ms - started_ms } else { 0 }
+}
+
+/// Finish the span successfully, publishing `end` with a null payload.
+pub fn Span.finish<H: Handler>(mut s: Span, mut b: Bus<H>, now_ms: u64) -> EmitReport {
+    s.finish_with(mut b, now_ms, Payload.Null)
+}
+
+/// Finish the span successfully, publishing `end` with `result` as payload.
+pub fn Span.finish_with<H: Handler>(mut s: Span, mut b: Bus<H>, now_ms: u64, move result: Payload) -> EmitReport {
+    if !s.active {
+        return EmitReport.none()
+    }
+    s.active = false
+    let ev = DiagnosticEvent {
+        v: SPAN_SCHEMA_VERSION
+        ts: now_ms
+        lib: s.lib.clone()
+        event: s.event.clone()
+        trace_id: s.trace_id.clone()
+        payload: result
+        duration_ms: .Some(elapsed_ms(s.started_ms, now_ms))
+        span_id: .Some(s.span_id.clone())
+        phase: .Some(.End)
+    }
+    publish_envelope(mut b, ev)
+}
+
+/// Fail the span, publishing `error` with `Text(error)` as payload and the
+/// elapsed duration.
+pub fn Span.fail<H: Handler>(mut s: Span, mut b: Bus<H>, now_ms: u64, error: str) -> EmitReport {
+    s.fail_with(mut b, now_ms, Payload.Text(error.clone()))
+}
+
+/// Fail the span with a structured error payload, publishing `error`.
+pub fn Span.fail_with<H: Handler>(mut s: Span, mut b: Bus<H>, now_ms: u64, move error: Payload) -> EmitReport {
+    if !s.active {
+        return EmitReport.none()
+    }
+    s.active = false
+    let ev = DiagnosticEvent {
+        v: SPAN_SCHEMA_VERSION
+        ts: now_ms
+        lib: s.lib.clone()
+        event: s.event.clone()
+        trace_id: s.trace_id.clone()
+        payload: error
+        duration_ms: .Some(elapsed_ms(s.started_ms, now_ms))
+        span_id: .Some(s.span_id.clone())
+        phase: .Some(.Error)
+    }
+    publish_envelope(mut b, ev)
+}
+
+/// Which local channels a relay records: every channel (`all`), every event of
+/// listed libs, or exact point channels.
+@derive(Eq, Show)
+pub struct ChannelSelection {
+    pub libs: Vec<str> = []
+    pub channels: Vec<ChannelRef> = []
+    pub all: bool = false
+}
+
+/// A selection that records every agora channel.
+pub fn ChannelSelection.everything() -> ChannelSelection {
+    ChannelSelection { all: true }
+}
+
+/// A selection that records every event of the given libs.
+pub fn ChannelSelection.libs(libs: Vec<str>) -> ChannelSelection {
+    ChannelSelection { libs: libs.clone() }
+}
+
+/// Whether a selection forwards a channel described by `(lib, event, phase)`.
+pub fn ChannelSelection.matches(sel: ChannelSelection, lib: str, event: str, phase: Option<Phase>) -> bool {
+    if sel.all {
+        return true
+    }
+    for c in sel.channels {
+        if c.lib == lib && c.event == event && phase.is_none() {
+            return true
+        }
+    }
+    for l in sel.libs {
+        if l == lib {
+            return true
+        }
+    }
+    false
+}
+
+/// An in-process diagnostics event log. As a `Handler`, record it on a
+/// `Bus<Relay>`; then `drain` or `replay_into` another bus.
+@derive(Eq, Show)
+pub struct Relay {
+    pub selection: ChannelSelection
+    pub events: Vec<DiagnosticEvent>
+}
+
+/// A relay that records every channel.
+pub fn Relay.new(selection: ChannelSelection) -> Relay {
+    Relay { selection: selection.clone(), events: [] }
+}
+
+/// A relay that records every channel.
+pub fn Relay.all() -> Relay {
+    Relay { selection: ChannelSelection { all: true }, events: [] }
+}
+
+/// A relay that records every event of the given libs.
+pub fn Relay.for_libs(libs: Vec<str>) -> Relay {
+    Relay { selection: ChannelSelection { libs: libs.clone() }, events: [] }
+}
+
+/// Append one envelope to the log unconditionally.
+pub fn Relay.record(mut r: Relay, ev: DiagnosticEvent) {
+    r.events.push(ev.clone())
+}
+
+/// Number of logged events.
+pub fn Relay.len(r: Relay) -> u64 {
+    r.events.len()
+}
+
+/// Take every logged event, leaving the log empty.
+pub fn Relay.drain(mut r: Relay) -> Vec<DiagnosticEvent> {
+    std.mem.take(mut r.events)
+}
+
+impl Handler for Relay {
+    fn on_event(mut h: Relay, event: DiagnosticEvent) -> () fails { HandlerError } {
+        if h.selection.matches(event.lib, event.event, event.phase) {
+            h.events.push(event.clone())
+        }
+    }
+}
+
+/// Replay every logged event onto `b`, draining the relay.
+pub fn Relay.replay_into<H: Handler>(mut r: Relay, mut b: Bus<H>) -> EmitReport {
+    let events = r.drain()
+    b.replay(events)
+}
+
+/// Failures reported by the envelope conformance check.
+@derive(Copy, Eq, Show)
+pub enum ConformanceError {
+    BadVersion { expected: u64, actual: u64 }
+    BadChannel { error: ChannelError }
+    MissingSpanId
+    UnexpectedSpanId
+    MissingDuration
+    UnexpectedDuration
+}
+
+/// Check an emitted envelope's wire shape: schema version, canonical channel
+/// name, span correlation id and phase/duration pairing.
+pub fn check_event(ev: DiagnosticEvent) -> () fails { ConformanceError } {
+    let expected: u64 = match ev.phase {
+        .Some(_) => SPAN_SCHEMA_VERSION
+        .None => SCHEMA_VERSION
+    }
+    if ev.v != expected {
+        fail ConformanceError.BadVersion { expected, actual: ev.v }
+    }
+    if ev.lib.is_empty() {
+        fail ConformanceError.BadChannel { error: ChannelError.EmptyLib }
+    }
+    if ev.lib.contains(":") {
+        fail ConformanceError.BadChannel { error: ChannelError.LibHasColon }
+    }
+    if ev.event.is_empty() {
+        fail ConformanceError.BadChannel { error: ChannelError.EmptyEvent }
+    }
+    match ev.phase {
+        .Some(p) => {
+            match ev.span_id {
+                .Some(id) => if id.is_empty() { fail ConformanceError.MissingSpanId }
+                .None => fail ConformanceError.MissingSpanId
+            }
+            if p is .Start | .AsyncStart {
+                if ev.duration_ms.is_some() {
+                    fail ConformanceError.UnexpectedDuration
+                }
+            } else {
+                if ev.duration_ms.is_none() {
+                    fail ConformanceError.MissingDuration
+                }
+            }
+        }
+        .None => {
+            if ev.span_id.is_some() {
+                fail ConformanceError.UnexpectedSpanId
+            }
+        }
+    }
+}
+
+/// Boolean form of `check_event`.
+pub fn conforms(ev: DiagnosticEvent) -> bool {
+    try {
+        check_event(ev)?
+        true
+    } catch {
+        ConformanceError.BadVersion { .. } => false
+        ConformanceError.BadChannel { .. } => false
+        ConformanceError.MissingSpanId => false
+        ConformanceError.UnexpectedSpanId => false
+        ConformanceError.MissingDuration => false
+        ConformanceError.UnexpectedDuration => false
+    }
+}
+
+
+/// Serialize an envelope to JSON.
+pub fn encode_event(ev: DiagnosticEvent) -> str {
+    std.json.encode(ev)
+}
+
+/// Decode an envelope from JSON; fails `std.json.Bad` on malformed input.
+pub fn decode_event(text: str) -> DiagnosticEvent fails { std.json.Bad } {
+    std.json.decode<DiagnosticEvent>(text)?
+}

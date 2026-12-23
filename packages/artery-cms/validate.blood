@@ -1,0 +1,671 @@
+namespace artery.cms
+
+/// Context for document validation, mirroring the TS `ValidateContext` sans async validators.
+@derive(Eq, Show)
+pub struct ValidationOptions {
+    pub locales: Vec<str> = []
+    pub default_locale: str = "en"
+    pub localized_required: LocalizedRequired = .Default
+}
+
+pub fn ValidationOptions.from_config(config: CmsConfig) -> ValidationOptions {
+    let loc = resolve_localization(config)
+    ValidationOptions {
+        locales: loc.locales,
+        default_locale: loc.default_locale,
+        localized_required: loc.localized_required,
+    }
+}
+
+pub struct ValidationResult {
+    pub data: Value
+    pub errors: Vec<FieldError>
+}
+
+fn leaf_ok(move value: Value) -> LeafOut {
+    LeafOut { has: true, value, errors: [] }
+}
+
+fn leaf_skip() -> LeafOut {
+    LeafOut { has: false, value: .Null, errors: [] }
+}
+
+fn leaf_fail(path: str, message: str) -> LeafOut {
+    let errors: Vec<FieldError> = [FieldError { path: path.clone(), message: message.clone() }]
+    LeafOut { has: false, value: .Null, errors }
+}
+
+struct LeafOut {
+    has: bool
+    value: Value
+    errors: Vec<FieldError>
+}
+
+pub fn validate_document(fields: Vec<Field>, input: Value, options: ValidationOptions) -> ValidationResult {
+    validate_doc_fields(fields, input, "", options)
+}
+
+pub fn assert_valid_document(fields: Vec<Field>, input: Value, options: ValidationOptions) -> Value fails { CmsError } {
+    let result = validate_document(fields, input, options)
+    if result.errors.len() > 0 {
+        let ValidationResult { data: _data, errors } = result
+        fail CmsError.Validation { errors }
+    }
+    result.data
+}
+
+fn object_entries(value: Value) -> Map<str, Value> {
+    match value {
+        .Object { entries } => entries.clone(),
+        _ => Map.new()
+    }
+}
+
+fn merge_entries(mut target: Map<str, Value>, source: Map<str, Value>) {
+    for key in source.keys_view() {
+        let item = match source.get_view(key) {
+            .Some(v) => v,
+            .None => continue
+        }
+        target.insert(key.clone(), item.to_owned())
+    }
+}
+
+fn validate_doc_fields(fields: Vec<Field>, input: Value, path: str, options: ValidationOptions) -> ValidationResult {
+    let output: Map<str, Value> = Map.new()
+    let errors: Vec<FieldError> = []
+
+    for f in fields {
+        let field_path = if path.is_empty() {
+            f.name.clone()
+        } else {
+            "${path}.${f.name}"
+        }
+
+        if f.kind == .Join {
+            continue
+        }
+
+        if f.kind == .Tabs {
+            let children: Vec<Field> = []
+            for t in f.tabs {
+                for child in t.fields {
+                    children.push(child.clone())
+                }
+            }
+            let nested = validate_doc_fields(children, input, path, options)
+            merge_entries(mut output, object_entries(nested.data))
+            for e in nested.errors {
+                errors.push(e.clone())
+            }
+            continue
+        }
+
+        if f.kind == .Row || f.kind == .Collapsible {
+            let nested = validate_doc_fields(f.fields, input, path, options)
+            merge_entries(mut output, object_entries(nested.data))
+            for e in nested.errors {
+                errors.push(e.clone())
+            }
+            continue
+        }
+
+        if f.kind == .Group {
+            let nested_input = match input.get(f.name) {
+                .Some(v) => {
+                    if v is .Object { .. } { v } else { Value.new_object() }
+                }
+                .None => Value.new_object()
+            }
+            let nested = validate_doc_fields(f.fields, nested_input, field_path, options)
+            for e in nested.errors {
+                errors.push(e.clone())
+            }
+            output.insert(f.name.clone(), nested.data)
+            continue
+        }
+
+        if !input.has(f.name) {
+            if f.kind == .Slug {
+                let generated: Option<Value> = .None
+                if f.from is .Some(source) {
+                    if input.get(source) is .Some(source_value) {
+                        if !(source_value is .Null) {
+                            let from_text = value_to_text(source_value) ?? ""
+                            let generated_slug = slugify(from_text)
+                            if !generated_slug.is_empty() {
+                                generated = .Some(Value.from_str(generated_slug))
+                            }
+                        }
+                    }
+                }
+                if generated is .Some(slug_value) {
+                    output.insert(f.name.clone(), slug_value)
+                    continue
+                }
+            }
+            if f.has_default {
+                output.insert(f.name.clone(), f.default_value.clone())
+                continue
+            }
+            if f.required {
+                errors.push(FieldError { path: field_path, message: "required" })
+            }
+            continue
+        }
+
+        let raw = input.get(f.name) ?? .Null
+        if f.localized {
+            let leaf = validate_localized(f, raw, field_path, input, options)
+            for e in leaf.errors {
+                errors.push(e.clone())
+            }
+            if leaf.has {
+                output.insert(f.name.clone(), leaf.value)
+            }
+            continue
+        }
+
+        if f.required && Value.is_empty(raw) {
+            errors.push(FieldError { path: field_path, message: "required" })
+            continue
+        }
+
+        let leaf = validate_leaf(f, raw, field_path, input, options)
+        for e in leaf.errors {
+            errors.push(e.clone())
+        }
+        if leaf.has {
+            output.insert(f.name.clone(), leaf.value)
+        }
+    }
+
+    ValidationResult { data: Value.from_object(output), errors }
+}
+
+fn is_locale_map(raw: Value, locales: Vec<str>) -> bool {
+    match raw {
+        .Object { entries } => {
+            if entries.len() == 0 {
+                return false
+            }
+            for key in entries.keys_view() {
+                if !locales.contains(key) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+fn validate_localized(field: Field, raw: Value, path: str, siblings: Value, options: ValidationOptions) -> LeafOut {
+    let errors: Vec<FieldError> = []
+    let result: Map<str, Value> = Map.new()
+    let map_input = is_locale_map(raw, options.locales)
+    let required_all = options.localized_required == .All
+    let require_default = field.required
+
+    for locale in options.locales {
+        let required_here = required_all || (require_default && locale == options.default_locale)
+        let value: Option<Value> = if map_input {
+            raw.get(locale)
+        } else {
+            .Some(raw.clone())
+        }
+        if required_here {
+            let missing = match value {
+                .Some(v) => Value.is_empty(v),
+                .None => true
+            }
+            if missing {
+                errors.push(FieldError { path: "${path}.${locale}", message: "required" })
+                continue
+            }
+        }
+        match value {
+            .Some(v) => {
+                if v is .Null {
+                    continue
+                }
+                let leaf_path = "${path}.${locale}"
+                let leaf = validate_leaf(field, v, leaf_path, siblings, options)
+                for e in leaf.errors {
+                    errors.push(e.clone())
+                }
+                if leaf.has {
+                    result.insert(locale.clone(), leaf.value)
+                }
+            }
+            .None => continue
+        }
+    }
+
+    LeafOut { has: true, value: Value.from_object(result), errors }
+}
+
+fn validate_leaf(field: Field, raw: Value, path: str, siblings: Value, options: ValidationOptions) -> LeafOut {
+    if raw is .Null {
+        return leaf_skip()
+    }
+    match field.kind {
+        .Text | .Textarea | .Email | .Password | .Code => validate_text(field, raw, path),
+        .Slug => validate_slug(field, raw, siblings),
+        .Number => validate_number(field, raw, path),
+        .Checkbox => {
+            match raw {
+                .Bool { .. } => leaf_ok(raw.clone()),
+                _ => leaf_fail(path, "must be a boolean")
+            }
+        }
+        .Date => {
+            match raw {
+                .Str { value } => {
+                    if value.trim().is_empty() {
+                        leaf_fail(path, "must be a valid date")
+                    } else {
+                        leaf_ok(raw.clone())
+                    }
+                }
+                .Int { .. } | .Float { .. } => leaf_ok(raw.clone()),
+                _ => leaf_fail(path, "must be a valid date")
+            }
+        }
+        .Select | .Radio => validate_select(field, raw, path),
+        .Json => {
+            match raw {
+                .Str { value } => {
+                    let parsed: Option<Value> = try { .Some(Value.parse(value)?) } catch { std.json.Bad { .. } => .None }
+                    match parsed {
+                        .Some(v) => leaf_ok(v),
+                        .None => leaf_fail(path, "must be valid JSON")
+                    }
+                }
+                _ => leaf_ok(raw.clone())
+            }
+        }
+        .RichText => {
+            match raw {
+                .Object { .. } | .List { .. } => leaf_ok(raw.clone()),
+                _ => leaf_fail(path, "must be an editor document")
+            }
+        }
+        .Markdown => {
+            match raw {
+                .Str { .. } => leaf_ok(raw.clone()),
+                _ => leaf_fail(path, "must be a Markdown string")
+            }
+        }
+        .Relation => validate_relation(field, raw, path),
+        .Upload => {
+            match raw {
+                .Str { .. } => leaf_ok(raw.clone()),
+                .Object { .. } => {
+                    match raw.get("id") {
+                        .Some(id_value) => {
+                            match value_to_text(id_value) {
+                                .Some(text) => leaf_ok(Value.from_str(text)),
+                                .None => leaf_fail(path, "must be a media id")
+                            }
+                        }
+                        .None => leaf_fail(path, "must be a media id")
+                    }
+                }
+                _ => leaf_fail(path, "must be a media id")
+            }
+        }
+        .Array => validate_array(field, raw, path, siblings, options),
+        .Blocks => validate_blocks(field, raw, path, siblings, options),
+        _ => leaf_ok(raw.clone())
+    }
+}
+
+fn validate_text(field: Field, raw: Value, path: str) -> LeafOut {
+    let text = match raw {
+        .Str { value } => value.clone(),
+        _ => return leaf_fail(path, "must be a string")
+    }
+    if field.max_length is .Some(max) {
+        if text.len() > max {
+            return leaf_fail(path, "must have at most ${max} characters")
+        }
+    }
+    if field.min_length is .Some(min) {
+        if text.len() < min {
+            return leaf_fail(path, "must have at least ${min} characters")
+        }
+    }
+    if field.kind == .Email {
+        if !is_valid_email(text) {
+            return leaf_fail(path, "must be a valid email")
+        }
+    }
+    leaf_ok(raw.clone())
+}
+
+fn is_valid_email(text: str) -> bool {
+    if text.contains(" ") || text.contains("\t") {
+        return false
+    }
+    let parts = text.split("@")
+    if parts.len() != 2 {
+        return false
+    }
+    let local: str = match parts.get_view(0) {
+        .Some(v) => v.to_owned(),
+        .None => ""
+    }
+    let domain: str = match parts.get_view(1) {
+        .Some(v) => v.to_owned(),
+        .None => ""
+    }
+    if local.is_empty() || domain.is_empty() {
+        return false
+    }
+    if !domain.contains(".") {
+        return false
+    }
+    let domain_parts = domain.split(".")
+    let last = domain_parts.get_view(domain_parts.len() - 1) ?? ""
+    !last.is_empty()
+}
+
+fn validate_slug(field: Field, raw: Value, siblings: Value) -> LeafOut {
+    match raw {
+        .Str { value } => {
+            if !value.is_empty() {
+                return leaf_ok(raw.clone())
+            }
+        }
+        _ => {}
+    }
+    if field.from is .Some(source) {
+        let source_text = match siblings.get(source) {
+            .Some(v) => {
+                if value_to_text(v) is .Some(text) { text } else { "" }
+            }
+            .None => ""
+        }
+        return leaf_ok(Value.from_str(slugify(source_text)))
+    }
+    leaf_ok(Value.from_str(""))
+}
+
+fn validate_number(field: Field, raw: Value, path: str) -> LeafOut {
+    let number: f64 = match raw {
+        .Int { value } => value.to_f64(),
+        .Float { value } => value,
+        .Str { value } => {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(value)?) } catch { std.Malformed { .. } => .None }
+            match parsed {
+                .Some(v) => v,
+                .None => return leaf_fail(path, "must be a number")
+            }
+        }
+        _ => return leaf_fail(path, "must be a number")
+    }
+    if field.format == .Int {
+        if std.f64.trunc(number) != number {
+            return leaf_fail(path, "must be an integer")
+        }
+    }
+    if field.min is .Some(min) {
+        if number < min {
+            return leaf_fail(path, "must be at least ${format_number(min)}")
+        }
+    }
+    if field.max is .Some(max) {
+        if number > max {
+            return leaf_fail(path, "must be at most ${format_number(max)}")
+        }
+    }
+    if field.format == .Int {
+        leaf_ok(Value.from_i64(number.to_i64()))
+    } else {
+        leaf_ok(Value.from_f64(number))
+    }
+}
+
+fn validate_select(field: Field, raw: Value, path: str) -> LeafOut {
+    let allowed: Vec<str> = []
+    for opt in field.options {
+        allowed.push(opt.value.clone())
+    }
+    if field.kind == .Select && field.has_many {
+        match raw {
+            .List { items } => {
+                let out: Vec<Value> = []
+                for i in 0..items.len() {
+                    let item = items[i]
+                    let text = value_to_text(item) ?? ""
+                    if !allowed.contains(text) {
+                        return leaf_fail(path, "\"${text}\" is not an allowed option")
+                    }
+                    out.push(Value.from_str(text))
+                }
+                leaf_ok(Value.from_list(out))
+            }
+            _ => leaf_fail(path, "must be an array")
+        }
+    } else {
+        let text = match value_to_text(raw) {
+            .Some(t) => t,
+            .None => return leaf_fail(path, "\"\" is not an allowed option")
+        }
+        if !allowed.contains(text) {
+            return leaf_fail(path, "\"${text}\" is not an allowed option")
+        }
+        leaf_ok(Value.from_str(text))
+    }
+}
+
+fn normalize_relation_value(raw: Value, path: str) -> LeafOut {
+    match raw {
+        .Str { .. } => leaf_ok(raw.clone()),
+        .Object { .. } => {
+            match raw.get("id") {
+                .Some(id_value) => {
+                    let id_text = value_to_text(id_value) ?? ""
+                    let collection: Option<str> = match raw.get("collection") {
+                        .Some(v) => value_to_text(v),
+                        .None => match raw.get("relationTo") {
+                            .Some(v) => value_to_text(v),
+                            .None => Option<str>.None
+                        }
+                    }
+                    match collection {
+                        .Some(c) => {
+                            let entries: Map<str, Value> = Map.new()
+                            entries.insert("collection", Value.from_str(c))
+                            entries.insert("id", Value.from_str(id_text))
+                            leaf_ok(Value.from_object(entries))
+                        }
+                        .None => leaf_ok(Value.from_str(id_text))
+                    }
+                }
+                .None => leaf_fail(path, "relation value needs an id")
+            }
+        }
+        _ => leaf_fail(path, "must be an id or { collection, id }")
+    }
+}
+
+fn validate_relation(field: Field, raw: Value, path: str) -> LeafOut {
+    if field.has_many {
+        match raw {
+            .List { items } => {
+                let errors: Vec<FieldError> = []
+                let out: Vec<Value> = []
+                for i in 0..items.len() {
+                    let leaf = normalize_relation_value(items[i], path)
+                    for e in leaf.errors {
+                        errors.push(e.clone())
+                    }
+                    if leaf.has {
+                        out.push(leaf.value)
+                    }
+                }
+                LeafOut { has: true, value: Value.from_list(out), errors }
+            }
+            _ => leaf_fail(path, "must be an array of ids")
+        }
+    } else {
+        normalize_relation_value(raw, path)
+    }
+}
+
+fn validate_array(field: Field, raw: Value, path: str, siblings: Value, options: ValidationOptions) -> LeafOut {
+    match raw {
+        .List { items } => {
+            if field.min_rows is .Some(min) {
+                if items.len() < min {
+                    return leaf_fail(path, "must have at least ${min} rows")
+                }
+            }
+            if field.max_rows is .Some(max) {
+                if items.len() > max {
+                    return leaf_fail(path, "must have at most ${max} rows")
+                }
+            }
+            let errors: Vec<FieldError> = []
+            let out: Vec<Value> = []
+            for i in 0..items.len() {
+                let row_value = items[i]
+                let row_input = if row_value is .Object { .. } { row_value.clone() } else { Value.new_object() }
+                let row_path = "${path}[${i}]"
+                let nested = validate_doc_fields(field.fields, row_input, row_path, options)
+                for e in nested.errors {
+                    errors.push(e.clone())
+                }
+                out.push(nested.data)
+            }
+            LeafOut { has: true, value: Value.from_list(out), errors }
+        }
+        _ => leaf_fail(path, "must be an array")
+    }
+}
+
+fn validate_blocks(field: Field, raw: Value, path: str, siblings: Value, options: ValidationOptions) -> LeafOut {
+    match raw {
+        .List { items } => {
+            if field.min_rows is .Some(min) {
+                if items.len() < min {
+                    return leaf_fail(path, "must have at least ${min} rows")
+                }
+            }
+            if field.max_rows is .Some(max) {
+                if items.len() > max {
+                    return leaf_fail(path, "must have at most ${max} rows")
+                }
+            }
+            let errors: Vec<FieldError> = []
+            let out: Vec<Value> = []
+            for i in 0..items.len() {
+                let row_value = items[i]
+                let row_object = if row_value is .Object { .. } { row_value.clone() } else { Value.new_object() }
+                let type_text = match row_object.get("type") {
+                    .Some(v) => value_to_text(v) ?? "",
+                    .None => ""
+                }
+                let block_path = "${path}[${i}]"
+                let definition: Option<BlockDefinition> = .None
+                for b in field.blocks {
+                    if b.slug == type_text {
+                        definition = .Some(b.clone())
+                    }
+                }
+                match definition {
+                    .None => {
+                        errors.push(FieldError { path: "${block_path}.type", message: "unknown block type \"${type_text}\"" })
+                    }
+                    .Some(def) => {
+                        let nested = validate_doc_fields(def.fields, row_object, block_path, options)
+                        for e in nested.errors {
+                            errors.push(e.clone())
+                        }
+                        let entries = object_entries(nested.data)
+                        let combined: Map<str, Value> = Map.new()
+                        combined.insert("type", Value.from_str(type_text))
+                        match row_object.get("id") {
+                            .Some(id_value) => {
+                                if id_value is .Str { .. } {
+                                    combined.insert("id", id_value)
+                                }
+                            }
+                            .None => {}
+                        }
+                        merge_entries(mut combined, entries)
+                        out.push(Value.from_object(combined))
+                    }
+                }
+            }
+            LeafOut { has: true, value: Value.from_list(out), errors }
+        }
+        _ => leaf_fail(path, "must be an array")
+    }
+}
+
+/// Converts a scalar value to text the way JS `String(raw)` does for the supported types.
+pub fn value_to_text(v: Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Int { value } => {
+            let s: str = ""
+            s.push_i64(value)
+            .Some(s)
+        }
+        .Float { value } => .Some("${value}"),
+        .Bool { value } => {
+            if value { .Some("true") } else { .Some("false") }
+        }
+        _ => .None
+    }
+}
+
+/// Port of the TS slugify: fold Latin accents, lowercase, non-alphanumerics to single dashes.
+pub fn slugify(value: str) -> str {
+    let out: str = ""
+    let pending_dash = false
+    for c: u32 in value.chars() {
+        let mapped: u32 = fold_latin(c)
+        let is_lower = mapped >= 97 && mapped <= 122
+        let is_digit = mapped >= 48 && mapped <= 57
+        if is_lower || is_digit {
+            if pending_dash && out.len() > 0 {
+                std.text.push_ascii(mut out, '-')
+            }
+            std.text.push_scalar(mut out, mapped)
+            pending_dash = false
+        } else {
+            pending_dash = true
+        }
+    }
+    out
+}
+
+fn fold_latin(c: u32) -> u32 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    match c {
+        0xE1 | 0xE0 | 0xE2 | 0xE3 | 0xE4 | 0xE5 | 0xC1 | 0xC0 | 0xC2 | 0xC3 | 0xC4 | 0xC5 => 97,
+        0xE9 | 0xE8 | 0xEA | 0xEB | 0xC9 | 0xC8 | 0xCA | 0xCB => 101,
+        0xED | 0xEC | 0xEE | 0xEF | 0xCD | 0xCC | 0xCE | 0xCF => 105,
+        0xF3 | 0xF2 | 0xF4 | 0xF5 | 0xF6 | 0xD3 | 0xD2 | 0xD4 | 0xD5 | 0xD6 => 111,
+        0xFA | 0xF9 | 0xFB | 0xFC | 0xDA | 0xD9 | 0xDB | 0xDC => 117,
+        0xE7 | 0xC7 => 99,
+        0xF1 | 0xD1 => 110,
+        0xFD | 0xFF | 0xDD => 121,
+        _ => c
+    }
+}
+
+fn format_number(n: f64) -> str {
+    if std.f64.trunc(n) == n && n >= -9007199254740991.0 && n <= 9007199254740991.0 {
+        let out: str = ""
+        out.push_i64(n.to_i64())
+        return out
+    }
+    "${n}"
+}

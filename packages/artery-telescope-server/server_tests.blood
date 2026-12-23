@@ -1,0 +1,499 @@
+namespace artery.telescope.server
+
+priv fn shop_registry() -> TokenRegistry {
+    let r = TokenRegistry.new()
+    TokenRegistry.add_record(mut r, SecretRecord {
+        partition: "shop"
+        secret: "shop-secret"
+        environment: .Some("production")
+        capabilities: ["telescope:ingest"]
+    })
+    TokenRegistry.add(mut r, "billing", "billing-secret")
+    TokenRegistry.add_record(mut r, SecretRecord {
+        partition: "reader"
+        secret: "reader-secret"
+        capabilities: ["telescope:read"]
+    })
+    r
+}
+
+priv fn request(token: Option<str>, app: Option<str>, body: str) -> IngestRequest {
+    IngestRequest { token: token.clone(), app: app.clone(), body: body.clone() }
+}
+
+test "ingest limits resolve defaults and normalize the path" {
+    let defaults = resolve_ingest_limits(IngestLimits.new())
+    assert defaults.path == "/_telescope/v1"
+    assert defaults.max_entries == 1000
+    assert defaults.max_body_bytes == 2097152
+    assert defaults.max_entry_bytes == 262144
+    assert defaults.dedupe_window == 100000
+
+    let custom = resolve_ingest_limits(IngestLimits { path: "custom/", ..IngestLimits.new() })
+    assert custom.path == "/custom"
+    let bare = resolve_ingest_limits(IngestLimits { path: "///", max_entries: 0, max_body_bytes: 0, max_entry_bytes: 0, dedupe_window: 0 })
+    assert bare.path == "/_telescope/v1"
+    assert bare.max_entries == 1000
+    assert bare.max_body_bytes == 2097152
+    assert bare.max_entry_bytes == 262144
+    assert bare.dedupe_window == 100000
+}
+
+test "server prefix resolves origins, paths and rejects bad schemes" {
+    assert server_prefix("https://t.example.com") is .Some("https://t.example.com/_telescope/v1")
+    assert server_prefix("https://t.example.com/") is .Some("https://t.example.com/_telescope/v1")
+    assert server_prefix("https://t.example.com/obs/") is .Some("https://t.example.com/obs")
+    assert server_prefix("http://localhost:4000/ingest") is .Some("http://localhost:4000/ingest")
+    assert server_prefix("ftp://x") is .None
+    assert server_prefix("not a url") is .None
+}
+
+test "token registry verifies tenants and capabilities" {
+    let r = shop_registry()
+    let shop = r.verify("shop-secret", .Some("shop"))
+    assert shop is .Some(_)
+    let tenant = shop ?? VerifiedTenant { partition: "" }
+    assert tenant.partition == "shop"
+    assert tenant.environment is .Some("production")
+    assert can_ingest(tenant.capabilities)
+
+    assert r.verify("nope", .Some("shop")) is .None
+    assert r.verify("shop-secret", .Some("billing")) is .None
+    assert r.verify("shop-secret", .Some("unknown")) is .None
+    assert r.verify("shop-secret", .None) is .None
+
+    let reader = r.verify("reader-secret", .Some("reader"))
+    assert reader is .Some(_)
+    let reader_tenant = reader ?? VerifiedTenant { partition: "" }
+    assert !can_ingest(reader_tenant.capabilities)
+
+    let from_tenant_field = shared_secret_verify(r.tenants, TenantAuthRequest {
+        token: .Some("billing-secret")
+        tenant: .Some("billing")
+    })
+    assert from_tenant_field is .Some(_)
+
+    assert can_ingest(["telescope:*"])
+    assert !can_ingest(["telescope:read"])
+    assert TokenRegistry.partitions(r) == ["billing", "reader", "shop"]
+}
+
+test "token rotation keeps the previous secret until revoked" {
+    let r = TokenRegistry.new()
+    assert TokenRegistry.add(mut r, "shop", "old-secret")
+    assert !TokenRegistry.add(mut r, "shop", "another")
+    assert !TokenRegistry.add(mut r, "empty", "")
+    assert TokenRegistry.rotate(mut r, "shop", "new-secret")
+    assert r.verify("old-secret", .Some("shop")) is .Some(_)
+    assert r.verify("new-secret", .Some("shop")) is .Some(_)
+    assert r.verify("other", .Some("shop")) is .None
+
+    assert TokenRegistry.revoke_previous(mut r, "shop")
+    assert r.verify("old-secret", .Some("shop")) is .None
+    assert r.verify("new-secret", .Some("shop")) is .Some(_)
+
+    assert TokenRegistry.remove(mut r, "shop")
+    assert r.verify("new-secret", .Some("shop")) is .None
+    assert !TokenRegistry.remove(mut r, "shop")
+    assert TokenRegistry.rotate(mut r, "missing", "x") == false
+}
+
+test "registry upsert, constant-time compare and expiry" {
+    assert constant_time_eq("abc", "abc")
+    assert !constant_time_eq("abc", "abd")
+    assert !constant_time_eq("abc", "ab")
+    assert !constant_time_eq("", "a")
+
+    let r = TokenRegistry.new()
+    TokenRegistry.upsert(mut r, SecretRecord {
+        partition: "shop"
+        secret: "s1"
+        capabilities: ["telescope:*"]
+        environment: .Some("staging")
+        expires_at: .Some(1000)
+    })
+    let tenant = r.verify("s1", .Some("shop")) ?? VerifiedTenant { partition: "" }
+    assert tenant.environment is .Some("staging")
+    assert can_ingest(tenant.capabilities)
+    assert tenant_is_current(tenant, 999)
+    assert !tenant_is_current(tenant, 1000)
+    assert !tenant_is_current(tenant, 2000)
+
+    TokenRegistry.upsert(mut r, SecretRecord {
+        partition: "shop"
+        secret: "s2"
+        capabilities: ["telescope:ingest"]
+    })
+    assert r.verify("s1", .Some("shop")) is .None
+    let updated = r.tenant("shop") ?? SecretRecord { partition: "", secret: "" }
+    assert updated.secret == "s2"
+    assert updated.environment is .None
+}
+
+test "iso8601 parsing handles fractions, offsets and invalid dates" {
+    assert parse_iso8601_ms("1970-01-01T00:00:00Z") is .Some(0)
+    assert parse_iso8601_ms("2026-11-15T09:00:00.000Z") is .Some(1794733200000)
+    assert parse_iso8601_ms("2026-11-15T09:00:00.250Z") is .Some(1794733200250)
+    assert parse_iso8601_ms("2026-11-15T11:00:00+02:00") is .Some(1794733200000)
+    assert parse_iso8601_ms("2026-11-15T07:00:00-02:00") is .Some(1794733200000)
+    assert parse_iso8601_ms("2026-11-15T09:00:00") is .Some(1794733200000)
+    assert parse_iso8601_ms("2026-02-30T00:00:00Z") is .None
+    assert parse_iso8601_ms("2026-13-01T00:00:00Z") is .None
+    assert parse_iso8601_ms("not a date") is .None
+    assert parse_iso8601_ms("2026-11-15T09:00:00.250Z trailing") is .None
+}
+
+test "ingest stores validated entries tagged from the token" {
+    let server = TelescopeServer.new(shop_registry())
+    let body = "{\"version\":1,\"entries\":[{\"id\":\"1\",\"type\":\"log\",\"content\":{\"message\":\"hello\"},\"tags\":[\"level:info\"],\"origin\":\"http\",\"traceId\":\"t-1\"},{\"id\":\"2\",\"type\":\"request\",\"content\":{},\"tags\":[\"app:spoofed\",\"env:dev\",\"keep:me\"],\"durationMs\":12,\"createdAt\":\"2026-11-15T09:00:00.000Z\",\"familyHash\":\"fam\"}]}"
+    let res = TelescopeServer.ingest(mut server, request(.Some("shop-secret"), .Some("shop"), body), 2000000000000)
+    assert res.status == 202
+    assert res.accepted == 2
+    assert res.duplicates == 0
+    assert res.rejected == 0
+    assert IngestResponse.is_ok(res)
+    assert server.store.count() == 2
+
+    let first = server.store.find("shop:1") ?? Entry { id: "", entry_type: "", family_hash: .None, content: "", tags: [], sequence: 0, duration_ms: .None, origin: "", trace_id: .None, created_at: 0 }
+    assert first.entry_type == "log"
+    assert first.content == "{\"message\":\"hello\"}"
+    assert first.tags == ["level:info", "app:shop", "env:production"]
+    assert first.origin == "http"
+    assert first.trace_id is .Some("t-1")
+
+    let second = server.store.find("shop:2") ?? Entry { id: "", entry_type: "", family_hash: .None, content: "", tags: [], sequence: 0, duration_ms: .None, origin: "", trace_id: .None, created_at: 0 }
+    assert second.entry_type == "request"
+    assert second.tags == ["keep:me", "app:shop", "env:production"]
+    assert second.duration_ms is .Some(12)
+    assert second.family_hash is .Some("fam")
+    assert second.created_at == 1794733200000
+    assert second.origin == "manual"
+}
+
+test "ingest refuses missing, bad, unknown, wrong-app, expired and read-only tokens" {
+    let server = TelescopeServer.new(shop_registry())
+    let body = "{\"entries\":[{\"id\":\"1\",\"type\":\"log\",\"content\":{}}]}"
+    assert TelescopeServer.ingest(mut server, request(.None, .Some("shop"), body), 10).status == 401
+    assert TelescopeServer.ingest(mut server, request(.Some("nope"), .Some("shop"), body), 10).status == 401
+    assert TelescopeServer.ingest(mut server, request(.Some("shop-secret"), .Some("unknown"), body), 10).status == 401
+    assert TelescopeServer.ingest(mut server, request(.Some("shop-secret"), .Some("billing"), body), 10).status == 401
+    let reader = TelescopeServer.ingest(mut server, request(.Some("reader-secret"), .Some("reader"), body), 10)
+    assert reader.status == 403
+    assert reader.error is .Some("forbidden")
+    assert server.store.count() == 0
+
+    let who = TelescopeServer.whoami(server, request(.Some("shop-secret"), .Some("shop"), ""), 10)
+    assert who.status == 200
+    assert who.partition is .Some("shop")
+    assert who.environment is .Some("production")
+
+    let reader_who = TelescopeServer.whoami(server, request(.Some("reader-secret"), .Some("reader"), ""), 10)
+    assert reader_who.status == 200
+    assert reader_who.partition is .Some("reader")
+
+    let expired_registry = TokenRegistry.new()
+    TokenRegistry.upsert(mut expired_registry, SecretRecord {
+        partition: "shop"
+        secret: "s1"
+        capabilities: ["telescope:ingest"]
+        expires_at: .Some(100)
+    })
+    let expired = TelescopeServer.new(expired_registry)
+    assert TelescopeServer.ingest(mut expired, request(.Some("s1"), .Some("shop"), body), 200).status == 401
+    assert TelescopeServer.ingest(mut expired, request(.Some("s1"), .Some("shop"), body), 50).status == 202
+}
+
+test "ingest dedupes within a batch, across retries and per app" {
+    let server = TelescopeServer.new(shop_registry())
+    let body = "{\"entries\":[{\"id\":\"a\",\"type\":\"log\",\"content\":{}},{\"id\":\"b\",\"type\":\"log\",\"content\":{}},{\"id\":\"a\",\"type\":\"log\",\"content\":{}}]}"
+    let first = TelescopeServer.ingest(mut server, request(.Some("shop-secret"), .Some("shop"), body), 1000)
+    assert first.status == 202
+    assert first.accepted == 2
+    assert first.duplicates == 1
+    assert first.rejected == 0
+    assert server.store.count() == 2
+
+    let retry = TelescopeServer.ingest(mut server, request(.Some("shop-secret"), .Some("shop"), body), 1001)
+    assert retry.accepted == 0
+    assert retry.duplicates == 3
+    assert server.store.count() == 2
+
+    let other = TelescopeServer.ingest(mut server, request(.Some("billing-secret"), .Some("billing"), body), 1002)
+    assert other.accepted == 2
+    assert other.duplicates == 1
+    assert server.store.count() == 4
+    assert server.store.contains("billing:a")
+    assert server.store.contains("billing:b")
+    assert server.store.find("billing:a") is .Some(_)
+}
+
+test "a restarted server still stores one copy by namespaced id" {
+    let store = MemoryStore.new()
+    let first = TelescopeServer.with_store(shop_registry(), IngestLimits.new(), store)
+    let body = "{\"entries\":[{\"id\":\"same\",\"type\":\"log\",\"content\":{}}]}"
+    let res1 = TelescopeServer.ingest(mut first, request(.Some("shop-secret"), .Some("shop"), body), 1000)
+    assert res1.accepted == 1
+    let snapshot = first.store.clone()
+    assert snapshot.count() == 1
+
+    let second = TelescopeServer.with_store(shop_registry(), IngestLimits.new(), snapshot)
+    let res2 = TelescopeServer.ingest(mut second, request(.Some("shop-secret"), .Some("shop"), body), 1001)
+    assert res2.status == 202
+    assert second.store.count() == 1
+    assert second.store.find("shop:same") is .Some(_)
+}
+
+test "ingest enforces batch limits and validates each entry" {
+    let limits = IngestLimits { max_entries: 3, max_body_bytes: 1000, max_entry_bytes: 100, ..IngestLimits.new() }
+    let server = TelescopeServer.with_limits(shop_registry(), limits)
+    let token: Option<str> = .Some("shop-secret")
+    let app: Option<str> = .Some("shop")
+
+    let too_long = TelescopeServer.ingest(mut server, IngestRequest {
+        token: token.clone()
+        app: app.clone()
+        content_length: .Some(5000)
+        body: "{\"entries\":[]}"
+    }, 100)
+    assert too_long.status == 413
+
+    let four = "{\"entries\":[{\"id\":\"1\",\"type\":\"log\"},{\"id\":\"2\",\"type\":\"log\"},{\"id\":\"3\",\"type\":\"log\"},{\"id\":\"4\",\"type\":\"log\"}]}"
+    assert TelescopeServer.ingest(mut server, request(token, app, four), 100).status == 413
+
+    let bad = "{\"entries\":[{\"id\":\"with space\",\"type\":\"log\"},{\"id\":\"x\",\"type\":\"bad type!\"},{\"id\":\"y\",\"tags\":\"nope\"}]}"
+    let bad_res = TelescopeServer.ingest(mut server, request(token, app, bad), 100)
+    assert bad_res.status == 202
+    assert bad_res.accepted == 0
+    assert bad_res.rejected == 3
+
+    let big_content = "{\"entries\":[{\"id\":\"big\",\"type\":\"log\",\"content\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},{\"id\":\"ok\",\"type\":\"log\",\"origin\":\"??\"}]}"
+    let sized = TelescopeServer.ingest(mut server, request(token, app, big_content), 100)
+    assert sized.accepted == 1
+    assert sized.rejected == 1
+    let kept = server.store.find("shop:ok") ?? Entry { id: "", entry_type: "", family_hash: .None, content: "", tags: [], sequence: 0, duration_ms: .None, origin: "", trace_id: .None, created_at: 0 }
+    assert kept.origin == "manual"
+
+    let bad_types = "{\"entries\":[{\"id\":\"t\",\"type\":\"log\",\"createdAt\":12},{\"id\":\"d\",\"type\":\"log\",\"durationMs\":-1},{\"id\":\"f\",\"type\":\"log\",\"familyHash\":12}]}"
+    let typed = TelescopeServer.ingest(mut server, request(token, app, bad_types), 100)
+    assert typed.rejected == 3
+    assert typed.accepted == 0
+
+    let long_pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let big_body = "{\"entries\":[],\"pad\":\"${long_pad}\"}"
+    assert TelescopeServer.ingest(mut server, request(token, app, big_body), 100).status == 413
+}
+
+test "ingest rejects malformed bodies and accepts an empty batch" {
+    let server = TelescopeServer.new(shop_registry())
+    let token: Option<str> = .Some("shop-secret")
+    let app: Option<str> = .Some("shop")
+    assert TelescopeServer.ingest(mut server, request(token, app, "not json"), 100).status == 400
+    assert TelescopeServer.ingest(mut server, request(token, app, "[]"), 100).status == 400
+    assert TelescopeServer.ingest(mut server, request(token, app, "{}"), 100).status == 400
+    assert TelescopeServer.ingest(mut server, request(token, app, "{\"version\":2,\"entries\":[]}"), 100).status == 400
+    let empty = TelescopeServer.ingest(mut server, request(token, app, "{\"version\":1,\"entries\":[]}"), 100)
+    assert empty.status == 202
+    assert empty.accepted == 0
+    assert server.store.count() == 0
+}
+
+test "store filters entries and paginates list_page" {
+    let store = MemoryStore.new()
+    let _ = store.record(RecordInput { entry_type: "log", content: "{\"msg\":\"alpha\"}", tags: ["level:info", "app:shop"], family_hash: .Some("f1"), trace_id: .Some("t1"), origin: .Some("http"), created_at: .Some(100), id: .Some("e1") }, 1000)
+    let _ = store.record(RecordInput { entry_type: "request", content: "{\"msg\":\"beta\"}", tags: ["level:error", "app:billing"], family_hash: .Some("f2"), trace_id: .Some("t1"), origin: .Some("http"), created_at: .Some(200), id: .Some("e2") }, 1000)
+    let _ = store.record(RecordInput { entry_type: "log", content: "{\"msg\":\"gamma\"}", tags: ["level:info", "keep:me"], family_hash: .Some("f1"), trace_id: .Some("t2"), origin: .Some("http"), created_at: .Some(300), id: .Some("e3") }, 1000)
+    let _ = store.record(RecordInput { entry_type: "exception", content: "{\"msg\":\"boom ALPHA\"}", tags: ["level:error"], family_hash: .Some("f1"), origin: .Some("http"), created_at: .Some(400), id: .Some("e4") }, 1000)
+    assert store.count() == 4
+    assert store.find("e2") is .Some(_)
+    assert store.find("missing") is .None
+    assert store.contains("e2")
+    assert !store.contains("missing")
+
+    let logs = store.list(EntryFilter { entry_type: .Some("log") })
+    assert logs.len() == 2
+    assert logs[0].id == "e3"
+    assert logs[1].id == "e1"
+
+    let errors = store.list(EntryFilter { tag: .Some("level:error") })
+    assert errors.len() == 2
+    assert errors[0].id == "e4"
+
+    let any = store.list(EntryFilter { any_tags: .Some(["keep:me", "level:info"]) })
+    assert any.len() == 2
+    assert any[0].id == "e3"
+    assert any[1].id == "e1"
+
+    assert store.list(EntryFilter { family_hash: .Some("f1") }).len() == 3
+    assert store.list(EntryFilter { trace_id: .Some("t1") }).len() == 2
+    assert store.list(EntryFilter { trace_ids: .Some(["t2"]) }).len() == 1
+    assert store.list(EntryFilter { before: .Some(300) }).len() == 2
+    assert store.list(EntryFilter { after: .Some(200) }).len() == 2
+    let found = store.list(EntryFilter { search: .Some("alpha") })
+    assert found.len() == 2
+    assert found[0].id == "e4"
+
+    let page1 = store.list_page(EntryFilter { page: 1, size: .Some(2) })
+    assert page1.data.len() == 2
+    assert page1.data[0].id == "e4"
+    assert page1.meta.page == 1
+    assert page1.meta.size == 2
+    assert page1.meta.count == 2
+    assert page1.meta.has_more
+    let page2 = store.list_page(EntryFilter { page: 2, size: .Some(2) })
+    assert page2.data.len() == 2
+    assert page2.data[0].id == "e2"
+    assert !page2.meta.has_more
+    let page3 = store.list_page(EntryFilter { page: 3, size: .Some(2) })
+    assert page3.meta.count == 0
+    assert !page3.meta.has_more
+    let clamped = store.list_page(EntryFilter { page: 1, size: .Some(1000) })
+    assert clamped.meta.size == 500
+    let defaults = store.list_page(EntryFilter {})
+    assert defaults.meta.size == 50
+    assert defaults.meta.count == 4
+}
+
+test "by_trace returns entries in chronological order" {
+    let store = MemoryStore.new()
+    let _ = store.record(RecordInput { entry_type: "span", trace_id: .Some("t1"), created_at: .Some(200), id: .Some("later") }, 1000)
+    let _ = store.record(RecordInput { entry_type: "span", trace_id: .Some("t2"), created_at: .Some(150), id: .Some("other") }, 1000)
+    let _ = store.record(RecordInput { entry_type: "span", trace_id: .Some("t1"), created_at: .Some(100), id: .Some("earlier") }, 1000)
+    let trace = store.by_trace("t1")
+    assert trace.len() == 2
+    assert trace[0].id == "earlier"
+    assert trace[1].id == "later"
+    assert store.by_trace("missing").len() == 0
+}
+
+test "top families and top tags aggregate with limits and filters" {
+    let store = MemoryStore.new()
+    let _ = store.record(RecordInput { entry_type: "log", family_hash: .Some("f1"), tags: ["level:info", "a:one"], created_at: .Some(100), id: .Some("e1") }, 2000)
+    let _ = store.record(RecordInput { entry_type: "log", family_hash: .Some("f1"), tags: ["level:info", "level:error"], created_at: .Some(200), id: .Some("e2") }, 2000)
+    let _ = store.record(RecordInput { entry_type: "request", family_hash: .Some("f1"), tags: ["level:info"], created_at: .Some(300), id: .Some("e3") }, 2000)
+    let _ = store.record(RecordInput { entry_type: "request", family_hash: .Some("f2"), tags: ["level:error"], created_at: .Some(400), id: .Some("e4") }, 2000)
+    let _ = store.record(RecordInput { entry_type: "request", family_hash: .Some("f2"), tags: ["app:shop"], created_at: .Some(500), id: .Some("e5") }, 2000)
+    let _ = store.record(RecordInput { entry_type: "log", family_hash: .Some("f3"), tags: ["level:info"], created_at: .Some(600), id: .Some("e6") }, 2000)
+
+    let families = store.top_families(2, .None, .None)
+    assert families.len() == 2
+    assert families[0].key == "f1"
+    assert families[0].count == 3
+    assert families[1].key == "f2"
+    assert families[1].count == 2
+
+    let log_families = store.top_families(2, .Some("log"), .None)
+    assert log_families[0].key == "f1"
+    assert log_families[0].count == 2
+    assert log_families[1].key == "f3"
+    assert log_families[1].count == 1
+
+    let recent = store.top_families(1, .None, .Some(250))
+    assert recent[0].key == "f2"
+    assert recent[0].count == 2
+
+    let tags = store.top_tags(2, .Some("level:"), .None)
+    assert tags[0].key == "level:info"
+    assert tags[0].count == 4
+    assert tags[1].key == "level:error"
+    assert tags[1].count == 2
+
+    let recent_tags = store.top_tags(2, .Some("level:"), .Some(250))
+    assert recent_tags[0].key == "level:info"
+    assert recent_tags[0].count == 2
+    assert recent_tags[1].key == "level:error"
+    assert recent_tags[1].count == 1
+
+    let all_tags = store.top_tags(10, .None, .None)
+    assert all_tags.len() == 4
+    assert all_tags[0].key == "level:info"
+}
+
+test "retention evicts oldest entries and prune keeps the newest doomed" {
+    let store = MemoryStore.with_cap(3)
+    assert store.cap() == 3
+    for i in 1..6 {
+        let at: u64 = i * 100
+        let _ = store.record(RecordInput { entry_type: "log", created_at: .Some(at), id: .Some("e${i}".clone()) }, 1000)
+    }
+    assert store.count() == 3
+    assert !store.contains("e1")
+    assert !store.contains("e2")
+    assert store.contains("e3")
+    assert store.contains("e5")
+    let pruned = store.prune(450, .None)
+    assert pruned == 2
+    assert store.count() == 1
+    assert store.contains("e5")
+
+    let other = MemoryStore.new()
+    assert other.cap() == 1000
+    for i in 1..5 {
+        let at: u64 = i * 100
+        let _ = other.record(RecordInput { entry_type: "log", created_at: .Some(at), id: .Some("k${i}".clone()) }, 1000)
+    }
+    let removed = other.prune(500, .Some(2))
+    assert removed == 2
+    assert other.count() == 2
+    assert other.contains("k3")
+    assert other.contains("k4")
+    let cleared = other.prune(9999, .None)
+    assert cleared == 2
+    assert other.count() == 0
+    other.clear()
+    assert MemoryStore.with_cap(0).cap() == 1000
+}
+
+test "apps and stats summarize a server store" {
+    let server = TelescopeServer.new(shop_registry())
+    let shop_body = "{\"entries\":[{\"id\":\"1\",\"type\":\"log\",\"content\":{},\"tags\":[\"level:info\"]},{\"id\":\"2\",\"type\":\"request\",\"content\":{}}]}"
+    let billing_body = "{\"entries\":[{\"id\":\"1\",\"type\":\"log\",\"content\":{},\"tags\":[\"level:error\"]}]}"
+    assert TelescopeServer.ingest(mut server, request(.Some("shop-secret"), .Some("shop"), shop_body), 100).accepted == 2
+    assert TelescopeServer.ingest(mut server, request(.Some("billing-secret"), .Some("billing"), billing_body), 100).accepted == 1
+
+    let apps = apps_in_store(server.store)
+    assert apps.len() == 2
+    assert apps[0].key == "shop"
+    assert apps[0].count == 2
+    assert apps[1].key == "billing"
+    assert apps[1].count == 1
+
+    let stats = server_stats(server.store)
+    assert stats.total == 3
+    assert stats.apps.len() == 2
+    assert stats.types.len() == 2
+    assert stats.tags.len() > 0
+}
+
+test "response bodies encode as JSON wire payloads" {
+    let denied = IngestResponse { status: 401, error: .Some("unauthenticated") }
+    assert IngestResponse.body_json(denied) == "{\"error\":\"unauthenticated\"}"
+    let accepted = IngestResponse { status: 202, accepted: 2, duplicates: 1, rejected: 3 }
+    assert IngestResponse.body_json(accepted) == "{\"accepted\":2,\"duplicates\":1,\"rejected\":3}"
+    let who = IngestResponse { status: 200, partition: .Some("shop"), environment: .Some("production") }
+    assert IngestResponse.body_json(who) == "{\"partition\":\"shop\",\"environment\":\"production\"}"
+    let who_plain = IngestResponse { status: 200, partition: .Some("billing") }
+    assert IngestResponse.body_json(who_plain) == "{\"partition\":\"billing\"}"
+}
+
+test "free ingest delegates and named config helpers behave" {
+    let server = TelescopeServer.new(shop_registry())
+    let body = "{\"entries\":[{\"id\":\"one\",\"type\":\"log\",\"content\":{\"ok\":true}}]}"
+    let res = ingest(mut server, request(.Some("shop-secret"), .Some("shop"), body), 1000)
+    assert res.status == 202
+    assert res.accepted == 1
+    assert server.store.count() == 1
+    assert is_valid_entry_id("ok-id")
+    assert !is_valid_entry_id("")
+    assert is_valid_wire_type("scheduled_task")
+    assert !is_valid_wire_type("bad type")
+    assert is_exception_type("exception")
+    assert !is_exception_type("log")
+    assert is_batch_origin("queue")
+    assert !is_batch_origin("other")
+    assert resolve_origin(.Some("cli")) == "cli"
+    assert resolve_origin(.Some("nope")) == "manual"
+    assert resolve_origin(.None) == "manual"
+    assert resolve_created_at(.Some(10), 1000) == 10
+    assert resolve_created_at(.Some(1000000000), 1000) == 1000
+    assert resolve_created_at(.None, 1000) == 1000
+}

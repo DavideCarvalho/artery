@@ -1,0 +1,642 @@
+namespace artery.diagnostics
+
+struct Collector {
+    events: Vec<DiagnosticEvent>
+    fail: bool = false
+    attempts: u64 = 0
+}
+
+impl Handler for Collector {
+    fn on_event(mut h: Collector, event: DiagnosticEvent) -> () fails { HandlerError } {
+        if h.fail {
+            h.attempts += 1
+            fail HandlerError.Failed
+        }
+        h.events.push(event.clone())
+    }
+}
+
+priv fn conformance_code(ev: DiagnosticEvent) -> str {
+    try {
+        check_event(ev)?
+        "ok"
+    } catch {
+        ConformanceError.BadVersion { .. } => "bad-version"
+        ConformanceError.BadChannel { error } => match error {
+            .EmptyLib => "empty-lib"
+            .LibHasColon => "lib-colon"
+            .EmptyEvent => "empty-event"
+        }
+        ConformanceError.MissingSpanId => "missing-span-id"
+        ConformanceError.UnexpectedSpanId => "unexpected-span-id"
+        ConformanceError.MissingDuration => "missing-duration"
+        ConformanceError.UnexpectedDuration => "unexpected-duration"
+    }
+}
+
+priv fn channel_code(lib: str, event: str) -> str {
+    try {
+        validate_channel(lib, event)?
+        "ok"
+    } catch {
+        ChannelError.EmptyLib => "empty-lib"
+        ChannelError.LibHasColon => "lib-colon"
+        ChannelError.EmptyEvent => "empty-event"
+    }
+}
+
+test "channel names follow the artery convention" {
+    assert CHANNEL_PREFIX == "artery"
+    assert SCHEMA_VERSION == 1
+    assert SPAN_SCHEMA_VERSION == 1
+    assert channel_name("billing", "invoice-paid") == "artery:billing:invoice-paid"
+    assert span_channel_name("authz", "decision", .Start) == "artery:authz:decision:start"
+    assert span_channel_name("authz", "decision", .End) == "artery:authz:decision:end"
+    assert span_channel_name("durable", "step", .AsyncStart) == "artery:durable:step:asyncStart"
+    assert span_channel_name("durable", "step", .AsyncEnd) == "artery:durable:step:asyncEnd"
+    assert span_channel_name("authz", "decision", .Error) == "artery:authz:decision:error"
+    let names = trace_channel_names("authz", "decision")
+    assert names.start == "artery:authz:decision:start"
+    assert names.end == "artery:authz:decision:end"
+    assert names.async_start == "artery:authz:decision:asyncStart"
+    assert names.async_end == "artery:authz:decision:asyncEnd"
+    assert names.error == "artery:authz:decision:error"
+    assert Phase.name(.Start) == "start"
+    assert Phase.name(.AsyncEnd) == "asyncEnd"
+    let parsed: Option<Phase> = Phase.parse("error")
+    assert parsed == Option.Some(Phase.Error)
+    assert Phase.parse("nope").is_none()
+}
+
+test "channel name validation matches the wire convention" {
+    assert channel_code("billing", "invoice-paid") == "ok"
+    assert channel_code("durable", "run.failed") == "ok"
+    assert channel_code("billing", "invoice:paid") == "ok"
+    assert channel_code("", "invoice-paid") == "empty-lib"
+    assert channel_code("billing", "") == "empty-event"
+    assert channel_code("bill:ing", "invoice-paid") == "lib-colon"
+    assert is_valid_channel("billing", "invoice-paid")
+    assert !is_valid_channel("", "invoice-paid")
+    assert !is_valid_channel("billing", "")
+    assert !is_valid_channel("a:b", "event")
+}
+
+test "parse_channel_name splits on the first colon after the prefix" {
+    let dotted = parse_channel_name("artery:durable:run.failed")
+    if dotted is .Some(r) {
+        assert r.lib == "durable"
+        assert r.event == "run.failed"
+    } else {
+        assert false
+    }
+    let colons = parse_channel_name("artery:billing:invoice:paid")
+    if colons is .Some(r) {
+        assert r.lib == "billing"
+        assert r.event == "invoice:paid"
+    } else {
+        assert false
+    }
+    assert parse_channel_name("other:x:y").is_none()
+    assert parse_channel_name("artery:x").is_none()
+    assert parse_channel_name("artery:x:").is_none()
+    assert parse_channel_name("artery::y").is_none()
+}
+
+test "emit publishes the full point envelope" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe("billing", "invoice-paid", Collector { events: [] })
+    let payload = Payload.Map([
+        Field { key: "invoiceId", value: Payload.Text("inv_123") }
+        Field { key: "amount", value: Payload.Uint(4200) }
+        Field { key: "credit", value: Payload.Bool(false) }
+    ])
+    let expected = payload.clone()
+    let report = bus.emit("billing", "invoice-paid", payload, .None, 1_000)
+    assert report.matched == 1
+    assert report.delivered == 1
+    assert report.failed == 0
+    assert report.listened()
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 1
+        let ev = h.events[0]
+        assert ev.v == SCHEMA_VERSION
+        assert ev.v == 1
+        assert ev.ts == 1_000
+        assert ev.lib == "billing"
+        assert ev.event == "invoice-paid"
+        assert ev.trace_id.is_none()
+        assert ev.duration_ms.is_none()
+        assert ev.span_id.is_none()
+        assert ev.phase.is_none()
+        assert ev.payload == expected
+        assert ev.channel() == "artery:billing:invoice-paid"
+        assert conforms(ev)
+    } else {
+        assert false
+    }
+}
+
+test "emit_with stamps trace_id and duration_ms" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe("billing", "invoice-paid", Collector { events: [] })
+    let opts = EmitOptions { trace_id: .Some("trace-abc"), duration_ms: .Some(42) }
+    let report = bus.emit_with("billing", "invoice-paid", Payload.Text("ok"), opts, 2_000)
+    assert report.delivered == 1
+    if bus.handler_view(sub) is .Some(h) {
+        let ev = h.events[0]
+        if ev.trace_id is .Some(t) {
+            assert t == "trace-abc"
+        } else {
+            assert false
+        }
+        if ev.duration_ms is .Some(d) {
+            assert d == 42
+        } else {
+            assert false
+        }
+        assert ev.ts == 2_000
+    } else {
+        assert false
+    }
+}
+
+test "exact subscription only receives its own lib and event" {
+    let bus: Bus<Collector> = Bus.new()
+    let paid = bus.subscribe("billing", "invoice-paid", Collector { events: [] })
+    let failed = bus.subscribe("billing", "invoice-failed", Collector { events: [] })
+    let r1 = bus.emit("billing", "invoice-paid", Payload.Null, .None, 1)
+    let r2 = bus.emit("billing", "invoice-failed", Payload.Null, .None, 2)
+    let r3 = bus.emit("payments", "invoice-paid", Payload.Null, .None, 3)
+    assert r1.matched == 1
+    assert r2.matched == 1
+    assert r3.matched == 0
+    if bus.handler_view(paid) is .Some(h) {
+        assert h.events.len() == 1
+        assert h.events[0].event == "invoice-paid"
+    } else {
+        assert false
+    }
+    if bus.handler_view(failed) is .Some(h) {
+        assert h.events.len() == 1
+        assert h.events[0].event == "invoice-failed"
+    } else {
+        assert false
+    }
+}
+
+test "lib wildcard receives every event of that lib including spans" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_lib("billing", Collector { events: [] })
+    let _ = bus.emit("billing", "invoice-paid", Payload.Null, .None, 10)
+    let _ = bus.emit("billing", "invoice-failed", Payload.Null, .None, 11)
+    let _ = bus.emit("authz", "decision", Payload.Null, .None, 12)
+    let span = bus.start_span("billing", "charge", Payload.Text("start"), .None, 20)
+    assert span.active
+    let report = span.finish(mut bus, 25)
+    assert report.matched == 1
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 4
+        assert h.events[0].event == "invoice-paid"
+        assert h.events[1].event == "invoice-failed"
+        assert h.events[2].phase.is_some()
+        assert h.events[2].span_id.is_some()
+        assert h.events[3].phase.is_some()
+    } else {
+        assert false
+    }
+}
+
+test "event wildcard receives one event name across libs" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_event("invoice-paid", Collector { events: [] })
+    let _ = bus.emit("billing", "invoice-paid", Payload.Null, .None, 1)
+    let _ = bus.emit("payments", "invoice-paid", Payload.Null, .None, 2)
+    let _ = bus.emit("billing", "invoice-failed", Payload.Null, .None, 3)
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 2
+        assert h.events[0].lib == "billing"
+        assert h.events[1].lib == "payments"
+    } else {
+        assert false
+    }
+}
+
+test "all wildcard receives point and span events" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_all(Collector { events: [] })
+    let _ = bus.emit("billing", "invoice-paid", Payload.Null, .None, 1)
+    let span = bus.start_span("authz", "decision", Payload.Null, .None, 2)
+    let _ = span.finish(mut bus, 3)
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 3
+        assert h.events[0].phase.is_none()
+        assert h.events[1].phase.is_some()
+        assert h.events[2].phase.is_some()
+    } else {
+        assert false
+    }
+}
+
+test "phase and channel subscriptions select exact span phases" {
+    let bus: Bus<Collector> = Bus.new()
+    let end_sub = bus.subscribe_phase("authz", "decision", .End, Collector { events: [] })
+    let error_channel = span_channel_name("authz", "decision", .Error)
+    let err_sub = bus.subscribe_channel(error_channel, Collector { events: [] })
+    let span = bus.start_span("authz", "decision", Payload.Text("subject"), .None, 100)
+    assert span.active
+    let end_report = span.finish_with(mut bus, 150, Payload.Bool(true))
+    assert end_report.matched == 1
+    let span2 = bus.start_span("authz", "decision", Payload.Text("subject"), .None, 200)
+    let fail_report = span2.fail(mut bus, 225, "denied")
+    assert fail_report.matched == 1
+    if bus.handler_view(end_sub) is .Some(h) {
+        assert h.events.len() == 1
+        let ev = h.events[0]
+        assert ev.phase == .Some(.End)
+        assert ev.payload == Payload.Bool(true)
+        assert ev.channel() == "artery:authz:decision:end"
+    } else {
+        assert false
+    }
+    if bus.handler_view(err_sub) is .Some(h) {
+        assert h.events.len() == 1
+        let ev = h.events[0]
+        assert ev.phase == .Some(.Error)
+        assert ev.payload == Payload.Text("denied")
+        assert ev.channel() == "artery:authz:decision:error"
+    } else {
+        assert false
+    }
+}
+
+test "unsubscribe stops delivery and removes the subscriber" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe("billing", "invoice-paid", Collector { events: [] })
+    assert bus.subscriber_count() == 1
+    let first = bus.emit("billing", "invoice-paid", Payload.Null, .None, 1)
+    assert first.matched == 1 && first.delivered == 1
+    assert bus.unsubscribe(sub)
+    assert !bus.unsubscribe(sub)
+    assert bus.subscriber_count() == 0
+    let second = bus.emit("billing", "invoice-paid", Payload.Null, .None, 2)
+    assert second.matched == 0 && second.delivered == 0
+    assert !second.listened()
+    let again = bus.subscribe("billing", "invoice-paid", Collector { events: [] })
+    let third = bus.emit("billing", "invoice-paid", Payload.Null, .None, 3)
+    assert third.delivered == 1
+    if bus.handler_view(sub) is .Some(_) {
+        assert false
+    } else {
+        assert true
+    }
+    if bus.handler_view(again) is .Some(h) {
+        assert h.events.len() == 1
+    } else {
+        assert false
+    }
+}
+
+test "multiple subscribers all receive the same event" {
+    let bus: Bus<Collector> = Bus.new()
+    let a = bus.subscribe_all(Collector { events: [] })
+    let b = bus.subscribe_lib("billing", Collector { events: [] })
+    let c = bus.subscribe("billing", "invoice-paid", Collector { events: [] })
+    let report = bus.emit("billing", "invoice-paid", Payload.Uint(7), .None, 5)
+    assert report.matched == 3
+    assert report.delivered == 3
+    assert report.failed == 0
+    if bus.handler_view(a) is .Some(h) { assert h.events.len() == 1 } else { assert false }
+    if bus.handler_view(b) is .Some(h) { assert h.events.len() == 1 } else { assert false }
+    if bus.handler_view(c) is .Some(h) { assert h.events.len() == 1 } else { assert false }
+}
+
+test "emit with no subscribers builds nothing and delivers nothing" {
+    let bus: Bus<Collector> = Bus.new()
+    let report = bus.emit("billing", "no-listener", Payload.Text("x"), .None, 100)
+    assert report.matched == 0
+    assert report.delivered == 0
+    assert report.failed == 0
+    assert !report.listened()
+    let stats = bus.stats()
+    assert stats.published == 0
+    assert stats.skipped == 1
+    assert stats.delivered == 0
+    assert bus.channels().contains("artery:billing:no-listener")
+    let sub = bus.subscribe("billing", "no-listener", Collector { events: [] })
+    let second = bus.emit("billing", "no-listener", Payload.Text("y"), .None, 200)
+    assert second.delivered == 1
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 1
+        assert h.events[0].ts == 200
+    } else {
+        assert false
+    }
+    let stats2 = bus.stats()
+    assert stats2.published == 1
+    assert stats2.skipped == 1
+    assert stats2.delivered == 1
+}
+
+test "handler failures are isolated from emit and other subscribers" {
+    let bus: Bus<Collector> = Bus.new()
+    let collector = bus.subscribe_all(Collector { events: [] })
+    let failer = bus.subscribe_all(Collector { events: [], fail: true, attempts: 0 })
+    let collector2 = bus.subscribe_lib("billing", Collector { events: [] })
+    let report = bus.emit("billing", "invoice-paid", Payload.Uint(1), .None, 10)
+    assert report.matched == 3
+    assert report.delivered == 2
+    assert report.failed == 1
+    if bus.handler_view(collector) is .Some(h) { assert h.events.len() == 1 } else { assert false }
+    if bus.handler_view(collector2) is .Some(h) { assert h.events.len() == 1 } else { assert false }
+    if bus.handler_view(failer) is .Some(h) { assert h.attempts == 1 && h.events.len() == 0 } else { assert false }
+    let counts = bus.subscriber_counts(failer)
+    if counts is .Some(c) {
+        assert c.0 == 0
+        assert c.1 == 1
+    } else {
+        assert false
+    }
+    let stats = bus.stats()
+    assert stats.handler_errors == 1
+    assert stats.delivered == 2
+    let report2 = bus.emit("billing", "invoice-paid", Payload.Uint(2), .None, 11)
+    assert report2.delivered == 2 && report2.failed == 1
+    if bus.handler_view(collector) is .Some(h) { assert h.events.len() == 2 } else { assert false }
+}
+
+test "span start and end share span id, trace id, payload and duration" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_span("authz", "decision", Collector { events: [] })
+    let span = bus.start_span("authz", "decision", Payload.Text("subject"), .Some("trace-1"), 100)
+    assert span.active
+    assert span.span_id.len() > 0
+    let report = span.finish_with(mut bus, 142, Payload.Bool(true))
+    assert report.matched == 1
+    assert report.delivered == 1
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 2
+        let s = h.events[0]
+        let e = h.events[1]
+        assert s.phase == .Some(.Start)
+        assert e.phase == .Some(.End)
+        assert s.v == SPAN_SCHEMA_VERSION
+        assert e.v == SPAN_SCHEMA_VERSION
+        assert s.span_id.is_some()
+        assert s.span_id == e.span_id
+        assert s.lib == "authz" && s.event == "decision"
+        if s.trace_id is .Some(t) { assert t == "trace-1" } else { assert false }
+        if e.trace_id is .Some(t) { assert t == "trace-1" } else { assert false }
+        assert s.payload == Payload.Text("subject")
+        assert e.payload == Payload.Bool(true)
+        assert s.duration_ms.is_none()
+        if e.duration_ms is .Some(d) { assert d == 42 } else { assert false }
+        assert s.channel() == "artery:authz:decision:start"
+        assert e.channel() == "artery:authz:decision:end"
+        assert s.ts == 100 && e.ts == 142
+        assert conforms(s) && conforms(e)
+    } else {
+        assert false
+    }
+}
+
+test "span finish without a result publishes end with null payload" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_phase("billing", "charge", .End, Collector { events: [] })
+    let span = bus.start_span("billing", "charge", Payload.Text("start"), .None, 10)
+    let report = span.finish(mut bus, 25)
+    assert report.delivered == 1
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 1
+        let ev = h.events[0]
+        assert ev.phase == .Some(.End)
+        assert ev.payload == Payload.Null
+        if ev.duration_ms is .Some(d) { assert d == 15 } else { assert false }
+        if ev.trace_id is .Some(t) { assert false } else { assert true }
+    } else {
+        assert false
+    }
+}
+
+test "span fail publishes the error phase with elapsed duration" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_span("billing", "charge", Collector { events: [] })
+    let span = bus.start_span("billing", "charge", Payload.Uint(99), .Some("trace-e"), 10)
+    let report = span.fail(mut bus, 40, "card declined")
+    assert report.matched == 1
+    assert report.delivered == 1
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 2
+        let s = h.events[0]
+        let e = h.events[1]
+        assert e.phase == .Some(.Error)
+        assert e.span_id == s.span_id
+        assert e.payload == Payload.Text("card declined")
+        if e.duration_ms is .Some(d) { assert d == 30 } else { assert false }
+        if e.trace_id is .Some(t) { assert t == "trace-e" } else { assert false }
+        assert e.channel() == "artery:billing:charge:error"
+        assert conforms(e)
+    } else {
+        assert false
+    }
+}
+
+test "span is inactive without span subscribers" {
+    let bus: Bus<Collector> = Bus.new()
+    let a = bus.start_span("authz", "decision", Payload.Null, .None, 0)
+    assert !a.active
+    let r1 = a.finish(mut bus, 5)
+    assert r1.matched == 0 && r1.delivered == 0
+    let b = bus.start_span("authz", "decision", Payload.Null, .None, 0)
+    let r2 = b.fail(mut bus, 5, "boom")
+    assert r2.matched == 0 && r2.delivered == 0
+    assert bus.stats().skipped == 2
+    assert bus.stats().published == 0
+    // A point subscriber on the base channel does not observe span phases.
+    let point = bus.subscribe("authz", "decision", Collector { events: [] })
+    let c = bus.start_span("authz", "decision", Payload.Null, .None, 10)
+    assert !c.active
+    let rd = c.finish(mut bus, 11)
+    assert rd.delivered == 0
+    let point_report = bus.emit("authz", "decision", Payload.Null, .None, 12)
+    assert point_report.delivered == 1
+    if bus.handler_view(point) is .Some(h) { assert h.events.len() == 1 } else { assert false }
+}
+
+test "end-only subscriber activates the span and sees only end" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_phase("authz", "decision", .End, Collector { events: [] })
+    let span = bus.start_span("authz", "decision", Payload.Null, .None, 50)
+    assert span.active
+    let report = span.finish_with(mut bus, 60, Payload.Text("ok"))
+    assert report.matched == 1
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 1
+        assert h.events[0].phase == .Some(.End)
+    } else {
+        assert false
+    }
+    assert bus.stats().skipped == 1
+}
+
+test "span duration clamps when the clock moves backwards" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_span("lib", "op", Collector { events: [] })
+    let span = bus.start_span("lib", "op", Payload.Null, .None, 100)
+    let _ = span.finish(mut bus, 50)
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events[1].duration_ms == Option.Some(0)
+    } else {
+        assert false
+    }
+}
+
+test "spans allocate unique span ids per start" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_span("lib", "op", Collector { events: [] })
+    let a = bus.start_span("lib", "op", Payload.Null, .None, 10)
+    let _ = a.finish(mut bus, 11)
+    let b = bus.start_span("lib", "op", Payload.Null, .None, 10)
+    let _ = b.finish(mut bus, 11)
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 4
+        if h.events[0].span_id is .Some(s0) && h.events[2].span_id is .Some(s2) {
+            assert s0 != s2
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert bus.channels().contains("artery:lib:op")
+}
+
+test "relay records point and span events and replays them onto another bus" {
+    let src: Bus<Relay> = Bus.new()
+    let rsub = src.subscribe_all(Relay.all())
+    let r1 = src.emit("billing", "invoice-paid", Payload.Uint(42), .Some("trace-r"), 100)
+    assert r1.delivered == 1
+    let span = src.start_span("billing", "charge", Payload.Text("start"), .Some("trace-r"), 200)
+    let _ = span.finish_with(mut src, 250, Payload.Text("done"))
+    let relay = src.take_handler(rsub) ?? Relay.all()
+    assert relay.len() == 3
+    let dst: Bus<Collector> = Bus.new()
+    let dsub = dst.subscribe_all(Collector { events: [] })
+    let report = relay.replay_into(mut dst)
+    assert report.matched == 3
+    assert report.delivered == 3
+    assert relay.len() == 0
+    if dst.handler_view(dsub) is .Some(h) {
+        assert h.events.len() == 3
+        assert h.events[0].ts == 100
+        assert h.events[0].payload == Payload.Uint(42)
+        if h.events[0].trace_id is .Some(t) { assert t == "trace-r" } else { assert false }
+        assert h.events[1].phase == .Some(.Start)
+        assert h.events[2].phase == .Some(.End)
+        assert h.events[2].payload == Payload.Text("done")
+        assert h.events[1].span_id == h.events[2].span_id
+        if h.events[2].duration_ms is .Some(d) { assert d == 50 } else { assert false }
+    } else {
+        assert false
+    }
+}
+
+test "relay selection filters by libs and exact point channels" {
+    let relay = Relay.new(ChannelSelection { libs: ["billing"] })
+    assert relay.selection.matches("billing", "invoice-paid", .None)
+    assert relay.selection.matches("billing", "charge", .Some(.Start))
+    assert !relay.selection.matches("authz", "decision", .None)
+    let exact = ChannelSelection { channels: [ChannelRef { lib: "billing", event: "invoice-paid" }] }
+    assert exact.matches("billing", "invoice-paid", .None)
+    assert !exact.matches("billing", "invoice-paid", .Some(.Start))
+    assert !exact.matches("billing", "invoice-failed", .None)
+    assert ChannelSelection.everything().matches("anything", "at-all", .None)
+    let bus: Bus<Relay> = Bus.new()
+    let sub = bus.subscribe_all(Relay.new(ChannelSelection.libs(["billing"])))
+    let _ = bus.emit("billing", "invoice-paid", Payload.Null, .None, 1)
+    let _ = bus.emit("authz", "decision", Payload.Null, .None, 2)
+    let _ = bus.emit("billing", "invoice-failed", Payload.Null, .None, 3)
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 2
+        assert h.events[0].event == "invoice-paid"
+        assert h.events[1].event == "invoice-failed"
+    } else {
+        assert false
+    }
+}
+
+test "conformance accepts emitted envelopes and rejects malformed shapes" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_all(Collector { events: [] })
+    let _ = bus.emit_with("billing", "invoice-paid", Payload.Bool(true), EmitOptions { trace_id: .None, duration_ms: .Some(7) }, 50)
+    let span = bus.start_span("billing", "charge", Payload.Null, .None, 60)
+    let _ = span.finish(mut bus, 61)
+    if bus.handler_view(sub) is .Some(h) {
+        assert h.events.len() == 3
+        for ev in h.events {
+            assert conforms(ev)
+        }
+        let good = h.events[0].clone()
+        assert conformance_code(good) == "ok"
+        let bad_v = DiagnosticEvent { v: 2, ..good.clone() }
+        assert conformance_code(bad_v) == "bad-version"
+        assert !conforms(bad_v)
+        assert conformance_code(DiagnosticEvent { lib: "", ..good.clone() }) == "empty-lib"
+        assert conformance_code(DiagnosticEvent { lib: "a:b", ..good.clone() }) == "lib-colon"
+        assert conformance_code(DiagnosticEvent { event: "", ..good.clone() }) == "empty-event"
+        assert conformance_code(DiagnosticEvent { span_id: .Some("x"), ..good.clone() }) == "unexpected-span-id"
+        let good_span = h.events[1].clone()
+        assert conformance_code(good_span) == "ok"
+        assert conformance_code(DiagnosticEvent { span_id: .None, ..good_span.clone() }) == "missing-span-id"
+        assert conformance_code(DiagnosticEvent { span_id: .Some(""), ..good_span.clone() }) == "missing-span-id"
+        assert conformance_code(DiagnosticEvent { duration_ms: .Some(1), ..good_span.clone() }) == "unexpected-duration"
+        let good_end = h.events[2].clone()
+        assert conformance_code(good_end) == "ok"
+        assert conformance_code(DiagnosticEvent { duration_ms: .None, ..good_end.clone() }) == "missing-duration"
+    } else {
+        assert false
+    }
+}
+
+test "payload variants compare and clone structurally" {
+    let p = Payload.Map([
+        Field { key: "list", value: Payload.List([Payload.Int(-3), Payload.Bool(true), Payload.Null]) }
+        Field { key: "name", value: Payload.Text("agora") }
+    ])
+    let q = p.clone()
+    assert p == q
+    assert p != Payload.Null
+    assert Payload.Uint(1) != Payload.Int(1)
+    let shown = std.text.show(p)
+    assert shown.len() > 0
+}
+
+test "event JSON serialization round-trips" {
+    let bus: Bus<Collector> = Bus.new()
+    let sub = bus.subscribe_all(Collector { events: [] })
+    let payload = Payload.Map([Field { key: "amount", value: Payload.Uint(4200) }])
+    let _ = bus.emit_with("billing", "invoice-paid", payload, EmitOptions { trace_id: .Some("trace-j"), duration_ms: .Some(9) }, 123)
+    let span = bus.start_span("billing", "charge", Payload.Text("go"), .Some("trace-j"), 200)
+    let _ = span.fail(mut bus, 230, "declined")
+    if bus.handler_view(sub) is .Some(h) {
+        let point_json = encode_event(h.events[0].clone())
+        assert point_json.len() > 0
+        let decoded = decode_event(point_json)?
+        assert decoded == h.events[0]
+        let span_json = encode_event(h.events[2].clone())
+        let decoded_span = decode_event(span_json)?
+        assert decoded_span == h.events[2]
+        assert decoded_span.phase == .Some(.Error)
+    } else {
+        assert false
+    }
+}
+
+test "malformed JSON is rejected" {
+    let code = try {
+        let _ = decode_event("{not json")?
+        "ok"
+    } catch {
+        std.json.Bad { .. } => "bad"
+    }
+    assert code == "bad"
+}

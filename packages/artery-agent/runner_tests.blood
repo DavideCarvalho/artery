@@ -1,0 +1,382 @@
+namespace artery.agent
+
+priv fn runner_json(text: str) -> std.json.Value {
+    parse_json_opt(text) ?? std.json.Value.Null
+}
+
+priv fn runner_route_exec(req: ToolRequest) -> Result<str, str> {
+    if req.name == "echo" {
+        return .Ok(req.arguments.clone())
+    }
+    if req.name == "send" {
+        return .Ok("{\"sent\":true}")
+    }
+    if req.name == "other" {
+        return .Ok("{\"other\":true}")
+    }
+    .Ok("null")
+}
+
+priv fn runner_tools() -> ToolRegistry fails { AgentError } {
+    let r = ToolRegistry.new()
+    let props: Map<str, Schema> = Map.new()
+    props.insert("q", Schema.string())
+    r.register(ToolDef.read("echo", "Echo", Schema.closed_object(props, ["q"])))?
+    r.register(ToolDef.read("other", "Other", Schema.object()))?
+    r.register(ToolDef.action("send", "Send", Schema.object()))?
+    r.register(ToolDef.read("secret", "Secret", Schema.object()).with_roles(["admin"]))?
+    r
+}
+
+priv fn runner_answer_schema() -> Schema {
+    let props: Map<str, Schema> = Map.new()
+    props.insert("answer", Schema.integer())
+    Schema.closed_object(props, ["answer"])
+}
+
+priv fn runner_calls(calls: Vec<ToolCall>) -> ModelTurn {
+    ModelTurn.new("").with_calls(calls)
+}
+
+test "run_agent returns a plain answer with metrics and records the request" {
+    let model = ScriptedModel.new([ModelTurn.new("hello back").with_usage(10, 4)])
+    let book = ProposalBook.new()
+    let config = LoopConfig {
+        system: "be brief",
+        started_at_ms: 1000,
+        ..LoopConfig.new()
+    }
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "hello", config, Policy.new(), 1600)?
+    assert result.status == .Completed
+    assert result.text == "hello back"
+    assert result.structured is .None
+    assert result.proposal_id is .None
+    assert result.receipts.len() == 0
+    assert result.metrics.steps == 1
+    assert result.metrics.model_calls == 1
+    assert result.metrics.tool_calls == 0
+    assert result.metrics.tool_errors == 0
+    assert result.metrics.input_tokens == 10
+    assert result.metrics.output_tokens == 4
+    assert result.metrics.elapsed_ms == 600
+    assert result.messages.len() == 2
+    assert result.messages[0].role == Role.User
+    assert result.messages[1].content == "hello back"
+    let requests = model.requests()
+    assert requests.len() == 1
+    assert requests[0].system == "be brief"
+    assert requests[0].purpose == "chat"
+    assert requests[0].messages.len() == 1
+    assert requests[0].messages[0].content == "hello"
+    assert requests[0].tools.len() == 4
+}
+
+test "run_agent executes one read tool and feeds the result back to the model" {
+    let model = ScriptedModel.new([
+        ModelTurn.new("").with_calls([ToolCall.new("c1", "echo", "{\"q\":\"hi\"}")]).with_usage(10, 5),
+        ModelTurn.new("done").with_usage(20, 7),
+    ])
+    let book = ProposalBook.new()
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "go", LoopConfig.new(), Policy.new(), 500)?
+    assert result.status == .Completed
+    assert result.text == "done"
+    assert result.metrics.steps == 2
+    assert result.metrics.model_calls == 2
+    assert result.metrics.tool_calls == 1
+    assert result.metrics.tool_errors == 0
+    assert result.metrics.input_tokens == 30
+    assert result.metrics.output_tokens == 12
+    assert result.messages.len() == 3
+    let assistant = result.messages[1].clone()
+    let calls = assistant.tool_calls ?? []
+    let results = assistant.tool_results ?? []
+    assert calls.len() == 1
+    assert results.len() == 1
+    assert results[0].tool_call_id == "c1"
+    assert results[0].output == "{\"q\":\"hi\"}"
+    assert results[0].error is .None
+    let requests = model.requests()
+    assert requests.len() == 2
+    let second_messages = requests[1].messages.clone()
+    assert second_messages.len() == 2
+    assert (second_messages[1].tool_results ?? [])[0].output == "{\"q\":\"hi\"}"
+}
+
+test "run_agent executes multiple tool calls from one turn in order" {
+    let model = ScriptedModel.new([
+        runner_calls([
+            ToolCall.new("c1", "echo", "{\"q\":\"a\"}"),
+            ToolCall.new("c2", "other", "{}"),
+        ]),
+        ModelTurn.new("both done"),
+    ])
+    let book = ProposalBook.new()
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "go", LoopConfig.new(), Policy.new(), 0)?
+    assert result.text == "both done"
+    assert result.metrics.steps == 2
+    assert result.metrics.tool_calls == 2
+    assert result.metrics.tool_errors == 0
+    let results = result.messages[1].tool_results ?? []
+    assert results.len() == 2
+    assert results[0].tool_call_id == "c1"
+    assert results[0].output == "{\"q\":\"a\"}"
+    assert results[1].tool_call_id == "c2"
+    assert results[1].output == "{\"other\":true}"
+}
+
+test "run_agent feeds validation errors back to the model without running the tool" {
+    let model = ScriptedModel.new([
+        runner_calls([ToolCall.new("c1", "echo", "{\"q\":5}")]),
+        ModelTurn.new("recovered"),
+    ])
+    let book = ProposalBook.new()
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "go", LoopConfig.new(), Policy.new(), 0)?
+    assert result.text == "recovered"
+    assert result.metrics.tool_calls == 1
+    assert result.metrics.tool_errors == 1
+    let results = result.messages[1].tool_results ?? []
+    let error = results[0].error ?? ""
+    assert find_opt(error, "Invalid input for tool \"echo\"") == .Some(0)
+    assert find_opt(error, "expected string") is .Some(_)
+    assert results[0].output == "null"
+    let requests = model.requests()
+    assert ((requests[1].messages[1].tool_results ?? [])[0].error ?? "") == error
+}
+
+test "run_agent fails MaxStepsExceeded when the model keeps calling tools" {
+    let model = ScriptedModel.new([
+        runner_calls([ToolCall.new("c1", "echo", "{\"q\":\"a\"}")]),
+        runner_calls([ToolCall.new("c2", "echo", "{\"q\":\"b\"}")]),
+        ModelTurn.new("never reached"),
+    ])
+    let book = ProposalBook.new()
+    let policy = Policy.new().with_budgets(Budget.new().with_max_steps(2))
+    let outcome = try {
+        let _ = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "go", LoopConfig.new(), policy, 0)?
+        "ok"
+    } catch {
+        AgentError.MaxStepsExceeded => "max-steps"
+        _ => ?
+    }
+    assert outcome == "max-steps"
+    assert model.requests().len() == 2
+}
+
+test "run_agent fails BudgetExceeded when token or tool-call budgets are exceeded" {
+    let token_model = ScriptedModel.new([ModelTurn.new("hi").with_usage(80, 30)])
+    let token_book = ProposalBook.new()
+    let token_policy = Policy.new().with_budgets(Budget.new().with_max_tokens(100))
+    let token_outcome = try {
+        let _ = run_agent(mut token_model, runner_tools()?, runner_route_exec, mut token_book, "go", LoopConfig.new(), token_policy, 0)?
+        "ok"
+    } catch {
+        AgentError.BudgetExceeded => "budget"
+        _ => ?
+    }
+    assert token_outcome == "budget"
+    let call_model = ScriptedModel.new([
+        runner_calls([
+            ToolCall.new("c1", "echo", "{\"q\":\"a\"}"),
+            ToolCall.new("c2", "other", "{}"),
+        ]),
+    ])
+    let call_book = ProposalBook.new()
+    let call_policy = Policy.new().with_budgets(Budget.new().with_max_tool_calls(1))
+    let call_outcome = try {
+        let _ = run_agent(mut call_model, runner_tools()?, runner_route_exec, mut call_book, "go", LoopConfig.new(), call_policy, 0)?
+        "ok"
+    } catch {
+        AgentError.BudgetExceeded => "budget"
+        _ => ?
+    }
+    assert call_outcome == "budget"
+}
+
+test "run_agent denies a policy-forbidden tool and reports it to the model" {
+    let model = ScriptedModel.new([
+        runner_calls([ToolCall.new("c1", "secret", "{}")]),
+        ModelTurn.new("denied done"),
+    ])
+    let book = ProposalBook.new()
+    let config = LoopConfig { actor_roles: ["member"], ..LoopConfig.new() }
+    let policy = Policy.new().with_allow_tools(["echo", "other", "send", "secret"])
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "go", config, policy, 0)?
+    assert result.text == "denied done"
+    assert result.metrics.denied_calls == 1
+    assert result.metrics.tool_errors == 1
+    let results = result.messages[1].tool_results ?? []
+    assert results[0].denied
+    assert find_opt(results[0].error ?? "", "not allowed by policy") is .Some(_)
+    assert results[0].output == "{\"denied\":true}"
+}
+
+test "run_agent parks an action proposal, skips later calls and can be approved and executed" {
+    let model = ScriptedModel.new([
+        runner_calls([
+            ToolCall.new("c1", "send", "{\"to\":\"x\"}"),
+            ToolCall.new("c2", "echo", "{\"q\":\"after\"}"),
+        ]),
+    ])
+    let book = ProposalBook.new()
+    let config = LoopConfig {
+        actor_id: "actor-7",
+        tenant_ref: "tenant-t",
+        confirm_ttl_ms: 5000,
+        run_id: "run-x",
+        ..LoopConfig.new()
+    }
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "go", config, Policy.new(), 2000)?
+    assert result.status == .AwaitingConfirmation
+    assert result.proposal_id == .Some("proposal-1")
+    assert result.receipts.len() == 1
+    assert result.receipts[0].proposal_id == "proposal-1"
+    assert result.receipts[0].status == "pending"
+    assert result.metrics.confirmations_requested == 1
+    assert result.metrics.tool_calls == 2
+    assert result.metrics.tool_errors == 1
+    assert book.len() == 1
+    let proposal = book.get("proposal-1") ?? Proposal { id: "", tool_name: "" }
+    assert proposal.status == .Pending
+    assert proposal.tool_name == "send"
+    assert proposal.actor_ref == "actor-7"
+    assert proposal.tenant_ref == "tenant-t"
+    assert proposal.expires_at == 7000
+    assert proposal.arguments == "{\"to\":\"x\"}"
+    let results = result.messages[1].tool_results ?? []
+    assert results.len() == 2
+    assert results[0].error is .None
+    assert find_opt(results[0].output, "proposal-1") is .Some(_)
+    assert results[1].error == .Some(SKIPPED_FOR_CONFIRMATION)
+    assert results[1].tool_call_id == "c2"
+    let subject = ConfirmSubject.new("send", "actor-7", "tenant-t", runner_json("{\"to\":\"x\"}"))
+    let token = sign_confirm_token(subject, "s3cret", 7000)?
+    let _ = book.approve("proposal-1", "person-1", ConfirmProof.new(token, "s3cret"), 2500)?
+    let outcome = book.execute("proposal-1", runner_tools()?, runner_route_exec, 2600)?
+    assert outcome.execution_status == "succeeded"
+    assert outcome.result == .Some("{\"sent\":true}")
+    assert (book.get("proposal-1") ?? proposal.clone()).status == .Executed
+}
+
+test "run_agent proposal can be rejected before execution" {
+    let model = ScriptedModel.new([runner_calls([ToolCall.new("c1", "send", "{}")])])
+    let book = ProposalBook.new()
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "go", LoopConfig.new(), Policy.new(), 100)?
+    assert result.status == .AwaitingConfirmation
+    let proposal_id = result.proposal_id ?? ""
+    let rejected = book.reject(proposal_id, "person-1", "changed my mind", 200)?
+    assert rejected.status == .Rejected
+    let stored = book.outcome(proposal_id) ?? Outcome { proposal_id: "", tool_name: "", decision: "" }
+    assert stored.decision == "rejected"
+    assert find_opt(outcome_text(stored), "was rejected and was not executed") is .Some(_)
+}
+
+test "run_agent accepts structured output reported by the provider" {
+    let model = ScriptedModel.new([
+        ModelTurn.new("The answer is 42").with_usage(5, 3),
+        ModelTurn.new("").with_structured(runner_json("{\"answer\":42}")).with_usage(4, 2),
+    ])
+    let book = ProposalBook.new()
+    let config = LoopConfig.new().with_structured_output(runner_answer_schema())
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "question", config, Policy.new(), 0)?
+    assert result.status == .Completed
+    assert result.text == "The answer is 42"
+    assert result.structured is .Some(_)
+    let value = result.structured ?? std.json.Value.Null
+    assert std.json.encode(value) == "{\"answer\":42}"
+    assert result.metrics.steps == 1
+    assert result.metrics.model_calls == 2
+    assert result.metrics.input_tokens == 9
+    assert result.metrics.output_tokens == 5
+    let last = result.messages[result.messages.len() - 1].clone()
+    assert last.role == .Assistant
+    assert last.content == "The answer is 42"
+    let calls = last.tool_calls ?? []
+    let results = last.tool_results ?? []
+    assert calls[0].id == "structured-run-1"
+    assert calls[0].name == "structured_output"
+    assert results[0].tool_call_id == "structured-run-1"
+    assert results[0].output == "{\"answer\":42}"
+    assert results[0].error is .None
+    let requests = model.requests()
+    assert requests.len() == 2
+    assert requests[1].purpose == "structured"
+    assert requests[1].system == DEFAULT_STRUCTURED_OUTPUT_INSTRUCTION
+    assert requests[1].output_schema is .Some(_)
+    assert requests[1].messages.len() == 2
+    assert requests[1].messages[0].role == Role.User
+    assert requests[1].messages[1].content == "The answer is 42"
+}
+
+test "run_agent extracts structured JSON from text and repairs a rejected attempt" {
+    let model = ScriptedModel.new([
+        ModelTurn.new("seven"),
+        ModelTurn.new("not json at all"),
+        ModelTurn.new("```json\n{\"answer\":7}\n```"),
+    ])
+    let book = ProposalBook.new()
+    let config = LoopConfig.new().with_structured_output(runner_answer_schema())
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "question", config, Policy.new(), 0)?
+    assert result.metrics.steps == 1
+    assert result.metrics.model_calls == 3
+    let value = result.structured ?? std.json.Value.Null
+    assert std.json.encode(value) == "{\"answer\":7}"
+    let requests = model.requests()
+    assert requests.len() == 3
+    assert find_opt(requests[2].system, "previous reply was rejected") is .Some(_)
+    assert find_opt(requests[2].system, "not valid JSON") is .Some(_)
+}
+
+test "run_agent fails StructuredOutput when attempts are exhausted" {
+    let model = ScriptedModel.new([
+        ModelTurn.new("final"),
+        ModelTurn.new("{\"answer\":\"wrong type\"}"),
+        ModelTurn.new("{\"answer\":3.5}"),
+    ])
+    let book = ProposalBook.new()
+    let config = LoopConfig.new().with_structured_output(runner_answer_schema())
+    let outcome = try {
+        let _ = run_agent(mut model, runner_tools()?, runner_route_exec, mut book, "question", config, Policy.new(), 0)?
+        "ok"
+    } catch {
+        AgentError.StructuredOutput => "structured"
+        _ => ?
+    }
+    assert outcome == "structured"
+    assert model.requests().len() == 3
+    let no_repairs = ScriptedModel.new([ModelTurn.new("final"), ModelTurn.new("nope")])
+    let book2 = ProposalBook.new()
+    let config2 = LoopConfig.new().with_structured_output(runner_answer_schema()).with_structured_repairs(0)
+    let outcome2 = try {
+        let _ = run_agent(mut no_repairs, runner_tools()?, runner_route_exec, mut book2, "question", config2, Policy.new(), 0)?
+        "ok"
+    } catch {
+        AgentError.StructuredOutput => "structured"
+        _ => ?
+    }
+    assert outcome2 == "structured"
+    assert no_repairs.requests().len() == 2
+}
+
+test "run_agent surfaces model provider failures and respects transcript history" {
+    let empty = ScriptedModel.new([])
+    let book = ProposalBook.new()
+    let outcome = try {
+        let _ = run_agent(mut empty, runner_tools()?, runner_route_exec, mut book, "go", LoopConfig.new(), Policy.new(), 0)?
+        "ok"
+    } catch {
+        AgentError.Model => "model"
+        _ => ?
+    }
+    assert outcome == "model"
+    let model = ScriptedModel.new([ModelTurn.new("ok")])
+    let book2 = ProposalBook.new()
+    let config = LoopConfig {
+        transcript: [Message.user("earlier"), Message.assistant("previous")],
+        from_transcript: true,
+        ..LoopConfig.new()
+    }
+    let result = run_agent(mut model, runner_tools()?, runner_route_exec, mut book2, "now", config, Policy.new(), 0)?
+    assert result.messages.len() == 4
+    assert result.messages[0].content == "earlier"
+    assert model.requests()[0].messages.len() == 3
+}

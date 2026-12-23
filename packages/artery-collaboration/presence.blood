@@ -1,0 +1,333 @@
+namespace artery.collaboration
+
+/// One live connection in a document's presence roster. Keyed by
+/// `connection_id`, so a user with two tabs appears twice, each tab with its
+/// own cursor/selection state. `state_json` is opaque JSON (validated on
+/// write, e.g. `{"cursor":…,"selection":…}`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PresenceMember {
+    pub connection_id: str = ""
+    pub user_id: str = ""
+    @std.Json(omit_empty: true) pub name: Option<str> = .None
+    @std.Json(omit_empty: true) pub avatar_url: Option<str> = .None
+    @std.Json(omit_empty: true) pub state_json: Option<str> = .None
+    pub joined_at: u64 = 0
+    pub last_seen_at: u64 = 0
+}
+
+/// A member joining at `now_ms`.
+pub fn PresenceMember.new(connection_id: str, user_id: str, now_ms: u64) -> PresenceMember {
+    PresenceMember {
+        connection_id: connection_id.clone(),
+        user_id: user_id.clone(),
+        joined_at: now_ms,
+        last_seen_at: now_ms,
+    }
+}
+
+/// Set the display name.
+pub fn PresenceMember.with_name(mut m: PresenceMember, name: str) {
+    m.name = .Some(name.clone())
+}
+
+/// Set the avatar URL.
+pub fn PresenceMember.with_avatar_url(mut m: PresenceMember, avatar_url: str) {
+    m.avatar_url = .Some(avatar_url.clone())
+}
+
+/// Set the cursor/selection state; invalid JSON fails
+/// `CollabError.InvalidPresenceState`.
+pub fn PresenceMember.with_state(mut m: PresenceMember, state_json: str) -> () fails { CollabError } {
+    if !is_valid_json(state_json) {
+        fail CollabError.InvalidPresenceState
+    }
+    m.state_json = .Some(state_json.clone())
+}
+
+/// Whether the lease expired at `now_ms`. A member whose stamp is strictly
+/// older than `now_ms - ttl_ms` is expired (`stampedAt < now - TTL` in the
+/// Redis store); a connection stamped exactly at the cutoff is still active.
+pub fn PresenceMember.is_expired(m: PresenceMember, now_ms: u64, ttl_ms: u64) -> bool {
+    if now_ms > m.last_seen_at {
+        now_ms - m.last_seen_at > ttl_ms
+    } else {
+        false
+    }
+}
+
+/// Inverse of `is_expired`.
+pub fn PresenceMember.is_active(m: PresenceMember, now_ms: u64, ttl_ms: u64) -> bool {
+    !m.is_expired(now_ms, ttl_ms)
+}
+
+priv fn presence_members_of(s: PresenceService, doc_name: str) -> Vec<PresenceMember> {
+    match s.documents.get_cloned(doc_name) {
+        .Some(list) => list,
+        .None => []
+    }
+}
+
+/// In-memory presence roster per document, ported from `PresenceService` and
+/// the Redis store's TTL semantics. Time is always supplied as `now_ms`.
+pub struct PresenceService {
+    documents: Map<str, Vec<PresenceMember>>,
+    pub ttl_ms: u64,
+    pub max_peers: u64
+}
+
+/// Default roster: 60 s lease, 100 active connections per document.
+pub fn PresenceService.new() -> PresenceService {
+    PresenceService {
+        documents: Map.new(),
+        ttl_ms: PRESENCE_DEFAULT_TTL_MS,
+        max_peers: PRESENCE_DEFAULT_MAX_PEERS,
+    }
+}
+
+/// Roster with custom lease and peer cap.
+pub fn PresenceService.with_limits(ttl_ms: u64, max_peers: u64) -> PresenceService {
+    PresenceService {
+        documents: Map.new(),
+        ttl_ms: ttl_ms,
+        max_peers: max_peers,
+    }
+}
+
+/// Join (or refresh) a connection. Joining an existing `connection_id` updates
+/// its metadata and stamp without counting against the cap; a new connection
+/// fails `PeerLimit` when the active roster is full. Expired members do not
+/// count and are replaced.
+pub fn PresenceService.join(
+    mut s: PresenceService,
+    doc_name: str,
+    member: PresenceMember,
+    now_ms: u64,
+) -> PresenceMember fails { CollabError } {
+    if !is_valid_document_name(doc_name) {
+        fail CollabError.InvalidDocumentName
+    }
+    if member.connection_id.trim().is_empty() || member.user_id.trim().is_empty() {
+        fail CollabError.InvalidPeer
+    }
+    match member.state_json.clone() {
+        .Some(state) => {
+            if !is_valid_json(state) {
+                fail CollabError.InvalidPresenceState
+            }
+        }
+        .None => {}
+    }
+
+    let list = presence_members_of(s, doc_name)
+    let idx: Option<u64> = .None
+    for i in 0..list.len() {
+        if idx.is_none() && list[i].connection_id == member.connection_id {
+            idx = .Some(i)
+        }
+    }
+
+    let active_others: u64 = 0
+    for i in 0..list.len() {
+        let is_target = match idx {
+            .Some(t) => t == i,
+            .None => false,
+        }
+        if !is_target && !list[i].is_expired(now_ms, s.ttl_ms) {
+            active_others += 1
+        }
+    }
+    let target_active = match idx {
+        .Some(t) => !list[t].is_expired(now_ms, s.ttl_ms),
+        .None => false,
+    }
+    if !target_active && active_others >= s.max_peers {
+        fail CollabError.PeerLimit
+    }
+
+    let created = PresenceMember {
+        connection_id: member.connection_id.clone(),
+        user_id: member.user_id.clone(),
+        name: member.name.clone(),
+        avatar_url: member.avatar_url.clone(),
+        state_json: member.state_json.clone(),
+        joined_at: now_ms,
+        last_seen_at: now_ms,
+    }
+    match idx {
+        .Some(t) => {
+            created.joined_at = list[t].joined_at
+            list[t] = created.clone()
+        }
+        .None => {
+            list.push(created.clone())
+        }
+    }
+    s.documents.insert(doc_name.clone(), list)
+    created
+}
+
+/// Remove a connection. Returns whether it was present.
+pub fn PresenceService.leave(mut s: PresenceService, doc_name: str, connection_id: str) -> bool {
+    let list = presence_members_of(s, doc_name)
+    let kept: Vec<PresenceMember> = []
+    let removed = false
+    for i in 0..list.len() {
+        if list[i].connection_id == connection_id {
+            removed = true
+        } else {
+            kept.push(list[i].clone())
+        }
+    }
+    if removed {
+        s.documents.insert(doc_name.clone(), kept)
+    }
+    removed
+}
+
+/// Refresh a connection's lease. Returns false when the connection is absent
+/// or already expired; an expired entry is removed.
+pub fn PresenceService.heartbeat(
+    mut s: PresenceService,
+    doc_name: str,
+    connection_id: str,
+    now_ms: u64,
+) -> bool {
+    let list = presence_members_of(s, doc_name)
+    let idx: Option<u64> = .None
+    for i in 0..list.len() {
+        if idx.is_none() && list[i].connection_id == connection_id {
+            idx = .Some(i)
+        }
+    }
+    match idx {
+        .None => false,
+        .Some(t) => {
+            if list[t].is_expired(now_ms, s.ttl_ms) {
+                let kept: Vec<PresenceMember> = []
+                for i in 0..list.len() {
+                    if i != t {
+                        kept.push(list[i].clone())
+                    }
+                }
+                s.documents.insert(doc_name.clone(), kept)
+                false
+            } else {
+                list[t].last_seen_at = now_ms
+                s.documents.insert(doc_name.clone(), list)
+                true
+            }
+        }
+    }
+}
+
+/// Alias of `heartbeat` — touch a live connection's lease.
+pub fn PresenceService.touch(
+    mut s: PresenceService,
+    doc_name: str,
+    connection_id: str,
+    now_ms: u64,
+) -> bool {
+    s.heartbeat(doc_name, connection_id, now_ms)
+}
+
+/// Update the opaque cursor/selection JSON and refresh the lease. Returns
+/// `None` when the connection is absent or expired (removing it if expired).
+pub fn PresenceService.update_state(
+    mut s: PresenceService,
+    doc_name: str,
+    connection_id: str,
+    state_json: str,
+    now_ms: u64,
+) -> Option<PresenceMember> fails { CollabError } {
+    if !is_valid_json(state_json) {
+        fail CollabError.InvalidPresenceState
+    }
+    let list = presence_members_of(s, doc_name)
+    let idx: Option<u64> = .None
+    for i in 0..list.len() {
+        if idx.is_none() && list[i].connection_id == connection_id {
+            idx = .Some(i)
+        }
+    }
+    match idx {
+        .None => .None,
+        .Some(t) => {
+            if list[t].is_expired(now_ms, s.ttl_ms) {
+                let kept: Vec<PresenceMember> = []
+                for i in 0..list.len() {
+                    if i != t {
+                        kept.push(list[i].clone())
+                    }
+                }
+                s.documents.insert(doc_name.clone(), kept)
+                .None
+            } else {
+                list[t].state_json = .Some(state_json.clone())
+                list[t].last_seen_at = now_ms
+                let updated = list[t].clone()
+                s.documents.insert(doc_name.clone(), list)
+                .Some(updated)
+            }
+        }
+    }
+}
+
+/// Active members at `now_ms`; expired entries are filtered out (and left in
+/// place until a mutating call prunes them).
+pub fn PresenceService.list(s: PresenceService, doc_name: str, now_ms: u64) -> Vec<PresenceMember> {
+    let list = presence_members_of(s, doc_name)
+    let active: Vec<PresenceMember> = []
+    for i in 0..list.len() {
+        if !list[i].is_expired(now_ms, s.ttl_ms) {
+            active.push(list[i].clone())
+        }
+    }
+    active
+}
+
+/// One active member by connection id, or `None`.
+pub fn PresenceService.get(
+    s: PresenceService,
+    doc_name: str,
+    connection_id: str,
+    now_ms: u64,
+) -> Option<PresenceMember> {
+    let list = presence_members_of(s, doc_name)
+    for i in 0..list.len() {
+        if list[i].connection_id == connection_id && !list[i].is_expired(now_ms, s.ttl_ms) {
+            return .Some(list[i].clone())
+        }
+    }
+    .None
+}
+
+/// Number of active members at `now_ms`.
+pub fn PresenceService.count_active(s: PresenceService, doc_name: str, now_ms: u64) -> u64 {
+    let list = presence_members_of(s, doc_name)
+    let count: u64 = 0
+    for i in 0..list.len() {
+        if !list[i].is_expired(now_ms, s.ttl_ms) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Remove expired members and return how many were removed.
+pub fn PresenceService.prune(mut s: PresenceService, doc_name: str, now_ms: u64) -> u64 {
+    let list = presence_members_of(s, doc_name)
+    let kept: Vec<PresenceMember> = []
+    let removed: u64 = 0
+    for i in 0..list.len() {
+        if list[i].is_expired(now_ms, s.ttl_ms) {
+            removed += 1
+        } else {
+            kept.push(list[i].clone())
+        }
+    }
+    if removed > 0 {
+        s.documents.insert(doc_name.clone(), kept)
+    }
+    removed
+}

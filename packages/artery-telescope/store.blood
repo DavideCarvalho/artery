@@ -1,0 +1,522 @@
+namespace artery.telescope
+
+/// Built-in entry type constants, mirrored from the TS `EntryType` map. Entry
+/// `entry_type` stays a plain string so custom watcher types keep working.
+pub const TYPE_REQUEST: str = "request"
+pub const TYPE_DIAGNOSTIC: str = "diagnostic"
+pub const TYPE_QUERY: str = "query"
+pub const TYPE_JOB: str = "job"
+pub const TYPE_EXCEPTION: str = "exception"
+pub const TYPE_MAIL: str = "mail"
+pub const TYPE_CACHE: str = "cache"
+pub const TYPE_REDIS: str = "redis"
+pub const TYPE_EVENT: str = "event"
+pub const TYPE_LOG: str = "log"
+pub const TYPE_HTTP_CLIENT: str = "http-client"
+pub const TYPE_PROFILE: str = "profile"
+pub const TYPE_SCHEDULED_TASK: str = "scheduled_task"
+pub const TYPE_CLIENT_EXCEPTION: str = "client_exception"
+pub const TYPE_CPU_PROFILE: str = "cpu_profile"
+pub const TYPE_SPAN: str = "span"
+
+/// Default hard cap of the in-memory store's ring buffer.
+pub const DEFAULT_MAX_ENTRIES: u64 = 1000
+
+/// How far ahead of the clock a supplied `created_at` may be before it is
+/// replaced by `now_ms`.
+pub const MAX_FUTURE_SKEW_MS: u64 = 300000
+
+/// Default page size used by `list_page` when the filter gives none.
+pub const DEFAULT_LIST_PAGE_SIZE: u64 = 50
+
+/// Largest page size the listing endpoint serves.
+pub const MAX_LIST_PAGE_SIZE: u64 = 500
+
+/// Whether `entry_type` is a captured error (server or browser-reported).
+pub fn is_exception_type(entry_type: str) -> bool {
+    entry_type == TYPE_EXCEPTION || entry_type == TYPE_CLIENT_EXCEPTION
+}
+
+/// Whether a string is one of the accepted batch origins.
+pub fn is_batch_origin(value: str) -> bool {
+    value == "http" || value == "queue" || value == "schedule" || value == "cli" || value == "manual"
+}
+
+/// A captured, persisted observability record. `content` is the type-specific
+/// payload serialized as JSON text.
+pub struct Entry {
+    pub id: str
+    pub entry_type: str
+    pub family_hash: Option<str>
+    pub content: str
+    pub tags: Vec<str>
+    pub sequence: u64
+    pub duration_ms: Option<u64>
+    pub origin: str
+    pub trace_id: Option<str>
+    pub created_at: u64
+}
+
+/// What a watcher hands to `store.record` / `telescope.record`. The store fills
+/// in `id`, `sequence`, `created_at` and defaults `origin` to `manual`.
+pub struct RecordInput {
+    pub entry_type: str
+    pub content: str = "null"
+    pub family_hash: Option<str> = .None
+    pub tags: Vec<str> = []
+    pub duration_ms: Option<u64> = .None
+    pub trace_id: Option<str> = .None
+    pub origin: Option<str> = .None
+    pub created_at: Option<u64> = .None
+    pub id: Option<str> = .None
+}
+
+/// A filter for `list`. Every set field is an AND predicate; results are always
+/// newest-first. `page` is 1-based and only applies when `size` is set.
+pub struct EntryFilter {
+    pub entry_type: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub any_tags: Option<Vec<str>> = .None
+    pub family_hash: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub trace_ids: Option<Vec<str>> = .None
+    pub before: Option<u64> = .None
+    pub after: Option<u64> = .None
+    pub search: Option<str> = .None
+    pub page: u64 = 1
+    pub size: Option<u64> = .None
+}
+
+/// The `meta` envelope of `list_page`: `{ page, size, count, hasMore }`, the
+/// telescope listing shape from the Agora conventions.
+@derive(Copy)
+pub struct PageMeta {
+    pub page: u64
+    pub size: u64
+    pub count: u64
+    pub has_more: bool
+}
+
+/// One page of entries plus its pagination metadata.
+pub struct EntryPage {
+    pub data: Vec<Entry>
+    pub meta: PageMeta
+}
+
+/// A `{ key, count }` aggregate for top-N summaries.
+pub struct CountBucket {
+    pub key: str
+    pub count: u64
+}
+
+/// A ranked bucket used internally to keep tie order stable.
+struct RankedBucket {
+    key: str
+    count: u64
+    rank: u64
+}
+
+/// Whether `value` is a valid entry id: 1–255 printable ASCII characters.
+pub fn is_valid_entry_id(value: str) -> bool {
+    if value.len() == 0 || value.len() > 255 { return false }
+    for i in 0..value.len() {
+        let ch: u8 = value.byte(i)
+        if ch < 33 || ch > 126 { return false }
+    }
+    true
+}
+
+/// The `created_at` of a recorded entry: the given time when sane, else `now_ms`.
+pub fn resolve_created_at(value: Option<u64>, now_ms: u64) -> u64 {
+    match value {
+        .Some(at) => {
+            if at > now_ms && at - now_ms > MAX_FUTURE_SKEW_MS { now_ms } else { at }
+        },
+        .None => now_ms,
+    }
+}
+
+/// Resolve an optional origin, defaulting to `manual` (no ambient context here).
+pub fn resolve_origin(value: Option<str>) -> str {
+    match value {
+        .Some(v) => if is_batch_origin(v) { v.clone() } else { "manual" },
+        .None => "manual",
+    }
+}
+
+/// ASCII-lowercase a string (leaves non-ASCII bytes untouched).
+pub fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' { b.push_byte(ch + 32) } else { b.push_byte(ch) }
+    }
+    b.to_str() ?? ""
+}
+
+/// ASCII-uppercase a string.
+pub fn upper_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch >= 'a' && ch <= 'z' { b.push_byte(ch - 32) } else { b.push_byte(ch) }
+    }
+    b.to_str() ?? ""
+}
+
+/// Case-insensitive substring match against the entry's JSON content and tags.
+priv fn matches_search(e: Entry, needle_lower: str) -> bool {
+    for tag in e.tags {
+        if lower_ascii(tag).contains(needle_lower) { return true }
+    }
+    lower_ascii(e.content).contains(needle_lower)
+}
+
+/// Whether an entry passes every predicate in `filter` (paging excluded).
+priv fn entry_matches(e: Entry, filter: EntryFilter, search_lower: Option<str>) -> bool {
+    if filter.entry_type is .Some(want) {
+        if e.entry_type != want { return false }
+    }
+    if filter.tag is .Some(want_tag) {
+        if !e.tags.contains(want_tag.clone()) { return false }
+    }
+    if filter.any_tags is .Some(want_tags) {
+        let hit = for tag in e.tags {
+            if want_tags.contains(tag) {
+                break true
+            }
+        } else { false }
+        if !hit { return false }
+    }
+    if filter.family_hash is .Some(want_family) {
+        match e.family_hash {
+            .Some(have) => if have != want_family { return false },
+            .None => return false,
+        }
+    }
+    if filter.trace_id is .Some(want_trace) {
+        match e.trace_id {
+            .Some(have) => if have != want_trace { return false },
+            .None => return false,
+        }
+    }
+    if filter.trace_ids is .Some(want_traces) {
+        match e.trace_id {
+            .Some(have) => if !want_traces.contains(have) { return false },
+            .None => return false,
+        }
+    }
+    if filter.before is .Some(bound) {
+        if !(e.created_at < bound) { return false }
+    }
+    if filter.after is .Some(bound) {
+        if !(e.created_at > bound) { return false }
+    }
+    if search_lower is .Some(needle) {
+        if !matches_search(e, needle) { return false }
+    }
+    true
+}
+
+/// Bounded in-process ring-buffer store mirroring `InMemoryTelescopeStore`.
+/// Entries stay ordered oldest-first by `created_at`; reads walk newest-first.
+pub struct MemoryStore {
+    entries: Vec<Entry>
+    max_entries: u64
+    next_sequence: u64
+}
+
+/// New store with the default cap of 1000 entries.
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore.with_cap(DEFAULT_MAX_ENTRIES)
+}
+
+/// New store with an explicit hard cap (`0` falls back to 1000, like the TS store).
+pub fn MemoryStore.with_cap(max_entries: u64) -> MemoryStore {
+    let cap: u64 = if max_entries == 0 { DEFAULT_MAX_ENTRIES } else { max_entries }
+    MemoryStore { entries: [], max_entries: cap, next_sequence: 0 }
+}
+
+/// The configured retention cap.
+pub fn MemoryStore.cap(store: MemoryStore) -> u64 {
+    store.max_entries
+}
+
+priv fn store_has_id(store: MemoryStore, id: str) -> bool {
+    for e in store.entries {
+        if e.id == id { return true }
+    }
+    false
+}
+
+priv fn store_generated_id(store: MemoryStore, sequence: u64, created_at: u64) -> str {
+    let base = "tel-${created_at}-${sequence}"
+    if !store_has_id(store, base) { return base }
+    loop (n: u64 = 0) {
+        let candidate = "${base}-${n}"
+        if !store_has_id(store, candidate) { break candidate }
+        continue(n + 1)
+    }
+}
+
+/// Record one input, filling in `id`, `sequence`, `created_at`, `origin`, and
+/// returning the persisted entry. A valid explicit id already stored returns the
+/// existing entry unchanged (a retried send is stored once).
+pub fn MemoryStore.record(mut store: MemoryStore, input: RecordInput, now_ms: u64) -> Entry {
+    let explicit_id: Option<str> = match input.id.clone() {
+        .Some(given) => {
+            if is_valid_entry_id(given) {
+                if store.get(given) is .Some(existing) {
+                    return existing
+                }
+                .Some(given.clone())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let created_at = resolve_created_at(input.created_at, now_ms)
+    let seq = store.next_sequence
+    let id = match explicit_id {
+        .Some(given) => given,
+        .None => store_generated_id(store, seq, created_at),
+    }
+    let entry = Entry {
+        id
+        entry_type: input.entry_type.clone()
+        family_hash: input.family_hash.clone()
+        content: input.content.clone()
+        tags: input.tags.clone()
+        sequence: seq
+        duration_ms: input.duration_ms
+        origin: resolve_origin(input.origin)
+        trace_id: input.trace_id.clone()
+        created_at
+    }
+    let idx: u64 = store.entries.len()
+    for i in 0..store.entries.len() {
+        if store.entries[i].created_at > created_at {
+            idx = i
+            break
+        }
+    }
+    store.next_sequence += 1
+    store.entries.insert(idx, entry.clone()) ?? ()
+    if store.entries.len() > store.max_entries {
+        let excess: u64 = store.entries.len() - store.max_entries
+        store.entries.drop_front(excess)
+    }
+    entry
+}
+
+/// Fetch a single entry by id.
+pub fn MemoryStore.get(store: MemoryStore, id: str) -> Option<Entry> {
+    for e in store.entries {
+        if e.id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Alias of `get`, matching the task's "find by id" wording.
+pub fn MemoryStore.find(store: MemoryStore, id: str) -> Option<Entry> {
+    store.get(id)
+}
+
+/// Whether an entry with `id` is stored.
+pub fn MemoryStore.contains(store: MemoryStore, id: str) -> bool {
+    store_has_id(store, id)
+}
+
+/// All matching entries newest-first, paging applied, exactly like TS `list`.
+pub fn MemoryStore.list(store: MemoryStore, filter: EntryFilter) -> Vec<Entry> {
+    let results: Vec<Entry> = []
+    let search_lower: Option<str> = match filter.search {
+        .Some(s) => .Some(lower_ascii(s)),
+        .None => .None,
+    }
+    let size: Option<u64> = match filter.size {
+        .Some(s) if s > 0 => .Some(s),
+        _ => .None,
+    }
+    let resolved_page: u64 = if filter.page == 0 { 1 } else { filter.page }
+    let to_skip: u64 = match size {
+        .Some(s) => (resolved_page - 1) * s,
+        .None => 0,
+    }
+    let n: u64 = store.entries.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let entry = store.entries[i]
+        if !entry_matches(entry, filter, search_lower) { continue }
+        if to_skip > 0 {
+            to_skip -= 1
+            continue
+        }
+        results.push(entry.clone())
+        if size is .Some(s) && results.len() >= s { break }
+    }
+    results
+}
+
+/// All matches newest-first with no paging applied.
+priv fn collect_matches(store: MemoryStore, filter: EntryFilter) -> Vec<Entry> {
+    let results: Vec<Entry> = []
+    let search_lower: Option<str> = match filter.search {
+        .Some(s) => .Some(lower_ascii(s)),
+        .None => .None,
+    }
+    let n: u64 = store.entries.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let entry = store.entries[i]
+        if entry_matches(entry, filter, search_lower) {
+            results.push(entry.clone())
+        }
+    }
+    results
+}
+
+/// List entries with the `{ data, meta: { page, size, count, has_more } }`
+/// envelope. `page` is 1-based (clamped to >= 1); `size` defaults to 50 and is
+/// clamped to 500.
+pub fn MemoryStore.list_page(store: MemoryStore, filter: EntryFilter) -> EntryPage {
+    let page: u64 = if filter.page == 0 { 1 } else { filter.page }
+    let raw_size: u64 = match filter.size {
+        .Some(s) if s > 0 => s,
+        _ => DEFAULT_LIST_PAGE_SIZE,
+    }
+    let size: u64 = if raw_size > MAX_LIST_PAGE_SIZE { MAX_LIST_PAGE_SIZE } else { raw_size }
+    let all = collect_matches(store, filter)
+    let total: u64 = all.len()
+    let offset: u64 = (page - 1) * size
+    let data: Vec<Entry> = []
+    if offset < total {
+        let end: u64 = if offset + size < total { offset + size } else { total }
+        for i in offset..end {
+            data.push(all[i].clone())
+        }
+    }
+    let count: u64 = data.len()
+    let has_more: bool = offset + count < total
+    EntryPage { data, meta: PageMeta { page, size, count, has_more } }
+}
+
+/// Every entry recorded under a trace id, ordered chronologically (oldest
+/// first, ties by sequence). TS `byTrace` is newest-first; see README.
+pub fn MemoryStore.by_trace(store: MemoryStore, trace_id: str) -> Vec<Entry> {
+    let filter = EntryFilter { trace_id: .Some(trace_id.clone()) }
+    let out = store.list(filter)
+    out.reverse()
+    out
+}
+
+/// Busiest `family_hash` values, most entries first; ties go to the family seen
+/// most recently (newest-first scan order). Optional type and `since_ms`
+/// (inclusive lower bound on `created_at`).
+pub fn MemoryStore.top_families(
+    store: MemoryStore,
+    limit: u64,
+    type_filter: Option<str>,
+    since_ms: Option<u64>,
+) -> Vec<CountBucket> {
+    let ranked: Vec<RankedBucket> = []
+    let n: u64 = store.entries.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let entry = store.entries[i]
+        if type_filter is .Some(want) && entry.entry_type != want { continue }
+        if since_ms is .Some(since) && entry.created_at < since { continue }
+        let key: str = match entry.family_hash {
+            .Some(f) if !f.is_empty() => f.clone(),
+            _ => continue,
+        }
+        let found = for b in mut ranked {
+            if b.key == key {
+                b.count += 1
+                break true
+            }
+        } else { false }
+        if !found {
+            ranked.push(RankedBucket { key, count: 1, rank: ranked.len() })
+        }
+    }
+    ranked.sort_by { a, b => b.count.cmp(a.count) }
+    let out: Vec<CountBucket> = []
+    let cap: u64 = if ranked.len() < limit { ranked.len() } else { limit }
+    for i in 0..cap {
+        out.push(CountBucket { key: ranked[i].key.clone(), count: ranked[i].count })
+    }
+    out
+}
+
+/// Most common tags across stored entries, ties in newest-first scan order.
+/// Optional prefix and inclusive `since_ms`.
+pub fn MemoryStore.top_tags(
+    store: MemoryStore,
+    limit: u64,
+    prefix: Option<str>,
+    since_ms: Option<u64>,
+) -> Vec<CountBucket> {
+    let ranked: Vec<RankedBucket> = []
+    let n: u64 = store.entries.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let entry = store.entries[i]
+        if since_ms is .Some(since) && entry.created_at < since { continue }
+        for tag in entry.tags {
+            if prefix is .Some(p) && !tag.starts_with(p) { continue }
+            let found = for b in mut ranked {
+                if b.key == tag {
+                    b.count += 1
+                    break true
+                }
+            } else { false }
+            if !found {
+                ranked.push(RankedBucket { key: tag.clone(), count: 1, rank: ranked.len() })
+            }
+        }
+    }
+    ranked.sort_by { a, b => b.count.cmp(a.count) }
+    let out: Vec<CountBucket> = []
+    let cap: u64 = if ranked.len() < limit { ranked.len() } else { limit }
+    for i in 0..cap {
+        out.push(CountBucket { key: ranked[i].key.clone(), count: ranked[i].count })
+    }
+    out
+}
+
+/// Total number of stored entries.
+pub fn MemoryStore.count(store: MemoryStore) -> u64 {
+    store.entries.len()
+}
+
+/// Delete entries older than `older_than`; when `keep_last` is set, the newest N
+/// of the doomed entries are retained. Returns the number deleted.
+pub fn MemoryStore.prune(mut store: MemoryStore, older_than: u64, keep_last: Option<u64>) -> u64 {
+    let doomed: u64 = 0
+    for e in store.entries {
+        if e.created_at < older_than { doomed += 1 }
+    }
+    let retained_doomed: u64 = match keep_last {
+        .Some(k) => if k < doomed { k } else { doomed },
+        .None => 0,
+    }
+    let to_delete: u64 = doomed - retained_doomed
+    if to_delete == 0 { return 0 }
+    let kept: Vec<Entry> = []
+    for i in to_delete..store.entries.len() {
+        kept.push(store.entries[i].clone())
+    }
+    store.entries = kept
+    to_delete
+}
+
+/// Delete every stored entry (the sequence counter keeps climbing, like TS).
+pub fn MemoryStore.clear(mut store: MemoryStore) {
+    store.entries.clear()
+}

@@ -1,0 +1,162 @@
+#!/usr/bin/env node
+// Vendors the Artery module READMEs into content/framework/modules/ and
+// presents each one as a built-in module page.
+// Usage: node sync-content.mjs   (from the repo root or from site/)
+// The framework repo defaults to the parent directory of site/; override with
+// FRAMEWORK_REPO.
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = dirname(fileURLToPath(import.meta.url))
+const frameworkRepo = process.env.FRAMEWORK_REPO || resolve(root, '..')
+
+const moduleDir = join(root, 'content', 'framework', 'modules')
+mkdirSync(moduleDir, { recursive: true })
+
+// ---- Built-in framework modules ----------------------------------------------
+// The order here is the order shown in the docs sidebar.
+const modules = [
+  // Core
+  { id: 'context',   folder: 'artery-context',         title: 'Context',          group: 'Core',                  ns: 'artery.context',         blurb: 'Request-scoped values, baggage and W3C trace parents.' },
+  { id: 'config',    folder: 'artery-config',          title: 'Config',           group: 'Core',                  ns: 'artery.config',          blurb: 'Central configuration with masking, versioning and diffs.' },
+  { id: 'flags',     folder: 'artery-flags',           title: 'Flags',            group: 'Core',                  ns: 'artery.flags',           blurb: 'Feature flags, targeting rules, rollouts and evaluations.' },
+  { id: 'authz',     folder: 'artery-authz',           title: 'Authorization',    group: 'Core',                  ns: 'artery.authz',           blurb: 'Roles, capabilities, policy evaluation and decision cache.' },
+  { id: 'filter',    folder: 'artery-filter',          title: 'Filter',           group: 'Core',                  ns: 'artery.filter',          blurb: 'Typed queries and list filters with pagination.' },
+  // Resilience & state
+  { id: 'cache',     folder: 'artery-cache',           title: 'Cache',            group: 'Resilience & state',    ns: 'artery.cache',           blurb: 'In-memory cache with tags, TTL and stampede-safe gets.' },
+  { id: 'lock',      folder: 'artery-lock',            title: 'Lock',             group: 'Resilience & state',    ns: 'artery.lock',            blurb: 'Named mutexes and leases with TTL and ownership tokens.' },
+  { id: 'limiter',   folder: 'artery-limiter',         title: 'Rate limiter',     group: 'Resilience & state',    ns: 'artery.limiter',         blurb: 'Fixed-window limits, penalties and multi-limiters.' },
+  { id: 'session',   folder: 'artery-session',         title: 'Session',          group: 'Resilience & state',    ns: 'artery.session',         blurb: 'Session store, rotation, flash data and cookie binding.' },
+  { id: 'resilience',folder: 'artery-resilience',      title: 'Resilience',       group: 'Resilience & state',    ns: 'artery.resilience',      blurb: 'Retry with backoff, circuit breakers, timeouts and bulkheads.' },
+  { id: 'durable',   folder: 'artery-durable',         title: 'Durable workflows',group: 'Resilience & state',    ns: 'artery.durable',         blurb: 'Replayable steps, signals, timers and scheduled runs.' },
+  // Web
+  { id: 'http',      folder: 'artery-http',            title: 'HTTP',             group: 'Web',                   ns: 'artery.http',            blurb: 'Router, request, response and cookies.' },
+  // Security
+  { id: 'hash',      folder: 'artery-hash',            title: 'Hash',             group: 'Security',              ns: 'artery.hash',            blurb: 'Password hashing, verification and rehash checks.' },
+  { id: 'encryption',folder: 'artery-encryption',      title: 'Encryption',       group: 'Security',              ns: 'artery.encryption',      blurb: 'Authenticated encryption with key rotation.' },
+  { id: 'crypto',    folder: 'artery-crypto',          title: 'Crypto',           group: 'Security',              ns: 'artery.crypto',          blurb: 'Versioned keys, encrypt/sign/HMAC and sealed envelopes.' },
+  { id: 'authkit',   folder: 'artery-authkit',         title: 'AuthKit',          group: 'Security',              ns: 'artery.authkit',         blurb: 'Personal access tokens, PKCE, password policy and lockout.' },
+  // Observability
+  { id: 'events',    folder: 'artery-diagnostics',     title: 'Events & diagnostics', group: 'Observability',     ns: 'artery.diagnostics',     blurb: 'The built-in event bus every module publishes to.' },
+  { id: 'telescope', folder: 'artery-telescope',       title: 'Telescope',        group: 'Observability',         ns: 'artery.telescope',       blurb: 'Entry store, sampling, redaction, fingerprints and alerts.' },
+  { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', group: 'Observability', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
+  // Product
+  { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Money, customers, subscriptions, invoices and webhooks.' },
+  { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Collections, disks, conversions and attachments.' },
+  { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              group: 'Product',               ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
+  // Realtime
+  { id: 'collaboration', folder: 'artery-collaboration', title: 'Collaboration',  group: 'Realtime',              ns: 'artery.collaboration',   blurb: 'Documents, access rules, versions, comments and presence.' },
+  // Agent
+  { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'Agent',                 ns: 'artery.agent',           blurb: 'Tool registry, agent loop, governance and guardrails.' },
+  // Ops
+  { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },
+]
+
+// ---------------------------------------------------------------------------
+// Docs presentation: every module page reads as a built-in Artery module.
+// The READMEs in the workspace keep the full port provenance; the public docs
+// page drops the "port of X" preface and keeps the substance (API, behaviour,
+// design notes, deliberate omissions, tests).
+// ---------------------------------------------------------------------------
+function presentAsBuiltIn(body, m) {
+  const firstH2 = body.search(/^##\s+/m)
+  const preface = firstH2 === -1 ? body : body.slice(0, firstH2)
+  let rest = firstH2 === -1 ? '' : body.slice(firstH2)
+
+  // Keep any blockquote callouts from the preface (for example the crypto warning).
+  const callouts = preface
+    .split('\n')
+    .filter((line) => line.startsWith('>'))
+    .join('\n')
+    .trim()
+
+  const pkgDir = join(frameworkRepo, 'packages', m.folder)
+  let layout = 'The module lives in the `' + m.folder + '` package of the Artery source tree.'
+  if (existsSync(pkgDir)) {
+    const files = readdirSync(pkgDir)
+      .filter((f) => f.endsWith('.blood') && f !== 'package.blood')
+      .sort()
+    const tests = files.filter((f) => f.includes('test'))
+    const impl = files.filter((f) => !f.includes('test'))
+    if (impl.length || tests.length) {
+      const parts = []
+      if (impl.length) parts.push('implementation in ' + impl.map((f) => '`' + f + '`').join(', '))
+      if (tests.length) parts.push('tests in ' + tests.map((f) => '`' + f + '`').join(', '))
+      layout = 'Package `' + m.folder + '` (' + parts.join('; ') + ').'
+    }
+  }
+
+  const intro = [
+    '> **Built into Artery.** `' + m.ns + '` is not a separate library to install or version: it ships inside Artery, the framework for Blood. ' + m.blurb,
+    '',
+    callouts,
+    callouts ? '' : null,
+    'Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module\'s contracts.',
+    '',
+  ].filter((x) => x !== null).join('\n')
+
+  const renames = [
+    [/^##\s+(Source|Files|Package)\b.*$/i, '## Module layout'],
+    [/^##\s+(Ported API|What was ported|TypeScript → Blood API|Public API \(condensed signatures\)|API overview|Public API summary)\s*$/i, '## Public API'],
+    [/^##\s+(Behaviour notes|Behaviour|Semantics|Behaviour and semantics)\s*$/i, '## Behaviour'],
+    [/^##\s+(Design notes|Design choices.*|Behaviour notes and deviations.*|Behavior notes|Notable behaviours)\s*$/i, '## Design choices'],
+    [/^##\s+.*omission.*$/i, '## Deliberately left out'],
+    [/^##\s+.*\bomitted\b.*$/i, '## Deliberately left out'],
+    [/^##\s+(Left out.*|Out of scope.*)\s*$/i, '## Deliberately left out'],
+    [/^##\s+Primitives ported\s*$/i, "## What's inside"],
+    [/^##\s+(Tests|Testing|Quick test commands|Test coverage|Verification)\s*$/i, '## Tests'],
+  ]
+
+  const lines = rest.split('\n')
+  const out = [intro]
+  let skippingLayout = false
+  for (const line of lines) {
+    const isH2 = /^##\s+/.test(line)
+    if (skippingLayout) {
+      if (isH2) skippingLayout = false
+      else continue
+    }
+    if (isH2) {
+      let renamed = line.trim()
+      let isLayout = false
+      for (const [re, to] of renames) {
+        if (re.test(line.trim())) {
+          renamed = to
+          if (to === '## Module layout') isLayout = true
+          break
+        }
+      }
+      out.push(renamed)
+      if (isLayout) {
+        out.push('')
+        out.push(layout)
+        out.push('')
+        skippingLayout = true
+      }
+      continue
+    }
+    out.push(line)
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n'
+}
+
+const index = []
+for (const m of modules) {
+  const readme = join(frameworkRepo, 'packages', m.folder, 'README.md')
+  if (!existsSync(readme)) { console.warn('missing module README:', m.folder); continue }
+  const md = readFileSync(readme, 'utf8')
+  let body = md.replace(/\r\n/g, '\n')
+  // Strip the package title; the docs page provides its own header.
+  const titleMatch = body.match(/^#\s+(.+)\n/)
+  if (titleMatch) body = body.replace(/^#\s+.+\n/, '')
+  body = presentAsBuiltIn(body, m)
+  // Rewrite local absolute source paths to plain code text.
+  body = body.replace(/`\/home\/dudousxd\/personal\/oss\/adonis\/([^`]+)`/g, '`$1`')
+  body = body.replace(/`\/home\/dudousxd\/personal\/oss\/adonis-blood\/([^`]+)`/g, '`$1`')
+  const out = join(moduleDir, `${m.id}.md`)
+  writeFileSync(out, body)
+  index.push({ id: m.id, title: m.title, group: m.group, ns: m.ns, blurb: m.blurb })
+}
+writeFileSync(join(moduleDir, 'index.json'), JSON.stringify(index, null, 2) + '\n')
+console.log(`synced ${index.length} built-in modules -> ${resolve(moduleDir)}`)

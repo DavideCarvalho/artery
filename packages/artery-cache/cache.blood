@@ -1,0 +1,871 @@
+namespace artery.cache
+
+/// Default key prefix, matching `BentoCacheOptions.prefix` (`"bentocache"`).
+pub const DEFAULT_PREFIX: str = "bentocache"
+
+/// Default memory-driver capacity, matching `MemoryConfig.maxItems`.
+pub const DEFAULT_MAX_ITEMS: u64 = 1000
+
+/// Failures raised while configuring a `Manager`.
+@derive(Copy, Eq, Show)
+pub enum CacheError {
+    BadConfig
+}
+
+/// One entry passed to `Cache.mset`. Omitted `ttl_ms`/`tags` mean "forever" and "no tags".
+pub struct SetEntry {
+    pub key: str
+    pub value: str
+    pub ttl_ms: Option<u64> = .None
+    pub tags: Vec<str> = []
+}
+
+/// Configuration for `Manager.with_config`, mirroring `defineConfig({ default, stores })`.
+/// `stores` must be non-empty and contain `default_store`, otherwise `CacheError.BadConfig`.
+pub struct ManagerConfig {
+    pub stores: Vec<str>
+    pub default_store: str = "memory"
+    pub prefix: str = "bentocache"
+    pub max_items: u64 = 1000
+}
+
+/// Point-in-time counters for a cache view. `entries` counts live entries whose key
+/// falls in this view's namespace; `evictions` is the store-wide capacity-eviction count.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub entries: u64
+    pub evictions: u64
+    pub max_items: u64
+}
+
+/// A stored cache entry. `prefix` records the namespace view that stored it so tag
+/// links can be unlinked even when another view evicts or prunes the entry.
+priv struct Entry {
+    value: Vec<u8>
+    prefix: str
+    expires_at: Option<u64>
+    tags: Vec<str>
+}
+
+/// Shared state behind every handle of one cache store. Entries live in an insertion-ordered
+/// map used as an LRU list: front = least recently used, back = most recently used.
+/// `tag_index` maps a scoped tag slot (`"<prefix len>:<prefix>:<tag>"`) to the full keys
+/// carrying that tag inside that exact namespace prefix.
+priv struct Store {
+    entries: std.OrderedMap<str, Entry>
+    tag_index: std.Map<str, std.Set<str>>
+    max_items: u64
+    evictions: u64
+}
+
+/// A cache handle scoped to a namespace prefix. Handles sharing one store are created
+/// by `Cache.namespace` and `Manager.use`. Linear because it owns a shared handle:
+/// release it with `Cache.release`.
+pub linear struct Cache {
+    inner: std.sync.Shared<std.sync.Mutex<Store>>
+    prefix: str
+}
+
+priv linear struct NamedStore {
+    name: str
+    cache: Cache
+}
+
+/// A cache manager holding named in-memory stores and a default store. Mirrors
+/// `BentoCache` (`use(name)` plus the cache facade on the default store). Linear:
+/// release it with `Manager.release` (which releases every store handle).
+pub linear struct Manager {
+    stores: Vec<NamedStore>
+    default_name: str
+}
+
+// ---------------------------------------------------------------------------
+// Key, prefix and expiry helpers
+// ---------------------------------------------------------------------------
+
+/// Strip trailing colons, matching `BaseDriver.#sanitizePrefix`.
+priv fn sanitize_prefix(prefix: str) -> str {
+    let end: u64 = loop (i: u64 = prefix.len()) {
+        if i == 0 { break 0 }
+        if prefix.byte(i - 1) != ':' { break i }
+        continue(i - 1)
+    }
+    if end == prefix.len() {
+        prefix.clone()
+    } else {
+        let sb: [u8] = prefix
+        std.text.from_utf8_lossy(sb[0..end])
+    }
+}
+
+/// Full physical key: `"<prefix>:<key>"`, or `key` alone when the prefix is empty.
+priv fn prefixed_key(prefix: str, key: str) -> str {
+    if prefix.is_empty() { key.clone() } else { "$prefix:$key" }
+}
+
+/// Whether a full key belongs to the given view prefix (the view itself and any nested
+/// namespace, matching the memory driver's `key.startsWith(prefix + ":")` clear check).
+priv fn key_in_view(key: str, prefix: str) -> bool {
+    if prefix.is_empty() { return true }
+    let head = "$prefix:"
+    key.starts_with(head)
+}
+
+/// Expiry boundary: an entry is expired once `now_ms >= expires_at`, so a TTL of 0
+/// expires at the very instant it is written.
+priv fn expired_at(expires_at: Option<u64>, now_ms: u64) -> bool {
+    match expires_at {
+        .Some(at) => now_ms >= at
+        .None => false
+    }
+}
+
+priv fn expired(entry: Entry, now_ms: u64) -> bool {
+    expired_at(entry.expires_at, now_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Tag index helpers
+// ---------------------------------------------------------------------------
+
+/// Scoped tag slot: the prefix length makes the encoding unambiguous for any prefix/tag text.
+priv fn tag_slot(prefix: str, tag: str) -> str {
+    "${prefix.len()}:$prefix:$tag"
+}
+
+priv fn tag_add(mut s: Store, prefix: str, tag: str, full: str) {
+    let slot = tag_slot(prefix, tag)
+    let keys: std.Set<str> = match s.tag_index.remove(slot) {
+        .Some(existing) => existing
+        .None => std.Set.new<str>()
+    }
+    let _ = keys.insert(full.clone())
+    s.tag_index.insert(slot, keys)
+}
+
+priv fn tag_unlink(mut s: Store, prefix: str, tag: str, full: str) {
+    let slot = tag_slot(prefix, tag)
+    match s.tag_index.remove(slot) {
+        .Some(keys) => {
+            let _ = keys.remove(full)
+            if keys.len() > 0 { s.tag_index.insert(slot, keys) }
+        }
+        .None => ()
+    }
+}
+
+/// Unlink every tag of `entry` and hand the entry back (so callers can read its value).
+priv fn unlink_entry_tags(mut s: Store, full: str, move entry: Entry) -> Entry {
+    for tag in entry.tags {
+        tag_unlink(mut s, entry.prefix, tag, full)
+    }
+    entry
+}
+
+// ---------------------------------------------------------------------------
+// Store operations (callers hold the store mutex)
+// ---------------------------------------------------------------------------
+
+/// Remove a full key and clean up its tag links. Returns the removed entry.
+priv fn remove_full(mut s: Store, full: str) -> Option<Entry> {
+    let found = s.entries.remove(full)
+    match move found {
+        .Some(entry) => .Some(unlink_entry_tags(mut s, full, move entry)),
+        .None => .None
+    }
+}
+
+/// Evict least-recently-used entries until the store fits `max_items` (`0` = unlimited).
+priv fn evict_over_capacity(mut s: Store) {
+    while s.max_items > 0 && s.entries.len() > s.max_items {
+        let oldest: Option<str> = match s.entries.key_view_at(0) {
+            .Some(k) => .Some(k.to_owned()),
+            .None => .None
+        }
+        let .Some(full) = oldest else { break }
+        let _ = remove_full(mut s, full)
+        s.evictions += 1
+    }
+}
+
+/// Insert a new entry at the most-recently-used end, linking its tags, then enforce capacity.
+priv fn put_entry(mut s: Store, move full: str, prefix: str, move value: Vec<u8>, expires_at: Option<u64>, tags: [str]) {
+    let stored_tags: Vec<str> = []
+    for tag in tags {
+        stored_tags.push(tag.clone())
+        tag_add(mut s, prefix, tag, full)
+    }
+    s.entries.insert(move full, Entry { value: move value, prefix: prefix.clone(), expires_at, tags: stored_tags })
+    evict_over_capacity(mut s)
+}
+
+/// Write one key. An existing key is replaced (and moved to the MRU end, with its old tag
+/// links dropped). A TTL of 0 removes any existing entry and stores nothing, because the
+/// new entry is already expired at `now_ms`.
+priv fn store_put(mut s: Store, prefix: str, key: str, move value: Vec<u8>, ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
+    let full = prefixed_key(prefix, key)
+    let _ = remove_full(mut s, full)
+    let zero_ttl = match ttl_ms {
+        .Some(t) => t == 0,
+        .None => false
+    }
+    if zero_ttl { return true }
+    let expires_at: Option<u64> = match ttl_ms {
+        .Some(ttl) => .Some(now_ms.saturating_add(ttl)),
+        .None => .None
+    }
+    put_entry(mut s, move full, prefix, move value, expires_at, tags)
+    true
+}
+
+/// Read a live value and mark the key most-recently-used. An expired entry is dropped
+/// together with its tag links and reported as a miss.
+priv fn store_get_live(mut s: Store, full: str, now_ms: u64) -> Option<Vec<u8>> {
+    let found = s.entries.remove(full)
+    match move found {
+        .Some(entry) => {
+            if expired(entry, now_ms) {
+                let _ = unlink_entry_tags(mut s, full, move entry)
+                Option<Vec<u8>>.None
+            } else {
+                let out = entry.value.clone()
+                s.entries.insert(full.clone(), entry)
+                Option<Vec<u8>>.Some(out)
+            }
+        }
+        .None => Option<Vec<u8>>.None
+    }
+}
+
+/// Whether a live entry exists, marking it most-recently-used like `get` does.
+priv fn store_has_live(mut s: Store, full: str, now_ms: u64) -> bool {
+    let found = s.entries.remove(full)
+    match move found {
+        .Some(entry) => {
+            if expired(entry, now_ms) {
+                let _ = unlink_entry_tags(mut s, full, move entry)
+                false
+            } else {
+                s.entries.insert(full.clone(), entry)
+                true
+            }
+        }
+        .None => false
+    }
+}
+
+/// Delete one key; returns true when a live entry was removed. Expired entries are
+/// removed too, but report false.
+priv fn store_delete(mut s: Store, full: str, now_ms: u64) -> bool {
+    let found = s.entries.remove(full)
+    match move found {
+        .Some(entry) => {
+            let live = !expired(entry, now_ms)
+            let _ = unlink_entry_tags(mut s, full, move entry)
+            live
+        }
+        .None => false
+    }
+}
+
+/// Read and delete one key; returns its bytes only when it was live.
+priv fn store_pull(mut s: Store, full: str, now_ms: u64) -> Option<Vec<u8>> {
+    let found = s.entries.remove(full)
+    match move found {
+        .Some(entry) => {
+            let live = !expired(entry, now_ms)
+            let unlinked = unlink_entry_tags(mut s, full, move entry)
+            if live {
+                let Entry { value, .. } = unlinked
+                Option<Vec<u8>>.Some(value)
+            } else {
+                Option<Vec<u8>>.None
+            }
+        }
+        .None => Option<Vec<u8>>.None
+    }
+}
+
+/// Replace the TTL of a live entry from `now_ms` (`.Some(0)` makes it expire right now).
+/// Marks the key most-recently-used. Dead or missing keys return false.
+priv fn store_touch(mut s: Store, full: str, ttl_ms: Option<u64>, now_ms: u64) -> bool {
+    let found = s.entries.remove(full)
+    match move found {
+        .Some(entry) => {
+            if expired(entry, now_ms) {
+                let _ = unlink_entry_tags(mut s, full, move entry)
+                false
+            } else {
+                let expires_at: Option<u64> = match ttl_ms {
+                    .Some(ttl) => .Some(now_ms.saturating_add(ttl)),
+                    .None => .None
+                }
+                let updated = Entry { expires_at, ..entry }
+                s.entries.insert(full.clone(), updated)
+                true
+            }
+        }
+        .None => false
+    }
+}
+
+/// Remove every entry in this view's namespace (the view prefix plus its nested namespaces),
+/// cleaning up tag links. Returns the number of entries removed.
+priv fn clear_prefix(mut s: Store, prefix: str) -> u64 {
+    let doomed: Vec<str> = []
+    s.entries.for_each(|k: str, _v: Entry| -> () {
+        if key_in_view(k, prefix) { doomed.push(k.clone()) }
+    })
+    let removed: u64 = 0
+    for full in move doomed {
+        if remove_full(mut s, full) is .Some(_) { removed += 1 }
+    }
+    removed
+}
+
+/// Invalidate a tag inside one exact namespace prefix: remove every stored entry linked
+/// to that tag (cleaning its other tag links too). Returns the number of live entries removed.
+priv fn invalidate_tag_in_store(mut s: Store, prefix: str, tag: str, now_ms: u64) -> u64 {
+    let slot = tag_slot(prefix, tag)
+    let removed: u64 = 0
+    match s.tag_index.remove(slot) {
+        .Some(keys) => {
+            let doomed: Vec<str> = []
+            for k in keys.items_view() {
+                doomed.push(k.clone())
+            }
+            for full in move doomed {
+                match remove_full(mut s, full) {
+                    .Some(entry) => {
+                        if !expired(entry, now_ms) { removed += 1 }
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .None => ()
+    }
+    removed
+}
+
+/// Remove every expired entry anywhere in the store, returning how many were removed.
+priv fn prune_in_store(mut s: Store, now_ms: u64) -> u64 {
+    let doomed: Vec<str> = []
+    s.entries.for_each(|k: str, v: Entry| -> () {
+        if expired_at(v.expires_at, now_ms) { doomed.push(k.clone()) }
+    })
+    let removed: u64 = 0
+    for full in move doomed {
+        if remove_full(mut s, full) is .Some(_) { removed += 1 }
+    }
+    removed
+}
+
+/// Count live entries whose full key belongs to the view prefix (does not mutate the store).
+priv fn count_live_in_view(s: Store, prefix: str, now_ms: u64) -> u64 {
+    let count: u64 = 0
+    s.entries.for_each(|k: str, v: Entry| -> () {
+        if key_in_view(k, prefix) && !expired_at(v.expires_at, now_ms) { count += 1 }
+    })
+    count
+}
+
+/// Decode stored bytes as UTF-8; invalid UTF-8 reports `None` (use `get_bytes` for binary data).
+priv fn decode_utf8(bytes: Option<Vec<u8>>) -> Option<str> {
+    match bytes {
+        .Some(v) => {
+            let decoded = try {
+                let s = std.text.from_utf8(v)?
+                Option<str>.Some(s)
+            } catch {
+                std.Malformed { .. } => Option<str>.None
+            }
+            decoded
+        }
+        .None => Option<str>.None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache handle
+// ---------------------------------------------------------------------------
+
+/// Create a cache handle with the default prefix (`"bentocache"`) and capacity (1000).
+pub fn Cache.new() -> Cache {
+    Cache.with_options(DEFAULT_PREFIX, DEFAULT_MAX_ITEMS)
+}
+
+/// Create a cache handle with a custom key prefix (trailing colons stripped; empty means
+/// no prefix) and capacity. `max_items == 0` means unlimited; otherwise the shared store
+/// evicts least-recently-used entries when full.
+pub fn Cache.with_options(prefix: str, max_items: u64) -> Cache {
+    Cache {
+        inner: std.sync.Shared.new_mutex<Store>(Store {
+            entries: std.OrderedMap.new<str, Entry>(),
+            tag_index: std.Map.new<str, std.Set<str>>(),
+            max_items,
+            evictions: 0
+        }),
+        prefix: sanitize_prefix(prefix)
+    }
+}
+
+/// Release this handle. The underlying store is freed when the last handle is released.
+pub fn Cache.release(move c: Cache) {
+    let Cache { inner, .. } = c
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// The namespace prefix of this view ("bentocache" for a fresh cache).
+pub fn Cache.prefix(c: view Cache) -> str {
+    c.prefix.clone()
+}
+
+/// The physical key this view uses for `key` ("<prefix>:<key>").
+pub fn Cache.full_key(c: view Cache, key: str) -> str {
+    prefixed_key(c.prefix, key)
+}
+
+/// Derive a scoped view sharing the same store. Keys are prefixed with `"<prefix>:<name>:"`
+/// and nested namespaces append another segment. Returns a new handle to release.
+pub fn Cache.namespace(c: view Cache, name: str) -> Cache {
+    let next: str = if c.prefix.is_empty() { name.clone() } else { "${c.prefix}:$name" }
+    Cache { inner: std.sync.Shared.share(c.inner), prefix: next }
+}
+
+/// Get a value as UTF-8 text. Missing, expired, or non-UTF-8 entries return `None`.
+/// A hit marks the key most-recently-used.
+pub fn Cache.get(c: view Cache, key: str, now_ms: u64) -> Option<str> {
+    decode_utf8(Cache.get_bytes(c, key, now_ms))
+}
+
+/// Get a value as raw bytes. Missing or expired entries return `None`.
+/// A hit marks the key most-recently-used.
+pub fn Cache.get_bytes(c: view Cache, key: str, now_ms: u64) -> Option<Vec<u8>> {
+    let prefix = c.prefix.clone()
+    let full = prefixed_key(prefix, key)
+    std.sync.Shared.with_mutex<Store, Option<Vec<u8>>>(c.inner, |mut s: Store| -> Option<Vec<u8>> {
+        store_get_live(mut s, full, now_ms)
+    })
+}
+
+/// Store a UTF-8 value with an optional TTL (`None` = forever) and tags, returning true.
+pub fn Cache.set(c: view Cache, key: str, value: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
+    let bytes = std.bytes.of_str(value)
+    Cache.set_bytes(c, key, bytes, ttl_ms, tags, now_ms)
+}
+
+/// Store raw bytes with an optional TTL (`None` = forever) and tags, returning true.
+pub fn Cache.set_bytes(c: view Cache, key: str, value: [u8], ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
+    let prefix = c.prefix.clone()
+    let owned = value.to_vec()
+    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
+        store_put(mut s, prefix, key, move owned, ttl_ms, tags, now_ms)
+    })
+}
+
+/// Store a UTF-8 value with no expiry (mirrors BentoCache `setForever`).
+pub fn Cache.set_forever(c: view Cache, key: str, value: str, tags: [str], now_ms: u64) -> bool {
+    Cache.set(c, key, value, .None, tags, now_ms)
+}
+
+/// Store several entries under one lock. Each entry carries its own TTL and tags.
+/// Returns the number of entries applied.
+pub fn Cache.mset(c: view Cache, entries: [SetEntry], now_ms: u64) -> u64 {
+    let prefix = c.prefix.clone()
+    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
+        let count: u64 = 0
+        for e in entries {
+            let bytes = std.bytes.of_str(e.value)
+            let _ = store_put(mut s, prefix, e.key, move bytes, e.ttl_ms, e.tags, now_ms)
+            count += 1
+        }
+        count
+    })
+}
+
+/// Get several values in input order. Missing, expired, or non-UTF-8 entries are `None`.
+pub fn Cache.mget(c: view Cache, keys: [str], now_ms: u64) -> Vec<Option<str>> {
+    let prefix = c.prefix.clone()
+    std.sync.Shared.with_mutex<Store, Vec<Option<str>>>(c.inner, |mut s: Store| -> Vec<Option<str>> {
+        let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(keys.len())
+        for key in keys {
+            let full = prefixed_key(prefix, key)
+            let bytes = store_get_live(mut s, full, now_ms)
+            out.push(decode_utf8(bytes))
+        }
+        out
+    })
+}
+
+/// Whether a live entry exists for `key`. Marks the key most-recently-used on a hit.
+pub fn Cache.has(c: view Cache, key: str, now_ms: u64) -> bool {
+    let prefix = c.prefix.clone()
+    let full = prefixed_key(prefix, key)
+    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
+        store_has_live(mut s, full, now_ms)
+    })
+}
+
+/// The inverse of `has` (mirrors BentoCache `missing`).
+pub fn Cache.missing(c: view Cache, key: str, now_ms: u64) -> bool {
+    !Cache.has(c, key, now_ms)
+}
+
+/// Get a live value and delete its key in one lock. Returns `None` when missing, expired,
+/// or not valid UTF-8 (the key is removed in every case).
+pub fn Cache.pull(c: view Cache, key: str, now_ms: u64) -> Option<str> {
+    let prefix = c.prefix.clone()
+    let full = prefixed_key(prefix, key)
+    let bytes = std.sync.Shared.with_mutex<Store, Option<Vec<u8>>>(c.inner, |mut s: Store| -> Option<Vec<u8>> {
+        store_pull(mut s, full, now_ms)
+    })
+    decode_utf8(bytes)
+}
+
+/// Delete one key. Returns true when a live entry was removed; missing or expired keys
+/// return false (an expired entry is still cleaned up).
+pub fn Cache.delete(c: view Cache, key: str, now_ms: u64) -> bool {
+    let prefix = c.prefix.clone()
+    let full = prefixed_key(prefix, key)
+    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
+        store_delete(mut s, full, now_ms)
+    })
+}
+
+/// Delete several keys under one lock. Returns the number of live entries removed.
+pub fn Cache.delete_many(c: view Cache, keys: [str], now_ms: u64) -> u64 {
+    let prefix = c.prefix.clone()
+    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
+        let removed: u64 = 0
+        for key in keys {
+            let full = prefixed_key(prefix, key)
+            if store_delete(mut s, full, now_ms) { removed += 1 }
+        }
+        removed
+    })
+}
+
+/// Remove every entry in this view's namespace, including nested namespaces, and clean up
+/// their tag links. Returns the number of stored entries removed.
+pub fn Cache.clear(c: view Cache) -> u64 {
+    let prefix = c.prefix.clone()
+    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
+        clear_prefix(mut s, prefix)
+    })
+}
+
+/// Return the cached value or compute it with `f` and store it under `key` with `ttl_ms`
+/// and `tags`. The factory runs outside the store lock, so it may call the cache; on a
+/// miss it is called once and its result is written with `set` semantics.
+pub fn Cache.get_or_set(c: view Cache, key: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64, f: () -> str) -> str {
+    if Cache.get(c, key, now_ms) is .Some(v) { return v }
+    let computed = f()
+    let _ = Cache.set(c, key, computed, ttl_ms, tags, now_ms)
+    computed
+}
+
+/// Reset a live key's TTL to `ttl_ms` from `now_ms` (and mark it most-recently-used).
+/// Returns false when the key is missing or already expired.
+pub fn Cache.touch(c: view Cache, key: str, ttl_ms: u64, now_ms: u64) -> bool {
+    let prefix = c.prefix.clone()
+    let full = prefixed_key(prefix, key)
+    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
+        store_touch(mut s, full, .Some(ttl_ms), now_ms)
+    })
+}
+
+/// Logically expire a live key right now (mirrors BentoCache `expire`). The entry stays
+/// stored until overwritten, pruned, or lazily removed by a later read. Returns false when
+/// the key was missing or already expired.
+pub fn Cache.expire(c: view Cache, key: str, now_ms: u64) -> bool {
+    let prefix = c.prefix.clone()
+    let full = prefixed_key(prefix, key)
+    std.sync.Shared.with_mutex<Store, bool>(c.inner, |mut s: Store| -> bool {
+        store_touch(mut s, full, .Some(0), now_ms)
+    })
+}
+
+/// Invalidate a tag in this view's namespace: every entry stored by this exact namespace
+/// view carrying the tag is removed (other tags of those entries are unlinked too). Tags
+/// are isolated per namespace prefix, like BentoCache's namespaced tag keys, so this does
+/// not touch entries set through other views (including nested namespaces). Returns the
+/// number of live entries removed.
+pub fn Cache.delete_by_tag(c: view Cache, tag: str, now_ms: u64) -> u64 {
+    let prefix = c.prefix.clone()
+    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
+        invalidate_tag_in_store(mut s, prefix, tag, now_ms)
+    })
+}
+
+/// Alias of `delete_by_tag`.
+pub fn Cache.invalidate_tag(c: view Cache, tag: str, now_ms: u64) -> u64 {
+    Cache.delete_by_tag(c, tag, now_ms)
+}
+
+/// Remove every expired entry in the whole store (all namespaces), cleaning tag links.
+/// Returns the number of entries removed.
+pub fn Cache.prune(c: view Cache, now_ms: u64) -> u64 {
+    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
+        prune_in_store(mut s, now_ms)
+    })
+}
+
+/// Number of live entries in this view's namespace (the view and nested namespaces).
+pub fn Cache.len(c: view Cache, now_ms: u64) -> u64 {
+    let prefix = c.prefix.clone()
+    std.sync.Shared.with_mutex<Store, u64>(c.inner, |mut s: Store| -> u64 {
+        count_live_in_view(s, prefix, now_ms)
+    })
+}
+
+/// Whether this view's namespace has no live entries.
+pub fn Cache.is_empty(c: view Cache, now_ms: u64) -> bool {
+    Cache.len(c, now_ms) == 0
+}
+
+/// Snapshot counters: live entries in this view, plus the store-wide eviction count and
+/// configured capacity.
+pub fn Cache.stats(c: view Cache, now_ms: u64) -> Stats {
+    let prefix = c.prefix.clone()
+    std.sync.Shared.with_mutex<Store, Stats>(c.inner, |mut s: Store| -> Stats {
+        let entries = count_live_in_view(s, prefix, now_ms)
+        Stats { entries, evictions: s.evictions, max_items: s.max_items }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Manager
+// ---------------------------------------------------------------------------
+
+/// Build a manager holding one in-memory store per unique name, all sharing the given
+/// prefix and capacity. The default store name is kept even if it appears in `names`.
+priv fn manager_build(prefix: str, move names: Vec<str>, default_name: str, max_items: u64) -> Manager {
+    let stores: Vec<NamedStore> = Vec.new_linear<NamedStore>()
+    let seen: Vec<str> = []
+    for name in move names {
+        if !seen.contains(name) {
+            seen.push(name.clone())
+            stores.push_linear(NamedStore { name: name.clone(), cache: Cache.with_options(prefix, max_items) })
+        }
+    }
+    Manager { stores, default_name: default_name.clone() }
+}
+
+/// Create a manager with a single memory store named `"memory"` as its default.
+pub fn Manager.new() -> Manager {
+    let names: Vec<str> = ["memory"]
+    manager_build(DEFAULT_PREFIX, move names, "memory", DEFAULT_MAX_ITEMS)
+}
+
+/// Create a manager from configuration. Fails `CacheError.BadConfig` when `stores` is empty
+/// or does not contain `default_store`. Duplicate store names are ignored.
+pub fn Manager.with_config(move config: ManagerConfig) -> Manager fails { CacheError } {
+    let ManagerConfig { stores, default_store, prefix, max_items } = config
+    if stores.is_empty() { fail CacheError.BadConfig }
+    if !stores.contains(default_store) { fail CacheError.BadConfig }
+    manager_build(prefix, move stores, default_store, max_items)
+}
+
+/// Release every store handle owned by the manager.
+pub fn Manager.release(move m: Manager) {
+    let Manager { stores, .. } = m
+    Vec.drain_with<NamedStore>(move stores, |move ns: NamedStore| {
+        let NamedStore { cache, .. } = ns
+        Cache.release(move cache)
+    })
+}
+
+/// Name of the default store.
+pub fn Manager.default_store_name(m: Manager) -> str {
+    m.default_name.clone()
+}
+
+/// Names of the registered stores, in configuration order.
+pub fn Manager.store_names(m: Manager) -> Vec<str> {
+    let out: Vec<str> = []
+    for ns in m.stores.view_linear() {
+        out.push(ns.name.clone())
+    }
+    out
+}
+
+/// Borrow the handle of a named store; `None` when no store has that name.
+pub fn Manager.use(m: Manager, name: str) -> Option<view Cache> {
+    let all: [NamedStore] = m.stores.view_linear()
+    for i in 0..all.len() {
+        if all[i].name == name { return .Some(all[i].cache) }
+    }
+    .None
+}
+
+/// Derive a scoped view of the default store (mirrors `cache.namespace(...)` on BentoCache).
+/// Returns a new handle to release with `Cache.release`.
+pub fn Manager.namespace(m: Manager, name: str) -> Option<Cache> {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => .Some(Cache.namespace(c, name)),
+        .None => .None
+    }
+}
+
+/// Clear every store, returning the total number of entries removed.
+pub fn Manager.clear_all(m: Manager) -> u64 {
+    let total: u64 = 0
+    let all: [NamedStore] = m.stores.view_linear()
+    for i in 0..all.len() {
+        total += Cache.clear(all[i].cache)
+    }
+    total
+}
+
+/// `Cache.get` on the default store.
+pub fn Manager.get(m: Manager, key: str, now_ms: u64) -> Option<str> {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.get(c, key, now_ms),
+        .None => .None
+    }
+}
+
+/// `Cache.get_bytes` on the default store.
+pub fn Manager.get_bytes(m: Manager, key: str, now_ms: u64) -> Option<Vec<u8>> {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.get_bytes(c, key, now_ms),
+        .None => .None
+    }
+}
+
+/// `Cache.set` on the default store.
+pub fn Manager.set(m: Manager, key: str, value: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.set(c, key, value, ttl_ms, tags, now_ms),
+        .None => false
+    }
+}
+
+/// `Cache.set_bytes` on the default store.
+pub fn Manager.set_bytes(m: Manager, key: str, value: [u8], ttl_ms: Option<u64>, tags: [str], now_ms: u64) -> bool {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.set_bytes(c, key, value, ttl_ms, tags, now_ms),
+        .None => false
+    }
+}
+
+/// `Cache.set_forever` on the default store.
+pub fn Manager.set_forever(m: Manager, key: str, value: str, tags: [str], now_ms: u64) -> bool {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.set_forever(c, key, value, tags, now_ms),
+        .None => false
+    }
+}
+
+/// `Cache.mset` on the default store.
+pub fn Manager.mset(m: Manager, entries: [SetEntry], now_ms: u64) -> u64 {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.mset(c, entries, now_ms),
+        .None => 0
+    }
+}
+
+/// `Cache.mget` on the default store.
+pub fn Manager.mget(m: Manager, keys: [str], now_ms: u64) -> Vec<Option<str>> {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.mget(c, keys, now_ms),
+        .None => {
+            let out: Vec<Option<str>> = []
+            for _k in keys {
+                out.push(Option<str>.None)
+            }
+            out
+        }
+    }
+}
+
+/// `Cache.has` on the default store.
+pub fn Manager.has(m: Manager, key: str, now_ms: u64) -> bool {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.has(c, key, now_ms),
+        .None => false
+    }
+}
+
+/// `Cache.missing` on the default store.
+pub fn Manager.missing(m: Manager, key: str, now_ms: u64) -> bool {
+    !Manager.has(m, key, now_ms)
+}
+
+/// `Cache.pull` on the default store.
+pub fn Manager.pull(m: Manager, key: str, now_ms: u64) -> Option<str> {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.pull(c, key, now_ms),
+        .None => .None
+    }
+}
+
+/// `Cache.delete` on the default store.
+pub fn Manager.delete(m: Manager, key: str, now_ms: u64) -> bool {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.delete(c, key, now_ms),
+        .None => false
+    }
+}
+
+/// `Cache.delete_many` on the default store.
+pub fn Manager.delete_many(m: Manager, keys: [str], now_ms: u64) -> u64 {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.delete_many(c, keys, now_ms),
+        .None => 0
+    }
+}
+
+/// `Cache.clear` on the default store.
+pub fn Manager.clear(m: Manager) -> u64 {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.clear(c),
+        .None => 0
+    }
+}
+
+/// `Cache.get_or_set` on the default store.
+pub fn Manager.get_or_set(m: Manager, key: str, ttl_ms: Option<u64>, tags: [str], now_ms: u64, f: () -> str) -> str {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.get_or_set(c, key, ttl_ms, tags, now_ms, f),
+        .None => f()
+    }
+}
+
+/// `Cache.touch` on the default store.
+pub fn Manager.touch(m: Manager, key: str, ttl_ms: u64, now_ms: u64) -> bool {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.touch(c, key, ttl_ms, now_ms),
+        .None => false
+    }
+}
+
+/// `Cache.expire` on the default store.
+pub fn Manager.expire(m: Manager, key: str, now_ms: u64) -> bool {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.expire(c, key, now_ms),
+        .None => false
+    }
+}
+
+/// `Cache.delete_by_tag` on the default store.
+pub fn Manager.delete_by_tag(m: Manager, tag: str, now_ms: u64) -> u64 {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.delete_by_tag(c, tag, now_ms),
+        .None => 0
+    }
+}
+
+/// `Cache.invalidate_tag` on the default store.
+pub fn Manager.invalidate_tag(m: Manager, tag: str, now_ms: u64) -> u64 {
+    Manager.delete_by_tag(m, tag, now_ms)
+}
+
+/// `Cache.prune` on the default store's whole shared store.
+pub fn Manager.prune(m: Manager, now_ms: u64) -> u64 {
+    match Manager.use(m, m.default_name) {
+        .Some(c) => Cache.prune(c, now_ms),
+        .None => 0
+    }
+}

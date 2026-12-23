@@ -1,0 +1,1169 @@
+namespace artery.filter
+
+// ─── Field access ────────────────────────────────────────────────────────────
+
+/// Read one field from a row (`Row = Map<str, Value>`). A missing key reads as
+/// `Null`; dotted names are looked up verbatim (no relation traversal).
+pub fn read_field(row: Map<str, Value>, field: str) -> Value {
+    match row.lookup(field) {
+        .Some(v) => v.clone()
+        .None => Value.Null
+    }
+}
+
+priv fn kind_of(spec: Spec, field: str) -> FieldKind {
+    match spec.field_types.lookup(field) {
+        .Some(k) => k
+        .None => FieldKind.Unknown
+    }
+}
+
+priv fn is_nil_value(v: Value) -> bool {
+    v is .Null
+}
+
+// ─── Comparison ──────────────────────────────────────────────────────────────
+
+priv enum Norm {
+    Num(f64)
+    Text(str)
+    Bool(bool)
+}
+
+@derive(Copy)
+priv enum CmpTag {
+    Gt
+    Gte
+    Lt
+    Lte
+}
+
+priv enum MatchKind {
+    Equals(Value)
+    Cmp(CmpTag, Value)
+    In(Vec<Value>)
+    Between(Value, Value)
+    Like(str)
+}
+
+@derive(Copy)
+priv enum Tri {
+    Yes
+    No
+    Unknown
+}
+
+priv fn parse_num_text(s: str) -> Option<f64> {
+    let trimmed = s.trim()
+    if trimmed.len() == 0 { return Option.None }
+    let parsed: Option<f64> = try {
+        let x = std.num.parse_f64(trimmed)?
+        Option.Some(x)
+    } catch {
+        std.Malformed => Option.None
+    }
+    match parsed {
+        .Some(x) => if std.f64.is_finite(x) { Option.Some(x) } else { Option.None }
+        .None => Option.None
+    }
+}
+
+priv fn ascii_lower_engine(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        if c >= 'A' && c <= 'Z' {
+            std.text.push_scalar(mut out, c + 32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn infer_kind(v: Value) -> FieldKind {
+    match v {
+        .Int(_) | .Float(_) => FieldKind.Number
+        .Bool(_) => FieldKind.Bool
+        .Str(_) => FieldKind.Str
+        _ => FieldKind.Json
+    }
+}
+
+priv fn effective_kind(value: Value, declared: FieldKind) -> FieldKind {
+    if declared is .Json || declared is .Unknown {
+        infer_kind(value)
+    } else {
+        declared
+    }
+}
+
+priv fn normalize_value(value: Value, kind: FieldKind) -> Option<Norm> {
+    match kind {
+        .Number => match value {
+            .Int(n) => Option.Some(Norm.Num(n.to_f64()))
+            .Float(x) => {
+                if std.f64.is_finite(x) {
+                    Option.Some(Norm.Num(x))
+                } else {
+                    Option.None
+                }
+            }
+            .Str(s) => match parse_num_text(s) {
+                .Some(x) => Option.Some(Norm.Num(x))
+                .None => Option.None
+            }
+            _ => Option.None
+        }
+        .Bool => match value {
+            .Bool(b) => Option.Some(Norm.Bool(b))
+            .Int(n) => {
+                if n == 1 { Option.Some(Norm.Bool(true)) }
+                else if n == 0 { Option.Some(Norm.Bool(false)) }
+                else { Option.None }
+            }
+            .Float(x) => {
+                if x == 1.0 { Option.Some(Norm.Bool(true)) }
+                else if x == 0.0 { Option.Some(Norm.Bool(false)) }
+                else { Option.None }
+            }
+            .Str(s) => {
+                let lowered = ascii_lower_engine(s.trim())
+                if lowered == "true" || lowered == "1" {
+                    Option.Some(Norm.Bool(true))
+                } else if lowered == "false" || lowered == "0" {
+                    Option.Some(Norm.Bool(false))
+                } else {
+                    Option.None
+                }
+            }
+            _ => Option.None
+        }
+        .Date => match value {
+            .Int(n) => Option.Some(Norm.Num(n.to_f64()))
+            .Float(x) => {
+                if std.f64.is_finite(x) {
+                    Option.Some(Norm.Num(x))
+                } else {
+                    Option.None
+                }
+            }
+            .Str(s) => match parse_date_ms(s) {
+                .Some(ms) => Option.Some(Norm.Num(ms.to_f64()))
+                .None => Option.None
+            }
+            _ => Option.None
+        }
+        .Str => match value {
+            .Null => Option.None
+            .Str(s) => Option.Some(Norm.Text(s.clone()))
+            _ => Option.Some(Norm.Text(Value.text(value)))
+        }
+        .Json | .Unknown => match value {
+            .Null => Option.None
+            .Str(s) => Option.Some(Norm.Text(s.clone()))
+            .List(_) => Option.Some(Norm.Text(Value.json_text(value)))
+            _ => Option.Some(Norm.Text(Value.text(value)))
+        }
+    }
+}
+
+/// Compare a row value to a comparand under `declared` (`Json`/`Unknown` infer
+/// the kind from the row value). Returns None when either side cannot be cast.
+priv fn compare_values(row_value: Value, comparand: Value, declared: FieldKind) -> Option<i64> {
+    let kind = effective_kind(row_value, declared)
+    let a = match normalize_value(row_value, kind) {
+        .Some(n) => n
+        .None => return Option.None
+    }
+    let b = match normalize_value(comparand, kind) {
+        .Some(n) => n
+        .None => return Option.None
+    }
+    match a {
+        Norm.Num(x) => match b {
+            Norm.Num(y) => {
+                if x < y { Option.Some(-1) }
+                else if x > y { Option.Some(1) }
+                else { Option.Some(0) }
+            }
+            _ => Option.None
+        }
+        Norm.Text(x) => match b {
+            Norm.Text(y) => match std.text.cmp(x, y) {
+                .Less => Option.Some(-1)
+                .Equal => Option.Some(0)
+                .Greater => Option.Some(1)
+            }
+            _ => Option.None
+        }
+        Norm.Bool(x) => match b {
+            Norm.Bool(y) => {
+                if x == y { Option.Some(0) }
+                else if x { Option.Some(1) }
+                else { Option.Some(-1) }
+            }
+            _ => Option.None
+        }
+    }
+}
+
+priv fn compare_sort_values(a: Value, b: Value, kind: FieldKind) -> i64 {
+    let a_nil = a is .Null
+    let b_nil = b is .Null
+    if a_nil && b_nil { return 0 }
+    if a_nil { return 1 }
+    if b_nil { return -1 }
+    match compare_values(a, b, kind) {
+        .Some(c) => c
+        .None => 0
+    }
+}
+
+// ─── Leaf predicates ─────────────────────────────────────────────────────────
+
+priv fn match_element(element: Value, declared: FieldKind, mk: MatchKind) -> Tri {
+    match mk {
+        MatchKind.Equals(v) => {
+            if v is .Null { return Tri.No }
+            match compare_values(element, v, declared) {
+                .Some(c) => if c == 0 { Tri.Yes } else { Tri.No }
+                .None => Tri.Unknown
+            }
+        }
+        MatchKind.Cmp(tag, v) => {
+            if v is .Null { return Tri.No }
+            match compare_values(element, v, declared) {
+                .Some(c) => {
+                    let ok = match tag {
+                        CmpTag.Gt => c > 0
+                        CmpTag.Gte => c >= 0
+                        CmpTag.Lt => c < 0
+                        CmpTag.Lte => c <= 0
+                    }
+                    if ok { Tri.Yes } else { Tri.No }
+                }
+                .None => Tri.Unknown
+            }
+        }
+        MatchKind.In(candidates) => {
+            let unknown = false
+            for i in 0..candidates.len() {
+                let cand = candidates[i].clone()
+                if cand is .Null { continue }
+                match compare_values(element, cand, declared) {
+                    .Some(c) => if c == 0 { return Tri.Yes }
+                    .None => { unknown = true }
+                }
+            }
+            if unknown { Tri.Unknown } else { Tri.No }
+        }
+        MatchKind.Between(low, high) => {
+            if low is .Null || high is .Null { return Tri.No }
+            let lo = compare_values(element, low, declared)
+            match lo {
+                .None => Tri.Unknown
+                .Some(l) => match compare_values(element, high, declared) {
+                    .None => Tri.Unknown
+                    .Some(h) => if l >= 0 && h <= 0 { Tri.Yes } else { Tri.No }
+                }
+            }
+        }
+        MatchKind.Like(pattern) => {
+            if like_match(pattern, Value.text(element)) { Tri.Yes } else { Tri.No }
+        }
+    }
+}
+
+/// Evaluate one leaf against one row, mirroring the in-memory adapter's
+/// tri-state NULL rules: a null cell fails every leaf (even negated ones); a
+/// list cell on a Json/Unknown field matches when ANY element matches, and a
+/// negated operator matches when NO element does.
+priv fn leaf_eval(
+    row: Map<str, Value>,
+    field: str,
+    declared: FieldKind,
+    mk: MatchKind,
+    negated: bool,
+) -> bool {
+    let value = read_field(row, field)
+    if value is .Null { return false }
+    let declared_unknown = declared is .Unknown || declared is .Json
+    let is_list = match value {
+        .List(_) => true
+        _ => false
+    }
+    if declared_unknown && is_list {
+        let items = match value {
+            .List(xs) => xs.clone()
+            _ => []
+        }
+        let any_yes = false
+        let all_no = true
+        for i in 0..items.len() {
+            let e = items[i].clone()
+            if e is .Null { continue }
+            match match_element(e, declared, mk) {
+                .Yes => {
+                    any_yes = true
+                    all_no = false
+                }
+                .Unknown => { all_no = false }
+                .No => {}
+            }
+        }
+        if negated { return all_no }
+        return any_yes
+    }
+    match match_element(value, declared, mk) {
+        .Yes => !negated
+        .No => negated
+        .Unknown => false
+    }
+}
+
+priv fn like_pattern_for(raw: str, kind: u64) -> str {
+    // kind: 0 = contains, 1 = startsWith, 2 = endsWith
+    let escaped = escape_like(raw, Dialect.Standard)
+    let out = ""
+    if kind != 1 { out.push("%") }
+    out.push(escaped)
+    if kind != 2 { out.push("%") }
+    out
+}
+
+priv fn eval_cmp(row: Map<str, Value>, field: str, declared: FieldKind, tag: CmpTag, value: Option<Value>) -> bool {
+    match value {
+        .None => false
+        .Some(inner) => {
+            let v = inner.clone()
+            if is_nil_value(v) {
+                false
+            } else {
+                leaf_eval(row, field, declared, MatchKind.Cmp(tag, v), false)
+            }
+        }
+    }
+}
+
+priv fn eval_like_op(row: Map<str, Value>, field: str, declared: FieldKind, value: Option<Value>, kind: u64, negated: bool) -> bool {
+    let raw = match value {
+        .Some(inner) => Value.text(inner),
+        .None => ""
+    }
+    let pattern = like_pattern_for(raw, kind)
+    leaf_eval(row, field, declared, MatchKind.Like(pattern), negated)
+}
+
+priv fn eval_between(row: Map<str, Value>, field: str, declared: FieldKind, value: Option<Value>, negated: bool) -> bool {
+    let items: Vec<Value> = match value {
+        .Some(inner) => match inner {
+            .List(xs) => xs.clone(),
+            _ => []
+        }
+        .None => []
+    }
+    if items.len() != 2 { return false }
+    let low = items[0].clone()
+    let high = items[1].clone()
+    if is_nil_value(low) || is_nil_value(high) { return false }
+    leaf_eval(row, field, declared, MatchKind.Between(low, high), negated)
+}
+
+priv fn eval_in(row: Map<str, Value>, field: str, declared: FieldKind, value: Option<Value>, negated: bool) -> bool {
+    let values: Vec<Value> = match value {
+        .Some(inner) => match inner {
+            .List(xs) => xs.clone(),
+            _ => []
+        }
+        .None => []
+    }
+    // SQL: `x IN ()` is false; `x NOT IN ()` is true for every row (NULLs
+    // included); `x NOT IN (…, NULL)` is never true.
+    if values.len() == 0 { return negated }
+    if negated {
+        for i in 0..values.len() {
+            if values[i].clone() is .Null { return false }
+        }
+    }
+    let candidates: Vec<Value> = []
+    for i in 0..values.len() {
+        let v = values[i].clone()
+        if !(v is .Null) { candidates.push(v) }
+    }
+    leaf_eval(row, field, declared, MatchKind.In(candidates), negated)
+}
+
+priv fn eval_op(
+    row: Map<str, Value>,
+    field: str,
+    declared: FieldKind,
+    op: Operator,
+    value: Option<Value>,
+) -> bool fails { Error } {
+    let cell = read_field(row, field)
+    let cell_is_nil = cell is .Null
+    match op {
+        .Equals => match value {
+            .None => cell_is_nil
+            .Some(inner) => {
+                let v = inner.clone()
+                if is_nil_value(v) {
+                    cell_is_nil
+                } else {
+                    leaf_eval(row, field, declared, MatchKind.Equals(v), false)
+                }
+            }
+        }
+        .NotEquals => match value {
+            .None => !cell_is_nil
+            .Some(inner) => {
+                let v = inner.clone()
+                if is_nil_value(v) {
+                    !cell_is_nil
+                } else {
+                    leaf_eval(row, field, declared, MatchKind.Equals(v), true)
+                }
+            }
+        }
+        .Contains | .IContains => eval_like_op(row, field, declared, value, 0, false)
+        .NotContains => eval_like_op(row, field, declared, value, 0, true)
+        .StartsWith => eval_like_op(row, field, declared, value, 1, false)
+        .EndsWith => eval_like_op(row, field, declared, value, 2, false)
+        .Gt => eval_cmp(row, field, declared, CmpTag.Gt, value)
+        .Gte => eval_cmp(row, field, declared, CmpTag.Gte, value)
+        .Lt => eval_cmp(row, field, declared, CmpTag.Lt, value)
+        .Lte => eval_cmp(row, field, declared, CmpTag.Lte, value)
+        .Between => eval_between(row, field, declared, value, false)
+        .NotBetween => eval_between(row, field, declared, value, true)
+        .In | .IsAnyOf => eval_in(row, field, declared, value, false)
+        .NotIn => eval_in(row, field, declared, value, true)
+        .IsNull | .NotExists => cell_is_nil
+        .IsNotNull | .Exists => !cell_is_nil
+        .IsEmpty => leaf_eval(row, field, declared, MatchKind.Equals(Value.Str("")), false)
+        .IsNotEmpty => leaf_eval(row, field, declared, MatchKind.Equals(Value.Str("")), true)
+        .Unknown(raw) => fail Error.Unsupported("Unsupported comparison operator \"${raw}\".")
+    }
+}
+
+// ─── Filter tree evaluation (knex clause chaining) ───────────────────────────
+
+priv enum ClauseTest {
+    Leaf(str, Operator, Option<Value>)
+    Nested(Vec<Clause>)
+}
+
+priv struct Clause {
+    or_flag: bool
+    body: ClauseTest
+}
+
+priv fn build_clauses(f: Filter) -> Vec<Clause> {
+    let out: Vec<Clause> = []
+    if f.field.len() > 0 {
+        out.push(Clause {
+            or_flag: false,
+            body: ClauseTest.Leaf(f.field.clone(), f.operator.clone(), f.value.clone()),
+        })
+    }
+    for sub in f.and {
+        let child = build_clauses(sub)
+        if child.len() > 0 {
+            out.push(Clause {
+                or_flag: false,
+                body: ClauseTest.Nested(child),
+            })
+        }
+    }
+    for sub in f.or {
+        let child = build_clauses(sub)
+        if child.len() > 0 {
+            out.push(Clause {
+                or_flag: true,
+                body: ClauseTest.Nested(child),
+            })
+        }
+    }
+    out
+}
+
+priv fn eval_clauses(
+    clauses: Vec<Clause>,
+    row: Map<str, Value>,
+    spec: Spec,
+) -> bool fails { Error } {
+    let result = false
+    let segment = true
+    let index: u64 = 0
+    let n = clauses.len()
+    for i in 0..n {
+        let clause = clauses[i].clone()
+        if clause.or_flag && i > 0 {
+            result = result || segment
+            segment = true
+        }
+        let test_result = match clause.body {
+            ClauseTest.Leaf(field, op, value) => {
+                let kind = kind_of(spec, field)
+                eval_op(row, field, kind, op, value)?
+            }
+            ClauseTest.Nested(children) => eval_clauses(children, row, spec)?,
+        }
+        segment = segment && test_result
+        index += 1
+    }
+    if index == 0 { true } else { result || segment }
+}
+
+// ─── Conditions (filters + search) ───────────────────────────────────────────
+
+priv struct Conditions {
+    trees: Vec<Vec<Clause>>
+    search_pattern: Option<str>
+    searchable: Vec<str>
+}
+
+priv fn resolve_conditions(input: FilterInput, spec: Spec) -> Conditions fails { Error } {
+    let aliased: Vec<Filter> = []
+    for f in input.filters {
+        if spec.aliases.len() > 0 {
+            aliased.push(remap_filter_aliases(f, spec.aliases))
+        } else {
+            aliased.push(f.clone())
+        }
+    }
+    validate_filters(aliased)?
+    let trees: Vec<Vec<Clause>> = []
+    for f in aliased {
+        match prune_filter(f, spec)? {
+            .Some(kept) => trees.push(build_clauses(kept)),
+            .None => {}
+        }
+    }
+    let search_pattern: Option<str> = match input.search {
+        .Some(s) => {
+            let term = s.trim()
+            if term.len() > 0 && spec.searchable.len() > 0 {
+                let pat = "%"
+                pat.push(escape_like(term, Dialect.Standard))
+                pat.push("%")
+                Option.Some(pat)
+            } else {
+                Option.None
+            }
+        }
+        .None => Option.None
+    }
+    Conditions { trees, search_pattern, searchable: spec.searchable.clone() }
+}
+
+priv fn matches_conditions(cond: Conditions, row: Map<str, Value>, spec: Spec) -> bool fails { Error } {
+    for i in 0..cond.trees.len() {
+        if !eval_clauses(cond.trees[i].clone(), row, spec)? {
+            return false
+        }
+    }
+    match cond.search_pattern {
+        .Some(pattern) => {
+            let found = false
+            for i in 0..cond.searchable.len() {
+                let field = cond.searchable[i].clone()
+                let kind = kind_of(spec, field)
+                if leaf_eval(row, field, kind, MatchKind.Like(pattern.clone()), false) {
+                    found = true
+                }
+                if found { break }
+            }
+            if !found { return false }
+        }
+        .None => {}
+    }
+    true
+}
+
+priv fn filter_rows(
+    rows: Vec<Map<str, Value>>,
+    cond: Conditions,
+    spec: Spec,
+) -> Vec<Map<str, Value>> fails { Error } {
+    let out: Vec<Map<str, Value>> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if matches_conditions(cond, row, spec)? {
+            out.push(row)
+        }
+    }
+    out
+}
+
+// ─── Sorting ─────────────────────────────────────────────────────────────────
+
+priv fn resolve_safe_sort(sort: Vec<SortItem>, spec: Spec) -> Vec<SortItem> fails { Error } {
+    let sortable = match spec.sortable {
+        .Some(a) => a.clone(),
+        .None => spec.filterable.clone()
+    }
+    let out: Vec<SortItem> = []
+    for i in 0..sort.len() {
+        let item = sort[i].clone()
+        let field = resolve_alias(spec.aliases, item.field)
+        if Allow.contains(sortable, field) {
+            out.push(SortItem { field, direction: item.direction })
+        } else if spec.invalid is .Reject {
+            fail Error.Invalid("Field \"${field}\" is not sortable.")
+        }
+    }
+    out
+}
+
+priv fn compare_rows(a: Map<str, Value>, b: Map<str, Value>, sorts: Vec<SortItem>, spec: Spec) -> i64 {
+    for i in 0..sorts.len() {
+        let s = sorts[i].clone()
+        let va = read_field(a, s.field)
+        let vb = read_field(b, s.field)
+        let kind = kind_of(spec, s.field)
+        let c = compare_sort_values(va, vb, kind)
+        if c != 0 {
+            return if s.direction is .Desc { -c } else { c }
+        }
+    }
+    0
+}
+
+priv fn merge_sort(rows: Vec<Map<str, Value>>, sorts: Vec<SortItem>, spec: Spec) -> Vec<Map<str, Value>> {
+    let n = rows.len()
+    if n <= 1 { return rows.clone() }
+    let mid = n / 2
+    let left: Vec<Map<str, Value>> = []
+    let right: Vec<Map<str, Value>> = []
+    for i in 0..n {
+        if i < mid { left.push(rows[i].clone()) } else { right.push(rows[i].clone()) }
+    }
+    let l = merge_sort(left, sorts, spec)
+    let r = merge_sort(right, sorts, spec)
+    let out: Vec<Map<str, Value>> = []
+    let i = 0
+    let j = 0
+    while i < l.len() && j < r.len() {
+        if compare_rows(l[i].clone(), r[j].clone(), sorts, spec) <= 0 {
+            out.push(l[i].clone())
+            i += 1
+        } else {
+            out.push(r[j].clone())
+            j += 1
+        }
+    }
+    while i < l.len() {
+        out.push(l[i].clone())
+        i += 1
+    }
+    while j < r.len() {
+        out.push(r[j].clone())
+        j += 1
+    }
+    out
+}
+
+// ─── Distinct ────────────────────────────────────────────────────────────────
+
+priv fn resolve_safe_distinct(fields: Vec<str>, spec: Spec) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for i in 0..fields.len() {
+        let field = resolve_alias(spec.aliases, fields[i].clone())
+        if !Allow.contains(spec.filterable, field) {
+            if spec.invalid is .Reject {
+                fail Error.Invalid("Field \"${field}\" is not a distinct-able column.")
+            }
+            continue
+        }
+        let dup = false
+        for k in 0..out.len() {
+            if out[k] == field { dup = true }
+        }
+        if !dup { out.push(field) }
+    }
+    out
+}
+
+priv fn norm_key(norm: Option<Norm>) -> str {
+    match norm {
+        .Some(Norm.Num(x)) => {
+            let out = "n:"
+            std.text.push_f64_trimmed(mut out, x, 15)
+            out
+        }
+        .Some(Norm.Text(s)) => {
+            let out = "s:"
+            out.push(s)
+            out
+        }
+        .Some(Norm.Bool(b)) => if b { "b:1" } else { "b:0" }
+        .None => "z"
+    }
+}
+
+priv fn distinct_rows(rows: Vec<Map<str, Value>>, fields: Vec<str>, spec: Spec) -> Vec<Map<str, Value>> {
+    let seen: Vec<str> = []
+    let out: Vec<Map<str, Value>> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let projected: Map<str, Value> = Map.new()
+        let key = ""
+        for k in 0..fields.len() {
+            let field = fields[k].clone()
+            let value = read_field(row, field)
+            projected.insert(field.clone(), value.clone())
+            let kind = kind_of(spec, field)
+            let part = norm_key(normalize_value(value, kind))
+            key.push("${part.len()}:")
+            key.push(part)
+        }
+        let dup = false
+        for s in 0..seen.len() {
+            if seen[s] == key { dup = true }
+        }
+        if !dup {
+            seen.push(key)
+            out.push(projected)
+        }
+    }
+    out
+}
+
+// ─── Offset pagination ───────────────────────────────────────────────────────
+
+priv fn resolve_page(requested: Option<u64>) -> u64 {
+    match requested {
+        .Some(v) => if v < 1 { 1 } else { v }
+        .None => 1
+    }
+}
+
+priv fn resolve_size(requested: Option<u64>, spec: Spec) -> u64 {
+    let n = match requested {
+        .Some(v) => v
+        .None => spec.default_size
+    }
+    let max_size = if spec.max_size < 1 { 1 } else { spec.max_size }
+    if n < 1 { 1 } else if n > max_size { max_size } else { n }
+}
+
+/// Filter, search, sort, optionally project `distinct`, and offset-paginate
+/// `rows` under `spec`. Rows are `Map<str, Value>`; `spec` is the allow-list and
+/// coercion policy.
+pub fn apply(rows: Vec<Map<str, Value>>, input: FilterInput, spec: Spec) -> Page fails { Error } {
+    let cond = resolve_conditions(input, spec)?
+    let matched = filter_rows(rows, cond, spec)?
+
+    let sorts = if input.sort.len() > 0 {
+        resolve_safe_sort(input.sort, spec)?
+    } else {
+        []
+    }
+    let sorted = if sorts.len() > 0 && matched.len() > 1 {
+        merge_sort(matched, sorts, spec)
+    } else {
+        matched
+    }
+
+    let distinct_fields = if input.distinct.len() > 0 {
+        resolve_safe_distinct(input.distinct, spec)?
+    } else {
+        []
+    }
+    let projected = if distinct_fields.len() > 0 {
+        distinct_rows(sorted, distinct_fields, spec)
+    } else {
+        sorted
+    }
+
+    let page = resolve_page(input.page)
+    let size = resolve_size(input.size, spec)
+    let total = projected.len()
+    let start = if (page - 1) > (total / size) {
+        total
+    } else {
+        (page - 1) * size
+    }
+    let data: Vec<Map<str, Value>> = []
+    if start < total {
+        let avail = total - start
+        let take = if avail < size { avail } else { size }
+        let end = start + take
+        for i in start..end {
+            data.push(projected[i].clone())
+        }
+    }
+    Page {
+        meta: PageMeta { page, size, total },
+        data,
+    }
+}
+
+// ─── Cursor (keyset) pagination ──────────────────────────────────────────────
+
+priv fn hex_digit_char(v: u32) -> u32 {
+    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+priv fn json_quote(mut out: str, s: str) {
+    out.push("\"")
+    for c: u32 in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 0x20 {
+            out.push("\\u00")
+            std.text.push_scalar(mut out, hex_digit_char(c / 16))
+            std.text.push_scalar(mut out, hex_digit_char(c % 16))
+        }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+}
+
+priv fn encode_cursor_node(v: Value, mut out: str) {
+    match v {
+        .Null => out.push("null")
+        .Bool(b) => if b { out.push("true") } else { out.push("false") }
+        .Int(n) => std.text.push_i64(mut out, n)
+        .Float(x) => {
+            if std.f64.is_finite(x) {
+                std.text.push_f64_trimmed(mut out, x, 15)
+            } else {
+                out.push("null")
+            }
+        }
+        .Str(s) => json_quote(mut out, s)
+        .List(items) => {
+            out.push("[")
+            let first = true
+            for i in 0..items.len() {
+                if !first { out.push(",") }
+                encode_cursor_node(items[i].clone(), mut out)
+                first = false
+            }
+            out.push("]")
+        }
+    }
+}
+
+/// Encode keyset values into an opaque, URL-safe cursor: base64url (no padding)
+/// of a JSON array.
+pub fn encode_cursor(values: Vec<Value>) -> str {
+    let json = "["
+    let first = true
+    for i in 0..values.len() {
+        if !first { json.push(",") }
+        encode_cursor_node(values[i].clone(), mut json)
+        first = false
+    }
+    json.push("]")
+    std.enc.base64_str(json, std.enc.Base64.UrlNoPad)
+}
+
+priv fn decode_cursor_node(mut c: std.json.Cursor) -> Option<Value> fails { std.json.Bad } {
+    let kind = c.kind()?
+    match kind {
+        .Null => Option.Some(Value.Null)
+        .Bool => Option.Some(Value.Bool(c.as_bool()?))
+        .Number => {
+            let int_val: Option<i64> = try {
+                Option.Some(c.as_i64()?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            match int_val {
+                .Some(n) => Option.Some(Value.Int(n))
+                .None => {
+                    let f = c.as_f64()?
+                    if std.f64.is_finite(f) {
+                        Option.Some(Value.Float(f))
+                    } else {
+                        Option.None
+                    }
+                }
+            }
+        }
+        .Str => Option.Some(Value.Str(c.as_str()?)),
+        .Array => {
+            let out: Vec<Value> = []
+            let invalid = false
+            let more = true
+            while more {
+                match c.next_elem()? {
+                    .Some(child) => {
+                        let elem = child
+                        match decode_cursor_node(mut elem)? {
+                            .Some(v) => out.push(v),
+                            .None => {
+                                invalid = true
+                                more = false
+                            }
+                        }
+                    }
+                    .None => more = false
+                }
+            }
+            if invalid { Option.None } else { Option.Some(Value.List(out)) }
+        }
+        .Object => Option.None
+    }
+}
+
+/// Decode an opaque cursor back into its keyset values. Returns None for bad
+/// base64, bad JSON, nested objects, or a non-array top-level value.
+pub fn decode_cursor(cursor: str) -> Option<Vec<Value>> {
+    let bytes: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(cursor, std.enc.Base64.UrlNoPad)?)
+    } catch {
+        std.Malformed => Option.None
+    }
+    match bytes {
+        .None => Option.None
+        .Some(bs) => {
+            let result: Option<Vec<Value>> = try {
+                let root = std.json.Cursor.new(bs)
+                let kind = root.kind()?
+                if kind is .Array {
+                    let out: Vec<Value> = []
+                    let invalid = false
+                    let more = true
+                    while more {
+                        match root.next_elem()? {
+                            .Some(child) => {
+                                let elem = child
+                                match decode_cursor_node(mut elem)? {
+                                    .Some(v) => out.push(v),
+                                    .None => {
+                                        invalid = true
+                                        more = false
+                                    }
+                                }
+                            }
+                            .None => more = false
+                        }
+                    }
+                    if invalid { Option.None } else { Option.Some(out) }
+                } else {
+                    Option.None
+                }
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            result
+        }
+    }
+}
+
+/// Effective sort directives plus a stable primary-key tiebreaker. The
+/// tiebreaker inherits the last sort column's direction (default ascending).
+pub fn build_keyset(sorts: Vec<SortItem>, primary_key: str) -> Vec<SortItem> {
+    let has_pk = false
+    for i in 0..sorts.len() {
+        if sorts[i].field == primary_key { has_pk = true }
+    }
+    if has_pk { return sorts.clone() }
+    let last_dir = if sorts.len() == 0 {
+        Direction.Asc
+    } else {
+        sorts[sorts.len() - 1].direction
+    }
+    let out: Vec<SortItem> = []
+    for i in 0..sorts.len() {
+        out.push(sorts[i].clone())
+    }
+    out.push(SortItem { field: primary_key.clone(), direction: last_dir })
+    out
+}
+
+/// Flip every keyset column's direction (for backward cursor paging).
+pub fn reverse_keyset(keyset: Vec<SortItem>) -> Vec<SortItem> {
+    let out: Vec<SortItem> = []
+    for i in 0..keyset.len() {
+        let s = keyset[i].clone()
+        let dir = if s.direction is .Asc { Direction.Desc } else { Direction.Asc }
+        out.push(SortItem { field: s.field, direction: dir })
+    }
+    out
+}
+
+/// Read the keyset values off a row, in keyset column order.
+pub fn extract_cursor_values(row: Map<str, Value>, keyset: Vec<SortItem>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for i in 0..keyset.len() {
+        out.push(read_field(row, keyset[i].field.clone()))
+    }
+    out
+}
+
+/// The keyset seek predicate: rows strictly after the boundary values in
+/// keyset order, expressed as the portable OR-of-AND tiers, preceded by the
+/// `c0 >= v0` (`<=` for desc) lead bound when the keyset has more than one
+/// column and the lead boundary value is non-null.
+priv fn keyset_allows(
+    row: Map<str, Value>,
+    query_keyset: Vec<SortItem>,
+    values: Vec<Value>,
+    spec: Spec,
+) -> bool {
+    let n = query_keyset.len()
+    if n == 0 || values.len() != n { return true }
+    let lead = query_keyset[0].clone()
+    let lead_value = values[0].clone()
+    if n > 1 && !is_nil_value(lead_value) {
+        let tag = if lead.direction is .Asc { CmpTag.Gte } else { CmpTag.Lte }
+        let kind = kind_of(spec, lead.field)
+        if !leaf_eval(row, lead.field, kind, MatchKind.Cmp(tag, lead_value), false) {
+            return false
+        }
+    }
+    let tier = 0
+    while tier < n {
+        let tier_ok = true
+        let i = 0
+        while i < tier {
+            let k = query_keyset[i].clone()
+            let v = values[i].clone()
+            let kind = kind_of(spec, k.field)
+            let eq_ok = if is_nil_value(v) {
+                let cell = read_field(row, k.field)
+                cell is .Null
+            } else {
+                leaf_eval(row, k.field, kind, MatchKind.Equals(v), false)
+            }
+            if !eq_ok { tier_ok = false }
+            i += 1
+        }
+        if tier_ok {
+            let k = query_keyset[tier].clone()
+            let v = values[tier].clone()
+            if is_nil_value(v) {
+                tier_ok = false
+            } else {
+                let tag = if k.direction is .Asc { CmpTag.Gt } else { CmpTag.Lt }
+                let kind = kind_of(spec, k.field)
+                if !leaf_eval(row, k.field, kind, MatchKind.Cmp(tag, v), false) {
+                    tier_ok = false
+                }
+            }
+        }
+        if tier_ok { return true }
+        tier += 1
+    }
+    false
+}
+
+fn reverse_rows(rows: Vec<Map<str, Value>>) -> Vec<Map<str, Value>> {
+    let out: Vec<Map<str, Value>> = []
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        out.push(rows[i].clone())
+    }
+    out
+}
+
+/// Filter, search, sort and keyset-paginate `rows` under `spec`. Forward paging
+/// uses `after` + `first`; backward paging uses `before` + `last` (`after` wins
+/// when both are supplied). The keyset is the allow-listed sort plus the
+/// primary key; the page keeps `size + 1` rows to detect a further page.
+pub fn apply_cursor(
+    rows: Vec<Map<str, Value>>,
+    input: FilterInput,
+    spec: Spec,
+) -> CursorPage fails { Error } {
+    let cond = resolve_conditions(input, spec)?
+    let matched = filter_rows(rows, cond, spec)?
+
+    let safe_sort = if input.sort.len() > 0 {
+        resolve_safe_sort(input.sort, spec)?
+    } else {
+        []
+    }
+    let base_keyset = build_keyset(safe_sort, spec.primary_key)
+
+    let has_after = match input.after {
+        .Some(_) => true
+        .None => false
+    }
+    let has_before = match input.before {
+        .Some(_) => true
+        .None => false
+    }
+    let backward = has_before && !has_after
+    let cursor_str: Option<str> = match input.after {
+        .Some(s) => Option.Some(s.clone())
+        .None => input.before.clone()
+    }
+    let requested: Option<u64> = if backward { input.last } else { input.first }
+    let size = resolve_size(requested, spec)
+    let query_keyset = if backward {
+        reverse_keyset(base_keyset)
+    } else {
+        base_keyset.clone()
+    }
+
+    let filtered = matched
+    match cursor_str.clone() {
+        .Some(cs) => match decode_cursor(cs) {
+            .Some(values) => {
+                if values.len() == query_keyset.len() {
+                    let kept: Vec<Map<str, Value>> = []
+                    for i in 0..filtered.len() {
+                        let row = filtered[i].clone()
+                        if keyset_allows(row, query_keyset, values, spec) {
+                            kept.push(row)
+                        }
+                    }
+                    filtered = kept
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+
+    let sorted = if query_keyset.len() > 0 && filtered.len() > 1 {
+        merge_sort(filtered, query_keyset, spec)
+    } else {
+        filtered
+    }
+
+    let matched_len = sorted.len()
+    let limit = if size >= matched_len { matched_len } else { size + 1 }
+    let fetched: Vec<Map<str, Value>> = []
+    for i in 0..limit {
+        fetched.push(sorted[i].clone())
+    }
+    let has_extra = fetched.len() > size
+    let keep = if has_extra { size } else { fetched.len() }
+    let page_rows: Vec<Map<str, Value>> = []
+    for i in 0..keep {
+        page_rows.push(fetched[i].clone())
+    }
+    let ordered = if backward { reverse_rows(page_rows) } else { page_rows }
+
+    let has_cursor = cursor_str is .Some(_)
+    let start_index: Option<u64> = if ordered.len() > 0 { Option.Some(0) } else { Option.None }
+    let end_index: Option<u64> = if ordered.len() > 0 { Option.Some(ordered.len() - 1) } else { Option.None }
+    let start_cursor: Option<str> = match start_index {
+        .Some(i) => Option.Some(encode_cursor(extract_cursor_values(ordered[i].clone(), base_keyset))),
+        .None => Option.None
+    }
+    let end_cursor: Option<str> = match end_index {
+        .Some(i) => Option.Some(encode_cursor(extract_cursor_values(ordered[i].clone(), base_keyset))),
+        .None => Option.None
+    }
+
+    let has_next = if backward { has_cursor } else { has_extra }
+    let has_prev = if backward { has_extra } else { has_cursor }
+    CursorPage {
+        items: ordered,
+        next_cursor: if has_next { end_cursor } else { Option.None },
+        prev_cursor: if has_prev { start_cursor } else { Option.None },
+        has_next,
+        has_prev,
+    }
+}

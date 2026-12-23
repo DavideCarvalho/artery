@@ -1,0 +1,153 @@
+namespace artery.authz
+
+priv fn sample_provider() -> RuleDecisionProvider {
+    RuleDecisionProvider.new([
+        DecisionRule.allow("posts.*"),
+        DecisionRule.deny("posts.secret").with_message("secret blocked"),
+        DecisionRule.allow("admin.*").for_tenant("acme").with_message("acme admin"),
+        DecisionRule
+            .deny("reports.*")
+            .for_subject("user", "2")
+            .for_resource("q4")
+            .with_message("restricted report"),
+    ])
+}
+
+test "provider: rules allow, deny and abstain" {
+    let store = MemoryStore.new()
+    let svc = AuthzService.with_provider(store, sample_provider())
+    let user = SubjectRef.user("1")
+    assert svc.provider_name() == "rules"
+    let allowed = svc.check(.Some(user.clone()), "posts.edit", CheckOptions {})
+    assert allowed.allowed
+    assert allowed.reason == DecisionReason.DecisionProvider
+    assert allowed.source == DecisionSource.DecisionProvider
+    assert allowed.matched is .None
+    assert allowed.message == ""
+    let denied = svc.check(.Some(user.clone()), "posts.secret", CheckOptions {})
+    assert !denied.allowed
+    assert denied.reason == DecisionReason.DecisionProvider
+    assert denied.source == DecisionSource.DecisionProvider
+    assert denied.message == "secret blocked"
+    assert !svc.can(.Some(user.clone()), "posts.secret", CheckOptions {})
+    let abstained = svc.check(.Some(user.clone()), "users.edit", CheckOptions {})
+    assert !abstained.allowed
+    assert abstained.reason == DecisionReason.NoGrant
+    assert abstained.source == DecisionSource.Denied
+    assert abstained.message == ""
+}
+
+test "provider: deny precedence over allow across matching rules" {
+    // Allow is declared before deny for posts.secret in sample_provider; deny wins.
+    let svc = AuthzService.with_provider(MemoryStore.new(), sample_provider())
+    let user = SubjectRef.user("1")
+    let d = svc.check(.Some(user.clone()), "posts.secret", CheckOptions {})
+    assert !d.allowed
+    assert d.reason == DecisionReason.DecisionProvider
+    assert d.message == "secret blocked"
+    // The reverse declaration order also denies.
+    let reversed = RuleDecisionProvider.new([
+        DecisionRule.deny("posts.secret").with_message("always denied"),
+        DecisionRule.allow("posts.*"),
+    ])
+    let svc2 = AuthzService.with_provider(MemoryStore.new(), reversed)
+    let d2 = svc2.check(.Some(user), "posts.secret", CheckOptions {})
+    assert !d2.allowed
+    assert d2.message == "always denied"
+    // A provider allow beats a missing RBAC grant.
+    assert svc.check(.Some(SubjectRef.user("9")), "posts.edit", CheckOptions {}).allowed
+}
+
+test "provider: tenant, subject and resource conditions" {
+    let svc = AuthzService.with_provider(MemoryStore.new(), sample_provider())
+    let user1 = SubjectRef.user("1")
+    let user2 = SubjectRef.user("2")
+    assert !svc.can(.Some(user1.clone()), "admin.manage", CheckOptions {})
+    let allowed = svc.check(.Some(user1.clone()), "admin.manage", CheckOptions { tenant: "acme" })
+    assert allowed.allowed
+    assert allowed.reason == DecisionReason.DecisionProvider
+    assert allowed.message == "acme admin"
+    assert !svc.can(.Some(user1.clone()), "admin.manage", CheckOptions { tenant: "globex" })
+    // Resource + subject condition: only user 2 on resource "q4".
+    assert !svc.can(.Some(user2.clone()), "reports.view", CheckOptions { resource: "q4" })
+    assert !svc.can(.Some(user1.clone()), "reports.view", CheckOptions { resource: "q4" })
+    assert !svc.can(.Some(user2.clone()), "reports.view", CheckOptions { resource: "q3" })
+    let blocked = svc.check(.Some(user2.clone()), "reports.view", CheckOptions { resource: "q4" })
+    assert blocked.message == "restricted report"
+}
+
+test "provider: consulted for anonymous callers before anonymous deny" {
+    let allow_public = RuleDecisionProvider.new([
+        DecisionRule.allow("public.*").with_message("public page"),
+    ])
+    let svc = AuthzService.with_provider(MemoryStore.new(), allow_public)
+    let d = svc.check(.None, "public.read", CheckOptions {})
+    assert d.allowed
+    assert d.reason == DecisionReason.DecisionProvider
+    assert d.source == DecisionSource.DecisionProvider
+    assert d.message == "public page"
+    let anon = svc.check(.None, "posts.edit", CheckOptions {})
+    assert !anon.allowed
+    assert anon.reason == DecisionReason.Anonymous
+    assert anon.source == DecisionSource.Denied
+    // A deny rule also applies to anonymous callers.
+    let deny_anon = RuleDecisionProvider.new([DecisionRule.deny("public.write").with_message("login required")])
+    let svc2 = AuthzService.with_provider(MemoryStore.new(), deny_anon)
+    let denied = svc2.check(.None, "public.write", CheckOptions {})
+    assert !denied.allowed
+    assert denied.reason == DecisionReason.DecisionProvider
+    assert denied.message == "login required"
+}
+
+test "provider: super-admin allow precedes provider deny; roles bypass provider" {
+    let store = MemoryStore.new()
+    let svc = AuthzService.with_provider(store, RuleDecisionProvider.new([
+        DecisionRule.deny("posts.*").with_message("provider deny"),
+    ]))
+    assert !svc.can(.Some(SubjectRef.user("1")), "posts.edit", CheckOptions {})
+    svc.set_super_admin_roles(["SUPER"])
+    let d = svc.check(.Some(SubjectRef.user("1")), "posts.edit", CheckOptions { claims: ["SUPER"] })
+    assert d.allowed
+    assert d.reason == DecisionReason.SuperAdmin
+    assert d.source == DecisionSource.SuperAdmin
+    assert d.matched == .Some("SUPER")
+    assert d.message == ""
+    // Role checks are not routed through the decision provider.
+    assert !svc.has_role(.Some(SubjectRef.user("1")), "editor", CheckOptions {})
+}
+
+test "provider: RuleDecisionProvider builder and no-provider default" {
+    let p = RuleDecisionProvider.empty()
+        .allow("docs.*")
+        .deny("docs.delete")
+    let svc = AuthzService.with_provider(MemoryStore.new(), p)
+    assert svc.can(.Some(SubjectRef.user("1")), "docs.read", CheckOptions {})
+    assert !svc.can(.Some(SubjectRef.user("1")), "docs.delete", CheckOptions {})
+    let plain = AuthzService.new(MemoryStore.new())
+    assert plain.provider_name() == "none"
+    let verdict = DecisionProvider.decide(NoDecisionProvider {}, .None, "x", "", "")
+    assert verdict is .Abstain
+    // Provider abstain leaves anonymous/rbac resolution untouched.
+    let d = svc.check(.None, "other.read", CheckOptions {})
+    assert !d.allowed
+    assert d.reason == DecisionReason.Anonymous
+}
+
+test "provider: options combine provider, cache and TTL" {
+    let store = MemoryStore.new()
+    let svc = AuthzService.with_provider_options(store, AuthzOptions {
+        cache: true,
+        cache_ttl_ms: 50,
+        super_admin_roles: ["ROOT"],
+    }, sample_provider())
+    assert svc.cache_enabled()
+    let user = SubjectRef.user("1")
+    // Provider deny short-circuits before the cache; allow also short-circuits.
+    let denied = svc.check(.Some(user.clone()), "posts.secret", CheckOptions { now_ms: 1 })
+    assert !denied.allowed
+    assert svc.check(.Some(user), "posts.edit", CheckOptions { now_ms: 1 }).allowed
+    let info = svc.inspect()
+    assert info.provider == "rules"
+    assert info.cache_ttl_ms == 50
+    assert info.super_admin_roles.len() == 1
+}

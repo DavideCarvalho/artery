@@ -1,0 +1,954 @@
+namespace artery.limiter
+
+/// Snapshot of a limiter key, mirroring `LimiterResponse` in `@adonisjs/limiter`.
+/// `available_in` is the number of seconds (rounded up) until the key resets or
+/// unblocks; it is `0` when the key never expires.
+@derive(Copy, Eq, Show)
+pub struct LimiterResponse {
+    pub limit: u64
+    pub remaining: u64
+    pub consumed: u64
+    pub available_in: u64
+}
+
+/// The failure returned by `consume` when the key is out of points or blocked.
+@derive(Copy, Eq, Show)
+pub struct RateLimitExceeded {
+    pub response: LimiterResponse
+}
+
+/// Errors returned by `LimiterManager` and `MultiLimiter` operations.
+@derive(Eq, Show)
+pub enum LimiterError {
+    UnknownLimiter { name: str }
+    RateLimited { response: LimiterResponse }
+    EmptyMultiLimiter
+}
+
+/// Outcome of `MemoryStore.penalize`.
+@derive(Copy)
+pub enum PenalizeOutcome<T> {
+    Succeeded(T)
+    Failed
+    Exhausted(LimiterResponse)
+}
+
+/// Store configuration. All durations are in milliseconds; `block_duration_ms`
+/// of `None` or `Some(0)` disables blocking after the limit is exceeded.
+@derive(Eq, Show)
+pub struct Config {
+    pub requests: u64
+    pub duration_ms: u64
+    pub block_duration_ms: Option<u64> = .None
+    pub key_prefix: str = "rlflx"
+}
+
+/// One key's live state. `expires_at == None` means the entry never expires.
+@derive(Copy)
+struct Entry {
+    consumed: u64
+    expires_at: Option<u64>
+}
+
+priv fn is_live(entry: Entry, now_ms: u64) -> bool {
+    match entry.expires_at {
+        .Some(at) => now_ms < at
+        .None => true
+    }
+}
+
+priv fn expiry_after(now_ms: u64, duration_ms: u64) -> Option<u64> {
+    if duration_ms == 0 { .None } else { .Some(now_ms + duration_ms) }
+}
+
+/// `amount` values of zero fall back to 1, matching the TypeScript bridge
+/// (`amount > 0 ? amount : 1`). Negative amounts do not exist in Blood (`u64`).
+priv fn normalize_points(points: u64) -> u64 {
+    if points == 0 { 1 } else { points }
+}
+
+/// `Math.ceil(ms / 1000)` without overflow on `ms + 999`.
+priv fn ceil_seconds(ms: u64) -> u64 {
+    let extra: u64 = if ms % 1000 > 0 { 1 } else { 0 }
+    ms / 1000 + extra
+}
+
+priv fn seconds_until(expires_at: Option<u64>, now_ms: u64) -> u64 {
+    match expires_at {
+        .Some(at) => {
+            let ms = if at > now_ms { at - now_ms } else { 0 }
+            ceil_seconds(ms)
+        }
+        .None => 0
+    }
+}
+
+priv fn build_response(config: Config, consumed: u64, expires_at: Option<u64>, now_ms: u64) -> LimiterResponse {
+    let remaining = if consumed >= config.requests { 0 } else { config.requests - consumed }
+    LimiterResponse {
+        limit: config.requests
+        remaining
+        consumed
+        available_in: seconds_until(expires_at, now_ms)
+    }
+}
+
+/// Whether the key has consumed all of its points (`consumed >= limit`), matching
+/// `Limiter.isBlocked` in TypeScript.
+pub fn LimiterResponse.is_blocked(r: LimiterResponse) -> bool {
+    r.consumed >= r.limit
+}
+
+/// JSON representation matching TypeScript's `LimiterResponse.toJSON()`:
+/// `{"limit":5,"remaining":4,"consumed":1,"availableIn":60}`.
+pub fn LimiterResponse.to_json(r: LimiterResponse) -> str {
+    let out = "{\"limit\":"
+    std.text.push_u64(mut out, r.limit)
+    out.push(",\"remaining\":")
+    std.text.push_u64(mut out, r.remaining)
+    out.push(",\"consumed\":")
+    std.text.push_u64(mut out, r.consumed)
+    out.push(",\"availableIn\":")
+    std.text.push_u64(mut out, r.available_in)
+    out.push("}")
+    out
+}
+
+/// The response carried by a `RateLimited` error, if any.
+pub fn LimiterError.rate_limit_response(e: LimiterError) -> Option<LimiterResponse> {
+    match e {
+        .RateLimited { response } => .Some(response)
+        .UnknownLimiter { .. } => .None
+        .EmptyMultiLimiter => .None
+    }
+}
+
+/// In-memory fixed-window store, mirroring the `LimiterMemoryStore` wrapper around
+/// `rate-limiter-flexible`'s `RateLimiterMemory`. Windows start on the first request
+/// and never slide; every operation takes an explicit `now_ms: u64`.
+pub struct MemoryStore {
+    config: Config
+    entries: Map<str, Entry>
+}
+
+pub fn MemoryStore.new(config: Config) -> MemoryStore {
+    MemoryStore { config: config.clone(), entries: Map.new() }
+}
+
+pub fn MemoryStore.requests(s: MemoryStore) -> u64 {
+    s.config.requests
+}
+
+pub fn MemoryStore.duration_ms(s: MemoryStore) -> u64 {
+    s.config.duration_ms
+}
+
+pub fn MemoryStore.block_duration_ms(s: MemoryStore) -> Option<u64> {
+    s.config.block_duration_ms
+}
+
+pub fn MemoryStore.key_prefix(s: MemoryStore) -> str {
+    s.config.key_prefix.clone()
+}
+
+pub fn MemoryStore.config(s: MemoryStore) -> Config {
+    s.config.clone()
+}
+
+/// Full storage key after applying `key_prefix`: `prefix:key`, or `key` when the
+/// prefix is empty.
+pub fn MemoryStore.key_for(s: MemoryStore, key: str) -> str {
+    if s.config.key_prefix.is_empty() {
+        key.clone()
+    } else {
+        "${s.config.key_prefix}:${key}"
+    }
+}
+
+/// Drop `full_key` when expired and return the live entry, if any.
+priv fn MemoryStore.live(mut s: MemoryStore, full_key: str, now_ms: u64) -> Option<Entry> {
+    let alive = match s.entries.get_view(full_key) {
+        .Some(entry) => is_live(entry, now_ms)
+        .None => false
+    }
+    if !alive {
+        let _ = s.entries.remove(full_key)
+        return .None
+    }
+    s.entries.get_cloned(full_key)
+}
+
+/// Consume `points` (0 defaults to 1) for `key`. Within the window the consumed
+/// count grows and `remaining` shrinks. Once the count would exceed `requests`,
+/// the first overflow blocks the key for `block_duration_ms` (when configured,
+/// replacing the window expiry) and the call fails with `RateLimitExceeded`.
+pub fn MemoryStore.consume(
+    mut s: MemoryStore,
+    key: str,
+    points: u64,
+    now_ms: u64,
+) -> Result<LimiterResponse, RateLimitExceeded> {
+    let amount = normalize_points(points)
+    let full_key = s.key_for(key)
+    let limit = s.config.requests
+    let next: Entry = match s.live(full_key, now_ms) {
+        .Some(entry) => Entry { consumed: entry.consumed + amount, expires_at: entry.expires_at }
+        .None => Entry { consumed: amount, expires_at: expiry_after(now_ms, s.config.duration_ms) }
+    }
+    if next.consumed > limit {
+        let final_entry: Entry = match s.config.block_duration_ms {
+            .Some(block_ms) => {
+                if block_ms > 0 && next.consumed <= limit + amount {
+                    Entry { consumed: next.consumed, expires_at: expiry_after(now_ms, block_ms) }
+                } else {
+                    next
+                }
+            }
+            .None => next
+        }
+        let response = build_response(s.config, final_entry.consumed, final_entry.expires_at, now_ms)
+        s.entries.insert(full_key, final_entry)
+        .Err(RateLimitExceeded { response })
+    } else {
+        let response = build_response(s.config, next.consumed, next.expires_at, now_ms)
+        s.entries.insert(full_key, next)
+        .Ok(response)
+    }
+}
+
+/// Increment the consumed count without checking the limit (rate-limiter-flexible
+/// `penalty`). Never fails and never triggers blocking.
+pub fn MemoryStore.increment(mut s: MemoryStore, key: str, points: u64, now_ms: u64) -> LimiterResponse {
+    let amount = normalize_points(points)
+    let full_key = s.key_for(key)
+    let next: Entry = match s.live(full_key, now_ms) {
+        .Some(entry) => Entry { consumed: entry.consumed + amount, expires_at: entry.expires_at }
+        .None => Entry { consumed: amount, expires_at: expiry_after(now_ms, s.config.duration_ms) }
+    }
+    let response = build_response(s.config, next.consumed, next.expires_at, now_ms)
+    s.entries.insert(full_key, next)
+    response
+}
+
+/// Decrement the consumed count (rate-limiter-flexible `reward`), clamped at zero.
+/// A missing key is created with zero consumed points for the configured duration,
+/// and a zero `points` value defaults to 1.
+pub fn MemoryStore.decrement(mut s: MemoryStore, key: str, points: u64, now_ms: u64) -> LimiterResponse {
+    let full_key = s.key_for(key)
+    let existing: Entry = match s.live(full_key, now_ms) {
+        .Some(entry) => entry
+        .None => {
+            let fresh = Entry { consumed: 0, expires_at: expiry_after(now_ms, s.config.duration_ms) }
+            let response = build_response(s.config, fresh.consumed, fresh.expires_at, now_ms)
+            s.entries.insert(full_key, fresh)
+            return response
+        }
+    }
+    if existing.consumed == 0 {
+        return build_response(s.config, existing.consumed, existing.expires_at, now_ms)
+    }
+    let amount = normalize_points(points)
+    let reduce = if amount > existing.consumed { existing.consumed } else { amount }
+    let next = Entry { consumed: existing.consumed - reduce, expires_at: existing.expires_at }
+    let response = build_response(s.config, next.consumed, next.expires_at, now_ms)
+    s.entries.insert(full_key, next)
+    response
+}
+
+/// Current response for `key`, or `None` when the key is absent or expired.
+pub fn MemoryStore.get(s: MemoryStore, key: str, now_ms: u64) -> Option<LimiterResponse> {
+    let full_key = s.key_for(key)
+    match s.entries.get_view(full_key) {
+        .Some(entry) => {
+            if is_live(entry, now_ms) {
+                .Some(build_response(s.config, entry.consumed, entry.expires_at, now_ms))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Delete `key`. Returns `true` only when a live entry existed; expired entries are
+/// dropped and reported as `false`.
+pub fn MemoryStore.delete(mut s: MemoryStore, key: str, now_ms: u64) -> bool {
+    let full_key = s.key_for(key)
+    let alive = match s.entries.get_view(full_key) {
+        .Some(entry) => is_live(entry, now_ms)
+        .None => false
+    }
+    let _ = s.entries.remove(full_key)
+    alive
+}
+
+/// Clear every key kept by the store (TypeScript `clear()`).
+pub fn MemoryStore.reset(mut s: MemoryStore) {
+    s.entries.clear()
+}
+
+/// Alias of `reset`, matching the TypeScript store method name.
+pub fn MemoryStore.clear(mut s: MemoryStore) {
+    s.reset()
+}
+
+/// Block `key` for `duration_ms` (`duration_ms == 0` never expires). The stored
+/// consumed count becomes `requests + 1`, so the key reads as blocked.
+pub fn MemoryStore.block(mut s: MemoryStore, key: str, duration_ms: u64, now_ms: u64) -> LimiterResponse {
+    let consumed = s.config.requests + 1
+    let entry = Entry { consumed, expires_at: expiry_after(now_ms, duration_ms) }
+    let full_key = s.key_for(key)
+    let response = build_response(s.config, entry.consumed, entry.expires_at, now_ms)
+    s.entries.insert(full_key, entry)
+    response
+}
+
+/// Overwrite `key` with `consumed` points for `duration_ms` (`None` uses the
+/// configured window). `remaining` is recomputed locally like the TypeScript bridge.
+pub fn MemoryStore.set(
+    mut s: MemoryStore,
+    key: str,
+    consumed: u64,
+    duration_ms: Option<u64>,
+    now_ms: u64,
+) -> LimiterResponse {
+    let duration = match duration_ms {
+        .Some(d) => d
+        .None => s.config.duration_ms
+    }
+    let entry = Entry { consumed, expires_at: expiry_after(now_ms, duration) }
+    let full_key = s.key_for(key)
+    let response = build_response(s.config, entry.consumed, entry.expires_at, now_ms)
+    s.entries.insert(full_key, entry)
+    response
+}
+
+/// Remaining points for `key`; equals `requests` when the key does not exist
+/// (`Limiter.remaining`).
+pub fn MemoryStore.remaining(s: MemoryStore, key: str, now_ms: u64) -> u64 {
+    match s.get(key, now_ms) {
+        .Some(response) => response.remaining
+        .None => s.config.requests
+    }
+}
+
+/// Seconds until `key` accepts requests again; `0` when it is absent or still
+/// has remaining points (`Limiter.availableIn`).
+pub fn MemoryStore.available_in(s: MemoryStore, key: str, now_ms: u64) -> u64 {
+    match s.get(key, now_ms) {
+        .Some(response) => {
+            if response.remaining == 0 { response.available_in } else { 0 }
+        }
+        .None => 0
+    }
+}
+
+/// Whether `key` exists and has `consumed >= limit` (`Limiter.isBlocked`).
+pub fn MemoryStore.is_blocked(s: MemoryStore, key: str, now_ms: u64) -> bool {
+    match s.get(key, now_ms) {
+        .Some(response) => response.is_blocked()
+        .None => false
+    }
+}
+
+/// Run `f` only when `consume` succeeds; returns `None` when the key is limited.
+/// Mirrors `Limiter.attempt`: when `consumed == limit` the consume still runs so
+/// blocking can trigger.
+pub fn MemoryStore.attempt<T>(
+    mut s: MemoryStore,
+    key: str,
+    points: u64,
+    now_ms: u64,
+    f: () -> T,
+) -> Option<T> {
+    match s.get(key, now_ms) {
+        .Some(response) => {
+            if response.consumed > response.limit {
+                return .None
+            }
+        }
+        .None => {}
+    }
+    match s.consume(key, points, now_ms) {
+        .Ok(_) => .Some(f())
+        .Err(_) => .None
+    }
+}
+
+/// Mirrors `Limiter.penalize` without exceptions: `f` returns `.Some(value)` on
+/// success (the key is deleted) or `.None` on failure (points are consumed and the
+/// key is blocked when the limit is reached and blocking is configured). When the
+/// key has no remaining points, `f` is not called and `.Exhausted(response)` returns.
+pub fn MemoryStore.penalize<T>(
+    mut s: MemoryStore,
+    key: str,
+    points: u64,
+    now_ms: u64,
+    f: () -> Option<T>,
+) -> PenalizeOutcome<T> {
+    match s.get(key, now_ms) {
+        .Some(response) => {
+            if response.remaining == 0 {
+                return .Exhausted(response)
+            }
+        }
+        .None => {}
+    }
+    match f() {
+        .Some(value) => {
+            let _ = s.delete(key, now_ms)
+            .Succeeded(value)
+        }
+        .None => {
+            let response = s.increment(key, points, now_ms)
+            if response.consumed >= response.limit {
+                match s.config.block_duration_ms {
+                    .Some(block_ms) => {
+                        if block_ms > 0 {
+                            let _ = s.block(key, block_ms, now_ms)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Failed
+        }
+    }
+}
+
+/// Registry of named limiters with a default name. Each named limiter owns its own
+/// `MemoryStore` (so `requests`, `duration_ms`, `block_duration_ms` and `key_prefix`
+/// are per name). `name: Option<str>` selects a limiter; `None` means the default.
+pub struct LimiterManager {
+    default_name: str
+    limiters: Map<str, MemoryStore>
+}
+
+/// Build a manager from `configs`; fails when `default_name` is not one of them.
+pub fn LimiterManager.new(default_name: str, configs: Map<str, Config>) -> LimiterManager fails { LimiterError } {
+    if !configs.contains(default_name) {
+        fail LimiterError.UnknownLimiter { name: default_name.clone() }
+    }
+    let limiters: Map<str, MemoryStore> = Map.new()
+    for name in configs.keys_view() {
+        match configs.get_cloned(name) {
+            .Some(cfg) => limiters.insert(name.clone(), MemoryStore.new(cfg))
+            .None => {}
+        }
+    }
+    LimiterManager { default_name: default_name.clone(), limiters }
+}
+
+pub fn LimiterManager.default_name(m: LimiterManager) -> str {
+    m.default_name.clone()
+}
+
+/// Names of all configured limiters.
+pub fn LimiterManager.names(m: LimiterManager) -> Vec<str> {
+    m.limiters.keys()
+}
+
+/// Resolve `name` to the configured limiter name (`None` -> default).
+pub fn LimiterManager.resolve(m: LimiterManager, name: Option<str>) -> str fails { LimiterError } {
+    match name {
+        .Some(chosen) => {
+            if m.limiters.contains(chosen) {
+                chosen.clone()
+            } else {
+                fail LimiterError.UnknownLimiter { name: chosen.clone() }
+            }
+        }
+        .None => m.default_name.clone()
+    }
+}
+
+/// Infallible version of `resolve`: returns `.Err` instead of raising.
+priv fn LimiterManager.find_name(m: LimiterManager, name: Option<str>) -> Result<str, LimiterError> {
+    match name {
+        .Some(chosen) => {
+            if m.limiters.contains(chosen) {
+                .Ok(chosen.clone())
+            } else {
+                .Err(LimiterError.UnknownLimiter { name: chosen.clone() })
+            }
+        }
+        .None => .Ok(m.default_name.clone())
+    }
+}
+
+/// Read-only view of the selected limiter's store, so configuration getters and
+/// read operations (`get`, `remaining`, `available_in`, `is_blocked`, `attempt`)
+/// can be called directly. Mutating operations go through the manager methods.
+pub fn LimiterManager.use(m: LimiterManager, name: Option<str>) -> view MemoryStore from { m } fails { LimiterError } {
+    let resolved = m.resolve(name)?
+    match m.limiters.get_view(resolved) {
+        .Some(store) => store
+        .None => fail LimiterError.UnknownLimiter { name: resolved.clone() }
+    }
+}
+
+/// Remove the selected store from the map so it can be mutated, keeping the key.
+priv fn LimiterManager.take_store(mut m: LimiterManager, name: Option<str>) -> Result<(str, MemoryStore), LimiterError> {
+    match m.find_name(name) {
+        .Ok(resolved) => match m.limiters.remove(resolved.clone()) {
+            .Some(store) => .Ok((resolved, store))
+            .None => .Err(LimiterError.UnknownLimiter { name: resolved })
+        }
+        .Err(err) => .Err(err)
+    }
+}
+
+/// Consume points on the selected limiter. `Err(RateLimited)` carries the response.
+pub fn LimiterManager.consume(
+    mut m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    points: u64,
+    now_ms: u64,
+) -> Result<LimiterResponse, LimiterError> {
+    match m.take_store(name) {
+        .Err(err) => .Err(err)
+        .Ok(taken) => {
+            let resolved = taken.0
+            let store = taken.1
+            let outcome = store.consume(key, points, now_ms)
+            m.limiters.insert(resolved, store)
+            match outcome {
+                .Ok(response) => .Ok(response)
+                .Err(exceeded) => .Err(LimiterError.RateLimited { response: exceeded.response })
+            }
+        }
+    }
+}
+
+pub fn LimiterManager.get(
+    m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    now_ms: u64,
+) -> Result<Option<LimiterResponse>, LimiterError> {
+    match m.find_name(name) {
+        .Err(err) => .Err(err)
+        .Ok(resolved) => match m.limiters.get_view(resolved) {
+            .Some(store) => .Ok(store.get(key, now_ms))
+            .None => .Err(LimiterError.UnknownLimiter { name: resolved.clone() })
+        }
+    }
+}
+
+pub fn LimiterManager.increment(
+    mut m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    points: u64,
+    now_ms: u64,
+) -> Result<LimiterResponse, LimiterError> {
+    match m.take_store(name) {
+        .Err(err) => .Err(err)
+        .Ok(taken) => {
+            let resolved = taken.0
+            let store = taken.1
+            let response = store.increment(key, points, now_ms)
+            m.limiters.insert(resolved, store)
+            .Ok(response)
+        }
+    }
+}
+
+pub fn LimiterManager.decrement(
+    mut m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    points: u64,
+    now_ms: u64,
+) -> Result<LimiterResponse, LimiterError> {
+    match m.take_store(name) {
+        .Err(err) => .Err(err)
+        .Ok(taken) => {
+            let resolved = taken.0
+            let store = taken.1
+            let response = store.decrement(key, points, now_ms)
+            m.limiters.insert(resolved, store)
+            .Ok(response)
+        }
+    }
+}
+
+pub fn LimiterManager.block(
+    mut m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    duration_ms: u64,
+    now_ms: u64,
+) -> Result<LimiterResponse, LimiterError> {
+    match m.take_store(name) {
+        .Err(err) => .Err(err)
+        .Ok(taken) => {
+            let resolved = taken.0
+            let store = taken.1
+            let response = store.block(key, duration_ms, now_ms)
+            m.limiters.insert(resolved, store)
+            .Ok(response)
+        }
+    }
+}
+
+pub fn LimiterManager.set(
+    mut m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    consumed: u64,
+    duration_ms: Option<u64>,
+    now_ms: u64,
+) -> Result<LimiterResponse, LimiterError> {
+    match m.take_store(name) {
+        .Err(err) => .Err(err)
+        .Ok(taken) => {
+            let resolved = taken.0
+            let store = taken.1
+            let response = store.set(key, consumed, duration_ms, now_ms)
+            m.limiters.insert(resolved, store)
+            .Ok(response)
+        }
+    }
+}
+
+pub fn LimiterManager.delete(
+    mut m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    now_ms: u64,
+) -> Result<bool, LimiterError> {
+    match m.take_store(name) {
+        .Err(err) => .Err(err)
+        .Ok(taken) => {
+            let resolved = taken.0
+            let store = taken.1
+            let removed = store.delete(key, now_ms)
+            m.limiters.insert(resolved, store)
+            .Ok(removed)
+        }
+    }
+}
+
+pub fn LimiterManager.remaining(
+    m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    now_ms: u64,
+) -> Result<u64, LimiterError> {
+    match m.find_name(name) {
+        .Err(err) => .Err(err)
+        .Ok(resolved) => match m.limiters.get_view(resolved) {
+            .Some(store) => .Ok(store.remaining(key, now_ms))
+            .None => .Err(LimiterError.UnknownLimiter { name: resolved.clone() })
+        }
+    }
+}
+
+pub fn LimiterManager.available_in(
+    m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    now_ms: u64,
+) -> Result<u64, LimiterError> {
+    match m.find_name(name) {
+        .Err(err) => .Err(err)
+        .Ok(resolved) => match m.limiters.get_view(resolved) {
+            .Some(store) => .Ok(store.available_in(key, now_ms))
+            .None => .Err(LimiterError.UnknownLimiter { name: resolved.clone() })
+        }
+    }
+}
+
+pub fn LimiterManager.is_blocked(
+    m: LimiterManager,
+    name: Option<str>,
+    key: str,
+    now_ms: u64,
+) -> Result<bool, LimiterError> {
+    match m.find_name(name) {
+        .Err(err) => .Err(err)
+        .Ok(resolved) => match m.limiters.get_view(resolved) {
+            .Some(store) => .Ok(store.is_blocked(key, now_ms))
+            .None => .Err(LimiterError.UnknownLimiter { name: resolved.clone() })
+        }
+    }
+}
+
+/// Reset keys without dropping limiter configuration: `Some(name)` clears one
+/// limiter, `None` clears every configured limiter (TypeScript `clear()`).
+pub fn LimiterManager.reset(mut m: LimiterManager, name: Option<str>) -> () fails { LimiterError } {
+    match name {
+        .Some(chosen) => {
+            let resolved = m.resolve(.Some(chosen.clone()))?
+            match m.limiters.remove(resolved.clone()) {
+                .Some(store) => {
+                    store.reset()
+                    m.limiters.insert(resolved, store)
+                }
+                .None => fail LimiterError.UnknownLimiter { name: resolved }
+            }
+        }
+        .None => {
+            let configured = m.limiters.keys()
+            for n in configured {
+                match m.limiters.remove(n.clone()) {
+                    .Some(store) => {
+                        store.reset()
+                        m.limiters.insert(n.clone(), store)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+/// Clear every configured limiter, keeping the limiters registered.
+pub fn LimiterManager.clear(mut m: LimiterManager) {
+    let configured = m.limiters.keys()
+    for n in configured {
+        match m.limiters.remove(n.clone()) {
+            .Some(taken) => {
+                let store = taken
+                store.reset()
+                m.limiters.insert(n.clone(), store)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// One dimension of a `MultiLimiter`: `name` selects a named limiter (`None` means
+/// the manager default) and `key` is the key consumed in it.
+@derive(Eq, Show)
+pub struct MultiSpec {
+    pub key: str
+    pub name: Option<str> = .None
+}
+
+/// Applies one operation to several (limiter, key) pairs. Blood has no stored
+/// references, so each call receives the manager and shares its limiter state.
+@derive(Eq, Show)
+pub struct MultiLimiter {
+    entries: Vec<MultiSpec>
+}
+
+/// Build a multi limiter; fails with `EmptyMultiLimiter` when `entries` is empty.
+pub fn MultiLimiter.new(move entries: Vec<MultiSpec>) -> MultiLimiter fails { LimiterError } {
+    if entries.is_empty() {
+        fail LimiterError.EmptyMultiLimiter
+    }
+    MultiLimiter { entries }
+}
+
+/// Build a `MultiLimiter` after validating every named limiter against the manager.
+pub fn LimiterManager.multi(m: LimiterManager, specs: Vec<MultiSpec>) -> MultiLimiter fails { LimiterError } {
+    for spec in specs {
+        let _ = m.resolve(spec.name)?
+    }
+    MultiLimiter.new(specs.clone())?
+}
+
+pub fn MultiLimiter.len(ml: MultiLimiter) -> u64 {
+    ml.entries.len()
+}
+
+/// The configured (limiter name, key) pairs.
+pub fn MultiLimiter.specs(ml: MultiLimiter) -> Vec<MultiSpec> {
+    ml.entries.clone()
+}
+
+/// Consume one point from every entry in order. Stops at the first error; entries
+/// consumed before the error keep their points (TypeScript does not roll back).
+/// `consume_all` returns every response; `consume` returns the tightest.
+pub fn MultiLimiter.consume_all(
+    mut ml: MultiLimiter,
+    mut manager: LimiterManager,
+    now_ms: u64,
+) -> Result<Vec<LimiterResponse>, LimiterError> {
+    let responses: Vec<LimiterResponse> = []
+    for spec in ml.entries {
+        match manager.consume(spec.name, spec.key, 1, now_ms) {
+            .Ok(response) => responses.push(response)
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(responses)
+}
+
+priv fn is_tighter(candidate: LimiterResponse, current: LimiterResponse) -> bool {
+    candidate.remaining < current.remaining
+        || (candidate.remaining == current.remaining && candidate.available_in > current.available_in)
+}
+
+/// Consume one point from every entry and return the tightest response: smallest
+/// `remaining`, then largest `available_in`.
+pub fn MultiLimiter.consume(
+    mut ml: MultiLimiter,
+    mut manager: LimiterManager,
+    now_ms: u64,
+) -> Result<LimiterResponse, LimiterError> {
+    let responses = ml.consume_all(mut manager, now_ms)?
+    let tightest = responses[0]
+    for response in responses {
+        if is_tighter(response, tightest) {
+            tightest = response
+        }
+    }
+    .Ok(tightest)
+}
+
+pub fn MultiLimiter.get(
+    ml: MultiLimiter,
+    manager: LimiterManager,
+    now_ms: u64,
+) -> Result<Vec<Option<LimiterResponse>>, LimiterError> {
+    let responses: Vec<Option<LimiterResponse>> = []
+    for spec in ml.entries {
+        match manager.get(spec.name, spec.key, now_ms) {
+            .Ok(response) => responses.push(response)
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(responses)
+}
+
+pub fn MultiLimiter.increment(
+    mut ml: MultiLimiter,
+    mut manager: LimiterManager,
+    points: u64,
+    now_ms: u64,
+) -> Result<Vec<LimiterResponse>, LimiterError> {
+    let responses: Vec<LimiterResponse> = []
+    for spec in ml.entries {
+        match manager.increment(spec.name, spec.key, points, now_ms) {
+            .Ok(response) => responses.push(response)
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(responses)
+}
+
+pub fn MultiLimiter.decrement(
+    mut ml: MultiLimiter,
+    mut manager: LimiterManager,
+    points: u64,
+    now_ms: u64,
+) -> Result<Vec<LimiterResponse>, LimiterError> {
+    let responses: Vec<LimiterResponse> = []
+    for spec in ml.entries {
+        match manager.decrement(spec.name, spec.key, points, now_ms) {
+            .Ok(response) => responses.push(response)
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(responses)
+}
+
+pub fn MultiLimiter.set(
+    mut ml: MultiLimiter,
+    mut manager: LimiterManager,
+    consumed: u64,
+    duration_ms: Option<u64>,
+    now_ms: u64,
+) -> Result<Vec<LimiterResponse>, LimiterError> {
+    let responses: Vec<LimiterResponse> = []
+    for spec in ml.entries {
+        match manager.set(spec.name, spec.key, consumed, duration_ms, now_ms) {
+            .Ok(response) => responses.push(response)
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(responses)
+}
+
+pub fn MultiLimiter.delete(
+    mut ml: MultiLimiter,
+    mut manager: LimiterManager,
+    now_ms: u64,
+) -> Result<Vec<bool>, LimiterError> {
+    let removed: Vec<bool> = []
+    for spec in ml.entries {
+        match manager.delete(spec.name, spec.key, now_ms) {
+            .Ok(flag) => removed.push(flag)
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(removed)
+}
+
+/// Run `f` only when every entry can consume one point; returns `.Ok(None)` when
+/// any limiter refuses.
+pub fn MultiLimiter.attempt<T>(
+    mut ml: MultiLimiter,
+    mut manager: LimiterManager,
+    now_ms: u64,
+    f: () -> T,
+) -> Result<Option<T>, LimiterError> {
+    match ml.consume(mut manager, now_ms) {
+        .Ok(_) => .Ok(.Some(f()))
+        .Err(err) => match err {
+            .RateLimited { .. } => .Ok(.None)
+            other => .Err(other)
+        }
+    }
+}
+
+/// Parse a compact duration expression into milliseconds: `"500ms"`, `"30s"`,
+/// `"5m"`, `"1h"`, `"1d"`, or long units such as `"5 mins"`, `"1 minute"`,
+/// `"30 seconds"`, `"2 hours"`. A bare number is read as seconds, matching the
+/// TypeScript `string.seconds.parse` behaviour for numeric durations.
+pub fn parse_duration_ms(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let digits_end = loop (i: u64 = 0) {
+        if i >= trimmed.len() {
+            break i
+        }
+        let byte: u8 = trimmed.byte(i)
+        if byte >= '0' && byte <= '9' {
+            continue(i + 1)
+        }
+        break i
+    }
+    if digits_end == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..digits_end {
+        let digit: u8 = trimmed.byte(i) - '0'
+        let d = digit.to_u64()
+        if value > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        value = value * 10 + d
+    }
+    let unit = trimmed[digits_end..].trim()
+    let factor: Option<u64> = if unit.is_empty()
+        || unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds" {
+        .Some(1000)
+    } else if unit == "ms" || unit == "millisecond" || unit == "milliseconds" {
+        .Some(1)
+    } else if unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" {
+        .Some(60_000)
+    } else if unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours" {
+        .Some(3_600_000)
+    } else if unit == "d" || unit == "day" || unit == "days" {
+        .Some(86_400_000)
+    } else {
+        .None
+    }
+    match factor {
+        .Some(multiplier) => {
+            if value > std.u64.MAX / multiplier {
+                return .None
+            }
+            .Some(value * multiplier)
+        }
+        .None => .None
+    }
+}

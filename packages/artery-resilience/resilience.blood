@@ -1,0 +1,918 @@
+namespace artery.resilience
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// One failed failover target.
+@derive(Eq, Show)
+pub struct TargetFailure {
+    pub target: str
+    pub index: u64
+    pub error: str
+}
+
+/// Typed failures raised by the resilience policies.
+@derive(Eq, Show)
+pub enum ResilienceError {
+    Timeout { ms: u64, elapsed_ms: u64 }
+    Operation { message: str }
+    RetriesExhausted { attempts: u64, errors: Vec<str>, last: str }
+    BrokenCircuit { key: str }
+    FailoverFailed { errors: Vec<TargetFailure>, last: str }
+    NoTargets
+    BulkheadFull { key: str, max_concurrent: u64 }
+    FallbackFailed { cause: str, fallback: str }
+    UnknownPolicy { name: str }
+}
+
+/// Human-readable message for an error, used in events and wrapped errors.
+pub fn ResilienceError.message(e: ResilienceError) -> str {
+    match e {
+        .Timeout { ms, .. } => "timeout after ${ms}ms"
+        .Operation { message } => message.clone()
+        .RetriesExhausted { attempts, last, .. } => "retries exhausted after ${attempts} attempts: $last"
+        .BrokenCircuit { key } => "circuit $key is open"
+        .FailoverFailed { last, .. } => "failover failed: $last"
+        .NoTargets => "failover needs at least one target"
+        .BulkheadFull { key, .. } => "bulkhead $key is full"
+        .FallbackFailed { cause, fallback } => "fallback failed after $cause: $fallback"
+        .UnknownPolicy { name } => "unknown resilience policy $name"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events and metrics
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    CircuitOpened
+    CircuitClosed
+    CircuitHalfOpen
+    ShortCircuited
+    Failover
+    Timeout
+    Retry
+    BulkheadRejected
+    Fallback
+    FallbackFailed
+}
+
+/// Mirrors the TypeScript `ResilienceEvent`; unused fields keep their defaults.
+@derive(Eq, Show)
+pub struct Event {
+    pub kind: EventKind
+    pub key: str = ""
+    pub attempt: u64 = 0
+    pub delay_ms: u64 = 0
+    pub ms: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub index: u64 = 0
+    pub target: str = ""
+    pub error: str = ""
+}
+
+/// A simple event sink value: policies take an `Event -> ()` callback, and this
+/// collects events in order for tests and inspection.
+@derive(Eq, Show)
+pub struct EventLog {
+    pub events: Vec<Event>
+}
+
+pub fn EventLog.new() -> EventLog {
+    EventLog { events: Vec.new() }
+}
+
+pub fn EventLog.push(mut l: EventLog, event: Event) {
+    l.events.push(event.clone())
+}
+
+pub fn EventLog.clear(mut l: EventLog) {
+    l.events.clear()
+}
+
+/// Counters accumulated in `State.metrics` across executions.
+@derive(Eq, Show)
+pub struct Metrics {
+    pub executions: u64 = 0
+    pub successes: u64 = 0
+    pub failures: u64 = 0
+    pub retries: u64 = 0
+    pub timeouts: u64 = 0
+    pub short_circuited: u64 = 0
+    pub circuit_opened: u64 = 0
+    pub circuit_closed: u64 = 0
+    pub failovers: u64 = 0
+    pub bulkhead_rejected: u64 = 0
+    pub fallbacks: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Circuit breaker state machine (pure)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum CircuitStatus {
+    Closed
+    Open
+    HalfOpen
+}
+
+@derive(Copy, Eq, Show)
+pub struct BreakerConfig {
+    pub threshold: u64
+    pub cooldown_ms: u64
+    pub half_open_max: u64 = 1
+}
+
+pub fn BreakerConfig.new(threshold: u64, cooldown_ms: u64) -> BreakerConfig {
+    BreakerConfig { threshold, cooldown_ms, half_open_max: 1 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CircuitState {
+    pub status: CircuitStatus
+    pub failures: u64
+    pub open_until: u64
+    pub probes: u64
+}
+
+/// Fresh-circuit defaults (a brand-new key behaves as a closed circuit).
+pub const INITIAL_CIRCUIT_STATE: CircuitState = CircuitState {
+    status: CircuitStatus.Closed
+    failures: 0
+    open_until: 0
+    probes: 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Admission {
+    pub allow: bool
+    pub probe: bool
+    pub status: CircuitStatus
+}
+
+@derive(Copy, Eq, Show)
+pub struct AdmitResult {
+    pub state: CircuitState
+    pub admission: Admission
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordResult {
+    pub state: CircuitState
+    pub status: CircuitStatus
+}
+
+/// Pure admit decision: mirrors `computeAdmit` in the TypeScript state machine.
+pub fn compute_admit(prev: CircuitState, cfg: BreakerConfig, now_ms: u64) -> AdmitResult {
+    let status = prev.status
+    let probes = prev.probes
+    if status == .Open && now_ms >= prev.open_until {
+        status = .HalfOpen
+        probes = 0
+    }
+    if status == .Closed {
+        return AdmitResult {
+            state: CircuitState { status, failures: prev.failures, open_until: prev.open_until, probes }
+            admission: Admission { allow: true, probe: false, status: .Closed }
+        }
+    }
+    if status == .Open {
+        return AdmitResult {
+            state: CircuitState { status, failures: prev.failures, open_until: prev.open_until, probes }
+            admission: Admission { allow: false, probe: false, status: .Open }
+        }
+    }
+    if probes < cfg.half_open_max {
+        probes += 1
+        return AdmitResult {
+            state: CircuitState { status, failures: prev.failures, open_until: prev.open_until, probes }
+            admission: Admission { allow: true, probe: true, status: .HalfOpen }
+        }
+    }
+    AdmitResult {
+        state: CircuitState { status, failures: prev.failures, open_until: prev.open_until, probes }
+        admission: Admission { allow: false, probe: false, status: .HalfOpen }
+    }
+}
+
+/// Outcome of one protected call, grouped so callers cannot transpose flags.
+@derive(Copy, Eq, Show)
+pub enum CircuitOutcome {
+    Success
+    Failure
+    ProbeSuccess
+    ProbeFailure
+}
+
+/// Pure outcome record: mirrors `computeRecord` in the TypeScript state machine.
+pub fn compute_record(prev: CircuitState, cfg: BreakerConfig, outcome: CircuitOutcome, now_ms: u64) -> RecordResult {
+    let ok = match outcome {
+        .Success => true
+        .ProbeSuccess => true
+        .Failure => false
+        .ProbeFailure => false
+    }
+    let probe = match outcome {
+        .Success => false
+        .Failure => false
+        .ProbeSuccess => true
+        .ProbeFailure => true
+    }
+    let status = prev.status
+    let failures = prev.failures
+    let open_until = prev.open_until
+    let probes = if probe {
+        if prev.probes > 0 { prev.probes - 1 } else { 0 }
+    } else {
+        prev.probes
+    }
+    if ok {
+        return RecordResult {
+            state: CircuitState { status: .Closed, failures: 0, open_until: 0, probes }
+            status: .Closed
+        }
+    }
+    if probe || status == .HalfOpen {
+        return RecordResult {
+            state: CircuitState { status: .Open, failures, open_until: now_ms + cfg.cooldown_ms, probes }
+            status: .Open
+        }
+    }
+    failures += 1
+    if failures >= cfg.threshold {
+        return RecordResult {
+            state: CircuitState { status: .Open, failures, open_until: now_ms + cfg.cooldown_ms, probes }
+            status: .Open
+        }
+    }
+    RecordResult {
+        state: CircuitState { status, failures, open_until, probes }
+        status
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-memory circuit store
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CircuitSnapshot {
+    pub status: CircuitStatus
+    pub failures: u64
+    pub open_until: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct InMemoryStoreOptions {
+    /// 0 means unbounded (TypeScript `undefined`).
+    pub max_entries: u64 = 0
+    /// 0 means entries never expire (TypeScript `undefined`).
+    pub ttl_ms: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv struct StoredCircuit {
+    state: CircuitState
+    touched_at: u64
+}
+
+/// In-memory circuit-breaker store with optional LRU (`max_entries`) and lazy
+/// (`ttl_ms`) bounds. `now_ms` is supplied explicitly on every operation.
+pub struct InMemoryStore {
+    entries: Map<str, StoredCircuit>
+    max_entries: u64
+    ttl_ms: u64
+}
+
+pub fn InMemoryStore.new() -> InMemoryStore {
+    InMemoryStore { entries: Map.new(), max_entries: 0, ttl_ms: 0 }
+}
+
+pub fn InMemoryStore.with_options(opts: InMemoryStoreOptions) -> InMemoryStore {
+    InMemoryStore { entries: Map.new(), max_entries: opts.max_entries, ttl_ms: opts.ttl_ms }
+}
+
+priv fn InMemoryStore.evict_if_needed(mut s: InMemoryStore) {
+    if s.max_entries == 0 {
+        return
+    }
+    while s.entries.len() > s.max_entries {
+        let oldest = {
+            let keys = s.entries.keys_view()
+            if keys.len() == 0 { "" } else { keys[0].clone() }
+        }
+        let _ = s.entries.remove(oldest)
+    }
+}
+
+priv fn InMemoryStore.entry(mut s: InMemoryStore, key: str, now_ms: u64) -> CircuitState {
+    match s.entries.get_cloned(key) {
+        .Some(existing) => {
+            let _ = s.entries.remove(key)
+            let expired = if s.ttl_ms == 0 {
+                false
+            } else if now_ms >= existing.touched_at {
+                now_ms - existing.touched_at > s.ttl_ms
+            } else {
+                false
+            }
+            if !expired {
+                let state = existing.state
+                s.entries.insert(key.clone(), StoredCircuit { state, touched_at: now_ms })
+                return state
+            }
+        }
+        .None => {}
+    }
+    let fresh = INITIAL_CIRCUIT_STATE
+    s.entries.insert(key.clone(), StoredCircuit { state: fresh, touched_at: now_ms })
+    s.evict_if_needed()
+    fresh
+}
+
+priv fn InMemoryStore.set_state(mut s: InMemoryStore, key: str, state: CircuitState, now_ms: u64) {
+    let _ = s.entries.remove(key)
+    s.entries.insert(key.clone(), StoredCircuit { state, touched_at: now_ms })
+    s.evict_if_needed()
+}
+
+/// Decide whether a call may proceed; atomically flips open to half-open once
+/// the cooldown has elapsed and hands out at most `half_open_max` probes.
+pub fn InMemoryStore.admit(mut s: InMemoryStore, key: str, cfg: BreakerConfig, now_ms: u64) -> Admission {
+    let current = s.entry(key, now_ms)
+    let decided = compute_admit(current, cfg, now_ms)
+    s.set_state(key, decided.state, now_ms)
+    decided.admission
+}
+
+/// Record an outcome and return the resulting circuit status.
+pub fn InMemoryStore.record(mut s: InMemoryStore, key: str, cfg: BreakerConfig, outcome: CircuitOutcome, now_ms: u64) -> CircuitStatus {
+    let current = s.entry(key, now_ms)
+    let decided = compute_record(current, cfg, outcome, now_ms)
+    s.set_state(key, decided.state, now_ms)
+    decided.status
+}
+
+/// Read-only snapshot. Touching a key refreshes its LRU/TTL position.
+pub fn InMemoryStore.snapshot(mut s: InMemoryStore, key: str, now_ms: u64) -> CircuitSnapshot {
+    let state = s.entry(key, now_ms)
+    let open_until: Option<u64> = if state.open_until == 0 { .None } else { .Some(state.open_until) }
+    CircuitSnapshot { status: state.status, failures: state.failures, open_until }
+}
+
+/// Clear a circuit back to its initial closed state (idempotent).
+pub fn InMemoryStore.reset(mut s: InMemoryStore, key: str) {
+    let _ = s.entries.remove(key)
+}
+
+// ---------------------------------------------------------------------------
+// Bulkhead / semaphore-style concurrency limiter
+// ---------------------------------------------------------------------------
+
+/// Per-key in-flight counters backing `Policy.Bulkhead`.
+pub struct BulkheadStore {
+    active: Map<str, u64>
+}
+
+pub fn BulkheadStore.new() -> BulkheadStore {
+    BulkheadStore { active: Map.new() }
+}
+
+pub fn BulkheadStore.try_acquire(mut b: BulkheadStore, key: str, max_concurrent: u64) -> bool {
+    let current = b.active.get_cloned(key) ?? 0
+    if current >= max_concurrent {
+        return false
+    }
+    b.active.insert(key.clone(), current + 1)
+    true
+}
+
+pub fn BulkheadStore.release(mut b: BulkheadStore, key: str) {
+    let current = b.active.get_cloned(key) ?? 0
+    if current <= 1 {
+        let _ = b.active.remove(key)
+    } else {
+        b.active.insert(key.clone(), current - 1)
+    }
+}
+
+pub fn BulkheadStore.active_count(b: BulkheadStore, key: str) -> u64 {
+    b.active.get_cloned(key) ?? 0
+}
+
+// ---------------------------------------------------------------------------
+// Shared execution state
+// ---------------------------------------------------------------------------
+
+/// Mutable state threaded through execution: circuit store, bulkhead counters
+/// and metrics. In TypeScript the breaker store lives inside each policy and
+/// metrics/events live in the service; here one explicit value carries them.
+pub struct State {
+    pub circuits: InMemoryStore
+    pub bulkheads: BulkheadStore
+    pub metrics: Metrics
+}
+
+pub fn State.new() -> State {
+    State { circuits: InMemoryStore.new(), bulkheads: BulkheadStore.new(), metrics: Metrics {} }
+}
+
+// ---------------------------------------------------------------------------
+// Backoff
+// ---------------------------------------------------------------------------
+
+/// Equal jitter (50%–100% band), seeded for determinism; `None` disables jitter.
+@derive(Copy, Eq, Show)
+pub enum Jitter {
+    None
+    Equal { seed: u64 }
+}
+
+/// Backoff schedule. Attempt numbers are 0-based (the delay before retry N+1).
+@derive(Copy, Eq, Show)
+pub enum Backoff {
+    None
+    Fixed { delay_ms: u64 }
+    Linear { base_ms: u64, increment_ms: u64, max_ms: Option<u64> }
+    Exponential { base_ms: u64, factor: u64, max_ms: Option<u64>, jitter: Jitter }
+}
+
+pub fn fixed_backoff(delay_ms: u64) -> Backoff {
+    Backoff.Fixed { delay_ms }
+}
+
+pub fn linear_backoff(base_ms: u64, increment_ms: u64, max_ms: Option<u64>) -> Backoff {
+    Backoff.Linear { base_ms, increment_ms, max_ms }
+}
+
+pub fn exponential_backoff(base_ms: u64, factor: u64, max_ms: Option<u64>) -> Backoff {
+    Backoff.Exponential { base_ms, factor, max_ms, jitter: Jitter.None }
+}
+
+pub fn exponential_with_jitter(base_ms: u64, factor: u64, max_ms: Option<u64>, seed: u64) -> Backoff {
+    Backoff.Exponential { base_ms, factor, max_ms, jitter: Jitter.Equal { seed } }
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15
+    let z2 = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    let z3 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EB
+    z3 ^ (z3 >> 31)
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn sat_pow_mul(base: u64, factor: u64, exp: u64) -> u64 {
+    let acc = base
+    let i = 0
+    while i < exp {
+        acc = sat_mul(acc, factor)
+        i += 1
+    }
+    acc
+}
+
+priv fn apply_cap(raw: u64, max_ms: Option<u64>) -> u64 {
+    match max_ms {
+        .Some(max) => if raw > max { max } else { raw },
+        .None => raw,
+    }
+}
+
+/// Compute the delay for a 0-based attempt index.
+pub fn Backoff.delay(b: Backoff, attempt: u64) -> u64 {
+    match b {
+        .None => 0
+        .Fixed { delay_ms } => delay_ms
+        .Linear { base_ms, increment_ms, max_ms } => {
+            let raw = sat_add(base_ms, sat_mul(increment_ms, attempt))
+            apply_cap(raw, max_ms)
+        }
+        .Exponential { base_ms, factor, max_ms, jitter } => {
+            let raw = sat_pow_mul(base_ms, factor, attempt)
+            let capped = apply_cap(raw, max_ms)
+            match jitter {
+                .None => capped
+                .Equal { seed } => {
+                    let unit = mix64(seed ^ (attempt + 1)) % 1_000_001
+                    let floor = capped / 2
+                    let spread = capped - floor
+                    let whole = spread / 1_000_000
+                    let rem = spread % 1_000_000
+                    let extra = (rem * unit) / 1_000_000
+                    floor + whole * unit + extra
+                }
+            }
+        }
+    }
+}
+
+/// Delays between `attempts` total tries (`attempts - 1` delays).
+pub fn Backoff.schedule(b: Backoff, attempts: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if attempts > 1 {
+        for a in 0..attempts - 1 {
+            out.push(b.delay(a))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Policies
+// ---------------------------------------------------------------------------
+
+/// Error-class filter for `RetryOn`.
+@derive(Copy, Eq, Show)
+pub enum RetryOn {
+    All
+    Operation
+    Timeout
+    BrokenCircuit
+    Never
+}
+
+pub fn RetryOn.matches(on: RetryOn, err: ResilienceError) -> bool {
+    match on {
+        .All => true
+        .Never => false
+        .Operation => err is .Operation,
+        .Timeout => err is .Timeout,
+        .BrokenCircuit => err is .BrokenCircuit,
+    }
+}
+
+/// A policy value. `Wrap` composes outer to inner; `execute` interprets it.
+@derive(Eq, Show)
+pub enum Policy {
+    Noop
+    Timeout { ms: u64 }
+    Retry { attempts: u64, backoff: Backoff, retry_on: RetryOn }
+    CircuitBreaker { key: str, threshold: u64, cooldown_ms: u64, half_open_max: u64 }
+    Bulkhead { key: str, max_concurrent: u64 }
+    Wrap { policies: Vec<Policy> }
+}
+
+pub fn timeout(ms: u64) -> Policy {
+    Policy.Timeout { ms }
+}
+
+pub fn retry(attempts: u64, backoff: Backoff) -> Policy {
+    Policy.Retry { attempts, backoff, retry_on: RetryOn.All }
+}
+
+pub fn retry_on(attempts: u64, backoff: Backoff, on: RetryOn) -> Policy {
+    Policy.Retry { attempts, backoff, retry_on: on }
+}
+
+pub fn circuit_breaker(key: str, threshold: u64, cooldown_ms: u64, half_open_max: u64) -> Policy {
+    Policy.CircuitBreaker { key: key.clone(), threshold, cooldown_ms, half_open_max }
+}
+
+pub fn bulkhead(key: str, max_concurrent: u64) -> Policy {
+    Policy.Bulkhead { key: key.clone(), max_concurrent }
+}
+
+/// Compose policies: the first entry is outermost.
+pub fn wrap(policies: Vec<Policy>) -> Policy {
+    Policy.Wrap { policies: policies.clone() }
+}
+
+priv fn flatten_policy(policy: Policy, mut out: Vec<Policy>) {
+    match policy {
+        .Wrap { policies } => {
+            for p in policies {
+                flatten_policy(p, mut out)
+            }
+        }
+        .Noop => out.push(Policy.Noop)
+        .Timeout { ms } => out.push(Policy.Timeout { ms })
+        .Retry { attempts, backoff, retry_on } => out.push(Policy.Retry { attempts, backoff, retry_on })
+        .CircuitBreaker { key, threshold, cooldown_ms, half_open_max } => {
+            out.push(Policy.CircuitBreaker { key: key.clone(), threshold, cooldown_ms, half_open_max })
+        }
+        .Bulkhead { key, max_concurrent } => out.push(Policy.Bulkhead { key: key.clone(), max_concurrent })
+    }
+}
+
+priv fn flatten_policies(policy: Policy) -> Vec<Policy> {
+    let out: Vec<Policy> = Vec.new()
+    flatten_policy(policy, mut out)
+    out
+}
+
+priv fn run_result<T, E: Show>(
+    policies: [Policy],
+    index: u64,
+    mut state: State,
+    clock: () -> u64,
+    op: () -> Result<T, E>,
+    on_event: Event -> (),
+) -> Result<T, ResilienceError> {
+    let outcome: Result<T, ResilienceError> = try {
+        Result<T, ResilienceError>.Ok(run_chain(policies, index, mut state, clock, op, on_event)?)
+    } catch {
+        e => Result<T, ResilienceError>.Err(e)
+    }
+    outcome
+}
+
+priv fn run_chain<T, E: Show>(
+    policies: [Policy],
+    index: u64,
+    mut state: State,
+    clock: () -> u64,
+    op: () -> Result<T, E>,
+    on_event: Event -> (),
+) -> T fails { ResilienceError } {
+    if index >= policies.len() {
+        match op() {
+            .Ok(value) => return value,
+            .Err(e) => fail ResilienceError.Operation { message: std.text.show(e) },
+        }
+    }
+    match policies[index] {
+        .Noop => run_chain(policies, index + 1, mut state, clock, op, on_event)?,
+        .Timeout { ms } => {
+            let started = clock()
+            let outcome = run_result(policies, index + 1, mut state, clock, op, on_event)
+            let ended = clock()
+            let elapsed = if ended >= started { ended - started } else { 0 }
+            if elapsed >= ms {
+                state.metrics.timeouts += 1
+                on_event(Event { kind: .Timeout, ms, elapsed_ms: elapsed })
+                fail ResilienceError.Timeout { ms, elapsed_ms: elapsed }
+            }
+            match outcome {
+                .Ok(value) => value,
+                .Err(e) => fail e,
+            }
+        }
+        .Retry { attempts, backoff, retry_on } => {
+            let errors: Vec<str> = Vec.new()
+            let attempt = 0
+            while attempt < attempts {
+                let outcome = run_result(policies, index + 1, mut state, clock, op, on_event)
+                match outcome {
+                    .Ok(value) => return value,
+                    .Err(e) => {
+                        if !retry_on.matches(e) {
+                            fail e
+                        }
+                        let msg = e.message()
+                        errors.push(msg.clone())
+                        attempt += 1
+                        if attempt < attempts {
+                            let delay = backoff.delay(attempt - 1)
+                            state.metrics.retries += 1
+                            on_event(Event { kind: .Retry, attempt, delay_ms: delay, error: msg })
+                        }
+                    }
+                }
+            }
+            let last = if errors.len() == 0 { "" } else { errors[errors.len() - 1].clone() }
+            fail ResilienceError.RetriesExhausted { attempts, errors, last }
+        }
+        .CircuitBreaker { key, threshold, cooldown_ms, half_open_max } => {
+            let cfg = BreakerConfig { threshold, cooldown_ms, half_open_max }
+            let now = clock()
+            let admission = state.circuits.admit(key, cfg, now)
+            if admission.status == .HalfOpen && admission.probe {
+                on_event(Event { kind: .CircuitHalfOpen, key: key.clone() })
+            }
+            if !admission.allow {
+                state.metrics.short_circuited += 1
+                on_event(Event { kind: .ShortCircuited, key: key.clone() })
+                fail ResilienceError.BrokenCircuit { key: key.clone() }
+            }
+            let outcome = run_result(policies, index + 1, mut state, clock, op, on_event)
+            let recorded_at = clock()
+            match outcome {
+                .Ok(value) => {
+                    let outcome = if admission.probe { CircuitOutcome.ProbeSuccess } else { CircuitOutcome.Success }
+                    let status = state.circuits.record(key, cfg, outcome, recorded_at)
+                    if status == .Closed && admission.probe {
+                        state.metrics.circuit_closed += 1
+                        on_event(Event { kind: .CircuitClosed, key: key.clone() })
+                    }
+                    value
+                }
+                .Err(e) => {
+                    let outcome = if admission.probe { CircuitOutcome.ProbeFailure } else { CircuitOutcome.Failure }
+                    let status = state.circuits.record(key, cfg, outcome, recorded_at)
+                    if status == .Open {
+                        state.metrics.circuit_opened += 1
+                        on_event(Event { kind: .CircuitOpened, key: key.clone() })
+                    }
+                    fail e
+                }
+            }
+        }
+        .Bulkhead { key, max_concurrent } => {
+            if !state.bulkheads.try_acquire(key, max_concurrent) {
+                state.metrics.bulkhead_rejected += 1
+                on_event(Event { kind: .BulkheadRejected, key: key.clone() })
+                fail ResilienceError.BulkheadFull { key: key.clone(), max_concurrent }
+            }
+            let outcome = run_result(policies, index + 1, mut state, clock, op, on_event)
+            state.bulkheads.release(key)
+            match outcome {
+                .Ok(value) => value,
+                .Err(e) => fail e,
+            }
+        }
+        .Wrap { .. } => fail ResilienceError.UnknownPolicy { name: "nested-wrap" },
+    }
+}
+
+/// Execute `op` through `policy`. `clock` supplies logical milliseconds; the
+/// operation is synchronous and returns a `Result` (Blood cannot catch a
+/// closure's forwarded failure row, so operation errors are values here).
+pub fn execute<T, E: Show>(
+    policy: Policy,
+    mut state: State,
+    clock: () -> u64,
+    op: () -> Result<T, E>,
+    on_event: Event -> (),
+) -> T fails { ResilienceError } {
+    let policies = flatten_policies(policy)
+    state.metrics.executions += 1
+    let outcome = run_result(policies.view_of(), 0, mut state, clock, op, on_event)
+    match outcome {
+        .Ok(value) => {
+            state.metrics.successes += 1
+            value
+        }
+        .Err(e) => {
+            state.metrics.failures += 1
+            fail e
+        }
+    }
+}
+
+/// Like `execute`, collecting events into a caller-owned `EventLog`.
+pub fn execute_log<T, E: Show>(
+    policy: Policy,
+    mut state: State,
+    clock: () -> u64,
+    op: () -> Result<T, E>,
+    mut log: EventLog,
+) -> T fails { ResilienceError } {
+    execute(policy, mut state, clock, op, { e => log.push(e.clone()) })?
+}
+
+/// Run `policy` around `op`; when it fails, run `fallback` instead.
+pub fn execute_with_fallback<T, E: Show>(
+    policy: Policy,
+    mut state: State,
+    clock: () -> u64,
+    op: () -> Result<T, E>,
+    fallback: () -> Result<T, E>,
+    on_event: Event -> (),
+) -> T fails { ResilienceError } {
+    let outcome: Result<T, ResilienceError> = try {
+        Result<T, ResilienceError>.Ok(execute(policy, mut state, clock, op, on_event)?)
+    } catch {
+        e => Result<T, ResilienceError>.Err(e)
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(primary) => {
+            let cause = primary.message()
+            state.metrics.fallbacks += 1
+            on_event(Event { kind: .Fallback, error: cause.clone() })
+            match fallback() {
+                .Ok(value) => value,
+                .Err(e) => {
+                    let msg = std.text.show(e)
+                    on_event(Event { kind: .FallbackFailed, error: msg.clone() })
+                    fail ResilienceError.FallbackFailed { cause, fallback: msg }
+                }
+            }
+        }
+    }
+}
+
+/// Ordered failover across targets. Each target runs through `policy_for(target)`;
+/// the first success wins. Errors from every target are kept in order.
+pub fn failover<T, E: Show>(
+    mut state: State,
+    clock: () -> u64,
+    targets: [str],
+    run: str -> Result<T, E>,
+    policy_for: str -> Policy,
+    on_event: Event -> (),
+) -> T fails { ResilienceError } {
+    if targets.len() == 0 {
+        fail ResilienceError.NoTargets
+    }
+    let errors: Vec<TargetFailure> = Vec.new()
+    let last: str = ""
+    for i in 0..targets.len() {
+        let target = targets[i]
+        let per_target = flatten_policies(policy_for(target))
+        let outcome = run_result(
+            per_target.view_of(),
+            0,
+            mut state,
+            clock,
+            { () -> Result<T, E> => run(target) },
+            on_event,
+        )
+        match outcome {
+            .Ok(value) => return value,
+            .Err(e) => {
+                let msg = e.message()
+                state.metrics.failovers += 1
+                errors.push(TargetFailure { target: target.clone(), index: i, error: msg.clone() })
+                last = msg.clone()
+                on_event(Event { kind: .Failover, target: target.clone(), index: i, error: msg })
+            }
+        }
+    }
+    fail ResilienceError.FailoverFailed { errors, last }
+}
+
+// ---------------------------------------------------------------------------
+// Service / registry of named policies
+// ---------------------------------------------------------------------------
+
+pub struct Service {
+    state: State
+    policies: Map<str, Policy>
+}
+
+pub fn Service.new() -> Service {
+    Service { state: State.new(), policies: Map.new() }
+}
+
+pub fn Service.register(mut s: Service, name: str, policy: Policy) {
+    s.policies.insert(name.clone(), policy.clone())
+}
+
+pub fn Service.run<T, E: Show>(
+    mut s: Service,
+    name: str,
+    clock: () -> u64,
+    op: () -> Result<T, E>,
+    on_event: Event -> (),
+) -> T fails { ResilienceError } {
+    let policy = match s.policies.get_cloned(name) {
+        .Some(p) => p,
+        .None => fail ResilienceError.UnknownPolicy { name: name.clone() },
+    }
+    execute(policy, mut s.state, clock, op, on_event)?
+}
+
+pub fn Service.run_log<T, E: Show>(
+    mut s: Service,
+    name: str,
+    clock: () -> u64,
+    op: () -> Result<T, E>,
+    mut log: EventLog,
+) -> T fails { ResilienceError } {
+    let policy = match s.policies.get_cloned(name) {
+        .Some(p) => p,
+        .None => fail ResilienceError.UnknownPolicy { name: name.clone() },
+    }
+    execute(policy, mut s.state, clock, op, { e => log.push(e.clone()) })?
+}
+
+pub fn Service.failover_run<T, E: Show>(
+    mut s: Service,
+    clock: () -> u64,
+    targets: [str],
+    run: str -> Result<T, E>,
+    policy_for: str -> Policy,
+    on_event: Event -> (),
+) -> T fails { ResilienceError } {
+    failover(mut s.state, clock, targets, run, policy_for, on_event)?
+}
+
+pub fn Service.circuit_snapshot(mut s: Service, key: str, now_ms: u64) -> CircuitSnapshot {
+    s.state.circuits.snapshot(key, now_ms)
+}
+
+pub fn Service.circuit_reset(mut s: Service, key: str) {
+    s.state.circuits.reset(key)
+}
+
+pub fn Service.metrics(s: Service) -> Metrics {
+    s.state.metrics.clone()
+}

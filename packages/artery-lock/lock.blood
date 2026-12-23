@@ -1,0 +1,182 @@
+namespace artery.lock
+
+/// Failures raised by the lock store and manager.
+@derive(Copy, Eq, Show)
+pub enum LockError {
+    NotOwned
+    Storage
+}
+
+/// A held lock. `expires_at` is `None` when the lock never expires.
+@derive(Eq, Show)
+pub struct Lock {
+    pub key: str
+    pub owner: str
+    pub ttl_ms: Option<u64>
+    pub expires_at: Option<u64>
+}
+
+/// One entry kept by the in-memory lock store.
+struct Entry {
+    owner: str
+    expires_at: Option<u64>
+}
+
+fn expired(entry: Entry, now_ms: u64) -> bool {
+    match entry.expires_at {
+        .Some(at) => now_ms >= at
+        .None => false
+    }
+}
+
+/// In-memory lock store. Mirrors `@verrou/core`'s `MemoryStore`:
+/// `save` fails when a live lock exists, `delete`/`extend` require the owner.
+pub struct MemoryStore {
+    entries: Map<str, Entry>
+}
+
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore { entries: Map.new() }
+}
+
+/// Remove an expired entry so the key can be acquired again.
+fn MemoryStore.drop_if_expired(mut s: MemoryStore, key: str, now_ms: u64) -> bool {
+    let live = match s.entries.get_view(key) {
+        .Some(e) => !expired(e, now_ms)
+        .None => false
+    }
+    if !live {
+        let _ = s.entries.remove(key)
+    }
+    live
+}
+
+/// Try to save a lock. Returns false when the key is already held by a live lock.
+pub fn MemoryStore.save(mut s: MemoryStore, key: str, owner: str, ttl_ms: Option<u64>, now_ms: u64) -> bool {
+    if s.drop_if_expired(key, now_ms) {
+        return false
+    }
+    let expires_at: Option<u64> = match ttl_ms {
+        .Some(ttl) => .Some(now_ms + ttl)
+        .None => .None
+    }
+    s.entries.insert(key.clone(), Entry { owner: owner.clone(), expires_at })
+    true
+}
+
+/// Delete a lock. Fails with `NotOwned` when the key is held by another owner
+/// (or not held at all).
+pub fn MemoryStore.delete(mut s: MemoryStore, key: str, owner: str, now_ms: u64) -> () fails { LockError } {
+    if s.drop_if_expired(key, now_ms) {
+        let current = s.entries.get_view(key)
+        let matches = match current {
+            .Some(e) => e.owner == owner
+            .None => false
+        }
+        if !matches {
+            fail LockError.NotOwned
+        }
+    }
+    let _ = s.entries.remove(key)
+}
+
+/// Delete a lock without checking the owner.
+pub fn MemoryStore.force_delete(mut s: MemoryStore, key: str) -> () {
+    let _ = s.entries.remove(key)
+}
+
+/// Whether a live lock exists for `key`.
+pub fn MemoryStore.exists(s: MemoryStore, key: str, now_ms: u64) -> bool {
+    match s.entries.get_view(key) {
+        .Some(e) => !expired(e, now_ms)
+        .None => false
+    }
+}
+
+/// Extend a lock's TTL by `duration_ms` from `now_ms`. Fails `NotOwned` when the
+/// caller does not own a live lock.
+pub fn MemoryStore.extend(mut s: MemoryStore, key: str, owner: str, duration_ms: u64, now_ms: u64) -> () fails { LockError } {
+    if !s.drop_if_expired(key, now_ms) {
+        fail LockError.NotOwned
+    }
+    let owned = match s.entries.get_view(key) {
+        .Some(e) => e.owner == owner
+        .None => false
+    }
+    if !owned {
+        fail LockError.NotOwned
+    }
+    let updated = s.entries.get_cloned(key) ?? Entry { owner: "", expires_at: .None }
+    s.entries.insert(key.clone(), Entry { owner: updated.owner, expires_at: .Some(now_ms + duration_ms) })
+}
+
+/// The lock manager. In AdonisJS this is the `lock.manager` singleton backed by
+/// @verrou/core; here it owns a store and hands out `Lock` values.
+pub struct Manager {
+    store: MemoryStore
+    default_ttl_ms: Option<u64>
+}
+
+pub fn Manager.new() -> Manager {
+    Manager { store: MemoryStore.new(), default_ttl_ms: .None }
+}
+
+/// Build a manager whose locks default to `ttl_ms`.
+pub fn Manager.with_default_ttl(ttl_ms: u64) -> Manager {
+    Manager { store: MemoryStore.new(), default_ttl_ms: .Some(ttl_ms) }
+}
+
+/// Acquire a lock for `key`. Uses the manager's default TTL unless `ttl_ms` is given.
+/// Returns `None` when another owner already holds a live lock.
+pub fn Manager.acquire(mut m: Manager, key: str, owner: str, ttl_ms: Option<u64>, now_ms: u64) -> Option<Lock> {
+    let ttl: Option<u64> = match ttl_ms {
+        .Some(t) => ttl_ms
+        .None => m.default_ttl_ms
+    }
+    if !m.store.save(key, owner, ttl, now_ms) {
+        return .None
+    }
+    let expires_at: Option<u64> = match ttl {
+        .Some(t) => .Some(now_ms + t)
+        .None => .None
+    }
+    .Some(Lock { key: key.clone(), owner: owner.clone(), ttl_ms: ttl, expires_at })
+}
+
+/// Release a held lock. Fails `NotOwned` when the lock no longer belongs to its owner.
+pub fn Manager.release(mut m: Manager, lock: Lock, now_ms: u64) -> () fails { LockError } {
+    m.store.delete(lock.key, lock.owner, now_ms)?
+}
+
+/// Release whatever lock is on `key`, regardless of owner.
+pub fn Manager.force_release(mut m: Manager, key: str) -> () {
+    m.store.force_delete(key)
+}
+
+/// Whether `key` currently has a live lock.
+pub fn Manager.is_locked(m: Manager, key: str, now_ms: u64) -> bool {
+    m.store.exists(key, now_ms)
+}
+
+/// Extend a held lock's TTL.
+pub fn Manager.extend(mut m: Manager, lock: Lock, duration_ms: u64, now_ms: u64) -> () fails { LockError } {
+    m.store.extend(lock.key, lock.owner, duration_ms, now_ms)?
+}
+
+/// Run `f` only if the lock can be acquired, releasing it afterwards.
+/// Returns `None` without running `f` when the key is already held.
+pub fn Manager.with_lock<T>(
+    mut m: Manager,
+    key: str,
+    owner: str,
+    ttl_ms: Option<u64>,
+    now_ms: u64,
+    f: () -> T,
+) -> Option<T> fails { LockError } {
+    let .Some(lock) = m.acquire(key, owner, ttl_ms, now_ms) else {
+        return .None
+    }
+    let result = f()
+    m.release(lock, now_ms)?
+    .Some(result)
+}

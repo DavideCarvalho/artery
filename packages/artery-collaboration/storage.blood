@@ -1,0 +1,499 @@
+namespace artery.collaboration
+
+/// Metadata of a stored document.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DocumentMeta {
+    pub doc_name: str = ""
+    pub revision: u64 = 0
+    pub created_at: u64 = 0
+    pub updated_at: u64 = 0
+}
+
+/// A stored document: opaque state (`str`, which may hold bytes as text or
+/// serialized JSON), a monotonic revision starting at 1, and timestamps in
+/// milliseconds since the Unix epoch. Mirrors `StoredCollabDocument`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StoredDocument {
+    pub doc_name: str = ""
+    pub state: str = ""
+    pub revision: u64 = 0
+    pub created_at: u64 = 0
+    pub updated_at: u64 = 0
+}
+
+/// A version registered in the document history (`CollabVersion`). `id` is a
+/// deterministic 64-hex SHA-256 token (the TypeScript drivers use UUIDs or
+/// engine heads; both are opaque references). `created_at` is epoch ms.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Version {
+    pub id: str = ""
+    pub seq: u64 = 0
+    pub label: Option<str> = .None
+    pub created_by: Option<str> = .None
+    pub created_at: u64 = 0
+}
+
+struct VersionEntry {
+    version: Version
+    snapshot: str
+}
+
+/// Next sequential number based on the existing versions (`seqVersions`).
+pub fn seq_versions(existing: Vec<Version>) -> u64 {
+    let max = 0
+    for i in 0..existing.len() {
+        if existing[i].seq > max {
+            max = existing[i].seq
+        }
+    }
+    max + 1
+}
+
+/// Label carried by the version a restore creates out of the state it is about
+/// to replace — `restored from #<seq>` / `restored from #<seq> (<label>)`, or
+/// `restored from <id>` when the target metadata is missing
+/// (`restoredFromLabel`).
+pub fn restored_from_label(target: Option<Version>, version_id: str) -> str {
+    match target {
+        .None => "restored from $version_id",
+        .Some(v) => {
+            match v.label.clone() {
+                .Some(label) => {
+                    if label.is_empty() {
+                        "restored from #${v.seq}"
+                    } else {
+                        "restored from #${v.seq} ($label)"
+                    }
+                }
+                .None => "restored from #${v.seq}"
+            }
+        }
+    }
+}
+
+priv fn make_version_id(
+    doc_name: str,
+    seq: u64,
+    created_by: Option<str>,
+    label: Option<str>,
+    now_ms: u64,
+) -> str {
+    let creator = match created_by.clone() {
+        .Some(v) => v,
+        .None => "",
+    }
+    let tag = match label.clone() {
+        .Some(v) => v,
+        .None => "",
+    }
+    let seed = "version:$doc_name:$seq:$now_ms:$creator:$tag"
+    std.enc.hex_str(std.crypto.sha256(seed))
+}
+
+/// The persistence contract, ported from `CollaborationStorage` in
+/// `types.ts`. `InMemoryStorage` is the built-in implementation; the trait
+/// exists so other storages (database, object store) can implement the same
+/// surface. Comments and presence are separate services in this port.
+pub trait CollaborationStorage {
+    /// The stored state, or `None` for a document never saved.
+    fn load_document(s: Self, doc_name: str) -> Option<StoredDocument>
+    /// Metadata only.
+    fn document_meta(s: Self, doc_name: str) -> Option<DocumentMeta>
+    /// Store `state`. The revision starts at 1 and increases monotonically.
+    /// When `expected_revision` is `Some(r)` and `r` differs from the current
+    /// revision (0 for a never-stored document), fails
+    /// `CollabError.RevisionConflict { expected, actual }` without writing.
+    fn save_document(
+        mut s: Self,
+        doc_name: str,
+        state: str,
+        expected_revision: Option<u64>,
+        now_ms: u64,
+    ) -> StoredDocument fails { CollabError }
+    /// Delete the document state (versions are kept). Returns whether it existed.
+    fn delete_document(mut s: Self, doc_name: str) -> bool
+    /// Snapshot the current state (or `""` for an unsaved document) as a new
+    /// named version.
+    fn create_version(
+        mut s: Self,
+        doc_name: str,
+        created_by: Option<str>,
+        label: Option<str>,
+        now_ms: u64,
+    ) -> Version fails { CollabError }
+    /// Versions oldest-first by `seq`; `page` with `Desc` lists newest first
+    /// and applies the offset/size window after ordering.
+    fn list_versions(s: Self, doc_name: str, page: Option<ListPage>) -> Vec<Version>
+    /// How many versions the document has.
+    fn count_versions(s: Self, doc_name: str) -> u64
+    /// One version's metadata.
+    fn get_version(s: Self, doc_name: str, version_id: str) -> Option<Version>
+    /// One version's snapshot state.
+    fn get_version_state(s: Self, doc_name: str, version_id: str) -> Option<str>
+    /// Set (or clear, with `None`) a version's label. Returns the updated
+    /// metadata, or `None` when the version does not exist.
+    fn rename_version(
+        mut s: Self,
+        doc_name: str,
+        version_id: str,
+        label: Option<str>,
+    ) -> Option<Version>
+    /// Restore `version_id`: first saves the state being replaced as a new
+    /// version labelled `restored from #<seq> (± label)` attributed to
+    /// `restored_by`, then saves the target snapshot as the new document
+    /// state (revision bumps). Fails `VersionNotFound` when missing.
+    fn restore_version(
+        mut s: Self,
+        doc_name: str,
+        version_id: str,
+        restored_by: Option<str>,
+        now_ms: u64,
+    ) -> StoredDocument fails { CollabError }
+    /// Keep the `keep` most recent versions per document (by `seq`); `keep = 0`
+    /// deletes every version. `doc_name: None` prunes every document.
+    /// Returns how many versions were (or would be, with `dry_run`) removed.
+    fn prune_versions(
+        mut s: Self,
+        keep: u64,
+        doc_name: Option<str>,
+        dry_run: bool,
+    ) -> u64
+}
+
+/// In-memory storage — development fallback when the app does not configure a
+/// persistent backend (nothing survives a restart). Owns documents, versions,
+/// and the comment/presence services in `comments` and `presence`.
+pub struct InMemoryStorage {
+    docs: Map<str, StoredDocument>,
+    versions: Map<str, Vec<VersionEntry>>,
+    pub comments: CommentService,
+    pub presence: PresenceService
+}
+
+/// Empty storage with the default presence limits.
+pub fn InMemoryStorage.new() -> InMemoryStorage {
+    InMemoryStorage {
+        docs: Map.new(),
+        versions: Map.new(),
+        comments: CommentService.new(),
+        presence: PresenceService.new(),
+    }
+}
+
+/// Empty storage with a custom presence lease and peer cap.
+pub fn InMemoryStorage.with_limits(presence_ttl_ms: u64, max_peers: u64) -> InMemoryStorage {
+    InMemoryStorage {
+        docs: Map.new(),
+        versions: Map.new(),
+        comments: CommentService.new(),
+        presence: PresenceService.with_limits(presence_ttl_ms, max_peers),
+    }
+}
+
+priv fn version_entries_of(s: InMemoryStorage, doc_name: str) -> Vec<VersionEntry> {
+    match s.versions.get_cloned(doc_name) {
+        .Some(entries) => entries,
+        .None => []
+    }
+}
+
+priv fn paginate_versions(items: Vec<Version>, page: Option<ListPage>) -> Vec<Version> {
+    match page {
+        .None => items,
+        .Some(p) => {
+            let ordered: Vec<Version> = []
+            let n = items.len()
+            if p.order is .Desc {
+                for k in 0..n {
+                    ordered.push(items[n - 1 - k].clone())
+                }
+            } else {
+                for k in 0..n {
+                    ordered.push(items[k].clone())
+                }
+            }
+            let (size, offset) = resolve_page(p)
+            if offset >= n {
+                return []
+            }
+            let candidate = offset + size
+            let end = if candidate < n { candidate } else { n }
+            let out: Vec<Version> = []
+            for i in offset..end {
+                out.push(ordered[i].clone())
+            }
+            out
+        }
+    }
+}
+
+impl CollaborationStorage for InMemoryStorage {
+    fn load_document(s: InMemoryStorage, doc_name: str) -> Option<StoredDocument> {
+        s.docs.get_cloned(doc_name)
+    }
+
+    fn document_meta(s: InMemoryStorage, doc_name: str) -> Option<DocumentMeta> {
+        match s.docs.get_cloned(doc_name) {
+            .Some(d) => .Some(DocumentMeta {
+                doc_name: d.doc_name,
+                revision: d.revision,
+                created_at: d.created_at,
+                updated_at: d.updated_at,
+            }),
+            .None => .None
+        }
+    }
+
+    fn save_document(
+        mut s: InMemoryStorage,
+        doc_name: str,
+        state: str,
+        expected_revision: Option<u64>,
+        now_ms: u64,
+    ) -> StoredDocument fails { CollabError } {
+        if !is_valid_document_name(doc_name) {
+            fail CollabError.InvalidDocumentName
+        }
+        let actual: u64 = 0
+        let created_at: u64 = now_ms
+        match s.docs.get_view(doc_name) {
+            .Some(existing) => {
+                actual = existing.revision
+                created_at = existing.created_at
+            }
+            .None => {}
+        }
+        match expected_revision {
+            .Some(expected) => {
+                if expected != actual {
+                    fail CollabError.RevisionConflict { expected: expected, actual: actual }
+                }
+            }
+            .None => {}
+        }
+        let stored = StoredDocument {
+            doc_name: doc_name.clone(),
+            state: state.clone(),
+            revision: actual + 1,
+            created_at: created_at,
+            updated_at: now_ms,
+        }
+        s.docs.insert(doc_name.clone(), stored.clone())
+        stored
+    }
+
+    fn delete_document(mut s: InMemoryStorage, doc_name: str) -> bool {
+        match s.docs.remove(doc_name) {
+            .Some(_) => true,
+            .None => false
+        }
+    }
+
+    fn create_version(
+        mut s: InMemoryStorage,
+        doc_name: str,
+        created_by: Option<str>,
+        label: Option<str>,
+        now_ms: u64,
+    ) -> Version fails { CollabError } {
+        if !is_valid_document_name(doc_name) {
+            fail CollabError.InvalidDocumentName
+        }
+        let entries = version_entries_of(s, doc_name)
+        let existing: Vec<Version> = []
+        for i in 0..entries.len() {
+            existing.push(entries[i].version.clone())
+        }
+        let seq = seq_versions(existing)
+        let snapshot = match s.docs.get_cloned(doc_name) {
+            .Some(d) => d.state,
+            .None => "",
+        }
+        let id = make_version_id(doc_name, seq, created_by, label, now_ms)
+        let version = Version {
+            id: id,
+            seq: seq,
+            label: label.clone(),
+            created_by: created_by.clone(),
+            created_at: now_ms,
+        }
+        entries.push(VersionEntry {
+            version: version.clone(),
+            snapshot: snapshot.clone(),
+        })
+        s.versions.insert(doc_name.clone(), entries)
+        version
+    }
+
+    fn list_versions(s: InMemoryStorage, doc_name: str, page: Option<ListPage>) -> Vec<Version> {
+        let entries = version_entries_of(s, doc_name)
+        let versions: Vec<Version> = []
+        for i in 0..entries.len() {
+            versions.push(entries[i].version.clone())
+        }
+        versions.sort_by { a, b => a.seq.cmp(b.seq) }
+        paginate_versions(versions, page)
+    }
+
+    fn count_versions(s: InMemoryStorage, doc_name: str) -> u64 {
+        version_entries_of(s, doc_name).len()
+    }
+
+    fn get_version(s: InMemoryStorage, doc_name: str, version_id: str) -> Option<Version> {
+        let entries = version_entries_of(s, doc_name)
+        for i in 0..entries.len() {
+            if entries[i].version.id == version_id {
+                return .Some(entries[i].version.clone())
+            }
+        }
+        .None
+    }
+
+    fn get_version_state(s: InMemoryStorage, doc_name: str, version_id: str) -> Option<str> {
+        let entries = version_entries_of(s, doc_name)
+        for i in 0..entries.len() {
+            if entries[i].version.id == version_id {
+                return .Some(entries[i].snapshot.clone())
+            }
+        }
+        .None
+    }
+
+    fn rename_version(
+        mut s: InMemoryStorage,
+        doc_name: str,
+        version_id: str,
+        label: Option<str>,
+    ) -> Option<Version> {
+        let entries = version_entries_of(s, doc_name)
+        for i in 0..entries.len() {
+            if entries[i].version.id == version_id {
+                entries[i].version.label = label.clone()
+                let updated = entries[i].version.clone()
+                s.versions.insert(doc_name.clone(), entries)
+                return .Some(updated)
+            }
+        }
+        .None
+    }
+
+    fn restore_version(
+        mut s: InMemoryStorage,
+        doc_name: str,
+        version_id: str,
+        restored_by: Option<str>,
+        now_ms: u64,
+    ) -> StoredDocument fails { CollabError } {
+        if !is_valid_document_name(doc_name) {
+            fail CollabError.InvalidDocumentName
+        }
+        let entries = version_entries_of(s, doc_name)
+        let target_idx: Option<u64> = .None
+        for i in 0..entries.len() {
+            if entries[i].version.id == version_id {
+                target_idx = .Some(i)
+            }
+        }
+        let target = match target_idx {
+            .Some(i) => entries[i].version.clone(),
+            .None => fail CollabError.VersionNotFound,
+        }
+        let target_snapshot = match target_idx {
+            .Some(i) => entries[i].snapshot.clone(),
+            .None => fail CollabError.VersionNotFound,
+        }
+
+        let current_state = match s.docs.get_cloned(doc_name) {
+            .Some(d) => d.state,
+            .None => "",
+        }
+        let existing: Vec<Version> = []
+        for i in 0..entries.len() {
+            existing.push(entries[i].version.clone())
+        }
+        let backup_seq = seq_versions(existing)
+        let backup_label = restored_from_label(.Some(target.clone()), version_id)
+        let backup_id = make_version_id(
+            doc_name,
+            backup_seq,
+            restored_by,
+            .Some(backup_label.clone()),
+            now_ms,
+        )
+        let backup = Version {
+            id: backup_id,
+            seq: backup_seq,
+            label: .Some(backup_label),
+            created_by: restored_by.clone(),
+            created_at: now_ms,
+        }
+        entries.push(VersionEntry {
+            version: backup,
+            snapshot: current_state.clone(),
+        })
+        s.versions.insert(doc_name.clone(), entries)
+
+        s.save_document(doc_name, target_snapshot, .None, now_ms)?
+    }
+
+    fn prune_versions(
+        mut s: InMemoryStorage,
+        keep: u64,
+        doc_name: Option<str>,
+        dry_run: bool,
+    ) -> u64 {
+        let names: Vec<str> = []
+        let scope = doc_name.clone()
+        match scope {
+            .Some(name) => {
+                names.push(name.clone())
+            }
+            .None => {
+                for key in s.versions.keys_view() {
+                    names.push(key.clone())
+                }
+            }
+        }
+        let removed: u64 = 0
+        for n in 0..names.len() {
+            let name = names[n].clone()
+            let entries = version_entries_of(s, name)
+            if entries.is_empty() {
+                continue
+            }
+            let order: Vec<Version> = []
+            for i in 0..entries.len() {
+                order.push(entries[i].version.clone())
+            }
+            order.sort_by { a, b => b.seq.cmp(a.seq) }
+            let doomed_ids: Vec<str> = []
+            for i in 0..order.len() {
+                if i >= keep {
+                    doomed_ids.push(order[i].id.clone())
+                }
+            }
+            if doomed_ids.is_empty() {
+                continue
+            }
+            let kept: Vec<VersionEntry> = []
+            for i in 0..entries.len() {
+                if !doomed_ids.contains(entries[i].version.id.clone()) {
+                    kept.push(entries[i].clone())
+                }
+            }
+            let count = entries.len() - kept.len()
+            removed += count
+            if !dry_run {
+                if kept.is_empty() {
+                    let _ = s.versions.remove(name)
+                } else {
+                    s.versions.insert(name.clone(), kept)
+                }
+            }
+        }
+        removed
+    }
+}

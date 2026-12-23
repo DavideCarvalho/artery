@@ -1,61 +1,188 @@
-# blood-docs
+# Artery
 
-Documentation site + landing page for [Blood](https://blood-lang.org/) — *a stupidly fast language for building anything*.
+**Artery is the framework for [Blood](https://blood-lang.org).** Built in, not
+bolted on: 25 modules — cache, locks, rate limits, sessions, HTTP, feature
+flags, authorization, configuration, resilience, durable workflows, payments,
+media, CMS, collaboration, agents, Sail and the Telescope observability stack —
+all written natively in Blood and all sharing one event bus.
 
-The landing page follows the blood-lang.org look (red/black, Anton + IBM Plex Mono + Instrument Serif) and the "2027 — the year of the blood" reel. The docs cover the language guide cards vendored from the Blood binary (`blood guide`), plus the **built-in framework**: events are the core, and every module ships inside the framework emitting events anyone can read.
+Events are not an add-on package and not something you opt into. Every module
+emits an event for what it does on `artery:<module>:<event>` (and `:start` /
+`:end` / `:error` for spans), and **anyone who wants to can read them**:
+Diagnostics, Telescope, an audit log, a metrics exporter or a test double are
+all just `Handler`s on the same bus.
 
-Live site: **https://davidecarvalho.github.io/blood-docs/**
+This repository is a monorepo: the framework packages live in `packages/` and
+the landing page + documentation site live in `site/`.
 
-## Stack
+- Website / docs: **https://davidecarvalho.github.io/artery/**
+- Repository: **https://github.com/DavideCarvalho/artery**
 
-Zero runtime dependencies. Plain Node (>= 20) static generator, hand-written CSS/JS, self-hosted OFL fonts.
+Blood is an early pre-alpha systems language (`https://blood-lang.org`,
+`github.com/anomalyco/blood`, toolchain `0.0.19`). Each module here is a
+self-contained Blood package: synchronous core, explicit `now_ms: u64` clocks,
+caller-supplied randomness, in-memory stores behind traits, typed errors, and
+sibling tests that run under `blood test`. Nothing depends on Node, Adonis IoC,
+Lucid/Redis drivers, React dashboards or vendor SDKs — those host-specific
+parts are listed as deliberately left out in each package's `README.md`.
 
+## Layout
+
+```text
+workspace.blood              Workspace { members: ["packages/*"] }
+PORTING.md                   Playbook + Blood 0.0.19 rules and pitfalls
+packages/
+  artery-lock/               artery.lock                named mutexes & leases
+  artery-cache/              artery.cache               TTL/tags/LRU cache + manager
+  artery-limiter/            artery.limiter             fixed-window rate limits
+  artery-session/            artery.session             session store, flash, cookies
+  artery-http/               artery.http                router, request/response, middleware
+  artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
+  artery-encryption/         artery.encryption          AES-256-GCM / ChaCha20-Poly1305
+  artery-context/            artery.context             request context, baggage, traceparent
+  artery-config/             artery.config              versioned config, masking, diffs
+  artery-flags/              artery.flags               flags, targeting rules, rollouts
+  artery-authz/              artery.authz               roles, permissions, policies, cache
+  artery-filter/             artery.filter              typed queries and filters
+  artery-diagnostics/        artery.diagnostics         the event bus, channels, spans
+  artery-resilience/         artery.resilience          retry, breaker, timeout, bulkhead
+  artery-telescope/          artery.telescope           entries, sampling, redaction, alerts
+  artery-telescope-server/   artery.telescope.server    ingest, dedupe, retention, traces
+  artery-durable/            artery.durable             replayable workflows, signals, timers
+  artery-crypto/             artery.crypto              versioned keys, envelopes, audit
+  artery-authkit/            artery.authkit             PATs, PKCE, passwords, lockout
+  artery-media/              artery.media               collections, disks, conversions
+  artery-payments/           artery.payments            money, subscriptions, webhooks
+  artery-cms/                artery.cms                 collections, drafts, versions
+  artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
+  artery-agent/              artery.agent               tool registry, loop, governance
+  artery-sail/               artery.sail                local envs, ports, compose
+site/                        landing page + framework docs (zero dependencies)
+  build.mjs                  renders content/ -> site/dist/
+  sync-content.mjs           pulls module READMEs into the docs pages
+  serve.mjs                  local static preview server (port 4173)
+  content/                   markdown sources + events-catalog.json
+  assets/                    styles.css, site.js, fonts, SVG art, OG card
+.github/workflows/pages.yml  builds site/ and deploys site/dist to GitHub Pages
 ```
-sync-content.mjs     sync guide cards + module READMEs from ../adonis-blood into content/
-build.mjs            render content/ -> dist/ (landing, docs, search index, sitemap, llms.txt, 404)
-serve.mjs            tiny local static server for dist/ (default port 4173)
-content/             markdown sources + events-catalog.json (single source for the event explorer)
-assets/              styles.css, site.js, fonts, SVG art, generated OG card (img/card.png)
-og-card.html         source for the 1200x630 social card; re-render with headless Chrome
-.github/workflows/   pages.yml — builds and deploys dist/ to GitHub Pages on push to main
-```
 
-## Commands
+## Running the framework
 
 ```sh
-node sync-content.mjs   # pull guide cards (/tmp/blood/docs/guide or $BLOOD_SRC) and module READMEs
-node build.mjs          # build dist/
-node serve.mjs          # preview at http://127.0.0.1:4173/
+export PATH="$HOME/.blood/bin:$PATH"
+blood check                                    # whole workspace
+blood test                                     # every module (native engine)
+blood test --engine vm                         # same suite on the VM engine
+blood lint                                     # linter across every module
+blood test packages/artery-lock                # one module
+blood test --engine vm packages/artery-lock    # one module (no clang needed)
 ```
 
-`sync-content.mjs` expects a Blood checkout for the guide cards (default `/tmp/blood`, override with `BLOOD_SRC=/path/to/blood`). If the checkout is missing, the existing `content/guide/*.md` files are kept, so CI only runs `node build.mjs`.
+If `/tmp` is under pressure, point the native linker's temp files elsewhere:
+`TMPDIR=$PWD/.tmp blood test`.
 
-`build.mjs` skips pages whose markdown is missing and warns; every built module page comes from `content/framework/modules/<id>.md`.
+## Status
 
-## Content model
+Test counts are native-engine results verified per module in an isolated
+workspace (same package files, minimal `workspace.blood`). VM results are noted
+where the engine refuses host-effect tests (`host effects require native execution`).
 
-- `content/guide/*.md` — the 13 language cards (`blood guide`), vendored from upstream Blood docs (CC-BY / Apache-2.0 per upstream).
-- `content/framework/index.md`, `events.md`, `modules.md` — how the built-in framework and its event bus work. Markers `{{EVENT_CATALOG}}`, `{{MODULE_INDEX}}`, `{{MODULE_GROUPS}}`, `{{FRAMEWORK_DIAGRAM}}` are expanded at build time.
-- `content/framework/modules/*.md` + `index.json` — one page per built-in module, synced from `../adonis-blood/packages/*/README.md`.
-- `content/events-catalog.json` — the single source of truth for the event explorer on the landing page and the catalog table in `docs/events/`. Each module has a namespace `agora:<id>:<event>` and an event list with level (`info` / `warn` / `error`).
+| Module | Package | Tests (native) | VM | Lint | Deliberately left out (see README) |
+| --- | --- | --- | --- | --- | --- |
+| Lock | `artery.lock` | 10 | 10 | 0 | Redis/SQL drivers, IoC provider |
+| Cache | `artery.cache` | 39 | 0 (39 refused: `Shared`/`Mutex`) | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
+| Rate limiter | `artery.limiter` | 37 | 37 | 0 | Redis/SQL stores, HTTP middleware, IoC |
+| Session | `artery.session` | 47 | 47 | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
+| HTTP | `artery.http` | 35 | 35 | 0 | kernel/server runtime, body parsers/uploads, signed cookies, Lucid, IoC |
+| Hash | `artery.hash` | 27 | 5 (22 refused: host crypto) | 0 | bcrypt driver, argon2 v16 generation, IoC |
+| Encryption | `artery.encryption` | 16 | 3 (13 refused: host crypto) | 0 | CBC/AES-SIV, message builder expiry, IoC |
+| Context | `artery.context` | 35 | 33 (2 refused: `provide`) | 0 | IoC provider, config singleton, HTTP middleware |
+| Config | `artery.config` | 46 | 46 | 0 | HTTP routes/admin, vault resolvers, SQL stores |
+| Flags | `artery.flags` | 62 | 62 | 0 | stats module, storage/queues, HTTP/dashboard |
+| Authorization | `artery.authz` | 57 | 57 | 0 | HTTP middleware/admin, SQL/Redis stores, Cerbos transport |
+| Filter | `artery.filter` | 59 | 59 | 0 | Lucid/ORM integration, HTTP binding, UI |
+| Events & diagnostics | `artery.diagnostics` | 27 | 27 | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
+| Resilience | `artery.resilience` | 43 | 43 | 0 | Redis/SQL circuit stores, async cancellation, IoC |
+| Telescope | `artery.telescope` | 37 | 37 | 0 | HTTP/SSE server, watchers, non-memory stores, UI |
+| Telescope server | `artery.telescope.server` | 19 | 19 | 0 | network transports, SQL/Redis persistence, UI |
+| Durable workflows | `artery.durable` | 42 | 42 | 0 | external scheduler/queue drivers, IoC |
+| Crypto | `artery.crypto` | 51 | 51 | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
+| AuthKit | `artery.authkit` | 64 | 64 | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
+| Media | `artery.media` | 38 | 38 | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
+| Payments | `artery.payments` | 62 | 62 | 0 | vendor drivers (HTTP), persistence, IoC |
+| CMS | `artery.cms` | 39 | 39 | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
+| Collaboration | `artery.collaboration` | 45 | 45 | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
+| Agent | `artery.agent` | 73 | 73 | 0 | provider SDKs (network), HTTP routes, UI |
+| Sail | `artery.sail` | 26 | 26 | 0 | Docker execution, CLI commands, HTTP proxy runtime |
+| **Total** | **25 modules** | **1,036** | **960 + 76 refused** | **0** | |
 
-## Adding a framework module
+Every module's `README.md` maps the public API, behaviour notes, deviations and
+the exact omitted surface.
 
-1. Add an entry to `MODULE_SOURCES` in `sync-content.mjs` (folder, id, title, group, blurb, package name).
-2. Add its events to `content/events-catalog.json` and payload/snippet entries to `PAYLOADS` / `SNIPPETS` in `assets/site.js`.
-3. Write `packages/<folder>/README.md` in the port workspace and run `node sync-content.mjs && node build.mjs`.
+## The docs site
 
-## Social card
+`site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
+self-hosted OFL fonts). It documents Artery only: getting started, what Artery
+is, the event bus, and a reference page for each of the 25 built-in modules.
+
+```sh
+node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md
+node site/build.mjs          # build site/dist/ (landing, docs, search index, sitemap, llms.txt, 404)
+node site/serve.mjs          # preview at http://127.0.0.1:4173/
+```
+
+- `sync-content.mjs` reads `packages/*/README.md` from this workspace (override
+  with `FRAMEWORK_REPO`) and presents each as a built-in Artery module page.
+  Run it whenever a package README changes, then commit the synced markdown.
+- `build.mjs` expands the markers `{{EVENT_CATALOG}}`, `{{MODULE_INDEX}}`,
+  `{{MODULE_GROUPS}}` and `{{FRAMEWORK_DIAGRAM}}`, and warns — skipping the
+  page — when a markdown file is missing.
+- `site/content/events-catalog.json` is the single source of truth for the
+  landing-page event explorer and the catalog table in `docs/events/`:
+  Wire format `artery:<module>:<event>`, each module with its namespace
+  `artery.<module>` and the events it emits with level (`info` / `warn` /
+  `error`).
+- `site/content/start.md`, `site/content/framework/index.md`,
+  `site/content/framework/events.md`, `site/content/framework/modules.md` are
+  written by hand.
+- The social card is `site/og-card.html`, rendered to
+  `site/assets/img/card.png` (1200x630) with headless Chrome:
 
 ```sh
 google-chrome --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
-  --window-size=1200,630 --screenshot=assets/img/card.png "file://$PWD/og-card.html"
+  --window-size=1200,630 --screenshot=site/assets/img/card.png "file://$PWD/site/og-card.html"
 ```
 
-## Deploy
+Push to `main` and the `Deploy Artery site to GitHub Pages` workflow runs
+`node site/build.mjs` and deploys `site/dist/` with `actions/deploy-pages`
+(Pages → Source is set to **GitHub Actions**). All URLs are relative, so the
+site works from any sub-path.
 
-Push to `main`. The workflow runs `node build.mjs` and deploys `dist/` with `actions/deploy-pages`. In the repo settings, Pages → Source must be set to **GitHub Actions** (already enabled for this repo). All URLs are relative, so the site works from any sub-path.
+### Adding a framework module
+
+1. Add an entry to `modules` in `site/sync-content.mjs` (folder, id, title,
+   group, namespace, blurb).
+2. Add its events to `site/content/events-catalog.json` and payload/snippet
+   entries to `PAYLOADS` / `SNIPPETS` in `site/assets/site.js`.
+3. Write `packages/artery-<id>/README.md` and run
+   `node site/sync-content.mjs && node site/build.mjs`.
+
+## Security note
+
+Blood's `std.crypto` (and therefore `artery.hash`, `artery.encryption` and
+`artery.crypto`) is **unaudited pre-alpha** software. Do not use it to protect
+production secrets until both the language runtime's cryptography and these
+modules have been independently reviewed.
+
+## Where this came from
+
+The modules implement the pure cores of the AdonisJS packages and the Agora
+library family (`/home/dudousxd/personal/oss/adonis`) in idiomatic Blood. The
+mapping and porting playbook are in `PORTING.md`; provenance for each module
+lives in its README. In the public docs they are presented as what they are
+here: built-in Artery modules.
 
 ## License
 
-Site code and prose: MIT. Guide cards and quoted upstream copy belong to the Blood project and their authors. Fonts are under the SIL Open Font License (see `assets/fonts/`).
+MIT (see `LICENSE`). Site fonts are under the SIL Open Font License (see
+`site/assets/fonts/`).

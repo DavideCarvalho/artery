@@ -1,0 +1,159 @@
+# Porting playbook: AdonisJS + Agora → Blood (Artery)
+
+Artery is a native **Blood** port of the AdonisJS packages and the Agora
+libraries kept under `/home/dudousxd/personal/oss/adonis`.
+
+Read this before writing a package. It records the Blood 0.0.19 rules and pitfalls
+that were verified while building the reference package `packages/artery-lock`.
+
+## Reference package
+
+`packages/artery-lock/` (`artery.lock`) is the canonical example:
+
+- `package.blood` — only `name` (plus optional `version`, `deps`) is accepted.
+  There is **no** `description` field.
+- `lock.blood` — the implementation, `namespace artery.lock`.
+- `lock_tests.blood` — sibling tests in the same namespace.
+- `README.md` — what was ported, the Blood API, and what was left out.
+
+Copy its shape. Run from the Artery workspace root:
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood test packages/<folder>            # native
+blood test --engine vm packages/<folder> # VM (no clang needed)
+blood check
+blood lint packages/<folder>
+```
+
+## Where the source lives
+
+`/home/dudousxd/personal/oss/adonis/<repo>/packages/<pkg>/src/**` is the
+TypeScript source. Each repo usually has `docs/` and `tests/` too. Read the TS
+code and its docs/tests before designing the Blood API; port the **core
+semantics** faithfully, do not invent a different behaviour.
+
+## Golden rules for a port
+
+1. **Idiomatic Blood, not transliterated TS.** No `async`/`await`, no promises,
+   no classes. Use structs, enums, `fails { E }` + `?`/`??`, `Option`, `Vec`,
+   `Map`, traits/services only where Blood needs them. Use explicit `now_ms:
+   u64` parameters or `needs { std.sys.Clock }` for time (prefer explicit
+   parameters: deterministic, no `provide` needed).
+2. **Core first, then breadth.** A package must compile, have meaningful tests
+   covering the main behaviours of the TS original, and a `README.md` mapping
+   the TS API to Blood and listing what is intentionally omitted (HTTP
+   controllers, Lucid/Redis drivers, React, dashboards, DI providers, …).
+3. **Do not touch files outside your package folder** (`packages/<your-pkg>/`).
+   Never edit `workspace.blood` or another package. Avoid cross-package `deps`
+   in wave 1: keep each package self-contained. Optional integrations (e.g.
+   diagnostics emission from resilience) are fine as injected callback fields or
+   explicit parameters.
+4. **No FFI, no external packages, no `dbg(...)` in library code.** Only `std`.
+5. **Tests**: `test "..." { assert ... }` in `*_tests.blood`, sibling of the
+   implementation files. Cover happy paths, error paths, edge cases, and at
+   least a few property/round-trip checks. No `let mut` (write `let`).
+6. **Finish gate**: `blood test packages/<folder>` (all pass), `blood check`
+   (ok), `blood lint packages/<folder>` (0 findings). Fix everything before
+   reporting.
+7. **Public API**: `pub fn`, `pub struct`, `pub` fields, `pub enum`. Mark local
+   helpers/fields `priv` so `blood lint` is happy. Put all files at the package
+   root (`foo.blood`, `foo_tests.blood`), same `namespace`.
+8. **Strings are owned** (`str` is a buffer value): returning a field of a
+   borrowed parameter needs `.clone()`, or return `view str` when lifetime is
+   obvious. `Vec.push` takes ownership (`push(x)` / `push(x.clone())`).
+
+## Blood 0.0.19 cheat sheet (verified)
+
+```blood
+namespace pkg.name
+
+@derive(Copy, Eq, Show)
+pub enum Err { NotOwned, Bad { code: u64 } }
+
+pub struct Thing { pub name: str, pub count: u64 = 0 }
+
+// params borrow unless `mut` or `move`; `fails` comes after `-> U`
+pub fn Thing.bump(mut t: Thing, by: u64) -> u64 { t.count += by; t.count }
+pub fn checked(x: u64) -> u64 fails { Err } { if x == 0 { fail Err.Bad { code: 1 } } else { x } }
+pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
+```
+
+- Locals: `let x = 0` is already mutable. **Never** write `let mut`.
+- `if cond { } else { }` is an expression. `match x { .Some(v) => v, .None => 0 }`.
+- Annotate when the type is open: `let ttl: Option<u64> = match ... { .Some(t) => t, .None => dflt }`.
+  A `.Some(x)`/`.None` in a comparison or tail position with nothing to infer
+  from errors: annotate the binding or write `Option.Some(x)` / `Option<u64>.None`.
+- `if x is .Some(v) { use(v) }`; `let .Some(v) = x else { return .None }`.
+- Call a failing fn with `?` inside another `fails { .. }` fn; tests don't
+  declare `fails`, just add `?` (a failing `?` fails the test with that error).
+- `Option`/`Result` have `.is_some()`, `.is_none()`, `.is_ok()`, `.is_err()`,
+  `.unwrap_or(x)`, `.map { v => ... }`. `?? fallback` defaults a failure or None.
+- Loops: `for i in 0..n { }`, `for i in 1..=n { }`, `for x in xs { }`,
+  `for x in mut xs { }` (edits in place). `while cond { }`.
+  Stateful loop: `loop (i: u64 = 0, acc: u64 = 0) { if i == n { break acc }; continue(i + 1, acc + i) }`.
+- `Vec<T>`: `[]`, `Vec.new()`, `.len()`, `.push(x)`, `.pop()?`, `.get(i)?`,
+  `.get_view(i)`, `.get_cloned(i)`, `.contains(x)`, `.clear()`, `.sort()`,
+  `.sort_by { a, b => a.n.cmp(b.n) }`, `.slice(a, b)`, `.view_of()`, `.items`.
+  Indexing `v[i]` traps if out of range (fine when proven in bounds).
+- `Map<K, V>`: `Map.new()`, `m.insert(k, v)`, `m.get(k)?`, `m.get_view(k)`,
+  `m.get_cloned(k)`, `m.lookup(k) -> Option<V>`, `m.contains(k)`,
+  `m.remove(k) -> Option<V>`, `m.len()`, `m.keys_view()`. `Set<T>`: `Set.new()`,
+  `.insert(x) -> bool`, `.remove(x) -> bool`, `.contains(x)`, `.len()`,
+  `.items_view()`. Map/Set order: insertion (Map) / view (Set).
+- Strings: `s.len()`, `.is_empty()`, `.starts_with`, `.ends_with`, `.contains`,
+  `.find(sub)?`, `.find_from(sub, i)?` (fail `NotFound`), `.trim()`, `.split(sep)`,
+  `.lines()`, `.replace(a, b)`, `.chars()` (`for c: u32 in s.chars()`),
+  `.byte(i)`. No `+` on str — interpolate: `"hi $name (${n + 1})"`; build with
+  `std.text.push_u64(mut s, n)` or `std.text.join(vec, sep)`. Slicing `s[a..b]`
+  checks UTF-8 boundaries. `'"'` char literal only with a typed slot
+  (`let q: u8 = '"'`).
+- `Bytes` (`std.bytes.Bytes`): growable byte buffer; `.push_byte(u8)`,
+  `.push_bytes([u8])`, `.push_str(str)`, `.push_u64(n)`, `.to_str()?`,
+  `.view_of()`, `Bytes.new()`, `Bytes.into_vec(move b)`.
+- Numbers: arithmetic is checked; `@overflow(wrap)` for hashing/rolling math.
+  `x.to_u64()`, `x.to_i64()`, etc. `std.u64.MAX`, `std.i64.MIN`.
+- JSON: `@derive(std.Json)` on types; `std.json.encode(x) -> str`,
+  `std.json.decode<T>(text)? -> T fails { std.json.Bad }`. For dynamic JSON use
+  `std.json.Cursor` (`Cursor.new(bytes)`, `.field(k)?`, `.as_str()`, `.as_u64()`,
+  `.as_bool()`, `.as_f64()`, `.as_i64()`, `.as_null()`, `.opt_*`, `.next_elem()?`,
+  `.next_field()?`). Prefer typed structs + `@derive(std.Json)` (see
+  `skills/blood/references/language.md`).
+- Hash maps for internals: `std.Map` is unseeded (fine in-process).
+- `std.crypto` exists (blake2s_256, blake2b, sha? check `blood map --sig 'std.crypto.*'`),
+  `std.uuid` (`blood map --sig 'std.uuid.*'`), `std.enc` (hex/base64) are in std.
+- Closures are second-class: pass literals directly, cannot store in a local or
+  field. Callback params: `f: T -> U` (read borrow), `(mut T) -> U`,
+  `(move T) -> U`, forwarding failures: `f: T -> U fails E` and then `f(x)?`.
+  Zero-arg closure: `{ => expr }`. Trailing: `xs.filter { x => x.ok }`.
+  If a callback may own a linear value, plain `<T>` on `fn` requires `Discard`.
+- `view`/borrows: `fn f(x: Foo) -> str { x.name.clone() }`; to mutate the
+  caller's value take `mut x: Foo`; receiver dot-calls add `mut` automatically
+  (`thing.bump(1)` when `bump(mut t: Thing, ...)`). Return values you built.
+- Services (only if needed): `fn f() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }`
+  and tests `provide { std.sys.Clock.Fixed } { ... }`. For `std.sys.Clock.Test`
+  read `blood guide testing`. Most ports should take `now_ms: u64` instead.
+- No `/* */` comments, only `//` and `///`. One statement per line. `;` optional
+  but avoid.
+- Error type must be `Discard` (struct/enum of plain values is fine).
+- Lint/naming: `blood lint` checks unused values, `dbg`, naming, etc. Run it.
+
+## Reading list (inside the installed Blood checkout)
+
+- `/tmp/blood/skills/blood/SKILL.md` — start here.
+- `/tmp/blood/skills/blood/references/language.md`, `traps.md`, `errors.md`.
+- `/tmp/blood/docs/guide/{language,testing,effects,style,packages}.md`.
+- `/tmp/blood/pkg/cache`, `pkg/ratelimit`, `pkg/schedule`, `pkg/http` — idiomatic
+  libraries to imitate.
+- `blood map --sig 'std.*'`, `blood show --docs <sym>`, `blood guide std`.
+
+## Package deliverable checklist
+
+- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.1.0"`)
+- [ ] implementation `.blood` file(s), `namespace` matching the package name
+- [ ] `<name>_tests.blood` with solid coverage (aim 10–30 tests)
+- [ ] `README.md`: source repo/files, ported API (signatures), behaviour notes,
+      omitted surface, test command
+- [ ] `blood test packages/<folder>` green, `blood check` ok,
+      `blood lint packages/<folder>` 0 findings
+- [ ] Report: package name, files, test count, API summary, gaps.

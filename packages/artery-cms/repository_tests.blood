@@ -1,0 +1,685 @@
+namespace artery.cms
+
+fn post_input(title: str) -> Value {
+    obj([
+        ("title", sv(title)),
+        ("body", sv("Body text")),
+        ("status", sv("live")),
+    ])
+}
+
+fn find_change(changes: Vec<SnapshotChange>, path: str) -> Option<SnapshotChange> {
+    for c in changes {
+        if c.path == path {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+test "repository creates reads and finds documents" {
+    let repo = MemoryRepository.new(basic_config())
+    let doc = repo.create("posts", post_input("Hello World"), 1000, WriteOptions {})?
+    assert doc.id == "posts-1"
+    assert doc.collection == "posts"
+    assert doc.status == .Published
+    assert doc.data.get("title") == .Some(sv("Hello World"))
+    assert doc.data.get("slug") == .Some(sv("hello-world"))
+    assert doc.created_at == 1000
+    assert doc.updated_at == 1000
+    assert doc.published_at == .Some(1000)
+    assert doc.version == 1
+    assert doc.has_draft == false
+
+    let found = repo.find_by_id("posts", "posts-1", ReadOptions {})?
+    assert found is .Some(_)
+    if found is .Some(f) {
+        assert f.id == "posts-1"
+        assert f.data.get("title") == .Some(sv("Hello World"))
+    }
+    let missing = repo.find_by_id("posts", "posts-999", ReadOptions {})?
+    assert missing is .None
+
+    let list = repo.find("posts", ListQuery {})?
+    assert list.total_docs == 1
+    assert list.docs.len() == 1
+    assert list.docs[0].id == "posts-1"
+    assert list.total_pages == 1
+    assert list.has_next_page == false
+    assert list.has_prev_page == false
+}
+
+test "explicit draft status stays draft until published" {
+    let repo = MemoryRepository.new(basic_config())
+    let draft = repo.create("posts", post_input("Draft Only"), 1000, WriteOptions { draft: true })?
+    assert draft.status == .Draft
+    assert draft.published_at is .None
+    let explicit = repo.create("posts", post_input("Explicit Draft"), 1100, WriteOptions { status: .Some(.Draft) })?
+    assert explicit.status == .Draft
+    let live = repo.create("posts", post_input("Live Post"), 2000, WriteOptions { status: .Some(.Published), draft: true })?
+    assert live.status == .Published
+
+    let drafts = repo.find("posts", ListQuery { status: .Some(.Draft), ..ListQuery {} })?
+    assert drafts.total_docs == 2
+    let published = repo.find("posts", ListQuery { status: .Some(.Published), ..ListQuery {} })?
+    assert published.total_docs == 1
+    assert published.docs[0].id == live.id
+
+    let published_doc = repo.publish("posts", draft.id, 3000)?
+    assert published_doc.status == .Published
+    assert published_doc.published_at == .Some(3000)
+    assert published_doc.version == 2
+}
+
+test "repository reports validation not found and conflict errors" {
+    let repo = MemoryRepository.new(basic_config())
+    let missing_title = try {
+        let _ = repo.create("posts", obj([("body", sv("x"))]), 1000, WriteOptions {})?
+        "ok"
+    } catch {
+        CmsError.Validation { errors } => error_message(errors, "title"),
+        _ => ?
+    }
+    assert missing_title == "required"
+
+    let unknown_col = try {
+        let _ = repo.create("nope", obj([]), 1000, WriteOptions {})?
+        "ok"
+    } catch { CmsError.NotFound { .. } => "not_found", _ => ? }
+    assert unknown_col == "not_found"
+
+    let unknown_find = try {
+        let _ = repo.find("nope", ListQuery {})?
+        "ok"
+    } catch { CmsError.NotFound { .. } => "not_found", _ => ? }
+    assert unknown_find == "not_found"
+
+    let unknown_update = try {
+        let _ = repo.update("posts", "posts-1", obj([]), 1000, WriteOptions {})?
+        "ok"
+    } catch { CmsError.NotFound { .. } => "not_found", _ => ? }
+    assert unknown_update == "not_found"
+
+    let unknown_delete = try {
+        repo.delete("posts", "posts-1")?
+        "ok"
+    } catch { CmsError.NotFound { .. } => "not_found", _ => ? }
+    assert unknown_delete == "not_found"
+
+    let unknown_global = try {
+        let _ = repo.get_global("site", .None)?
+        "ok"
+    } catch { CmsError.NotFound { .. } => "not_found", _ => ? }
+    assert unknown_global == "not_found"
+
+    let bad_select_msg = try {
+        let _ = repo.create("posts", obj([
+            ("title", sv("Bad Select")),
+            ("status", sv("archived")),
+        ]), 1000, WriteOptions {})?
+        "ok"
+    } catch {
+        CmsError.Validation { errors } => error_message(errors, "status"),
+        _ => ?
+    }
+    assert bad_select_msg == "\"archived\" is not an allowed option"
+    assert CmsError.code(CmsError.not_found("x")) == "CMS_NOT_FOUND"
+}
+
+test "unique fields conflict on create and update but allow self updates" {
+    let repo = MemoryRepository.new(drafts_config())
+    let first = repo.create("posts", post_input("Same Title"), 1000, WriteOptions {})?
+    assert first.data.get("slug") == .Some(sv("same-title"))
+
+    let duplicate = try {
+        let _ = repo.create("posts", post_input("Same Title"), 1100, WriteOptions {})?
+        "ok"
+    } catch { CmsError.Conflict { message } => message.clone(), _ => ? }
+    assert duplicate == "\"slug\" must be unique"
+
+    let second = repo.create("posts", post_input("Second Title"), 1200, WriteOptions {})?
+    let self_update = repo.update("posts", first.id, obj([("title", sv("Same Title"))]), 1300, WriteOptions {})?
+    assert self_update.id == first.id
+
+    let clash = try {
+        let _ = repo.update("posts", second.id, obj([("slug", sv("same-title"))]), 1400, WriteOptions {})?
+        "ok"
+    } catch { CmsError.Conflict { message } => message.clone(), _ => ? }
+    assert clash == "\"slug\" must be unique"
+
+    let other_update = repo.update("posts", second.id, obj([("slug", sv("renamed-slug"))]), 1500, WriteOptions {})?
+    assert other_update.data.get("slug") == .Some(sv("renamed-slug"))
+}
+
+test "unique localized fields are enforced per locale" {
+    let loc = Localization {
+        locales: ["en", "pt-BR"],
+        default_locale: "en",
+        fallback: true,
+        localized_required: .Default,
+    }
+    let code = Field { unique: true, localized: true, ..text("code") }
+    let config = CmsConfig {
+        localization: .Some(loc),
+        collections: [collection("items", [code])],
+    }
+    let repo = MemoryRepository.new(config)
+    let first = repo.create("items", obj([
+        ("code", obj([("en", sv("a")), ("pt-BR", sv("b"))])),
+    ]), 1000, WriteOptions {})?
+    assert first.id == "items-1"
+
+    let same_en = try {
+        let _ = repo.create("items", obj([
+            ("code", obj([("en", sv("a")), ("pt-BR", sv("x"))])),
+        ]), 1100, WriteOptions {})?
+        "ok"
+    } catch { CmsError.Conflict { message } => message.clone(), _ => ? }
+    assert same_en == "\"code\" must be unique"
+
+    let same_pt = try {
+        let _ = repo.create("items", obj([
+            ("code", obj([("en", sv("z")), ("pt-BR", sv("b"))])),
+        ]), 1200, WriteOptions {})?
+        "ok"
+    } catch { CmsError.Conflict { .. } => "conflict", _ => ? }
+    assert same_pt == "conflict"
+
+    let distinct = repo.create("items", obj([
+        ("code", obj([("en", sv("b")), ("pt-BR", sv("a"))])),
+    ]), 1300, WriteOptions {})?
+    assert distinct.id == "items-2"
+}
+
+test "relations must point at existing documents" {
+    let repo = MemoryRepository.new(authors_posts_config())
+    let author = repo.create("authors", obj([("name", sv("Ada"))]), 1000, WriteOptions {})?
+    assert author.id == "authors-1"
+
+    let post = repo.create("posts", obj([
+        ("title", sv("Hello")),
+        ("author", sv(author.id)),
+    ]), 1100, WriteOptions {})?
+    assert post.data.get("author") == .Some(sv("authors-1"))
+
+    let grouped = repo.create("posts", obj([
+        ("title", sv("Grouped")),
+        ("author", obj([("collection", sv("authors")), ("id", sv("authors-1"))])),
+        ("related", arr([sv(post.id)])),
+    ]), 1200, WriteOptions {})?
+    let rel_author = grouped.data.get("author") ?? .Null
+    assert rel_author.get("collection") == .Some(sv("authors"))
+    assert rel_author.get("id") == .Some(sv("authors-1"))
+
+    let missing_author = try {
+        let _ = repo.create("posts", obj([
+            ("title", sv("Bad")),
+            ("author", sv("authors-99")),
+        ]), 1300, WriteOptions {})?
+        "ok"
+    } catch {
+        CmsError.Validation { errors } => error_message(errors, "author"),
+        _ => ?
+    }
+    assert missing_author == "relation \"authors-99\" does not exist in \"authors\""
+
+    let missing_many = try {
+        let _ = repo.create("posts", obj([
+            ("title", sv("Bad Many")),
+            ("related", arr([sv(post.id), sv("posts-99")])),
+        ]), 1400, WriteOptions {})?
+        "ok"
+    } catch {
+        CmsError.Validation { errors } => error_message(errors, "related"),
+        _ => ?
+    }
+    assert missing_many == "relation \"posts-99\" does not exist in \"posts\""
+
+    let bad_update = try {
+        let _ = repo.update("posts", post.id, obj([("author", sv("missing"))]), 1500, WriteOptions {})?
+        "ok"
+    } catch {
+        CmsError.Validation { errors } => error_message(errors, "author"),
+        _ => ?
+    }
+    assert bad_update == "relation \"missing\" does not exist in \"authors\""
+}
+
+test "drafts collections isolate drafts and publish them" {
+    let repo = MemoryRepository.new(drafts_config())
+    let draft = repo.create("posts", post_input("Draft Post"), 1000, WriteOptions { draft: true })?
+    assert draft.status == .Draft
+    let hidden = repo.find("posts", ListQuery {})?
+    assert hidden.total_docs == 0
+    let visible = repo.find("posts", ListQuery { draft: true, ..ListQuery {} })?
+    assert visible.total_docs == 1
+    assert visible.docs[0].id == draft.id
+    let only_drafts = repo.find("posts", ListQuery { status: .Some(.Draft), ..ListQuery {} })?
+    assert only_drafts.total_docs == 1
+
+    let published = repo.publish("posts", draft.id, 2000)?
+    assert published.status == .Published
+    assert published.published_at == .Some(2000)
+    assert published.version == 2
+    let listed = repo.find("posts", ListQuery {})?
+    assert listed.total_docs == 1
+    assert listed.docs[0].data.get("title") == .Some(sv("Draft Post"))
+}
+
+test "pending drafts overlay reads and can be published or discarded" {
+    let repo = MemoryRepository.new(drafts_config())
+    let doc = repo.create("posts", post_input("Live Title"), 1000, WriteOptions {})?
+    let pending = repo.update("posts", doc.id, obj([("title", sv("Edited Title"))]), 2000, WriteOptions { as_draft: true })?
+    assert pending.status == .Published
+    assert pending.has_draft == true
+    assert pending.data.get("title") == .Some(sv("Edited Title"))
+
+    let live = repo.find_by_id("posts", doc.id, ReadOptions {})?
+    assert live is .Some(_)
+    if live is .Some(l) {
+        assert l.data.get("title") == .Some(sv("Live Title"))
+        assert l.has_draft == true
+    }
+    let drafted = repo.find_by_id("posts", doc.id, ReadOptions { draft: true })?
+    assert drafted is .Some(_)
+    if drafted is .Some(d) {
+        assert d.data.get("title") == .Some(sv("Edited Title"))
+    }
+
+    let list_live = repo.find("posts", ListQuery {})?
+    assert list_live.docs[0].data.get("title") == .Some(sv("Live Title"))
+    let list_draft = repo.find("posts", ListQuery { draft: true, ..ListQuery {} })?
+    assert list_draft.docs[0].data.get("title") == .Some(sv("Edited Title"))
+
+    let published = repo.publish("posts", doc.id, 3000)?
+    assert published.status == .Published
+    assert published.has_draft == false
+    assert published.data.get("title") == .Some(sv("Edited Title"))
+    assert published.published_at == .Some(3000)
+    assert published.version == 3
+
+    let second_edit = repo.update("posts", doc.id, obj([("title", sv("Discard Me"))]), 4000, WriteOptions { as_draft: true })?
+    assert second_edit.has_draft == true
+    let discarded = repo.discard_draft("posts", doc.id, 5000)?
+    assert discarded.has_draft == false
+    assert discarded.data.get("title") == .Some(sv("Edited Title"))
+    assert discarded.version == 5
+
+    let unpublished = repo.unpublish("posts", doc.id, 6000)?
+    assert unpublished.status == .Draft
+    assert unpublished.published_at is .None
+    let empty_list = repo.find("posts", ListQuery {})?
+    assert empty_list.total_docs == 0
+    let draft_list = repo.find("posts", ListQuery { draft: true, ..ListQuery {} })?
+    assert draft_list.total_docs == 1
+}
+
+test "versions snapshot list paginate restore and diff" {
+    let repo = MemoryRepository.new(basic_config())
+    let doc = repo.create("posts", post_input("Version One"), 1000, WriteOptions {})?
+    let v2 = repo.update("posts", doc.id, obj([("title", sv("Version Two"))]), 2000, WriteOptions {})?
+    assert v2.version == 2
+    let v3 = repo.update("posts", doc.id, obj([("title", sv("Version Three"))]), 3000, WriteOptions {})?
+    assert v3.version == 3
+
+    let page = repo.list_versions("posts", doc.id, VersionQuery {})?
+    assert page.total_docs == 3
+    assert page.docs.len() == 3
+    assert page.docs[0].version == 3
+    assert page.docs[0].is_latest == true
+    assert page.docs[1].version == 2
+    assert page.docs[1].is_latest == false
+    assert page.docs[2].version == 1
+
+    let paged = repo.list_versions("posts", doc.id, VersionQuery { limit: 2, page: 1, ..VersionQuery {} })?
+    assert paged.docs.len() == 2
+    assert paged.total_pages == 2
+    assert paged.has_next_page == true
+    assert paged.has_prev_page == false
+    let page2 = repo.list_versions("posts", doc.id, VersionQuery { limit: 2, page: 2, ..VersionQuery {} })?
+    assert page2.docs.len() == 1
+    assert page2.docs[0].version == 1
+    assert page2.has_next_page == false
+    assert page2.has_prev_page == true
+
+    let first = repo.get_version("posts", doc.id, 1)
+    assert first is .Some(_)
+    if first is .Some(r) {
+        assert r.version == 1
+        assert r.status == .Published
+        let snap = VersionRecord.doc_snapshot(r)
+        assert snap.get("title") == .Some(sv("Version One"))
+        assert snap.get("slug") == .Some(sv("version-one"))
+    }
+    assert repo.get_version("posts", doc.id, 99) is .None
+
+    let restored = repo.restore_version("posts", doc.id, 1, 4000, WriteOptions {})?
+    assert restored.version == 4
+    assert restored.status == .Published
+    assert restored.data.get("title") == .Some(sv("Version One"))
+    let after_restore = repo.list_versions("posts", doc.id, VersionQuery {})?
+    assert after_restore.total_docs == 4
+
+    let changes = repo.diff_versions("posts", doc.id, 1, 3)?
+    assert changes.len() == 1
+    assert changes[0].path == "title"
+    assert changes[0].before == sv("Version One")
+    assert changes[0].after == sv("Version Three")
+    let no_changes = repo.diff_versions("posts", doc.id, 3, 3)?
+    assert no_changes.len() == 0
+
+    repo.delete("posts", doc.id)?
+    assert repo.find_by_id("posts", doc.id, ReadOptions {})? is .None
+    assert repo.get_version("posts", doc.id, 1) is .None
+    let gone = try {
+        let _ = repo.list_versions("posts", doc.id, VersionQuery {})?
+        "ok"
+    } catch { CmsError.NotFound { .. } => "not_found", _ => ? }
+    assert gone == "not_found"
+}
+
+test "localized fields project fallback replicate plain values and merge updates" {
+    let repo = MemoryRepository.new(i18n_config())
+    let doc = repo.create("articles", obj([
+        ("slug", sv("hello-world")),
+        ("title", obj([("en", sv("Hello")), ("pt-BR", sv("Olá"))])),
+        ("excerpt", obj([("pt-BR", sv("Resumo"))])),
+    ]), 1000, WriteOptions {})?
+    let title_map = doc.data.get("title") ?? .Null
+    assert title_map.get("en") == .Some(sv("Hello"))
+    assert title_map.get("pt-BR") == .Some(sv("Olá"))
+    let excerpt_map = doc.data.get("excerpt") ?? .Null
+    assert excerpt_map.get("en") is .Some(.Null)
+    assert excerpt_map.get("pt-BR") == .Some(sv("Resumo"))
+
+    let pt = repo.find_by_id("articles", doc.id, ReadOptions { locale: .Some("pt-BR"), ..ReadOptions {} })?
+    assert pt is .Some(_)
+    if pt is .Some(p) {
+        assert p.data.get("title") == .Some(sv("Olá"))
+        assert p.data.get("excerpt") == .Some(sv("Resumo"))
+    }
+    let en = repo.find_by_id("articles", doc.id, ReadOptions { locale: .Some("en"), ..ReadOptions {} })?
+    assert en is .Some(_)
+    if en is .Some(e) {
+        assert e.data.get("title") == .Some(sv("Hello"))
+        assert e.data.get("excerpt") == .Some(.Null)
+    }
+
+    let fallback_doc = repo.create("articles", obj([
+        ("slug", sv("only-english")),
+        ("title", sv("Only English")),
+    ]), 1100, WriteOptions {})?
+    let fallback_title = fallback_doc.data.get("title") ?? .Null
+    assert fallback_title.get("en") == .Some(sv("Only English"))
+    assert fallback_title.get("pt-BR") == .Some(sv("Only English"))
+    let projected = repo.find_by_id("articles", fallback_doc.id, ReadOptions { locale: .Some("pt-BR"), ..ReadOptions {} })?
+    assert projected is .Some(_)
+    if projected is .Some(p) {
+        assert p.data.get("title") == .Some(sv("Only English"))
+    }
+
+    let updated = repo.update("articles", doc.id, obj([
+        ("title", obj([("pt-BR", sv("Olá 2"))])),
+    ]), 1200, WriteOptions {})?
+    let updated_map = updated.data.get("title") ?? .Null
+    assert updated_map.get("en") == .Some(sv("Hello"))
+    assert updated_map.get("pt-BR") == .Some(sv("Olá 2"))
+    let plain = repo.create("articles", obj([
+        ("slug", sv("plain")),
+        ("title", sv("Plain")),
+    ]), 1300, WriteOptions {})?
+    let plain_map = plain.data.get("title") ?? .Null
+    assert plain_map.get("en") == .Some(sv("Plain"))
+    assert plain_map.get("pt-BR") == .Some(sv("Plain"))
+
+    let missing_default = try {
+        let _ = repo.create("articles", obj([
+            ("slug", sv("missing-en")),
+            ("title", obj([("pt-BR", sv("Olá"))])),
+        ]), 1400, WriteOptions {})?
+        "ok"
+    } catch {
+        CmsError.Validation { errors } => error_message(errors, "title.en"),
+        _ => ?
+    }
+    assert missing_default == "required"
+}
+
+test "globals are singletons with updates publish and versions" {
+    let repo = MemoryRepository.new(i18n_config())
+    let before = repo.get_global("site", .None)?
+    assert before is .None
+
+    let created = repo.update_global("site", obj([
+        ("tagline", obj([("en", sv("Hello"))])),
+    ]), 1000, WriteOptions { draft: true })?
+    assert created.id == "site"
+    assert created.collection == "site"
+    assert created.status == .Draft
+    let read = repo.get_global("site", .Some("en"))?
+    assert read is .Some(_)
+    if read is .Some(r) {
+        assert r.data.get("tagline") == .Some(sv("Hello"))
+    }
+
+    let published = repo.publish_global("site", 2000)?
+    assert published.status == .Published
+    assert published.published_at == .Some(2000)
+    assert published.version == 2
+
+    let updated = repo.update_global("site", obj([
+        ("tagline", obj([("pt-BR", sv("Olá"))])),
+    ]), 3000, WriteOptions {})?
+    assert updated.status == .Published
+    let merged = updated.data.get("tagline") ?? .Null
+    assert merged.get("en") == .Some(sv("Hello"))
+    assert merged.get("pt-BR") == .Some(sv("Olá"))
+    let projected = repo.get_global("site", .Some("pt-BR"))?
+    assert projected is .Some(_)
+    if projected is .Some(p) {
+        assert p.data.get("tagline") == .Some(sv("Olá"))
+    }
+
+    let replaced = repo.update_global("site", obj([
+        ("tagline", obj([("en", sv("Replaced"))])),
+    ]), 4000, WriteOptions { replace: true, ..WriteOptions {} })?
+    let replaced_map = replaced.data.get("tagline") ?? .Null
+    assert replaced_map.get("en") == .Some(sv("Replaced"))
+    assert replaced_map.get("pt-BR") is .Some(.Null)
+
+    let global_versions = repo.list_versions("site", "site", VersionQuery {})?
+    assert global_versions.total_docs == 4
+    let restored = repo.restore_version("site", "site", 1, 5000, WriteOptions {})?
+    assert restored.status == .Draft
+    assert restored.version == 5
+    let restored_tagline = restored.data.get("tagline") ?? .Null
+    assert restored_tagline.get("en") == .Some(sv("Hello"))
+
+    let unknown_publish = try {
+        let _ = repo.publish_global("nope", 6000)?
+        "ok"
+    } catch { CmsError.NotFound { .. } => "not_found", _ => ? }
+    assert unknown_publish == "not_found"
+}
+
+test "defaults layout fields and merge options work on update" {
+    let repo = MemoryRepository.new(layout_config())
+    let doc = repo.create("pages", obj([("title", sv("First"))]), 1000, WriteOptions {})?
+    assert doc.data.get("title") == .Some(sv("First"))
+    assert doc.data.get("state") == .Some(sv("draft"))
+    assert doc.data.get("flag") == .Some(bv(true))
+    assert doc.data.get("note") == .Some(sv("untitled"))
+    assert doc.data.get("body") is .None
+    assert doc.data.get("authorName") is .None
+    assert doc.data.get("layout") is .None
+
+    let updated = repo.update("pages", doc.id, obj([
+        ("body", sv("Body text")),
+        ("state", sv("live")),
+    ]), 2000, WriteOptions {})?
+    assert updated.data.get("title") == .Some(sv("First"))
+    assert updated.data.get("body") == .Some(sv("Body text"))
+    assert updated.data.get("state") == .Some(sv("live"))
+    assert updated.data.get("flag") == .Some(bv(true))
+    assert updated.data.get("note") == .Some(sv("untitled"))
+    assert updated.version == 2
+
+    let replaced = repo.update("pages", doc.id, obj([("title", sv("Replaced"))]), 3000, WriteOptions { replace: true, ..WriteOptions {} })?
+    assert replaced.data.get("title") == .Some(sv("Replaced"))
+    assert replaced.data.get("body") is .None
+    assert replaced.data.get("state") == .Some(sv("draft"))
+    assert replaced.data.get("flag") == .Some(bv(true))
+    assert replaced.data.get("note") == .Some(sv("untitled"))
+
+    let merged = merge_values(
+        obj([("title", sv("A")), ("nested", obj([("x", iv(1)), ("y", iv(2))]))]),
+        obj([("nested", obj([("y", iv(9)), ("z", iv(3))])), ("__proto__", sv("bad"))]),
+    )
+    assert merged.get("title") == .Some(sv("A"))
+    assert merged.get("__proto__") is .None
+    let nested = merged.get("nested") ?? .Null
+    assert nested.get("x") == .Some(iv(1))
+    assert nested.get("y") == .Some(iv(9))
+    assert nested.get("z") == .Some(iv(3))
+}
+
+test "list ordering pagination and status filters" {
+    let repo = MemoryRepository.new(basic_config())
+    let p1 = repo.create("posts", post_input("Post 1"), 1000, WriteOptions {})?
+    let p2 = repo.create("posts", post_input("Post 2"), 1100, WriteOptions {})?
+    let p3 = repo.create("posts", post_input("Post 3"), 1200, WriteOptions {})?
+    let p4 = repo.create("posts", post_input("Post 4"), 1300, WriteOptions {})?
+    let p5 = repo.create("posts", post_input("Post 5"), 1400, WriteOptions {})?
+    let draft = repo.create("posts", post_input("Draft 1"), 1500, WriteOptions { draft: true })?
+
+    let first_page = repo.find("posts", ListQuery { limit: 2, page: 1, ..ListQuery {} })?
+    assert first_page.total_docs == 6
+    assert first_page.total_pages == 3
+    assert first_page.has_next_page == true
+    assert first_page.has_prev_page == false
+    assert first_page.docs.len() == 2
+    assert first_page.docs[0].id == draft.id
+    assert first_page.docs[1].id == p5.id
+
+    let second_page = repo.find("posts", ListQuery { limit: 2, page: 2, ..ListQuery {} })?
+    assert second_page.docs[0].id == p4.id
+    assert second_page.docs[1].id == p3.id
+    assert second_page.has_prev_page == true
+    assert second_page.has_next_page == true
+
+    let third_page = repo.find("posts", ListQuery { limit: 2, page: 3, ..ListQuery {} })?
+    assert third_page.docs[0].id == p2.id
+    assert third_page.docs[1].id == p1.id
+    assert third_page.has_next_page == false
+    assert third_page.has_prev_page == true
+
+    let beyond = repo.find("posts", ListQuery { limit: 2, page: 9, ..ListQuery {} })?
+    assert beyond.docs.len() == 0
+    assert beyond.total_docs == 6
+    assert beyond.has_next_page == false
+    assert beyond.has_prev_page == true
+
+    let published = repo.find("posts", ListQuery { status: .Some(.Published), ..ListQuery {} })?
+    assert published.total_docs == 5
+    let drafts = repo.find("posts", ListQuery { status: .Some(.Draft), ..ListQuery {} })?
+    assert drafts.total_docs == 1
+
+    let clamped_limit = repo.find("posts", ListQuery { limit: 0, ..ListQuery {} })?
+    assert clamped_limit.limit == 1
+    assert clamped_limit.page == 1
+    assert clamped_limit.docs.len() == 1
+    let zero_page = repo.find("posts", ListQuery { page: 0, limit: 500, ..ListQuery {} })?
+    assert zero_page.page == 1
+    assert zero_page.limit == 200
+}
+
+test "document to_value and snapshot diff helpers" {
+    let repo = MemoryRepository.new(basic_config())
+    let doc = repo.create("posts", post_input("View Me"), 1000, WriteOptions {})?
+    let view = Document.to_value(doc)
+    assert view.get("id") == .Some(sv(doc.id))
+    assert view.get("title") == .Some(sv("View Me"))
+    assert view.get("status") == .Some(sv("published"))
+    assert view.get("_status") == .Some(sv("published"))
+    assert view.get("_hasDraft") == .Some(bv(false))
+    assert view.get("collection") == .Some(sv("posts"))
+
+    let before = obj([
+        ("title", sv("A")),
+        ("nested", obj([("x", iv(1)), ("y", iv(2))])),
+        ("tags", arr([sv("a"), sv("b")])),
+        ("removed", sv("gone")),
+    ])
+    let after = obj([
+        ("title", sv("B")),
+        ("nested", obj([("x", iv(1)), ("y", iv(3)), ("z", iv(4))])),
+        ("tags", arr([sv("a"), sv("c"), sv("d")])),
+        ("added", sv("new")),
+    ])
+    let changes = diff_snapshots(before, after)
+    let title_change = find_change(changes, "title")
+    assert title_change is .Some(_)
+    if title_change is .Some(c) {
+        assert c.before == sv("A")
+        assert c.after == sv("B")
+    }
+    let nested_change = find_change(changes, "nested.y")
+    assert nested_change is .Some(_)
+    if nested_change is .Some(c) {
+        assert c.before == iv(2)
+        assert c.after == iv(3)
+    }
+    let added_nested = find_change(changes, "nested.z")
+    assert added_nested is .Some(_)
+    if added_nested is .Some(c) {
+        assert c.before == .Null
+        assert c.after == iv(4)
+    }
+    let removed_change = find_change(changes, "removed")
+    assert removed_change is .Some(_)
+    if removed_change is .Some(c) {
+        assert c.before == sv("gone")
+        assert c.after == .Null
+    }
+    let added_change = find_change(changes, "added")
+    assert added_change is .Some(_)
+    if added_change is .Some(c) {
+        assert c.before == .Null
+        assert c.after == sv("new")
+    }
+    let tag_change = find_change(changes, "tags[1]")
+    assert tag_change is .Some(_)
+    if tag_change is .Some(c) {
+        assert c.before == sv("b")
+        assert c.after == sv("c")
+    }
+    let new_tag = find_change(changes, "tags[2]")
+    assert new_tag is .Some(_)
+    if new_tag is .Some(c) {
+        assert c.before == .Null
+        assert c.after == sv("d")
+    }
+
+    let equal = diff_snapshots(obj([("a", iv(1))]), obj([("a", iv(1))]))
+    assert equal.len() == 0
+}
+
+test "delete removes documents and releases relations" {
+    let repo = MemoryRepository.new(authors_posts_config())
+    let author = repo.create("authors", obj([("name", sv("Grace"))]), 1000, WriteOptions {})?
+    let post = repo.create("posts", obj([
+        ("title", sv("Post")),
+        ("author", sv(author.id)),
+    ]), 1100, WriteOptions {})?
+    repo.delete("authors", author.id)?
+    let gone = repo.find_by_id("authors", author.id, ReadOptions {})?
+    assert gone is .None
+    let bad_publish = try {
+        let _ = repo.publish("posts", post.id, 1200)?
+        "ok"
+    } catch {
+        CmsError.Validation { errors } => error_message(errors, "author"),
+        _ => ?
+    }
+    assert bad_publish == "relation \"authors-1\" does not exist in \"authors\""
+}

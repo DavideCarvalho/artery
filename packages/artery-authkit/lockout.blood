@@ -1,0 +1,239 @@
+namespace artery.authkit
+
+// Pure account-lockout state machine ported from
+// `authkit-server/src/host/account_lockout.ts` and the defaults/validation in
+// `define_config.ts` + `host/runtime_toggles.ts`.
+//
+// The TS service is keyed by the normalised e-mail (`normalizeEmailIdentifier`)
+// and stores its counters, lock flag and progressive-lock count in the host's
+// `@adonisjs/limiter`. Here the whole per-key state lives in a plain
+// `LockoutState` value and time is an explicit `now_ms: u64`; callers keep one
+// state per key (e.g. one per `normalize_email_identifier(email)`).
+//
+// Behaviour preserved:
+// - counter of failures in a sliding window of `window_sec`;
+// - crossing `max_attempts` locks for `compute_lockout_sec(lock_count, config)`
+//   seconds and resets the failure counter;
+// - failures while locked are ignored (no re-count, no new audit transition);
+// - `clear_failures` (successful login) clears failures and the lock but keeps
+//   `lock_count` so the progressive backoff keeps growing;
+// - `enabled: false` makes every operation a no-op / always unlocked.
+//
+// Not modelled: the host limiter storage and its long TTL for the lock-count
+// key (`max_lockout_sec * 4`), the audit sink emission, and the e-mail key
+// strings (`authkit_lockout_fail:<email>` etc.).
+
+/// Resolved lockout configuration (`ResolvedLockoutConfig` without `store`).
+@derive(Copy, Eq, Show)
+pub struct LockoutConfig {
+    pub enabled: bool
+    pub max_attempts: u64
+    pub window_sec: u64
+    pub base_lockout_sec: u64
+    pub max_lockout_sec: u64
+}
+
+/// Partial configuration input (`LockoutConfigInput` / runtime setting shape).
+@derive(Eq, Show)
+pub struct LockoutConfigInput {
+    pub enabled: Option<bool> = .None
+    pub max_attempts: Option<u64> = .None
+    pub window_sec: Option<u64> = .None
+    pub base_lockout_sec: Option<u64> = .None
+    pub max_lockout_sec: Option<u64> = .None
+}
+
+/// Library defaults (`LOCKOUT_LIB_DEFAULTS` / `resolveLockout`):
+/// enabled, 5 attempts in 900 s, 60 s base lockout capped at 3600 s.
+pub fn default_lockout_config() -> LockoutConfig {
+    LockoutConfig {
+        enabled: true,
+        max_attempts: 5,
+        window_sec: 900,
+        base_lockout_sec: 60,
+        max_lockout_sec: 3600,
+    }
+}
+
+priv fn positive_or(value: Option<u64>, fallback: u64) -> u64 {
+    match value {
+        .Some(n) => if n >= 1 { n } else { fallback }
+        .None => fallback
+    }
+}
+
+/// Resolve input overrides with the same validation as
+/// `resolveEffectiveLockout`: boolean `enabled` is taken as-is, numeric fields
+/// must be `>= 1` to win over the default (non-positive values fall back).
+pub fn resolve_lockout(input: LockoutConfigInput) -> LockoutConfig {
+    let defaults = default_lockout_config()
+    LockoutConfig {
+        enabled: input.enabled ?? defaults.enabled,
+        max_attempts: positive_or(input.max_attempts, defaults.max_attempts),
+        window_sec: positive_or(input.window_sec, defaults.window_sec),
+        base_lockout_sec: positive_or(input.base_lockout_sec, defaults.base_lockout_sec),
+        max_lockout_sec: positive_or(input.max_lockout_sec, defaults.max_lockout_sec),
+    }
+}
+
+/// Progressive backoff (`computeLockoutSec`, pure in the TS source):
+/// `base_lockout_sec * 2^(lock_count - 1)` capped at `max_lockout_sec`.
+/// `lock_count` is 1-based; values below 1 are treated as 1.
+pub fn compute_lockout_sec(lock_count: u64, config: LockoutConfig) -> u64 {
+    let n: u64 = if lock_count < 1 { 1 } else { lock_count }
+    let max: u64 = config.max_lockout_sec
+    let value: u64 = config.base_lockout_sec
+    if value >= max || value == 0 { return if value >= max { max } else { 0 } }
+    let count: u64 = 1
+    while count < n {
+        if value > max / 2 { return max }
+        value = value * 2
+        count += 1
+    }
+    if value > max { max } else { value }
+}
+
+/// Per-key lockout state.
+@derive(Copy, Eq, Show)
+pub struct LockoutState {
+    /// Failed attempts counted in the current sliding window.
+    pub failures: u64
+    /// Start timestamp (ms) of the current failure window.
+    pub window_start_ms: u64
+    /// End timestamp (ms) of the current lock; `None` when not locked.
+    pub locked_until_ms: Option<u64>
+    /// How many times this key has been locked (1-based backoff counter).
+    pub lock_count: u64
+}
+
+pub fn LockoutState.new() -> LockoutState {
+    LockoutState {
+        failures: 0,
+        window_start_ms: 0,
+        locked_until_ms: Option.None,
+        lock_count: 0,
+    }
+}
+
+/// Result of a lock check (`LockState` in TS).
+@derive(Copy, Eq, Show)
+pub struct LockCheck {
+    pub locked: bool
+    /// Seconds until unlock, present only when `locked`.
+    pub retry_after_sec: Option<u64>
+}
+
+/// Result of recording one failure.
+@derive(Copy, Eq, Show)
+pub struct FailureOutcome {
+    /// True only on the transition into a lock caused by this failure.
+    pub locked_now: bool
+    /// Seconds until unlock when the account is locked after this call.
+    pub retry_after_sec: Option<u64>
+    /// Backoff counter after this call.
+    pub lock_count: u64
+    /// Failures remaining in the window after this call (0 after a lock).
+    pub failures: u64
+    /// End of the current lock, if any.
+    pub locked_until_ms: Option<u64>
+}
+
+/// Seconds until `until_ms`, rounded up (`availableIn` is in whole seconds).
+pub fn lockout_retry_after_sec(now_ms: u64, until_ms: u64) -> u64 {
+    if until_ms <= now_ms { return 0 }
+    let remaining = until_ms - now_ms
+    let whole = remaining / 1000
+    if remaining % 1000 > 0 { whole + 1 } else { whole }
+}
+
+/// Whether `s` is locked at `now_ms`. With `config.enabled == false` the account
+/// is never locked; an expired lock is reported as unlocked.
+pub fn LockoutState.is_locked(s: LockoutState, config: LockoutConfig, now_ms: u64) -> LockCheck {
+    if !config.enabled {
+        return LockCheck { locked: false, retry_after_sec: Option.None }
+    }
+    match s.locked_until_ms {
+        .Some(until) => if now_ms < until {
+            LockCheck {
+                locked: true,
+                retry_after_sec: Option.Some(lockout_retry_after_sec(now_ms, until)),
+            }
+        } else {
+            LockCheck { locked: false, retry_after_sec: Option.None }
+        }
+        .None => LockCheck { locked: false, retry_after_sec: Option.None }
+    }
+}
+
+/// Record one failed login at `now_ms`.
+///
+/// Mirrors `AccountLockout.recordFailure`:
+/// - disabled config: no-op;
+/// - already locked (`now_ms < locked_until_ms`): no-op — returns `locked_now:
+///   false` and the remaining `retry_after_sec`;
+/// - an expired lock is cleared; a failure window that has elapsed
+///   (`now_ms >= window_start_ms + window_sec * 1000`) is reset;
+/// - failures are counted; reaching `max_attempts` increments `lock_count`,
+///   locks for `compute_lockout_sec(lock_count, config)` seconds and zeroes the
+///   failure counter.
+pub fn LockoutState.record_failure(mut s: LockoutState, config: LockoutConfig, now_ms: u64) -> FailureOutcome {
+    if !config.enabled {
+        return FailureOutcome {
+            locked_now: false,
+            retry_after_sec: Option.None,
+            lock_count: s.lock_count,
+            failures: s.failures,
+            locked_until_ms: s.locked_until_ms,
+        }
+    }
+    if s.locked_until_ms is .Some(until) {
+        if now_ms < until {
+            return FailureOutcome {
+                locked_now: false,
+                retry_after_sec: Option.Some(lockout_retry_after_sec(now_ms, until)),
+                lock_count: s.lock_count,
+                failures: s.failures,
+                locked_until_ms: s.locked_until_ms,
+            }
+        }
+        s.locked_until_ms = Option.None
+    }
+    let window_ms: u64 = config.window_sec * 1000
+    if s.failures > 0 && now_ms >= s.window_start_ms + window_ms {
+        s.failures = 0
+    }
+    if s.failures == 0 {
+        s.window_start_ms = now_ms
+    }
+    s.failures += 1
+    let max_attempts: u64 = if config.max_attempts < 1 { 1 } else { config.max_attempts }
+    if s.failures < max_attempts {
+        return FailureOutcome {
+            locked_now: false,
+            retry_after_sec: Option.None,
+            lock_count: s.lock_count,
+            failures: s.failures,
+            locked_until_ms: Option.None,
+        }
+    }
+    s.lock_count += 1
+    let lock_sec = compute_lockout_sec(s.lock_count, config)
+    s.locked_until_ms = Option.Some(now_ms + lock_sec * 1000)
+    s.failures = 0
+    FailureOutcome {
+        locked_now: true,
+        retry_after_sec: Option.Some(lock_sec),
+        lock_count: s.lock_count,
+        failures: 0,
+        locked_until_ms: s.locked_until_ms,
+    }
+}
+
+/// Clear failures and the active lock after a successful login
+/// (`AccountLockout.clearFailures`). `lock_count` is preserved so the next lock
+/// keeps the progressive backoff.
+pub fn LockoutState.clear_failures(mut s: LockoutState) -> () {
+    s.failures = 0
+    s.window_start_ms = 0
+    s.locked_until_ms = Option.None
+}

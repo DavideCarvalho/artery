@@ -1,0 +1,791 @@
+namespace artery.filter
+
+// A safe decoder for filter query strings into the nested tree an HTTP query
+// parser (AdonisJS `ctx.request.qs()`) would produce: bracket keys become
+// nested objects, numeric indexes and `[]` become arrays.
+
+const MAX_PARAMS: u64 = 1000
+const MAX_KEY_DEPTH: u64 = 20
+
+priv fn is_blocked(seg: str) -> bool {
+    seg == "__proto__" || seg == "constructor" || seg == "prototype"
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if !is_all_digits(s) { return .None }
+    let n = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed | std.Overflow => return .None
+    }
+    .Some(n)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Percent-decode one query part: `+` becomes a space, `%XX` a byte. Falls
+/// back to the ORIGINAL part when a `%` escape is malformed or the decoded
+/// bytes are not valid UTF-8 (mirrors `decodeURIComponent` in a try/catch).
+priv fn decode_part(part: str) -> str {
+    let bytes: Vec<u8> = []
+    let n = part.len()
+    let i = 0
+    let plus: u8 = '+'
+    let pct: u8 = '%'
+    while i < n {
+        let b = part.byte(i)
+        if b == plus {
+            bytes.push(32)
+            i += 1
+        } else if b == pct {
+            if i + 2 >= n { return part.clone() }
+            let hi = match hex_val(part.byte(i + 1)) {
+                .Some(h) => h
+                .None => return part.clone()
+            }
+            let lo = match hex_val(part.byte(i + 2)) {
+                .Some(h) => h
+                .None => return part.clone()
+            }
+            bytes.push(hi * 16 + lo)
+            i += 3
+        } else {
+            bytes.push(b)
+            i += 1
+        }
+    }
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed => return part.clone()
+    }
+}
+
+/// `filter[name][contains]` → `["filter", "name", "contains"]`; `a[]` → `["a", ""]`.
+/// Returns None when the bracket nesting exceeds `MAX_KEY_DEPTH`.
+priv fn key_path(key: str) -> Option<Vec<str>> {
+    let open_byte: u8 = '['
+    let close_byte: u8 = ']'
+    let open = match std.text.find_byte_from(key, 0, { b => b == open_byte }) {
+        .Some(pos) => pos
+        .None => return .Some([key.clone()])
+    }
+    let path: Vec<str> = []
+    path.push(key[0..open].clone())
+    let i = open
+    let n = key.len()
+    while i < n {
+        if key.byte(i) != open_byte { break }
+        let close = match std.text.find_byte_from(key, i + 1, { b => b == close_byte }) {
+            .Some(pos) => pos
+            .None => break
+        }
+        path.push(key[i + 1..close].clone())
+        if path.len() > MAX_KEY_DEPTH { return .None }
+        i = close + 1
+    }
+    if i < n {
+        path.push(key[i..n].clone())
+    }
+    .Some(path)
+}
+
+/// Insert one decoded value at `path[at..]` in the tree rooted at `node`.
+priv fn qv_insert(move node: QueryValue, path: Vec<str>, at: u64, value: str) -> QueryValue {
+    let map: Map<str, QueryValue> = match node {
+        .Object(m) => m
+        _ => Map.new()
+    }
+    let raw = path[at].clone()
+    let seg = if raw == "" {
+        let idx = ""
+        std.text.push_u64(mut idx, map.len())
+        idx
+    } else {
+        raw
+    }
+    if at + 1 == path.len() {
+        match map.lookup(seg.clone()) {
+            .None => map.insert(seg, .Text(value.clone()))
+            .Some(.Text(prev)) => map.insert(seg, .List([.Text(prev), .Text(value.clone())]))
+            .Some(.List(items)) => {
+                let next = items.clone()
+                next.push(.Text(value.clone()))
+                map.insert(seg, .List(next))
+            }
+            .Some(.Object(_)) => {}
+        }
+    } else {
+        let child: QueryValue = match map.lookup(seg.clone()) {
+            .Some(c) => c
+            .None => .Object(Map.new())
+        }
+        let object_child: QueryValue = match child {
+            .Object(m) => QueryValue.Object(m)
+            _ => QueryValue.Object(Map.new())
+        }
+        let updated = qv_insert(move object_child, path, at + 1, value)
+        map.insert(seg, updated)
+    }
+    .Object(map)
+}
+
+/// Recursively compact an object whose keys are all array indexes into a list
+/// ordered by index (the `page[0]`, repeated-key, and `where[0]` shapes).
+priv fn compact_query(v: QueryValue) -> QueryValue {
+    match v {
+        .Text(s) => .Text(s.clone())
+        .List(items) => {
+            let out: Vec<QueryValue> = []
+            for item in items {
+                out.push(compact_query(item))
+            }
+            .List(out)
+        }
+        .Object(m) => {
+            let entries = m.entries()
+            let out: Map<str, QueryValue> = Map.new()
+            let all_indexes = entries.len() > 0
+            for (key, inner) in entries {
+                if !is_all_digits(key) { all_indexes = false }
+                out.insert(key.clone(), compact_query(inner))
+            }
+            if !all_indexes {
+                return .Object(out)
+            }
+            let keyed: Vec<(u64, QueryValue)> = []
+            for (key, inner) in out.entries() {
+                keyed.push((parse_u64_digits(key) ?? 0, inner.clone()))
+            }
+            keyed.sort_by { a, b => a.0.cmp(b.0) }
+            let list: Vec<QueryValue> = []
+            for (_, inner) in keyed {
+                list.push(inner.clone())
+            }
+            .List(list)
+        }
+    }
+}
+
+/// Decode a raw query string (with or without a leading `?`) into a nested
+/// `QueryValue` tree. Infallible: malformed parts fall back to their raw text
+/// and blocked prototype keys are dropped.
+pub fn parse_query_string(query: str) -> QueryValue {
+    let text = if query.starts_with("?") {
+        query[1..].clone()
+    } else {
+        query.clone()
+    }
+    let raw_pairs = text.split("&")
+    let pairs: Vec<str> = []
+    for pair in raw_pairs {
+        if pair.len() > 0 {
+            pairs.push(pair.clone())
+        }
+    }
+    let limit = if pairs.len() < MAX_PARAMS { pairs.len() } else { MAX_PARAMS }
+    let root: QueryValue = .Object(Map.new())
+    let eq_byte: u8 = '='
+    for idx in 0..limit {
+        let pair = pairs[idx].clone()
+        let eq = std.text.find_byte_from(pair, 0, { b => b == eq_byte })
+        let raw_key = match eq {
+            .Some(pos) => {
+                decode_part(pair[0..pos].clone())
+            }
+            .None => decode_part(pair)
+        }
+        let value = match eq {
+            .Some(pos) => {
+                decode_part(pair[pos + 1..pair.len()].clone())
+            }
+            .None => ""
+        }
+        let path = match key_path(raw_key) {
+            .Some(p) => p
+            .None => continue
+        }
+        if path.len() == 0 { continue }
+        if path[0] == "" { continue }
+        let blocked = false
+        for seg in path {
+            if is_blocked(seg) { blocked = true }
+        }
+        if !blocked {
+            root = qv_insert(root, path, 0, value)
+        }
+    }
+    compact_query(root)
+}
+
+// ─── QueryValue helpers ──────────────────────────────────────────────────────
+
+priv fn qv_get(v: QueryValue, key: str) -> Option<QueryValue> {
+    match v {
+        .Object(m) => m.lookup(key)
+        _ => .None
+    }
+}
+
+priv fn qv_json_text(v: QueryValue) -> str {
+    match v {
+        .Text(s) => Value.json_text(Value.Str(s.clone()))
+        .List(items) => {
+            let out = "["
+            let first = true
+            for item in items {
+                if !first { out.push(",") }
+                out.push(qv_json_text(item))
+                first = false
+            }
+            out.push("]")
+            out
+        }
+        .Object(m) => {
+            let out = "{"
+            let first = true
+            for (key, inner) in m.entries() {
+                if !first { out.push(",") }
+                out.push(Value.json_text(Value.Str(key.clone())))
+                out.push(":")
+                out.push(qv_json_text(inner))
+                first = false
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+priv fn qv_to_value(v: QueryValue) -> Value {
+    match v {
+        .Text(s) => .Str(s.clone())
+        .List(items) => {
+            let vals: Vec<Value> = []
+            for item in items {
+                vals.push(qv_to_value(item))
+            }
+            .List(vals)
+        }
+        .Object(_) => .Str(qv_json_text(v))
+    }
+}
+
+priv fn to_u64(v: QueryValue) -> Option<u64> {
+    match v {
+        .Text(s) => parse_u64_digits(s.trim())
+        _ => .None
+    }
+}
+
+priv fn str_vec_contains(v: Vec<str>, s: str) -> bool {
+    for x in v {
+        if x == s { return true }
+    }
+    false
+}
+
+// ─── Column filter shaping ───────────────────────────────────────────────────
+
+/// Map one `filter[field]=…` entry to filters (Spatie/JSON:API shapes):
+/// array → `in`; operator object → one filter per operator key; comma scalar
+/// → trimmed `in` list; bare scalar → `equals`.
+priv fn to_column_filters(field: str, value: QueryValue) -> Vec<Filter> {
+    let out: Vec<Filter> = []
+    match value {
+        .List(items) => {
+            let vals: Vec<Value> = []
+            for item in items {
+                vals.push(qv_to_value(item))
+            }
+            out.push(Filter.leaf(field, .In, Value.List(vals)))
+        }
+        .Object(m) => {
+            for (op_name, op_val) in m.entries() {
+                let op = Operator.parse(op_name)
+                out.push(Filter.with_value(field, op, .Some(qv_to_value(op_val))))
+            }
+        }
+        .Text(s) => {
+            if s.contains(",") {
+                let vals: Vec<Value> = []
+                for part in s.split(",") {
+                    let t = part.trim()
+                    if t.len() > 0 { vals.push(Value.Str(t.clone())) }
+                }
+                out.push(Filter.leaf(field, .In, Value.List(vals)))
+            } else {
+                out.push(Filter.leaf(field, .Equals, Value.Str(s.clone())))
+            }
+        }
+    }
+    out
+}
+
+priv fn is_structured_filter_list(v: QueryValue) -> bool {
+    match v {
+        .List(items) => {
+            if items.len() == 0 { return false }
+            let all_ok = true
+            for item in items {
+                match item {
+                    .Object(m) => {
+                        let f_ok = match m.lookup("field") {
+                            .Some(.Text(_)) => true
+                            _ => false
+                        }
+                        let o_ok = match m.lookup("operator") {
+                            .Some(.Text(_)) => true
+                            _ => false
+                        }
+                        if !f_ok || !o_ok { all_ok = false }
+                    }
+                    _ => { all_ok = false }
+                }
+            }
+            all_ok
+        }
+        _ => false
+    }
+}
+
+/// Decode the structured `{ field, operator, value, AND, OR }` list form (what
+/// the client builder's `build()` emits and what OR/AND groups serialize to).
+priv fn structured_to_filters(v: QueryValue) -> Vec<Filter> {
+    let out: Vec<Filter> = []
+    match v {
+        .List(items) => {
+            for item in items {
+                match item {
+                    .Object(m) => {
+                        let field = match m.lookup("field") {
+                            .Some(.Text(s)) => s
+                            _ => ""
+                        }
+                        let op_name = match m.lookup("operator") {
+                            .Some(.Text(s)) => s
+                            _ => ""
+                        }
+                        let operator = Operator.parse(op_name)
+                        let value: Option<Value> = match m.lookup("value") {
+                            .Some(inner) => .Some(qv_to_value(inner))
+                            .None => .None
+                        }
+                        let and_children: Vec<Filter> = match m.lookup("AND") {
+                            .Some(inner) => structured_to_filters(inner)
+                            .None => []
+                        }
+                        let or_children: Vec<Filter> = match m.lookup("OR") {
+                            .Some(inner) => structured_to_filters(inner)
+                            .None => []
+                        }
+                        out.push(Filter {
+                            field,
+                            operator,
+                            value,
+                            and: and_children,
+                            or: or_children,
+                        })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+// ─── sort / distinct / include / fields ──────────────────────────────────────
+
+priv fn has_structured_sort_item(v: QueryValue) -> bool {
+    match v {
+        .List(items) => {
+            for item in items {
+                match item {
+                    .Object(_) => return true
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Parse `sort` from a comma string (`-createdAt,name`), a list of strings, or
+/// the structured `[{ field, direction }]` list.
+pub fn parse_sort(sort: Option<QueryValue>) -> Vec<SortItem> {
+    let out: Vec<SortItem> = []
+    match sort {
+        .Some(v) => {
+            if has_structured_sort_item(v) {
+                match v {
+                    .List(items) => {
+                        for item in items {
+                            match item {
+                                .Object(m) => {
+                                    let field = match m.lookup("field") {
+                                        .Some(.Text(s)) => s
+                                        _ => ""
+                                    }
+                                    if field.len() > 0 {
+                                        let direction: Direction = match m.lookup("direction") {
+                                            .Some(.Text(s)) => if s == "desc" { .Desc } else { .Asc }
+                                            _ => .Asc
+                                        }
+                                        out.push(SortItem { field, direction })
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let raws: Vec<str> = []
+                match v {
+                    .Text(s) => {
+                        for part in s.split(",") {
+                            raws.push(part.clone())
+                        }
+                    }
+                    .List(items) => {
+                        for item in items {
+                            match item {
+                                .Text(s) => raws.push(s.clone())
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for entry in raws {
+                    let field = entry.trim()
+                    if field.len() > 0 {
+                        if field.starts_with("-") {
+                            out.push(SortItem {
+                                field: field[1..].clone(),
+                                direction: .Desc,
+                            })
+                        } else {
+                            out.push(SortItem { field: field.clone(), direction: .Asc })
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Parse `distinct` from a comma string or a repeated/array form; trim, drop
+/// empties, de-duplicate, preserve order.
+pub fn parse_distinct(distinct: Option<QueryValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    match distinct {
+        .Some(v) => {
+            let raws: Vec<str> = []
+            match v {
+                .Text(s) => {
+                    for part in s.split(",") {
+                        raws.push(part.clone())
+                    }
+                }
+                .List(items) => {
+                    for item in items {
+                        match item {
+                            .Text(s) => raws.push(s.clone())
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for entry in raws {
+                let field = entry.trim()
+                if field.len() > 0 && !str_vec_contains(out, field) {
+                    out.push(field.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn parse_include(include: Option<QueryValue>) -> Vec<str> {
+    match include {
+        .Some(v) => match v {
+            .Text(s) => {
+                let out: Vec<str> = []
+                for part in s.split(",") {
+                    let t = part.trim()
+                    if t.len() > 0 { out.push(t.clone()) }
+                }
+                out
+            }
+            .List(items) => {
+                let out: Vec<str> = []
+                for item in items {
+                    match item {
+                        .Text(s) => if s.len() > 0 { out.push(s.clone()) }
+                        _ => {}
+                    }
+                }
+                out
+            }
+            _ => []
+        }
+        .None => []
+    }
+}
+
+priv fn parse_sparse_fieldsets(fields: Option<QueryValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    match fields {
+        .Some(v) => match v {
+            .Object(m) => {
+                for (_, fv) in m.entries() {
+                    let cols: Vec<str> = []
+                    match fv {
+                        .Text(s) => {
+                            for p in s.split(",") {
+                                cols.push(p.clone())
+                            }
+                        }
+                        .List(items) => {
+                            for item in items {
+                                match item {
+                                    .Text(s) => cols.push(s.clone())
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    for raw in cols {
+                        let col = raw.trim()
+                        if col.len() > 0 && !str_vec_contains(out, col) {
+                            out.push(col.clone())
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    out
+}
+
+// ─── Request parsers ─────────────────────────────────────────────────────────
+
+/// Flat `page`/`size`, overridden by `page[number]`/`page[size]`, overridden by
+/// `paginate[page]`/`paginate[size]`.
+priv fn parse_pagination(root: QueryValue) -> (Option<u64>, Option<u64>) {
+    let page: Option<u64> = match qv_get(root, "page") {
+        .Some(v) => to_u64(v)
+        .None => .None
+    }
+    let size: Option<u64> = match qv_get(root, "size") {
+        .Some(v) => to_u64(v)
+        .None => .None
+    }
+    match qv_get(root, "page") {
+        .Some(.Object(p)) => {
+            let n: Option<u64> = match p.lookup("number") {
+                .Some(v) => to_u64(v)
+                .None => .None
+            }
+            match n {
+                .Some(x) => { page = .Some(x) }
+                .None => {}
+            }
+            let sz: Option<u64> = match p.lookup("size") {
+                .Some(v) => to_u64(v)
+                .None => .None
+            }
+            match sz {
+                .Some(x) => { size = .Some(x) }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    match qv_get(root, "paginate") {
+        .Some(.Object(p)) => {
+            let pv: Option<u64> = match p.lookup("page") {
+                .Some(v) => to_u64(v)
+                .None => .None
+            }
+            match pv {
+                .Some(x) => { page = .Some(x) }
+                .None => {}
+            }
+            let sz: Option<u64> = match p.lookup("size") {
+                .Some(v) => to_u64(v)
+                .None => .None
+            }
+            match sz {
+                .Some(x) => { size = .Some(x) }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    (page, size)
+}
+
+/// Parse a raw request query string in the plain (client builder / structured
+/// `build()` output) shape into a `FilterInput`. Pure reshape — no validation
+/// or allow-listing happens here.
+pub fn parse_filter_request(qs: str) -> FilterInput {
+    let root = parse_query_string(qs)
+    let out = FilterInput.new()
+    let filters: Vec<Filter> = []
+    match qv_get(root, "filter") {
+        .Some(.Object(m)) => {
+            for (field, value) in m.entries() {
+                if field == "where" && is_structured_filter_list(value) {
+                    for f in structured_to_filters(value) {
+                        filters.push(f.clone())
+                    }
+                } else {
+                    for f in to_column_filters(field, value) {
+                        filters.push(f.clone())
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    match qv_get(root, "where") {
+        .Some(w) => {
+            if is_structured_filter_list(w) {
+                for f in structured_to_filters(w) {
+                    filters.push(f.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    out.filters = filters
+    out.sort = parse_sort(qv_get(root, "sort"))
+    out.distinct = parse_distinct(qv_get(root, "distinct"))
+    match qv_get(root, "search") {
+        .Some(.Text(s)) => {
+            if s.len() > 0 { out.search = .Some(s) }
+        }
+        _ => {}
+    }
+    let (page, size) = parse_pagination(root)
+    out.page = page
+    out.size = size
+    out
+}
+
+/// Parse a raw request query string in the Spatie / JSON:API shape: the same
+/// `filter`/`sort`/`distinct`/`search` plus `include`, sparse `fields[resource]`
+/// sets, and cursor pagination (`page[after]`/`page[before]` with `page[size]`)
+/// or offset pagination (`page[number]`/`page[size]`).
+pub fn parse_spatie_request(qs: str) -> FilterInput {
+    let root = parse_query_string(qs)
+    let out = FilterInput.new()
+    let filters: Vec<Filter> = []
+    match qv_get(root, "filter") {
+        .Some(.Object(m)) => {
+            for (field, value) in m.entries() {
+                for f in to_column_filters(field, value) {
+                    filters.push(f.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out.filters = filters
+    out.sort = parse_sort(qv_get(root, "sort"))
+    out.distinct = parse_distinct(qv_get(root, "distinct"))
+    match qv_get(root, "search") {
+        .Some(.Text(s)) => {
+            if s.len() > 0 { out.search = .Some(s) }
+        }
+        _ => {}
+    }
+    out.include = parse_include(qv_get(root, "include"))
+    out.select = parse_sparse_fieldsets(qv_get(root, "fields"))
+    match qv_get(root, "page") {
+        .Some(.Object(p)) => {
+            let after: Option<str> = match p.lookup("after") {
+                .Some(.Text(s)) => .Some(s)
+                _ => .None
+            }
+            let before: Option<str> = match p.lookup("before") {
+                .Some(.Text(s)) => .Some(s)
+                _ => .None
+            }
+            let size: Option<u64> = match p.lookup("size") {
+                .Some(v) => to_u64(v)
+                .None => .None
+            }
+            let has_after = match after {
+                .Some(_) => true
+                .None => false
+            }
+            let has_before = match before {
+                .Some(_) => true
+                .None => false
+            }
+            if has_after {
+                match after {
+                    .Some(a) => { out.after = .Some(a) }
+                    .None => {}
+                }
+                match size {
+                    .Some(sz) => { out.first = .Some(sz) }
+                    .None => {}
+                }
+            } else if has_before {
+                match before {
+                    .Some(b) => { out.before = .Some(b) }
+                    .None => {}
+                }
+                match size {
+                    .Some(sz) => { out.last = .Some(sz) }
+                    .None => {}
+                }
+            } else {
+                let number: Option<u64> = match p.lookup("number") {
+                    .Some(v) => to_u64(v)
+                    .None => .None
+                }
+                match number {
+                    .Some(n) => { out.page = .Some(n) }
+                    .None => {}
+                }
+                match size {
+                    .Some(sz) => { out.size = .Some(sz) }
+                    .None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}

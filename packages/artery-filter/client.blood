@@ -1,0 +1,804 @@
+namespace artery.filter
+
+// ─── Builder state ───────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv enum GroupKind {
+    Or
+    And
+}
+
+priv struct Condition {
+    field: str
+    operator: Operator
+    value: Option<Value>
+}
+
+priv struct Group {
+    kind: GroupKind
+    conditions: Vec<Condition>
+}
+
+/// Client-side query builder for building filter query strings (and structured
+/// `FilterInput` values) without depending on any UI framework.
+pub struct QueryBuilder {
+    conditions: Vec<Condition>
+    groups: Vec<Group>
+    extra: Vec<(str, Value)>
+    includes: Vec<str>
+    search_term: Option<str>
+    sorts: Vec<SortItem>
+    distinct_fields: Vec<str>
+    pagination: Option<(u64, u64)>
+}
+
+pub fn QueryBuilder.new() -> QueryBuilder {
+    QueryBuilder {
+        conditions: [],
+        groups: [],
+        extra: [],
+        includes: [],
+        search_term: Option.None,
+        sorts: [],
+        distinct_fields: [],
+        pagination: Option.None,
+    }
+}
+
+/// Create a new, empty query builder.
+pub fn query_builder() -> QueryBuilder {
+    QueryBuilder.new()
+}
+
+// ─── Internal helpers ────────────────────────────────────────────────────────
+
+priv fn is_unary_name(name: str) -> bool {
+    Operator.parse(name).is_unary() && Operator.name(Operator.parse(name)) == name
+}
+
+priv fn condition_for(field: str, operator: Operator, value: Option<Value>) -> Condition {
+    Condition { field: field.clone(), operator: operator.clone(), value: value.clone() }
+}
+
+priv fn replace_condition(mut q: QueryBuilder, field: str, operator: Operator, value: Option<Value>) {
+    let kept: Vec<Condition> = []
+    for i in 0..q.conditions.len() {
+        let c = q.conditions[i].clone()
+        if c.field != field { kept.push(c) }
+    }
+    kept.push(condition_for(field, operator, value))
+    q.conditions = kept
+}
+
+/// Validate a value against the operator's expected shape (the same matrix the
+/// TS client enforces): unary accepts only null/absent; pattern operators need
+/// a string; tuples a 2-element list; array operators a list; scalar operators
+/// reject lists.
+priv fn validate_operator_value(op: Operator, value: Option<Value>) -> () fails { Error } {
+    let name = Operator.name(op)
+    if op.is_unary() {
+        let bad = match value {
+            .Some(v) => !(v is .Null)
+            .None => false
+        }
+        if bad {
+            fail Error.Definition("Operator \"${name}\" does not accept a value.")
+        }
+        return
+    }
+    if op.is_pattern() {
+        let ok = match value {
+            .Some(v) => v is .Str(_)
+            .None => false
+        }
+        if !ok {
+            fail Error.Definition("Operator \"${name}\" expects a string value.")
+        }
+        return
+    }
+    if op.is_tuple() {
+        let ok = match value {
+            .Some(v) => match v {
+                .List(items) => items.len() == 2
+                _ => false
+            }
+            .None => false
+        }
+        if !ok {
+            fail Error.Definition("Operator \"${name}\" expects [low, high] tuple.")
+        }
+        return
+    }
+    if op.is_array() {
+        let ok = match value {
+            .Some(v) => v is .List(_)
+            .None => false
+        }
+        if !ok {
+            fail Error.Definition("Operator \"${name}\" expects an array value.")
+        }
+        return
+    }
+    if op.is_scalar() {
+        let is_arr = match value {
+            .Some(v) => v is .List(_)
+            .None => false
+        }
+        if is_arr {
+            fail Error.Definition(
+                "Operator \"${name}\" expects a scalar value, not an array. Use \"in\" for arrays.",
+            )
+        }
+        return
+    }
+}
+
+// ─── Filters (replace per field) ─────────────────────────────────────────────
+
+/// Add a filter condition, replacing any existing filters for the same field.
+/// Two-argument form: a list value becomes `in`, a string that names a unary
+/// operator becomes that unary operator, and anything else becomes `equals`.
+pub fn QueryBuilder.where(mut q: QueryBuilder, field: str, value: Value) {
+    let operator = Operator.Equals
+    let stored: Option<Value> = Option.Some(value.clone())
+    if value is .List(_) {
+        operator = Operator.In
+    } else if value is .Str(s) {
+        if is_unary_name(s) {
+            operator = Operator.parse(s)
+            stored = Option.None
+        }
+    }
+    replace_condition(mut q, field, operator, stored)
+}
+
+/// Add a filter with an explicit operator, replacing any existing filters for
+/// the same field. The value is validated against the operator's shape; a
+/// unary operator accepts only `Null` (stored with no value).
+pub fn QueryBuilder.where_op(
+    mut q: QueryBuilder,
+    field: str,
+    operator: Operator,
+    value: Value,
+) -> () fails { Error } {
+    if !operator.is_known() {
+        fail Error.Definition("Unknown filter operator \"${Operator.name(operator)}\".")
+    }
+    validate_operator_value(operator, Option.Some(value.clone()))?
+    let stored: Option<Value> = if operator.is_unary() {
+        Option.None
+    } else {
+        Option.Some(value.clone())
+    }
+    replace_condition(mut q, field, operator, stored)
+}
+
+/// Runtime-driven entry point: the operator arrives as a plain string and must
+/// be one of the canonical operator names (aliases such as `=` are rejected).
+/// Unary operators discard any value; non-unary operators accept an absent
+/// value (`None`) or one validated against the operator's shape.
+pub fn QueryBuilder.where_dynamic(
+    mut q: QueryBuilder,
+    field: str,
+    operator: str,
+    value: Option<Value>,
+) -> () fails { Error } {
+    let parsed = Operator.parse(operator)
+    if !parsed.is_known() || Operator.name(parsed) != operator {
+        fail Error.Definition("Unknown filter operator \"${operator}\".")
+    }
+    validate_operator_value(parsed, value)?
+    let stored: Option<Value> = if parsed.is_unary() { Option.None } else { value.clone() }
+    replace_condition(mut q, field, parsed, stored)
+}
+
+/// Accumulate a range condition (`gt`, `gte`, `lt`, `lte`) on a field, keeping
+/// existing conditions for that field. Any other operator is rejected.
+pub fn QueryBuilder.add(
+    mut q: QueryBuilder,
+    field: str,
+    operator: Operator,
+    value: Value,
+) -> () fails { Error } {
+    if !operator.is_range() {
+        fail Error.Definition(
+            "Operator \"${Operator.name(operator)}\" should use where() (replace), not add(). add() is for range operators (gt, gte, lt, lte) on the same field.",
+        )
+    }
+    validate_operator_value(operator, Option.Some(value.clone()))?
+    q.conditions.push(condition_for(field, operator, Option.Some(value.clone())))
+}
+
+/// Remove all top-level conditions for `field` (groups are left alone).
+pub fn QueryBuilder.remove(mut q: QueryBuilder, field: str) {
+    let kept: Vec<Condition> = []
+    for i in 0..q.conditions.len() {
+        let c = q.conditions[i].clone()
+        if c.field != field { kept.push(c) }
+    }
+    q.conditions = kept
+}
+
+/// Reset the builder to its initial, empty state.
+pub fn QueryBuilder.clear(mut q: QueryBuilder) {
+    q.conditions = []
+    q.groups = []
+    q.extra = []
+    q.includes = []
+    q.search_term = Option.None
+    q.sorts = []
+    q.distinct_fields = []
+    q.pagination = Option.None
+}
+
+/// Add an OR group: the conditions added to the sub-builder are OR-ed together.
+pub fn QueryBuilder.or(
+    mut q: QueryBuilder,
+    f: (mut QueryBuilder) -> () fails E,
+) -> () fails { Error, E } {
+    let sub = QueryBuilder.new()
+    f(mut sub)?
+    q.groups.push(Group { kind: GroupKind.Or, conditions: sub.conditions.clone() })
+}
+
+/// Add an AND group: the conditions added to the sub-builder are AND-ed together.
+pub fn QueryBuilder.and(
+    mut q: QueryBuilder,
+    f: (mut QueryBuilder) -> () fails E,
+) -> () fails { Error, E } {
+    let sub = QueryBuilder.new()
+    f(mut sub)?
+    q.groups.push(Group { kind: GroupKind.And, conditions: sub.conditions.clone() })
+}
+
+// ─── Convenience operators ───────────────────────────────────────────────────
+
+pub fn QueryBuilder.equals(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.where_op(field, Operator.Equals, value)?
+}
+
+pub fn QueryBuilder.not_equals(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.where_op(field, Operator.NotEquals, value)?
+}
+
+pub fn QueryBuilder.contains(mut q: QueryBuilder, field: str, value: str) -> () fails { Error } {
+    q.where_op(field, Operator.Contains, Value.Str(value.clone()))?
+}
+
+pub fn QueryBuilder.not_contains(mut q: QueryBuilder, field: str, value: str) -> () fails { Error } {
+    q.where_op(field, Operator.NotContains, Value.Str(value.clone()))?
+}
+
+pub fn QueryBuilder.i_contains(mut q: QueryBuilder, field: str, value: str) -> () fails { Error } {
+    q.where_op(field, Operator.IContains, Value.Str(value.clone()))?
+}
+
+pub fn QueryBuilder.starts_with(mut q: QueryBuilder, field: str, value: str) -> () fails { Error } {
+    q.where_op(field, Operator.StartsWith, Value.Str(value.clone()))?
+}
+
+pub fn QueryBuilder.ends_with(mut q: QueryBuilder, field: str, value: str) -> () fails { Error } {
+    q.where_op(field, Operator.EndsWith, Value.Str(value.clone()))?
+}
+
+pub fn QueryBuilder.in_(mut q: QueryBuilder, field: str, values: Vec<Value>) -> () fails { Error } {
+    q.where_op(field, Operator.In, Value.List(values.clone()))?
+}
+
+pub fn QueryBuilder.not_in(mut q: QueryBuilder, field: str, values: Vec<Value>) -> () fails { Error } {
+    q.where_op(field, Operator.NotIn, Value.List(values.clone()))?
+}
+
+pub fn QueryBuilder.is_any_of(mut q: QueryBuilder, field: str, values: Vec<Value>) -> () fails { Error } {
+    q.where_op(field, Operator.IsAnyOf, Value.List(values.clone()))?
+}
+
+pub fn QueryBuilder.between(
+    mut q: QueryBuilder,
+    field: str,
+    low: Value,
+    high: Value,
+) -> () fails { Error } {
+    let pair: Vec<Value> = [low.clone(), high.clone()]
+    q.where_op(field, Operator.Between, Value.List(pair))?
+}
+
+pub fn QueryBuilder.not_between(
+    mut q: QueryBuilder,
+    field: str,
+    low: Value,
+    high: Value,
+) -> () fails { Error } {
+    let pair: Vec<Value> = [low.clone(), high.clone()]
+    q.where_op(field, Operator.NotBetween, Value.List(pair))?
+}
+
+pub fn QueryBuilder.gt(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.where_op(field, Operator.Gt, value)?
+}
+
+pub fn QueryBuilder.gte(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.where_op(field, Operator.Gte, value)?
+}
+
+pub fn QueryBuilder.lt(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.where_op(field, Operator.Lt, value)?
+}
+
+pub fn QueryBuilder.lte(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.where_op(field, Operator.Lte, value)?
+}
+
+pub fn QueryBuilder.is_null(mut q: QueryBuilder, field: str) -> () fails { Error } {
+    q.where_op(field, Operator.IsNull, Value.Null)?
+}
+
+pub fn QueryBuilder.is_not_null(mut q: QueryBuilder, field: str) -> () fails { Error } {
+    q.where_op(field, Operator.IsNotNull, Value.Null)?
+}
+
+pub fn QueryBuilder.is_empty(mut q: QueryBuilder, field: str) -> () fails { Error } {
+    q.where_op(field, Operator.IsEmpty, Value.Null)?
+}
+
+pub fn QueryBuilder.is_not_empty(mut q: QueryBuilder, field: str) -> () fails { Error } {
+    q.where_op(field, Operator.IsNotEmpty, Value.Null)?
+}
+
+pub fn QueryBuilder.exists(mut q: QueryBuilder, field: str) -> () fails { Error } {
+    q.where_op(field, Operator.Exists, Value.Null)?
+}
+
+pub fn QueryBuilder.not_exists(mut q: QueryBuilder, field: str) -> () fails { Error } {
+    q.where_op(field, Operator.NotExists, Value.Null)?
+}
+
+// ─── Range helpers (accumulate via add) ──────────────────────────────────────
+
+pub fn QueryBuilder.add_gte(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.add(field, Operator.Gte, value)?
+}
+
+pub fn QueryBuilder.add_lte(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.add(field, Operator.Lte, value)?
+}
+
+pub fn QueryBuilder.add_gt(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.add(field, Operator.Gt, value)?
+}
+
+pub fn QueryBuilder.add_lt(mut q: QueryBuilder, field: str, value: Value) -> () fails { Error } {
+    q.add(field, Operator.Lt, value)?
+}
+
+// ─── Extra keys, include, search, distinct ───────────────────────────────────
+
+/// Set an extra key/value pair (serialized after pagination; omitted by `build()`).
+pub fn QueryBuilder.set(mut q: QueryBuilder, key: str, value: Value) {
+    let replaced = false
+    for i in 0..q.extra.len() {
+        let (k, _) = q.extra[i].clone()
+        if k == key {
+            let (k0, _) = q.extra[i].clone()
+            q.extra[i] = (k0, value.clone())
+            replaced = true
+        }
+    }
+    if !replaced {
+        q.extra.push((key.clone(), value.clone()))
+    }
+}
+
+/// Add a relation path to eagerly load (deduplicated).
+pub fn QueryBuilder.include(mut q: QueryBuilder, relation: str) {
+    let seen = false
+    for i in 0..q.includes.len() {
+        if q.includes[i] == relation { seen = true }
+    }
+    if !seen { q.includes.push(relation.clone()) }
+}
+
+/// Add several relation paths to eagerly load.
+pub fn QueryBuilder.include_all(mut q: QueryBuilder, relations: Vec<str>) {
+    for i in 0..relations.len() {
+        q.include(relations[i].clone())
+    }
+}
+
+/// Set the global search term.
+pub fn QueryBuilder.search(mut q: QueryBuilder, term: str) {
+    q.search_term = Option.Some(term.clone())
+}
+
+/// Select DISTINCT values of `field` (deduplicated).
+pub fn QueryBuilder.distinct(mut q: QueryBuilder, field: str) {
+    let seen = false
+    for i in 0..q.distinct_fields.len() {
+        if q.distinct_fields[i] == field { seen = true }
+    }
+    if !seen { q.distinct_fields.push(field.clone()) }
+}
+
+/// Select DISTINCT values of several fields.
+pub fn QueryBuilder.distinct_all(mut q: QueryBuilder, fields: Vec<str>) {
+    for i in 0..fields.len() {
+        q.distinct(fields[i].clone())
+    }
+}
+
+// ─── Sort & pagination ───────────────────────────────────────────────────────
+
+/// Add or replace the sort directive for `field`.
+pub fn QueryBuilder.sort(mut q: QueryBuilder, field: str, direction: Direction) {
+    let kept: Vec<SortItem> = []
+    for i in 0..q.sorts.len() {
+        let s = q.sorts[i].clone()
+        if s.field != field { kept.push(s) }
+    }
+    kept.push(SortItem { field: field.clone(), direction })
+    q.sorts = kept
+}
+
+/// Alias for `sort` for runtime-driven field names.
+pub fn QueryBuilder.sort_dynamic(mut q: QueryBuilder, field: str, direction: Direction) {
+    q.sort(field, direction)
+}
+
+pub fn QueryBuilder.sort_asc(mut q: QueryBuilder, field: str) {
+    q.sort(field, Direction.Asc)
+}
+
+pub fn QueryBuilder.sort_desc(mut q: QueryBuilder, field: str) {
+    q.sort(field, Direction.Desc)
+}
+
+/// Set offset pagination. `page` is 1-based and `size` defaults to 25; either
+/// being less than 1 is rejected.
+pub fn QueryBuilder.page(mut q: QueryBuilder, page: u64, size: u64 = 25) -> () fails { Error } {
+    if page < 1 {
+        fail Error.Definition("page must be an integer >= 1 (pages are 1-based), got ${page}")
+    }
+    if size < 1 {
+        fail Error.Definition("size must be an integer >= 1, got ${size}")
+    }
+    q.pagination = Option.Some((page, size))
+}
+
+// ─── Build & serialize ───────────────────────────────────────────────────────
+
+/// Build the structured `FilterInput` this builder represents. Extra keys are
+/// not representable in `FilterInput` and are omitted (use `to_query_string`
+/// for those).
+pub fn QueryBuilder.build(q: QueryBuilder) -> FilterInput {
+    let filters: Vec<Filter> = []
+    for i in 0..q.conditions.len() {
+        let c = q.conditions[i].clone()
+        filters.push(Filter.with_value(c.field, c.operator, c.value))
+    }
+    for i in 0..q.groups.len() {
+        let g = q.groups[i].clone()
+        let children: Vec<Filter> = []
+        for k in 0..g.conditions.len() {
+            let c = g.conditions[k].clone()
+            children.push(Filter.with_value(c.field, c.operator, c.value))
+        }
+        if g.kind is .Or {
+            filters.push(Filter.or_group(children))
+        } else {
+            filters.push(Filter.and_group(children))
+        }
+    }
+    let page: Option<u64> = match q.pagination {
+        Option.Some(p) => Option.Some(p.0)
+        Option.None => Option.None
+    }
+    let size: Option<u64> = match q.pagination {
+        Option.Some(p) => Option.Some(p.1)
+        Option.None => Option.None
+    }
+    FilterInput {
+        filters,
+        sort: q.sorts.clone(),
+        distinct: q.distinct_fields.clone(),
+        search: q.search_term.clone(),
+        page,
+        size,
+        after: Option.None,
+        before: Option.None,
+        first: Option.None,
+        last: Option.None,
+        select: [],
+        include: q.includes.clone(),
+    }
+}
+
+/// Flat object view of the builder's top-level conditions. OR/AND groups are
+/// not representable here; use `build()` for those.
+pub fn QueryBuilder.to_flat_object(q: QueryBuilder) -> Map<str, FlatValue> {
+    let result: Map<str, FlatValue> = Map.new()
+    for i in 0..q.conditions.len() {
+        let cond = q.conditions[i].clone()
+        if cond.operator is .Equals {
+            let v = match cond.value {
+                Option.Some(inner) => inner.clone(),
+                Option.None => Value.Null
+            }
+            result.insert(cond.field.clone(), FlatValue.Scalar(v))
+        } else if cond.operator is .In {
+            let items = match cond.value {
+                Option.Some(inner) => match inner {
+                    .List(xs) => xs.clone()
+                    _ => []
+                }
+                Option.None => []
+            }
+            result.insert(cond.field.clone(), FlatValue.Array(items))
+        } else {
+            let op_name = Operator.name(cond.operator)
+            let existing = result.lookup(cond.field.clone())
+            match existing {
+                .Some(FlatValue.Operators(ops)) => {
+                    let list = ops.clone()
+                    list.push((op_name, cond.value.clone()))
+                    result.insert(cond.field.clone(), FlatValue.Operators(list))
+                }
+                _ => {
+                    let ops: Vec<(str, Option<Value>)> = [(op_name, cond.value.clone())]
+                    result.insert(cond.field.clone(), FlatValue.Operators(ops))
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn hex_upper_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+/// Percent-encode like JavaScript's `encodeURIComponent`: keep `A-Za-z0-9` and
+/// `- _ . ! ~ * ' ( )`, encode every other UTF-8 byte as `%XX` (uppercase).
+pub fn encode_uri_component(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        let keep = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+            || c == '.'
+            || c == '!'
+            || c == '~'
+            || c == '*'
+            || c == '\''
+            || c == '('
+            || c == ')'
+        if keep {
+            std.text.push_scalar(mut out, c)
+        } else {
+            let tmp = ""
+            std.text.push_scalar(mut tmp, c)
+            for i in 0..tmp.len() {
+                let b = tmp.byte(i)
+                out.push("%")
+                std.text.push_byte(mut out, hex_upper_digit((b >> 4) & 15) & 127)
+                std.text.push_byte(mut out, hex_upper_digit(b & 15) & 127)
+            }
+        }
+    }
+    out
+}
+
+priv fn join_text(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(sep) }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn serialize_flat_entry(key: str, value: FlatValue, mut parts: Vec<str>) {
+    match value {
+        FlatValue.Scalar(v) => {
+            if !(v is .Null) {
+                let part = encode_uri_component(key)
+                part.push("=")
+                part.push(encode_uri_component(Value.text(v)))
+                parts.push(part)
+            }
+        }
+        FlatValue.Array(items) => {
+            let enc_key = encode_uri_component(key)
+            for i in 0..items.len() {
+                let part = enc_key.clone()
+                part.push("[]=")
+                part.push(encode_uri_component(Value.text(items[i].clone())))
+                parts.push(part)
+            }
+        }
+        FlatValue.Operators(ops) => {
+            let enc_key = encode_uri_component(key)
+            for i in 0..ops.len() {
+                let (op_name, maybe_value) = ops[i].clone()
+                let enc_op = encode_uri_component(op_name)
+                match maybe_value {
+                    Option.None => {
+                        if Operator.parse(op_name).is_unary() {
+                            let part = enc_key.clone()
+                            part.push("[")
+                            part.push(enc_op)
+                            part.push("]=")
+                            parts.push(part)
+                        }
+                    }
+                    Option.Some(v) => match v {
+                        .Null => {}
+                        .List(items) => {
+                            for j in 0..items.len() {
+                                let part = enc_key.clone()
+                                part.push("[")
+                                part.push(enc_op)
+                                part.push("][")
+                                part.push("${j}")
+                                part.push("]=")
+                                part.push(encode_uri_component(Value.text(items[j].clone())))
+                                parts.push(part)
+                            }
+                        }
+                        _ => {
+                            let part = enc_key.clone()
+                            part.push("[")
+                            part.push(enc_op)
+                            part.push("]=")
+                            part.push(encode_uri_component(Value.text(v)))
+                            parts.push(part)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn serialize_column_filters(filters: Vec<Filter>, prefix: str, mut parts: Vec<str>) {
+    for i in 0..filters.len() {
+        let f = filters[i].clone()
+        let base = "${prefix}[${i}]"
+
+        let field_part = base.clone()
+        field_part.push("[field]=")
+        field_part.push(encode_uri_component(f.field))
+        parts.push(field_part)
+
+        let op_name = Operator.name(f.operator)
+        let op_part = base.clone()
+        op_part.push("[operator]=")
+        op_part.push(encode_uri_component(op_name))
+        parts.push(op_part)
+
+        match f.value {
+            Option.None => {}
+            Option.Some(v) => match v {
+                .List(items) => {
+                    for j in 0..items.len() {
+                        let part = base.clone()
+                        part.push("[value][")
+                        part.push("${j}")
+                        part.push("]=")
+                        part.push(encode_uri_component(Value.text(items[j].clone())))
+                        parts.push(part)
+                    }
+                }
+                _ => {
+                    let part = base.clone()
+                    part.push("[value]=")
+                    part.push(encode_uri_component(Value.text(v)))
+                    parts.push(part)
+                }
+            }
+        }
+
+        if f.and.len() > 0 {
+            let child_prefix = base.clone()
+            child_prefix.push("[AND]")
+            serialize_column_filters(f.and, child_prefix, mut parts)
+        }
+        if f.or.len() > 0 {
+            let child_prefix = base.clone()
+            child_prefix.push("[OR]")
+            serialize_column_filters(f.or, child_prefix, mut parts)
+        }
+    }
+}
+
+/// Serialize the builder to a query string using the same bracket format the
+/// server parser reads. Without groups, conditions are emitted as
+/// `filter[field]=value`, `filter[field][]=a`, or `filter[field][operator]=value`
+/// (keys percent-encoded as a whole); with groups, the structured
+/// `where[i][field]=…&where[i][operator]=…&where[i][value]=…` notation is used.
+pub fn QueryBuilder.to_query_string(q: QueryBuilder) -> str {
+    let parts: Vec<str> = []
+
+    if q.groups.len() == 0 {
+        let flat = q.to_flat_object()
+        for (k, v) in flat.entries() {
+            let key = "filter["
+            key.push(k)
+            key.push("]")
+            serialize_flat_entry(key, v, mut parts)
+        }
+    } else {
+        let built = q.build()
+        serialize_column_filters(built.filters, "where", mut parts)
+    }
+
+    if q.includes.len() > 0 {
+        let part = "include="
+        part.push(encode_uri_component(join_text(q.includes, ",")))
+        parts.push(part)
+    }
+    match q.search_term.clone() {
+        Option.Some(term) => {
+            let part = "search="
+            part.push(encode_uri_component(term))
+            parts.push(part)
+        }
+        Option.None => {}
+    }
+    if q.sorts.len() > 0 {
+        let sort_items: Vec<str> = []
+        for i in 0..q.sorts.len() {
+            let s = q.sorts[i].clone()
+            if s.direction is .Desc {
+                let item = "-"
+                item.push(s.field)
+                sort_items.push(item)
+            } else {
+                sort_items.push(s.field)
+            }
+        }
+        let part = "sort="
+        part.push(encode_uri_component(join_text(sort_items, ",")))
+        parts.push(part)
+    }
+    if q.distinct_fields.len() > 0 {
+        let part = "distinct="
+        part.push(encode_uri_component(join_text(q.distinct_fields, ",")))
+        parts.push(part)
+    }
+    match q.pagination {
+        Option.Some(p) => {
+            let page_part = "page="
+            page_part.push(encode_uri_component("${p.0}"))
+            parts.push(page_part)
+            let size_part = "size="
+            size_part.push(encode_uri_component("${p.1}"))
+            parts.push(size_part)
+        }
+        Option.None => {}
+    }
+    for i in 0..q.extra.len() {
+        let (key, value) = q.extra[i].clone()
+        let enc_key = encode_uri_component(key)
+        match value {
+            .Null => {}
+            .List(items) => {
+                for j in 0..items.len() {
+                    let part = enc_key.clone()
+                    part.push("[]=")
+                    part.push(encode_uri_component(Value.text(items[j].clone())))
+                    parts.push(part)
+                }
+            }
+            _ => {
+                let part = enc_key.clone()
+                part.push("=")
+                part.push(encode_uri_component(Value.text(value)))
+                parts.push(part)
+            }
+        }
+    }
+
+    join_text(parts, "&")
+}

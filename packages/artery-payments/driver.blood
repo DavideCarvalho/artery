@@ -1,0 +1,545 @@
+namespace artery.payments
+
+/// What a gateway driver can do beyond the core contract. Mirrors `PaymentsDriver.capabilities`
+/// with every flag defaulted explicitly by `DriverCapabilities.new()`.
+@derive(Copy)
+pub struct DriverCapabilities {
+    pub refunds: bool
+    pub invoices: bool
+    pub subscriptions: bool
+    pub subscription_lifecycle: Option<SubscriptionLifecycleOverride>
+    pub disputes: bool
+    pub card_tokenization: bool
+}
+
+pub fn DriverCapabilities.new() -> DriverCapabilities {
+    DriverCapabilities {
+        refunds: true
+        invoices: true
+        subscriptions: true
+        subscription_lifecycle: .None
+        disputes: true
+        card_tokenization: false
+    }
+}
+
+/// The provider-agnostic payment driver contract (Omnipay-style). Every gateway driver
+/// normalizes its API onto the shared domain types; the manager and application code depend
+/// only on this trait.
+pub trait PaymentsDriver {
+    /// Stable provider name, e.g. `"memory"`, `"stripe"`.
+    fn provider(d: Self) -> str;
+
+    /// Canonical payment method names this gateway supports.
+    fn supported_methods(d: Self) -> Vec<str>;
+
+    /// Optional capabilities; the manager checks them before delegating.
+    fn capabilities(d: Self) -> DriverCapabilities;
+
+    /// Create a customer at the gateway.
+    fn create_customer(mut d: Self, input: CreateCustomerInput, now_ms: u64) -> Customer fails { PaymentError };
+
+    /// Look up a customer by gateway id.
+    fn find_customer(d: Self, customer_id: str) -> Option<Customer>;
+
+    /// Charge a customer (or a standalone amount). A decline is answered with a `Failed`
+    /// payment rather than an error.
+    fn charge(mut d: Self, req: ChargeRequest, now_ms: u64) -> Payment;
+
+    /// Find a payment by gateway id.
+    fn find_payment(d: Self, gateway_id: str) -> Option<Payment>;
+
+    /// Refund a payment, optionally a partial amount.
+    fn refund(mut d: Self, payment_gateway_id: str, amount: Option<i64>, idempotency_key: Option<str>, now_ms: u64) -> Refund fails { PaymentError };
+
+    /// Create a recurring subscription at the gateway.
+    fn create_subscription(mut d: Self, req: SubscriptionRequest, now_ms: u64) -> Subscription fails { PaymentError };
+
+    /// Cancel a gateway subscription, either at period end or immediately.
+    fn cancel_subscription(mut d: Self, gateway_id: str, at_period_end: bool, now_ms: u64) -> Subscription fails { PaymentError };
+
+    /// Undo a scheduled cancellation for a gateway subscription still in its grace period.
+    fn resume_subscription(mut d: Self, gateway_id: str, now_ms: u64) -> Subscription fails { PaymentError };
+
+    /// Update a gateway subscription's amount and/or description.
+    fn update_subscription(mut d: Self, gateway_id: str, amount: Option<i64>, description: Option<str>, now_ms: u64) -> Subscription fails { PaymentError };
+
+    /// Find a subscription by gateway id.
+    fn find_subscription(d: Self, gateway_id: str) -> Option<Subscription>;
+
+    /// List invoices for a customer (`""` lists every invoice the driver knows).
+    fn list_invoices(d: Self, customer_id: str) -> Vec<Invoice>;
+
+    /// Verify a webhook delivery against the driver's configured secret.
+    fn verify_webhook(d: Self, raw_body: str, headers: WebhookHeaders, now_ms: u64) -> bool;
+}
+
+priv struct IdempotencyEntry {
+    key: str
+    value: str
+}
+
+fn idempotent_lookup(entries: [IdempotencyEntry], key: Option<str>) -> Option<str> {
+    let wanted: str = match key {
+        .Some(k) => k
+        .None => return .None
+    }
+    for e in entries {
+        if e.key == wanted {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+fn idempotent_remember(mut entries: Vec<IdempotencyEntry>, key: Option<str>, value: str) {
+    match key.clone() {
+        .Some(k) => entries.push(IdempotencyEntry { key: k.clone(), value: value.clone() })
+        .None => {}
+    }
+}
+
+/// Deterministic in-memory gateway: no network, sequential ids (`cus_N`, `pi_N`, `re_N`,
+/// `gsub_N`, `ginv_N`), idempotency caches, configurable declines, and Standard Webhooks
+/// verification. Mirrors the role of `FakePaymentsDriver` in the TypeScript package.
+pub struct MemoryDriver {
+    pub name: str
+    pub fail_next_charge: bool
+    pub fail_charges: bool
+    priv methods: Vec<str>
+    priv customers: Vec<Customer>
+    priv payments: Vec<Payment>
+    priv refunds: Vec<Refund>
+    priv subscriptions: Vec<Subscription>
+    priv invoices: Vec<Invoice>
+    priv next_customer: u64
+    priv next_payment: u64
+    priv next_refund: u64
+    priv next_subscription: u64
+    priv next_invoice: u64
+    priv customer_keys: Vec<IdempotencyEntry>
+    priv charge_keys: Vec<IdempotencyEntry>
+    priv refund_keys: Vec<IdempotencyEntry>
+    priv subscription_keys: Vec<IdempotencyEntry>
+    priv webhook_secret: Option<str>
+    priv webhook_encoding: WebhookKeyEncoding
+    priv webhook_tolerance_seconds: u64
+    priv capabilities: DriverCapabilities
+}
+
+/// Build a deterministic in-memory driver for `provider`. It supports card, Pix and boleto,
+/// succeeds on charges, and has no webhook secret until `with_webhook` is called.
+pub fn MemoryDriver.new(provider: str) -> MemoryDriver {
+    MemoryDriver {
+        name: provider.clone()
+        fail_next_charge: false
+        fail_charges: false
+        methods: ["credit_card", "pix", "boleto"]
+        customers: []
+        payments: []
+        refunds: []
+        subscriptions: []
+        invoices: []
+        next_customer: 1u64
+        next_payment: 1u64
+        next_refund: 1u64
+        next_subscription: 1u64
+        next_invoice: 1u64
+        customer_keys: []
+        charge_keys: []
+        refund_keys: []
+        subscription_keys: []
+        webhook_secret: .None
+        webhook_encoding: .Base64
+        webhook_tolerance_seconds: 300u64
+        capabilities: DriverCapabilities.new()
+    }
+}
+
+/// Configure Standard Webhooks verification for this driver. Returns the updated driver so it
+/// can be chained onto `MemoryDriver.new(...)`.
+pub fn MemoryDriver.with_webhook(move d: MemoryDriver, secret: str, encoding: WebhookKeyEncoding, tolerance_seconds: u64) -> MemoryDriver {
+    let out = d
+    out.webhook_secret = .Some(secret.clone())
+    out.webhook_encoding = encoding
+    out.webhook_tolerance_seconds = tolerance_seconds
+    out
+}
+
+/// Replace the advertised payment methods (useful to model gateways without card support).
+pub fn MemoryDriver.with_methods(move d: MemoryDriver, methods: Vec<str>) -> MemoryDriver {
+    let out = d
+    out.methods = methods.clone()
+    out
+}
+
+/// Replace the advertised capabilities.
+pub fn MemoryDriver.with_capabilities(move d: MemoryDriver, capabilities: DriverCapabilities) -> MemoryDriver {
+    let out = d
+    out.capabilities = capabilities
+    out
+}
+
+fn payment_method_of(method: Option<str>) -> Option<PaymentMethod> {
+    match method {
+        .Some(m) => .Some(PaymentMethod.parse(m))
+        .None => .None
+    }
+}
+
+impl PaymentsDriver for MemoryDriver {
+    fn provider(d: Self) -> str {
+        d.name.clone()
+    }
+
+    fn supported_methods(d: Self) -> Vec<str> {
+        d.methods.clone()
+    }
+
+    fn capabilities(d: Self) -> DriverCapabilities {
+        DriverCapabilities {
+            refunds: d.capabilities.refunds
+            invoices: d.capabilities.invoices
+            subscriptions: d.capabilities.subscriptions
+            subscription_lifecycle: d.capabilities.subscription_lifecycle
+            disputes: d.capabilities.disputes
+            card_tokenization: d.capabilities.card_tokenization
+        }
+    }
+
+    fn create_customer(mut d: Self, input: CreateCustomerInput, now_ms: u64) -> Customer fails { PaymentError } {
+        if input.idempotency_key is .Some(k) {
+            if !k.is_empty() {
+                if idempotent_lookup(d.customer_keys, input.idempotency_key) is .Some(cid) {
+                    for c in d.customers {
+                        if c.gateway_id == cid {
+                            return c.clone()
+                        }
+                    }
+                }
+            }
+        }
+        let gateway_id = "cus_${d.next_customer}"
+        d.next_customer += 1u64
+        let row = Customer {
+            id: gateway_id.clone()
+            gateway_id: gateway_id.clone()
+            provider: d.name.clone()
+            owner_type: input.owner_type.clone()
+            owner_id: input.owner_id.clone()
+            email: input.email.clone()
+            name: input.name.clone()
+            tax_id: input.tax_id.clone()
+            created_at_ms: now_ms
+        }
+        d.customers.push(row.clone())
+        idempotent_remember(mut d.customer_keys, input.idempotency_key, gateway_id)
+        row
+    }
+
+    fn find_customer(d: Self, customer_id: str) -> Option<Customer> {
+        for c in d.customers {
+            if c.gateway_id == customer_id || c.id == customer_id {
+                return .Some(c.clone())
+            }
+        }
+        .None
+    }
+
+    fn charge(mut d: Self, req: ChargeRequest, now_ms: u64) -> Payment {
+        if req.idempotency_key is .Some(k) {
+            if !k.is_empty() {
+                if idempotent_lookup(d.charge_keys, req.idempotency_key) is .Some(pid) {
+                    for p in d.payments {
+                        if p.gateway_id == pid && p.status != .Failed {
+                            return p.clone()
+                        }
+                    }
+                }
+            }
+        }
+        let gateway_id = "pi_${d.next_payment}"
+        d.next_payment += 1u64
+        let declined: bool = if d.fail_charges {
+            true
+        } else if d.fail_next_charge {
+            d.fail_next_charge = false
+            true
+        } else {
+            false
+        }
+        let status: BillingStatus = if declined { .Failed } else { .Paid }
+        let paid_at_ms: Option<u64> = if declined { .None } else { .Some(now_ms) }
+        let row = Payment {
+            id: gateway_id.clone()
+            gateway_id: gateway_id.clone()
+            provider: d.name.clone()
+            amount: req.money.clone()
+            status
+            customer_id: req.customer_id.clone()
+            subscription_id: req.subscription_id.clone()
+            external_reference: req.external_reference.clone()
+            refunded_amount: 0i64
+            method: payment_method_of(req.method)
+            description: req.description.clone()
+            created_at_ms: now_ms
+            paid_at_ms
+        }
+        d.payments.push(row.clone())
+        if status != .Failed {
+            idempotent_remember(mut d.charge_keys, req.idempotency_key, gateway_id)
+        }
+        row
+    }
+
+    fn find_payment(d: Self, gateway_id: str) -> Option<Payment> {
+        for p in d.payments {
+            if p.gateway_id == gateway_id || p.id == gateway_id {
+                return .Some(p.clone())
+            }
+        }
+        .None
+    }
+
+    fn refund(mut d: Self, payment_gateway_id: str, amount: Option<i64>, idempotency_key: Option<str>, now_ms: u64) -> Refund fails { PaymentError } {
+        if idempotency_key is .Some(k) {
+            if !k.is_empty() {
+                if idempotent_lookup(d.refund_keys, idempotency_key) is .Some(rid) {
+                    for r in d.refunds {
+                        if r.gateway_id == rid {
+                            return r.clone()
+                        }
+                    }
+                }
+            }
+        }
+        let index: Option<u64> = {
+            let found: Option<u64> = .None
+            for i in 0..d.payments.len() {
+                if d.payments[i].gateway_id == payment_gateway_id || d.payments[i].id == payment_gateway_id {
+                    found = .Some(i)
+                }
+            }
+            found
+        }
+        let idx: u64 = match index {
+            .Some(i) => i
+            .None => fail PaymentError.NotFound
+        }
+        let total: i64 = d.payments[idx].amount.amount
+        let remaining: i64 = total - d.payments[idx].refunded_amount
+        let requested: i64 = match amount {
+            .Some(a) => a
+            .None => remaining
+        }
+        if requested <= 0i64 {
+            fail PaymentError.InvalidAmount
+        }
+        if requested > remaining {
+            fail PaymentError.RefundExceedsPayment
+        }
+        let gateway_id = "re_${d.next_refund}"
+        d.next_refund += 1u64
+        let refund = Refund {
+            id: gateway_id.clone()
+            gateway_id: gateway_id.clone()
+            payment_id: d.payments[idx].gateway_id.clone()
+            provider: d.name.clone()
+            amount: Money.new(requested, d.payments[idx].amount.currency.clone())
+            status: .Succeeded
+            idempotency_key: idempotency_key.clone()
+            created_at_ms: now_ms
+        }
+        d.payments[idx].refunded_amount += requested
+        if d.payments[idx].refunded_amount >= total {
+            d.payments[idx].status = .Refunded
+        }
+        d.refunds.push(refund.clone())
+        idempotent_remember(mut d.refund_keys, idempotency_key, gateway_id)
+        refund
+    }
+
+    fn create_subscription(mut d: Self, req: SubscriptionRequest, now_ms: u64) -> Subscription fails { PaymentError } {
+        if req.idempotency_key is .Some(k) {
+            if !k.is_empty() {
+                if idempotent_lookup(d.subscription_keys, req.idempotency_key) is .Some(sid) {
+                    for s in d.subscriptions {
+                        if s.gateway_id is .Some(gw) && gw == sid {
+                            return s.clone()
+                        }
+                    }
+                }
+            }
+        }
+        if req.amount.amount <= 0i64 {
+            fail PaymentError.InvalidAmount
+        }
+        let gateway_id = "gsub_${d.next_subscription}"
+        d.next_subscription += 1u64
+        let cycle: str = if req.cycle.is_empty() { "MONTHLY" } else { ascii_upper(req.cycle) }
+        let start: u64 = match req.start_ms {
+            .Some(v) => v
+            .None => now_ms
+        }
+        let trial_end: Option<u64> = match req.trial_days {
+            .Some(days) => if days > 0u64 { .Some(start + days * DAY_MS) } else { .None }
+            .None => .None
+        }
+        let period_end: u64 = match trial_end {
+            .Some(t) => t
+            .None => advance_period(start, cycle)
+        }
+        let status: SubscriptionStatus = if trial_end is .Some(_) { .Trialing } else { .Active }
+        let row = Subscription {
+            id: gateway_id.clone()
+            gateway_id: .Some(gateway_id.clone())
+            provider: d.name.clone()
+            customer_id: req.customer_id.clone()
+            status
+            plan_id: req.plan_id.clone()
+            quantity: req.quantity
+            amount: .Some(req.amount.clone())
+            cycle
+            managed: false
+            method: req.method.clone()
+            description: req.description.clone()
+            external_reference: req.external_reference.clone()
+            current_period_start_ms: .Some(start)
+            current_period_end_ms: .Some(period_end)
+            next_charge_at_ms: .Some(period_end)
+            trial_end_ms: trial_end
+            cancel_at_period_end: false
+            ends_at_ms: .None
+            last_renewal_error: .None
+            last_renewal_attempt_at_ms: .None
+            renewal_failure_count: 0u64
+            payment_method_id: req.payment_method_id.clone()
+            created_at_ms: now_ms
+        }
+        d.subscriptions.push(row.clone())
+        idempotent_remember(mut d.subscription_keys, req.idempotency_key, gateway_id)
+        row
+    }
+
+    fn cancel_subscription(mut d: Self, gateway_id: str, at_period_end: bool, now_ms: u64) -> Subscription fails { PaymentError } {
+        let index: Option<u64> = {
+            let found: Option<u64> = .None
+            for i in 0..d.subscriptions.len() {
+                if d.subscriptions[i].gateway_id is .Some(gw) && gw == gateway_id {
+                    found = .Some(i)
+                }
+            }
+            found
+        }
+        let idx: u64 = match index {
+            .Some(i) => i
+            .None => fail PaymentError.NotFound
+        }
+        if at_period_end {
+            d.subscriptions[idx].cancel_at_period_end = true
+            let ends: u64 = match d.subscriptions[idx].current_period_end_ms {
+                .Some(v) => v
+                .None => now_ms
+            }
+            d.subscriptions[idx].ends_at_ms = .Some(ends)
+        } else {
+            d.subscriptions[idx].status = .Canceled
+            d.subscriptions[idx].cancel_at_period_end = false
+            d.subscriptions[idx].next_charge_at_ms = .None
+            d.subscriptions[idx].ends_at_ms = .Some(now_ms)
+        }
+        d.subscriptions[idx].clone()
+    }
+
+    fn resume_subscription(mut d: Self, gateway_id: str, now_ms: u64) -> Subscription fails { PaymentError } {
+        let _ = now_ms
+        let index: Option<u64> = {
+            let found: Option<u64> = .None
+            for i in 0..d.subscriptions.len() {
+                if d.subscriptions[i].gateway_id is .Some(gw) && gw == gateway_id {
+                    found = .Some(i)
+                }
+            }
+            found
+        }
+        let idx: u64 = match index {
+            .Some(i) => i
+            .None => fail PaymentError.NotFound
+        }
+        if !d.subscriptions[idx].cancel_at_period_end {
+            fail PaymentError.NotResumable
+        }
+        d.subscriptions[idx].cancel_at_period_end = false
+        d.subscriptions[idx].ends_at_ms = .None
+        if d.subscriptions[idx].status is .Canceled {
+            d.subscriptions[idx].status = .Active
+        }
+        d.subscriptions[idx].clone()
+    }
+
+    fn update_subscription(mut d: Self, gateway_id: str, amount: Option<i64>, description: Option<str>, now_ms: u64) -> Subscription fails { PaymentError } {
+        let _ = now_ms
+        let index: Option<u64> = {
+            let found: Option<u64> = .None
+            for i in 0..d.subscriptions.len() {
+                if d.subscriptions[i].gateway_id is .Some(gw) && gw == gateway_id {
+                    found = .Some(i)
+                }
+            }
+            found
+        }
+        let idx: u64 = match index {
+            .Some(i) => i
+            .None => fail PaymentError.NotFound
+        }
+        if amount is .Some(a) {
+            if a <= 0i64 {
+                fail PaymentError.InvalidAmount
+            }
+            let currency: str = match d.subscriptions[idx].amount {
+                .Some(m) => m.currency.clone()
+                .None => "brl"
+            }
+            d.subscriptions[idx].amount = .Some(Money.new(a, currency))
+        }
+        if description is .Some(text) {
+            d.subscriptions[idx].description = .Some(text.clone())
+        }
+        d.subscriptions[idx].clone()
+    }
+
+    fn find_subscription(d: Self, gateway_id: str) -> Option<Subscription> {
+        for s in d.subscriptions {
+            let matches = match s.gateway_id {
+                .Some(gw) => gw == gateway_id || s.id == gateway_id
+                .None => false
+            }
+            if matches {
+                return .Some(s.clone())
+            }
+        }
+        .None
+    }
+
+    fn list_invoices(d: Self, customer_id: str) -> Vec<Invoice> {
+        let out: Vec<Invoice> = []
+        for inv in d.invoices {
+            if customer_id.is_empty() {
+                out.push(inv.clone())
+            } else {
+                match inv.customer_id {
+                    .Some(cid) => if cid == customer_id { out.push(inv.clone()) }
+                    .None => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn verify_webhook(d: Self, raw_body: str, headers: WebhookHeaders, now_ms: u64) -> bool {
+        match d.webhook_secret.clone() {
+            .Some(secret) => verify_standard_webhook(raw_body, headers, secret, d.webhook_encoding, d.webhook_tolerance_seconds, now_ms)
+            .None => false
+        }
+    }
+}

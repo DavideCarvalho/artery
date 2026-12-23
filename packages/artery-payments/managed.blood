@@ -1,0 +1,551 @@
+namespace artery.payments
+
+/// What one managed renewal pass did to a subscription.
+@derive(Copy, Eq, Show)
+pub enum RenewalResult {
+    Renewed
+    PastDue
+    Canceled
+}
+
+pub fn RenewalResult.as_str(r: RenewalResult) -> str {
+    match r {
+        .Renewed => "renewed"
+        .PastDue => "past_due"
+        .Canceled => "canceled"
+    }
+}
+
+/// One row of a renewal pass. `error` and `failure_count` are populated for `PastDue`;
+/// `payment_id` is the gateway id of the charge that was attempted (when one was made).
+@derive(Eq, Show)
+pub struct RenewalOutcome {
+    pub subscription_id: str
+    pub result: RenewalResult
+    pub error: Option<str>
+    pub failure_count: u64
+    pub external_reference: Option<str>
+    pub payment_id: Option<str>
+}
+
+/// A created managed subscription and the charge that opened its first period (if any — a
+/// trial opens with no charge).
+@derive(Eq, Show)
+pub struct ManagedSubscriptionResult {
+    pub id: str
+    pub status: SubscriptionStatus
+    pub current_period_start_ms: u64
+    pub current_period_end_ms: u64
+    pub charge: Option<Payment>
+}
+
+fn managed_cycle(cycle: str) -> str {
+    if cycle.is_empty() { "MONTHLY" } else { ascii_upper(cycle) }
+}
+
+fn charge_cycle<D: PaymentsDriver>(
+    mut driver: D,
+    subscription_id: str,
+    amount: Money,
+    customer_id: str,
+    description: Option<str>,
+    external_reference: Option<str>,
+    method: Option<str>,
+    payment_method_id: Option<str>,
+    period_start_ms: u64,
+    foreground: bool,
+    now_ms: u64,
+) -> Payment {
+    let req = ChargeRequest {
+        customer_id: .Some(customer_id.clone())
+        money: amount.clone()
+        method: method.clone()
+        description: description.clone()
+        external_reference: external_reference.clone()
+        subscription_id: .Some(subscription_id.clone())
+        payment_method_id: payment_method_id.clone()
+        idempotency_key: .Some(cycle_idempotency_key(subscription_id, period_start_ms))
+        confirm: true
+        off_session: if foreground { false } else { true }
+        setup_future_usage: if foreground { .Some("off_session") } else { .None }
+    }
+    driver.charge(req, now_ms)
+}
+
+/// Create a subscription this library owns. The gateway is asked only for a charge (unless the
+/// subscription starts with a trial), never for a subscription of its own. Without a trial the
+/// first cycle is charged immediately; a declined first charge cancels the row and fails with
+/// `Declined` (no `active` row is left behind). A trial starts `Trialing` with no charge and
+/// `next_charge_at = trial_end = start + trial_days`.
+pub fn create_managed_subscription<D: PaymentsDriver>(
+    mut driver: D,
+    mut store: BillingStore,
+    request: SubscriptionRequest,
+    now_ms: u64,
+) -> ManagedSubscriptionResult fails { PaymentError } {
+    if request.amount.amount <= 0i64 {
+        fail PaymentError.InvalidAmount
+    }
+    let cycle: str = managed_cycle(request.cycle)
+    let start: u64 = match request.start_ms {
+        .Some(v) => v
+        .None => now_ms
+    }
+    let trial_end: Option<u64> = match request.trial_days {
+        .Some(days) => if days > 0u64 { .Some(start + days * DAY_MS) } else { .None }
+        .None => .None
+    }
+    let period_end: u64 = match trial_end {
+        .Some(t) => t
+        .None => advance_period(start, cycle)
+    }
+    let status: SubscriptionStatus = if trial_end is .Some(_) { .Trialing } else { .Active }
+    let row = Subscription {
+        id: ""
+        gateway_id: .None
+        provider: driver.provider()
+        customer_id: request.customer_id.clone()
+        status
+        plan_id: request.plan_id.clone()
+        quantity: request.quantity
+        amount: .Some(request.amount.clone())
+        cycle: cycle.clone()
+        managed: true
+        method: request.method.clone()
+        description: request.description.clone()
+        external_reference: request.external_reference.clone()
+        current_period_start_ms: .Some(start)
+        current_period_end_ms: .Some(period_end)
+        next_charge_at_ms: .Some(period_end)
+        trial_end_ms: trial_end
+        cancel_at_period_end: false
+        ends_at_ms: .None
+        last_renewal_error: .None
+        last_renewal_attempt_at_ms: .None
+        renewal_failure_count: 0u64
+        payment_method_id: request.payment_method_id.clone()
+        created_at_ms: now_ms
+    }
+    let stored: Subscription = store.create_managed_subscription(row)
+    if trial_end is .Some(_) {
+        return ManagedSubscriptionResult {
+            id: stored.id.clone()
+            status: stored.status
+            current_period_start_ms: start
+            current_period_end_ms: period_end
+            charge: .None
+        }
+    }
+    let charge: Payment = charge_cycle(
+        mut driver,
+        stored.id.clone(),
+        request.amount.clone(),
+        request.customer_id.clone(),
+        request.description.clone(),
+        request.external_reference.clone(),
+        request.method.clone(),
+        request.payment_method_id.clone(),
+        start,
+        true,
+        now_ms,
+    )
+    let _ = store.save_payment(charge)
+    if charge.status is .Failed {
+        let patch = SubscriptionPatch {
+            status: .Some(.Canceled)
+            clear_next_charge_at: true
+            ends_at_ms: .Some(now_ms)
+            ..SubscriptionPatch.new()
+        }
+        let _ = store.update_subscription(stored.id, patch)
+        fail PaymentError.Declined
+    }
+    ManagedSubscriptionResult {
+        id: stored.id.clone()
+        status: .Active
+        current_period_start_ms: start
+        current_period_end_ms: period_end
+        charge: .Some(charge)
+    }
+}
+
+/// Charge every managed subscription of this driver's provider whose cycle is due at or before
+/// `now_ms`, up to `limit` rows. A row scheduled to cancel at period end is closed without a
+/// charge (`Canceled`). A declined renewal does not advance the period; it marks the row
+/// `PastDue`, records the error, and schedules the next attempt using `DEFAULT_RENEWAL_RETRY_DELAYS_HOURS`
+/// (1, 6, 24, 72 hours, last repeating). A successful renewal advances the period, sets the row
+/// `Active`, clears the failure streak and trial marker, and reports `Renewed`.
+pub fn renew_due_managed_subscriptions<D: PaymentsDriver>(
+    mut driver: D,
+    mut store: BillingStore,
+    now_ms: u64,
+    limit: u64,
+) -> Vec<RenewalOutcome> {
+    let provider: str = driver.provider()
+    let due: Vec<Subscription> = store.list_due_managed_subscriptions(.Some(provider), now_ms, limit)
+    let outcomes: Vec<RenewalOutcome> = []
+    for row in due {
+        if row.cancel_at_period_end {
+            let patch = SubscriptionPatch {
+                status: .Some(.Canceled)
+                clear_next_charge_at: true
+                ends_at_ms: .Some(now_ms)
+                ..SubscriptionPatch.new()
+            }
+            let _ = store.update_subscription(row.id, patch)
+            outcomes.push(RenewalOutcome {
+                subscription_id: row.id.clone()
+                result: .Canceled
+                error: .None
+                failure_count: row.renewal_failure_count
+                external_reference: row.external_reference.clone()
+                payment_id: .None
+            })
+            continue
+        }
+        let period_start: u64 = match row.current_period_end_ms {
+            .Some(v) => v
+            .None => now_ms
+        }
+        let cycle: str = managed_cycle(row.cycle)
+        let period_end: u64 = advance_period(period_start, cycle)
+        let amount: Money = match row.amount {
+            .Some(m) => m.clone()
+            .None => Money.new(0i64, "brl")
+        }
+        let charge: Payment = charge_cycle(
+            mut driver,
+            row.id.clone(),
+            amount,
+            row.customer_id.clone(),
+            row.description.clone(),
+            row.external_reference.clone(),
+            row.method.clone(),
+            row.payment_method_id.clone(),
+            period_start,
+            false,
+            now_ms,
+        )
+        let _ = store.save_payment(charge)
+        if charge.status is .Failed {
+            let failure_count: u64 = row.renewal_failure_count + 1u64
+            let message: str = "The gateway declined the charge."
+            let retry_at: u64 = next_retry_at(now_ms, failure_count, DEFAULT_RENEWAL_RETRY_DELAYS_HOURS)
+            let patch = SubscriptionPatch {
+                status: .Some(.PastDue)
+                last_renewal_error: .Some(message.clone())
+                last_renewal_attempt_at_ms: .Some(now_ms)
+                renewal_failure_count: .Some(failure_count)
+                next_charge_at_ms: .Some(retry_at)
+                ..SubscriptionPatch.new()
+            }
+            let _ = store.update_subscription(row.id, patch)
+            outcomes.push(RenewalOutcome {
+                subscription_id: row.id.clone()
+                result: .PastDue
+                error: .Some(message)
+                failure_count
+                external_reference: row.external_reference.clone()
+                payment_id: .Some(charge.gateway_id.clone())
+            })
+            continue
+        }
+        let patch = SubscriptionPatch {
+            status: .Some(.Active)
+            current_period_start_ms: .Some(period_start)
+            current_period_end_ms: .Some(period_end)
+            next_charge_at_ms: .Some(period_end)
+            clear_trial_end: true
+            clear_last_renewal_error: true
+            last_renewal_attempt_at_ms: .Some(now_ms)
+            renewal_failure_count: .Some(0u64)
+            ..SubscriptionPatch.new()
+        }
+        let _ = store.update_subscription(row.id, patch)
+        outcomes.push(RenewalOutcome {
+            subscription_id: row.id.clone()
+            result: .Renewed
+            error: .None
+            failure_count: 0u64
+            external_reference: row.external_reference.clone()
+            payment_id: .Some(charge.gateway_id.clone())
+        })
+    }
+    outcomes
+}
+
+/// Cancel a managed subscription: at period end (keeps access, stops the next charge) or
+/// immediately (status `Canceled`, next charge cleared, `ends_at = now_ms`).
+pub fn cancel_managed_subscription(mut store: BillingStore, id: str, at_period_end: bool, now_ms: u64) -> Subscription fails { PaymentError } {
+    let row: Subscription = match store.find_subscription(id) {
+        .Some(r) => r
+        .None => fail PaymentError.NotFound
+    }
+    if !row.managed {
+        fail PaymentError.NotManaged
+    }
+    let patch: SubscriptionPatch = if at_period_end {
+        SubscriptionPatch { cancel_at_period_end: .Some(true), ..SubscriptionPatch.new() }
+    } else {
+        SubscriptionPatch {
+            status: .Some(.Canceled)
+            cancel_at_period_end: .Some(false)
+            clear_next_charge_at: true
+            ends_at_ms: .Some(now_ms)
+            ..SubscriptionPatch.new()
+        }
+    }
+    match store.update_subscription(id, patch) {
+        .Some(updated) => updated
+        .None => fail PaymentError.NotFound
+    }
+}
+
+/// Undo a cancel-at-period-end on a managed subscription that is still `Active`. A finished
+/// subscription cannot be silently restarted (`NotActive`).
+pub fn resume_managed_subscription(mut store: BillingStore, id: str) -> Subscription fails { PaymentError } {
+    let row: Subscription = match store.find_subscription(id) {
+        .Some(r) => r
+        .None => fail PaymentError.NotFound
+    }
+    if !row.managed {
+        fail PaymentError.NotManaged
+    }
+    if row.status != .Active {
+        fail PaymentError.NotActive
+    }
+    let patch = SubscriptionPatch { cancel_at_period_end: .Some(false), ..SubscriptionPatch.new() }
+    match store.update_subscription(id, patch) {
+        .Some(updated) => updated
+        .None => fail PaymentError.NotFound
+    }
+}
+
+/// Re-price, re-describe or change the cycle of a managed subscription. Takes effect on the
+/// next cycle; the current period is already paid and is never charged again.
+pub fn update_managed_subscription(mut store: BillingStore, id: str, update: SubscriptionUpdate) -> Subscription fails { PaymentError } {
+    let row: Subscription = match store.find_subscription(id) {
+        .Some(r) => r
+        .None => fail PaymentError.NotFound
+    }
+    if !row.managed {
+        fail PaymentError.NotManaged
+    }
+    if update.amount is .Some(m) {
+        if m.amount <= 0i64 {
+            fail PaymentError.InvalidAmount
+        }
+    }
+    let patch = SubscriptionPatch {
+        amount: update.amount.clone()
+        description: update.description.clone()
+        cycle: match update.cycle.clone() {
+            .Some(c) => .Some(managed_cycle(c))
+            .None => .None
+        }
+        ..SubscriptionPatch.new()
+    }
+    match store.update_subscription(id, patch) {
+        .Some(updated) => updated
+        .None => fail PaymentError.NotFound
+    }
+}
+
+/// Move a managed subscription's `current_period_end` and `next_charge_at` forward to
+/// `until_ms` (granting free time). Forward only; moving it back or leaving it unchanged fails
+/// `InvalidPeriod`. Only an `Active` managed subscription has a next charge to move.
+pub fn extend_managed_subscription(mut store: BillingStore, id: str, until_ms: u64) -> Subscription fails { PaymentError } {
+    let row: Subscription = match store.find_subscription(id) {
+        .Some(r) => r
+        .None => fail PaymentError.NotFound
+    }
+    if !row.managed {
+        fail PaymentError.NotManaged
+    }
+    if row.status != .Active {
+        fail PaymentError.NotActive
+    }
+    if row.current_period_end_ms is .Some(current_end) && until_ms <= current_end {
+        fail PaymentError.InvalidPeriod
+    }
+    let patch = SubscriptionPatch {
+        current_period_end_ms: .Some(until_ms)
+        next_charge_at_ms: .Some(until_ms)
+        ..SubscriptionPatch.new()
+    }
+    match store.update_subscription(id, patch) {
+        .Some(updated) => updated
+        .None => fail PaymentError.NotFound
+    }
+}
+
+/// Replace the saved payment method on an `Active` managed subscription. A row in a failure
+/// streak becomes due immediately (`next_charge_at = now_ms`); a healthy row keeps its date.
+pub fn update_managed_payment_method(mut store: BillingStore, id: str, payment_method_id: str, now_ms: u64) -> Subscription fails { PaymentError } {
+    let row: Subscription = match store.find_subscription(id) {
+        .Some(r) => r
+        .None => fail PaymentError.NotFound
+    }
+    if !row.managed {
+        fail PaymentError.NotManaged
+    }
+    if row.status != .Active && row.status != .PastDue {
+        fail PaymentError.NotActive
+    }
+    let patch: SubscriptionPatch = if row.renewal_failure_count > 0u64 {
+        SubscriptionPatch {
+            payment_method_id: .Some(payment_method_id.clone())
+            next_charge_at_ms: .Some(now_ms)
+            ..SubscriptionPatch.new()
+        }
+    } else {
+        SubscriptionPatch { payment_method_id: .Some(payment_method_id.clone()), ..SubscriptionPatch.new() }
+    }
+    match store.update_subscription(id, patch) {
+        .Some(updated) => updated
+        .None => fail PaymentError.NotFound
+    }
+}
+
+/// One meter's usage in a billing period.
+@derive(Eq, Show)
+pub struct UsageQuantity {
+    pub meter: str
+    pub quantity: u64
+}
+
+pub fn UsageQuantity.new(meter: str, quantity: u64) -> UsageQuantity {
+    UsageQuantity { meter: meter.clone(), quantity }
+}
+
+/// One progressive price tier: units up to `up_to` (cumulative from zero) are priced at
+/// `rate / rate_scale`. A final tier with `up_to = None` covers everything after the previous
+/// tier's bound.
+@derive(Eq, Show, Copy)
+pub struct MeterTier {
+    pub up_to: Option<u64>
+    pub rate: i64
+    pub rate_scale: u64
+}
+
+pub fn MeterTier.new(up_to: Option<u64>, rate: i64) -> MeterTier {
+    MeterTier { up_to, rate, rate_scale: 1u64 }
+}
+
+pub fn MeterTier.with_scale(t: MeterTier, rate_scale: u64) -> MeterTier {
+    MeterTier { rate_scale, ..t }
+}
+
+/// Per-meter pricing for a metered plan. `rate` is in minor units; `rate_scale` (default 1)
+/// allows fractional unit prices without floats: `amount = round(billable * rate / rate_scale)`.
+/// `included` units per period are free. When `tiers` is non-empty, the overage is priced
+/// progressively through the tiers instead of the flat rate.
+@derive(Eq, Show)
+pub struct MeterRate {
+    pub meter: str
+    pub rate: i64
+    pub rate_scale: u64
+    pub included: u64
+    pub tiers: Vec<MeterTier>
+}
+
+pub fn MeterRate.new(meter: str, rate: i64) -> MeterRate {
+    MeterRate { meter: meter.clone(), rate, rate_scale: 1u64, included: 0u64, tiers: [] }
+}
+
+pub fn MeterRate.with_included(r: MeterRate, included: u64) -> MeterRate {
+    MeterRate { included, ..r.clone() }
+}
+
+pub fn MeterRate.with_scale(r: MeterRate, rate_scale: u64) -> MeterRate {
+    MeterRate { rate_scale, ..r.clone() }
+}
+
+pub fn MeterRate.with_tiers(r: MeterRate, tiers: Vec<MeterTier>) -> MeterRate {
+    MeterRate { tiers: tiers.clone(), ..r.clone() }
+}
+
+/// One line of a metered bill.
+@derive(Eq, Show)
+pub struct MeteredBillLine {
+    pub meter: str
+    pub quantity: u64
+    pub billable: u64
+    pub amount: i64
+}
+
+/// The priced metered usage for a period. `total` is the sum of every line's amount, in minor
+/// units of the plan's currency.
+@derive(Eq, Show)
+pub struct MeteredBill {
+    pub lines: Vec<MeteredBillLine>
+    pub total: i64
+}
+
+/// Round half up of `units * rate / scale` for non-negative values, using integer arithmetic.
+fn scaled_amount(units: u64, rate: i64, scale: u64) -> i64 {
+    let divisor: i64 = if scale == 0u64 { 1i64 } else { scale.to_i64() }
+    let product: i64 = units.to_i64() * rate
+    if product <= 0i64 {
+        return 0i64
+    }
+    (product + divisor / 2i64) / divisor
+}
+
+fn tiered_amount(billable: u64, tiers: [MeterTier], fallback_rate: i64, fallback_scale: u64) -> i64 {
+    if tiers.len() == 0u64 {
+        return scaled_amount(billable, fallback_rate, fallback_scale)
+    }
+    let total: i64 = 0i64
+    let covered: u64 = 0u64
+    for tier in tiers {
+        if covered >= billable {
+            return total
+        }
+        let upper: u64 = match tier.up_to {
+            .Some(limit) => if limit < covered { covered } else { limit }
+            .None => billable
+        }
+        let top: u64 = if upper > billable { billable } else { upper }
+        let units: u64 = if top > covered { top - covered } else { 0u64 }
+        total += scaled_amount(units, tier.rate, tier.rate_scale)
+        covered = top
+    }
+    if covered < billable {
+        let last: MeterTier = tiers[tiers.len() - 1u64]
+        total += scaled_amount(billable - covered, last.rate, last.rate_scale)
+    }
+    total
+}
+
+/// Price a period's metered usage against per-meter rates. Usage for a meter with no matching
+/// rate is ignored. Included units are subtracted first; `billable` is the overage priced.
+/// The result mirrors `meteredBill` in `metered_bill.ts`, with integer rates plus optional
+/// `rate_scale` and progressive `tiers`.
+pub fn metered_bill(usage: [UsageQuantity], rates: [MeterRate]) -> MeteredBill {
+    let lines: Vec<MeteredBillLine> = []
+    let total: i64 = 0i64
+    for line in usage {
+        let matched: Option<MeterRate> = .None
+        for r in rates {
+            if r.meter == line.meter {
+                matched = .Some(r.clone())
+            }
+        }
+        match matched {
+            .Some(rate) => {
+                let billable: u64 = if line.quantity > rate.included { line.quantity - rate.included } else { 0u64 }
+                let amount: i64 = tiered_amount(billable, rate.tiers, rate.rate, rate.rate_scale)
+                lines.push(MeteredBillLine {
+                    meter: line.meter.clone()
+                    quantity: line.quantity
+                    billable
+                    amount
+                })
+                total += amount
+            }
+            .None => {}
+        }
+    }
+    MeteredBill { lines, total }
+}

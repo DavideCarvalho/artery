@@ -1,0 +1,417 @@
+namespace artery.collaboration
+
+/// Why a collaboration token was rejected by
+/// `verify_token_checked`/`verify_token_checked_with_scope`.
+@derive(Copy, Eq, Show)
+pub enum TokenError {
+    Malformed
+    BadSignature
+    BadClaims
+    Expired
+    WrongDocument
+    MissingScope
+    NoSecret
+}
+
+/// What a signed collaboration token carries (`CollabTokenPayload` plus the
+/// standard `iat`/`exp` claims). Wire-compatible with the TypeScript HS256
+/// JWT: camelCase JSON fields, `exp` in seconds since the Unix epoch.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TokenClaims {
+    pub user_id: str = ""
+    pub doc_name: str = ""
+    @std.Json(omit_empty: true) pub user: Option<TokenUser> = .None
+    @std.Json(omit_empty: true) pub can_write: Option<bool> = .None
+    @std.Json(omit_empty: true) pub scopes: Vec<str> = []
+    pub iat: u64 = 0
+    pub exp: u64 = 0
+}
+
+/// Claims for `user_id` on `doc_name`, issued at `now_ms` with the default
+/// 300-second lifetime.
+pub fn TokenClaims.new(user_id: str, doc_name: str, now_ms: u64) -> TokenClaims {
+    let iat = now_ms / 1000
+    TokenClaims {
+        user_id: user_id.clone(),
+        doc_name: doc_name.clone(),
+        iat: iat,
+        exp: iat + COLLAB_TOKEN_TTL_SECONDS,
+    }
+}
+
+/// Replace the lifetime by setting `exp = iat + ttl_seconds`. A zero TTL or an
+/// overflowing expiry fails `CollabError.InvalidTtl`.
+pub fn TokenClaims.with_ttl(mut c: TokenClaims, ttl_seconds: u64) -> () fails { CollabError } {
+    if ttl_seconds == 0 {
+        fail CollabError.InvalidTtl
+    }
+    if ttl_seconds > std.u64.MAX - c.iat {
+        fail CollabError.InvalidTtl
+    }
+    c.exp = c.iat + ttl_seconds
+}
+
+/// Attach presence metadata.
+pub fn TokenClaims.with_user(mut c: TokenClaims, user: TokenUser) {
+    c.user = .Some(user.clone())
+}
+
+/// Set the `canWrite` claim (for engines that cannot call `authorize`).
+pub fn TokenClaims.with_can_write(mut c: TokenClaims, can_write: bool) {
+    c.can_write = .Some(can_write)
+}
+
+/// Replace the token scopes.
+pub fn TokenClaims.with_scopes(mut c: TokenClaims, scopes: Vec<str>) {
+    c.scopes = scopes.clone()
+}
+
+/// Add one scope if absent.
+pub fn TokenClaims.with_scope(mut c: TokenClaims, scope: str) {
+    if !c.scopes.contains(scope) {
+        c.scopes.push(scope.clone())
+    }
+}
+
+/// The canonical JWT header signed into every token.
+pub const TOKEN_HEADER: str = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+
+/// Signs `claims` as an HS256 JWT:
+/// `base64url(header).base64url(payload).base64url(HMAC-SHA256(secret, unsigned))`.
+/// Empty secrets are refused with `CollabError.NoSecret`.
+pub fn sign_token(claims: TokenClaims, secret: str) -> str fails { CollabError } {
+    if secret.is_empty() {
+        fail CollabError.NoSecret
+    }
+    let header_b64 = std.enc.base64_str(TOKEN_HEADER, .UrlNoPad)
+    let payload = std.json.encode<TokenClaims>(claims)
+    let payload_b64 = std.enc.base64_str(payload, .UrlNoPad)
+    let unsigned = "$header_b64.$payload_b64"
+    let tag = std.crypto.hmac_sha256(secret, unsigned)
+    let signature = std.enc.base64_str(tag, .UrlNoPad)
+    "$unsigned.$signature"
+}
+
+/// Issue a token for `user_id` on `doc_name` at `now_ms` (milliseconds since
+/// the Unix epoch), valid for `ttl_seconds`.
+pub fn issue_token(
+    user_id: str,
+    doc_name: str,
+    secret: str,
+    now_ms: u64,
+    ttl_seconds: u64,
+) -> str fails { CollabError } {
+    if user_id.trim().is_empty() {
+        fail CollabError.InvalidSubject
+    }
+    if !is_valid_document_name(doc_name) {
+        fail CollabError.InvalidDocumentName
+    }
+    if secret.is_empty() {
+        fail CollabError.NoSecret
+    }
+    if ttl_seconds == 0 {
+        fail CollabError.InvalidTtl
+    }
+    let iat = now_ms / 1000
+    if ttl_seconds > std.u64.MAX - iat {
+        fail CollabError.InvalidTtl
+    }
+    let claims = TokenClaims {
+        user_id: user_id.clone(),
+        doc_name: doc_name.clone(),
+        iat: iat,
+        exp: iat + ttl_seconds,
+    }
+    sign_token(claims, secret)?
+}
+
+/// Verify signature, claims, expiry and document binding, reporting a precise
+/// `TokenError`. This is the strict counterpart of `verify_token`.
+pub fn verify_token_checked(
+    token: str,
+    secret: str,
+    expected_doc_name: str,
+    now_ms: u64,
+) -> TokenClaims fails { TokenError } {
+    if secret.is_empty() {
+        fail TokenError.NoSecret
+    }
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        fail TokenError.Malformed
+    }
+    let header = parts[0]
+    let payload_b64 = parts[1]
+    let signature_text = parts[2]
+    let unsigned = "$header.$payload_b64"
+
+    let signature: Vec<u8> = try {
+        std.enc.base64_decode_vec(signature_text, .UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail TokenError.Malformed
+    }
+    if signature.len() != 32 {
+        fail TokenError.BadSignature
+    }
+    if !std.crypto.hmac_sha256_verify(secret, unsigned, signature) {
+        fail TokenError.BadSignature
+    }
+
+    let body: Vec<u8> = try {
+        std.enc.base64_decode_vec(payload_b64, .UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail TokenError.Malformed
+    }
+    let text: str = try {
+        std.text.from_utf8(body)?
+    } catch {
+        std.Malformed { .. } => fail TokenError.Malformed
+    }
+    let claims: TokenClaims = try {
+        std.json.decode<TokenClaims>(text)?
+    } catch {
+        std.json.Bad { .. } => fail TokenError.Malformed
+    }
+
+    if claims.user_id.is_empty() || claims.doc_name.is_empty() {
+        fail TokenError.BadClaims
+    }
+    if claims.exp == 0 || claims.exp > std.u64.MAX / 1000 {
+        fail TokenError.BadClaims
+    }
+    if claims.exp * 1000 < now_ms {
+        fail TokenError.Expired
+    }
+    if claims.doc_name != expected_doc_name {
+        fail TokenError.WrongDocument
+    }
+    claims
+}
+
+/// Verify a token, returning `None` for every failure (a verifier that
+/// distinguishes failures in its return value invites callers to treat one as
+/// recoverable; use `verify_token_checked` when the reason matters).
+pub fn verify_token(
+    token: str,
+    secret: str,
+    expected_doc_name: str,
+    now_ms: u64,
+) -> Option<TokenClaims> {
+    try {
+        let claims = verify_token_checked(token, secret, expected_doc_name, now_ms)?
+        Option.Some(claims)
+    } catch {
+        TokenError.Malformed => Option<TokenClaims>.None
+        TokenError.BadSignature => Option<TokenClaims>.None
+        TokenError.BadClaims => Option<TokenClaims>.None
+        TokenError.Expired => Option<TokenClaims>.None
+        TokenError.WrongDocument => Option<TokenClaims>.None
+        TokenError.MissingScope => Option<TokenClaims>.None
+        TokenError.NoSecret => Option<TokenClaims>.None
+    }
+}
+
+/// Verify a token and require `scope` to be present in its `scopes` claim.
+pub fn verify_token_checked_with_scope(
+    token: str,
+    secret: str,
+    expected_doc_name: str,
+    scope: TokenScope,
+    now_ms: u64,
+) -> TokenClaims fails { TokenError } {
+    let claims = verify_token_checked(token, secret, expected_doc_name, now_ms)?
+    if !claims.scopes.contains(scope.name) {
+        fail TokenError.MissingScope
+    }
+    claims
+}
+
+/// Option-shaped wrapper around `verify_token_checked_with_scope`.
+pub fn verify_token_with_scope(
+    token: str,
+    secret: str,
+    expected_doc_name: str,
+    scope: TokenScope,
+    now_ms: u64,
+) -> Option<TokenClaims> {
+    try {
+        let claims = verify_token_checked_with_scope(token, secret, expected_doc_name, scope, now_ms)?
+        Option.Some(claims)
+    } catch {
+        TokenError.Malformed => Option<TokenClaims>.None
+        TokenError.BadSignature => Option<TokenClaims>.None
+        TokenError.BadClaims => Option<TokenClaims>.None
+        TokenError.Expired => Option<TokenClaims>.None
+        TokenError.WrongDocument => Option<TokenClaims>.None
+        TokenError.MissingScope => Option<TokenClaims>.None
+        TokenError.NoSecret => Option<TokenClaims>.None
+    }
+}
+
+/// A scope name to require when verifying a token (a distinct type so a
+/// scope cannot be transposed with the document name or the secret).
+@derive(Eq, Show)
+pub struct TokenScope {
+    pub name: str = ""
+}
+
+/// Wrap a scope name.
+pub fn TokenScope.new(name: str) -> TokenScope {
+    TokenScope { name: name.clone() }
+}
+
+/// The connection context a verified token stands for (`tokenContext`).
+pub fn token_context(claims: TokenClaims) -> ConnectionContext {
+    ConnectionContext {
+        user_id: claims.user_id.clone(),
+        user: claims.user.clone(),
+    }
+}
+
+/// Outcome of a rule that matched both the document pattern and the subject
+/// conditions.
+@derive(Copy, Eq, Show)
+pub enum RuleEffect {
+    Allow
+    Deny
+}
+
+/// One authorization rule: a document pattern (`"*"` matches any document),
+/// optional subject conditions (any of `roles_any`; every entry of `claims`),
+/// and the effect when it is the first matching rule.
+@derive(Eq, Show)
+pub struct AccessRule {
+    pub pattern: str = "*"
+    pub effect: RuleEffect = .Allow
+    pub permission: Permission = Permission { }
+    pub roles_any: Vec<str> = []
+    pub claims: Map<str, str> = Map.new()
+}
+
+/// Allow with `permission` when `pattern` (and any conditions added later)
+/// matches.
+pub fn AccessRule.allow(pattern: str, permission: Permission) -> AccessRule {
+    AccessRule {
+        pattern: pattern.clone(),
+        effect: .Allow,
+        permission: permission,
+    }
+}
+
+/// Unconditional deny when `pattern` matches.
+pub fn AccessRule.deny(pattern: str) -> AccessRule {
+    AccessRule {
+        pattern: pattern.clone(),
+        effect: .Deny,
+        permission: Permission.none(),
+    }
+}
+
+/// Change the permission granted by an allow rule.
+pub fn AccessRule.with_permission(mut r: AccessRule, permission: Permission) {
+    r.permission = permission
+}
+
+/// Require the subject to hold at least one of `roles`.
+pub fn AccessRule.with_roles_any(mut r: AccessRule, roles: Vec<str>) {
+    r.roles_any = roles.clone()
+}
+
+/// Require one claim to equal `value`.
+pub fn AccessRule.with_claim(mut r: AccessRule, key: str, value: str) {
+    r.claims.insert(key.clone(), value.clone())
+}
+
+/// Force the rule to deny when it matches.
+pub fn AccessRule.with_effect(mut r: AccessRule, effect: RuleEffect) {
+    r.effect = effect
+}
+
+priv fn roles_match(allowed: Vec<str>, ctx_roles: Vec<str>) -> bool {
+    if allowed.is_empty() {
+        return true
+    }
+    for i in 0..allowed.len() {
+        if ctx_roles.contains(allowed[i].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn claims_match(required: Map<str, str>, actual: Map<str, str>) -> bool {
+    for key in required.keys_view() {
+        let expected = match required.get_cloned(key) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let observed = match actual.get_cloned(key) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if expected != observed {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether this rule's pattern and subject conditions match the request.
+pub fn AccessRule.matches(r: AccessRule, ctx: ConnectionContext, doc_name: str) -> bool {
+    let pattern_ok = r.pattern == "*" || match_document_pattern(r.pattern, doc_name).is_some()
+    if !pattern_ok {
+        return false
+    }
+    if !roles_match(r.roles_any, ctx.roles) {
+        return false
+    }
+    claims_match(r.claims, ctx.claims)
+}
+
+/// Ordered, fail-closed authorization policy. The first rule whose pattern and
+/// subject conditions match wins; when no rule matches the result is
+/// `Permission.none()`.
+@derive(Eq, Show)
+pub struct AccessPolicy {
+    rules: Vec<AccessRule>
+}
+
+/// Empty policy — denies everything.
+pub fn AccessPolicy.new() -> AccessPolicy {
+    AccessPolicy { rules: [] }
+}
+
+/// Append a rule. Order matters: earlier rules win.
+pub fn AccessPolicy.add_rule(mut p: AccessPolicy, rule: AccessRule) {
+    p.rules.push(rule.clone())
+}
+
+/// Number of rules.
+pub fn AccessPolicy.len(p: AccessPolicy) -> u64 {
+    p.rules.len()
+}
+
+/// Whether the policy has no rules.
+pub fn AccessPolicy.is_empty(p: AccessPolicy) -> bool {
+    p.rules.is_empty()
+}
+
+/// Evaluate the policy for `ctx` on `doc_name`. Fails closed: no matching
+/// rule, or a matching deny rule, yields `Permission.none()`.
+pub fn AccessPolicy.authorize(
+    p: AccessPolicy,
+    ctx: ConnectionContext,
+    doc_name: str,
+) -> Permission {
+    for i in 0..p.rules.len() {
+        if p.rules[i].matches(ctx, doc_name) {
+            if p.rules[i].effect is .Deny {
+                return Permission.none()
+            }
+            return p.rules[i].permission
+        }
+    }
+    Permission.none()
+}

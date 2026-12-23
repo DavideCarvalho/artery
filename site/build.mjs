@@ -1,0 +1,1054 @@
+#!/usr/bin/env node
+// Static site generator for the Artery site (landing + framework docs). No dependencies.
+// Usage: node site/build.mjs   -> writes site/dist/
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = dirname(fileURLToPath(import.meta.url))
+const OUT = join(ROOT, 'dist')
+const CONTENT = join(ROOT, 'content')
+
+const SITE = {
+  name: 'Artery',
+  title: 'Artery: the framework for Blood',
+  description: 'The framework for Blood: 25 modules built in — cache, locks, rate limits, sessions, HTTP, feature flags, authorization, durable workflows, payments, media, CMS, collaboration, agents and more — sharing one event bus where every action emits an event anyone can read.',
+  github: 'https://github.com/anomalyco/blood',
+  discord: 'https://discord.gg/blood-lang',
+  repo: 'https://github.com/DavideCarvalho/artery',
+  url: 'https://davidecarvalho.github.io/artery/',
+}
+
+// ---------------------------------------------------------------------------
+// Content model
+// ---------------------------------------------------------------------------
+const catalog = JSON.parse(readFileSync(join(CONTENT, 'events-catalog.json'), 'utf8'))
+const moduleIndexPath = join(CONTENT, 'framework', 'modules', 'index.json')
+const modules = existsSync(moduleIndexPath) ? JSON.parse(readFileSync(moduleIndexPath, 'utf8')) : []
+const moduleById = new Map(modules.map((m) => [m.id, m]))
+
+const pages = []
+const sections = []
+function addPage(section, p) {
+  const page = { ...p, section }
+  page.dirs = ['docs', ...page.slug.split('/')]
+  page.urlFromRoot = page.dirs.join('/') + '/'
+  pages.push(page)
+  return page
+}
+
+{
+  const items = [
+    { slug: 'start', title: 'Getting started', blurb: 'Install Blood, clone Artery, and run the whole test suite.', file: 'content/start.md' },
+  ]
+  sections.push({ name: 'Start', items: items.map((p) => addPage('Start', p)) })
+}
+{
+  const items = [
+    { slug: 'framework', title: 'What is Artery?', blurb: 'The framework for Blood: what ships built in, and the three rules it follows.', file: 'content/framework/index.md' },
+    { slug: 'events', title: 'Events', blurb: 'Everything Artery does emits an event. Anyone who wants to can read them.', file: 'content/framework/events.md' },
+    { slug: 'modules', title: 'All built-in modules', blurb: 'Every module, its namespace, and what it does.', file: 'content/framework/modules.md' },
+  ]
+  const modPages = modules.map((m) =>
+    addPage('Framework', {
+      slug: `modules/${m.id}`,
+      title: m.title,
+      blurb: m.blurb,
+      file: `content/framework/modules/${m.id}.md`,
+      kind: 'module',
+      module: m,
+    })
+  )
+  sections.push({ name: 'Framework', items: items.map((p) => addPage('Framework', p)), modules: modPages })
+}
+const pageBySlug = new Map(pages.map((p) => [p.slug, p]))
+const orderedPages = []
+for (const s of sections) {
+  for (const it of s.items) orderedPages.push(it)
+  if (s.modules) for (const m of s.modules) orderedPages.push(m)
+}
+
+// ---------------------------------------------------------------------------
+// URL helpers
+// ---------------------------------------------------------------------------
+function relUrl(fromDirs, toDirs) {
+  let i = 0
+  while (i < fromDirs.length && i < toDirs.length && fromDirs[i] === toDirs[i]) i++
+  const up = fromDirs.length - i
+  const down = toDirs.slice(i)
+  const parts = [...Array(up).fill('../'), ...down.map((d) => d + '/')]
+  return parts.join('') || './'
+}
+function hrefBetween(fromPage, toSlug) {
+  const to = pageBySlug.get(toSlug)
+  if (!to) return null
+  return relUrl(fromPage.dirs, to.dirs)
+}
+function prefixFor(dirs) {
+  // prefix to reach dist root from a page whose output dir is dirs/index.html
+  return '../'.repeat(dirs.length)
+}
+function asset(prefix, p) {
+  return prefix + p
+}
+function linkToDoc(p, slug, text) {
+  const href = hrefBetween(p, slug)
+  return href ? `<a href="${href}">${text}</a>` : text
+}
+
+// ---------------------------------------------------------------------------
+// Inline markdown
+// ---------------------------------------------------------------------------
+function esc(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+function slugify(s) {
+  return s
+    .toLowerCase()
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/&[a-z]+;/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+}
+function resolveLink(target, page) {
+  let t = target.trim()
+  if (!t) return null
+  if (/^(https?:|mailto:|tel:)/i.test(t)) return t
+  if (t.startsWith('#')) return t
+  const [pathPart, anchor] = t.split('#')
+  let anchorPart = anchor ? '#' + anchor : ''
+  if (pathPart.startsWith('/docs/')) {
+    let rest = pathPart.replace(/^\/docs\/?/, '').replace(/\/+$/, '')
+    if (rest === '') rest = 'start'
+    if (rest === 'modules' || rest === 'framework' || rest === 'events') {
+      const to = pageBySlug.get(rest)
+      if (to) return hrefBetween(page, rest) + anchorPart
+    }
+    if (pageBySlug.has(rest)) return hrefBetween(page, rest) + anchorPart
+    return null
+  }
+  if (pathPart.startsWith('/')) return null
+  if (pathPart.endsWith('.md')) {
+    const base = pathPart.replace(/^.*\//, '').replace(/\.md$/, '')
+    const candidates = [base]
+    if (moduleById.has(base)) candidates.unshift(`modules/${base}`)
+    for (const c of candidates) {
+      if (pageBySlug.has(c)) return hrefBetween(page, c) + anchorPart
+    }
+    // links to READMEs or other repository markdown -> upstream GitHub
+    if (base === 'README' || base === 'SKILL') return null
+    return null
+  }
+  return null
+}
+
+function inlineMd(text, page) {
+  const codeSpans = []
+  let s = text.replace(/`([^`]+)`/g, (_, c) => {
+    const i = codeSpans.push(`<code>${esc(c)}</code>`) - 1
+    return `\u0000${i}\u0000`
+  })
+  s = esc(s)
+  // links [text](target)
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, label, target) => {
+    const rawTarget = target.replace(/&amp;/g, '&')
+    const url = resolveLink(rawTarget, page)
+    if (!url) return label
+    const ext = /^https?:/i.test(url) ? ' target="_blank" rel="noopener"' : ''
+    return `<a href="${esc(url)}"${ext}>${label}</a>`
+  })
+  // bold then italic
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+  s = s.replace(/(^|[\s(])\*([^*\s][^*]*)\*(?=[\s).,;:!?]|$)/g, '$1<em>$2</em>')
+  s = s.replace(/(^|[\s(])_([^_\s][^_]*)_(?=[\s).,;:!?]|$)/g, '$1<em>$2</em>')
+  // bare urls
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<>)]+)/g, (m, pre, url) => `${pre}<a href="${url}" target="_blank" rel="noopener">${url}</a>`)
+  s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => codeSpans[Number(i)])
+  return s
+}
+
+// ---------------------------------------------------------------------------
+// Blood syntax highlighting
+// ---------------------------------------------------------------------------
+const KEYWORDS = new Set([
+  'pub', 'priv', 'fn', 'struct', 'enum', 'trait', 'impl', 'for', 'in', 'if', 'else', 'match', 'let',
+  'mut', 'move', 'return', 'break', 'continue', 'while', 'loop', 'needs', 'fails', 'provide', 'test',
+  'assert', 'defer', 'errdefer', 'try', 'catch', 'fail', 'where', 'type', 'view', 'linear', 'namespace',
+  'as', 'is', 'from', 'extern', 'export', 'use', 'const', 'service', 'layer', 'bundle', 'default',
+  'requires', 'ensures', 'true', 'false', 'and', 'or', 'not', 'self',
+])
+const PRIMS = new Set(['u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64', 'f32', 'f64', 'bool', 'str', 'usize', 'isize', 'u128', 'i128', '()'])
+
+function highlightBlood(src) {
+  let out = ''
+  let i = 0
+  const n = src.length
+  let lastSig = '' // last significant token kind/value for function-name detection
+  const keywordsBeforeName = new Set(['fn'])
+  const ident = /[A-Za-z_][A-Za-z0-9_]*/
+  const num = /[0-9][0-9a-fA-FxXoObB_.]*/
+  while (i < n) {
+    const c = src[i]
+    if (c === '/' && src[i + 1] === '/') {
+      let j = src.indexOf('\n', i)
+      if (j < 0) j = n
+      out += `<span class="tk-c">${esc(src.slice(i, j))}</span>`
+      i = j
+      continue
+    }
+    if (c === '"') {
+      let j = i + 1
+      while (j < n) {
+        if (src[j] === '\\') { j += 2; continue }
+        if (src[j] === '"') { j++; break }
+        j++
+      }
+      out += `<span class="tk-s">${esc(src.slice(i, j))}</span>`
+      i = j
+      lastSig = 'str'
+      continue
+    }
+    if (c === '@') {
+      const m = ident.exec(src.slice(i + 1))
+      if (m) {
+        out += `<span class="tk-a">${esc('@' + m[0])}</span>`
+        i += 1 + m[0].length
+        lastSig = 'attr'
+        continue
+      }
+    }
+    if (ident.test(c)) {
+      const m = ident.exec(src.slice(i))
+      const w = m[0]
+      let j = i + w.length
+      while (j < n && (src[j] === ' ' || src[j] === '\t')) j++
+      const nextCh = src[j]
+      let cls = ''
+      if (KEYWORDS.has(w)) cls = 'tk-k'
+      else if (PRIMS.has(w) || /^[A-Z]/.test(w)) cls = 'tk-t'
+      else if (lastSig === 'fn' || nextCh === '(') cls = 'tk-f'
+      else if (lastSig === 'sig' && /^[A-Z]/.test(w)) cls = 'tk-t'
+      out += cls ? `<span class="${cls}">${esc(w)}</span>` : esc(w)
+      lastSig = w === 'fn' ? 'fn' : w
+      i += w.length
+      continue
+    }
+    if (/[0-9]/.test(c)) {
+      const m = num.exec(src.slice(i))
+      out += `<span class="tk-n">${esc(m[0])}</span>`
+      i += m[0].length
+      lastSig = 'num'
+      continue
+    }
+    // whitespace / punctuation
+    if (c === '\n') {
+      out += '\n'
+      i++
+      lastSig = ''
+      continue
+    }
+    if (c === ' ' || c === '\t') { out += c; i++; continue }
+    out += esc(c)
+    i++
+  }
+  return out
+}
+function highlightPlain(src, lang) {
+  if (lang === 'sh' || lang === 'bash' || lang === 'shell') {
+    return src
+      .split('\n')
+      .map((line) => {
+        if (/^\s*#/.test(line)) return `<span class="tk-c">${esc(line)}</span>`
+        return esc(line)
+      })
+      .join('\n')
+  }
+  return esc(src)
+}
+function codeBlock(code, lang) {
+  const cleanLang = (lang || '').trim().toLowerCase()
+  const label = cleanLang || 'text'
+  const body = cleanLang === 'blood' || cleanLang === 'rust' ? highlightBlood(code) : highlightPlain(code, cleanLang)
+  return `<figure class="code-block"><figcaption class="code-head"><span class="code-lang">${esc(label)}</span><button class="copy-btn" type="button" data-copy aria-label="Copy code">copy</button></figcaption><pre><code class="lang-${esc(label)}">${body}</code></pre></figure>`
+}
+
+// ---------------------------------------------------------------------------
+// Markdown block parser
+// ---------------------------------------------------------------------------
+function splitTableRow(line) {
+  let s = line.trim()
+  if (s.startsWith('|')) s = s.slice(1)
+  if (s.endsWith('|')) s = s.slice(0, -1)
+  const cells = []
+  let cur = ''
+  let inCode = false
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === '`') { inCode = !inCode; cur += ch; continue }
+    if (ch === '\\' && s[i + 1] === '|') { cur += '|'; i++; continue }
+    if (ch === '|' && !inCode) { cells.push(cur.trim()); cur = ''; continue }
+    cur += ch
+  }
+  cells.push(cur.trim())
+  return cells
+}
+
+function renderMarkdown(md, page, options = {}) {
+  const lines = md.replace(/\r\n/g, '\n').split('\n')
+  const toc = []
+  const html = []
+  let title = options.title || page.title
+  let i = 0
+  let firstH1 = true
+
+  const markers = options.markers || {}
+
+  function renderBlocks(start, end, ctxListDepth = 0) {
+    let out = ''
+    let idx = start
+    while (idx < end) {
+      const line = lines[idx]
+      if (/^\s*$/.test(line)) { idx++; continue }
+      // code fence
+      const fence = line.match(/^(\s*)```(.*)$/)
+      if (fence) {
+        const lang = fence[2].trim()
+        const buf = []
+        idx++
+        while (idx < end && !/^\s*```\s*$/.test(lines[idx])) { buf.push(lines[idx]); idx++ }
+        idx++ // closing fence
+        out += codeBlock(buf.join('\n'), lang)
+        continue
+      }
+      // marker
+      const mk = line.trim().match(/^\{\{([A-Z_]+)\}\}$/)
+      if (mk && markers[mk[1]]) {
+        out += markers[mk[1]]()
+        idx++
+        continue
+      }
+      // heading
+      const h = line.match(/^(#{1,4})\s+(.*)$/)
+      if (h) {
+        const level = h[1].length
+        const raw = h[2].trim()
+        if (level === 1 && firstH1) {
+          firstH1 = false
+          title = raw
+          idx++
+          continue
+        }
+        const id = slugify(raw)
+        const textHtml = inlineMd(raw, page)
+        if (level === 2 || level === 3) {
+          toc.push({ level, id, text: raw.replace(/`/g, '') })
+        }
+        out += `<h${level} id="${id}"><a class="anchor" href="#${id}" aria-hidden="true">#</a>${textHtml}</h${level}>\n`
+        idx++
+        continue
+      }
+      // hr
+      if (/^(\s*)(---|\*\*\*|___)(\s*)$/.test(line)) { out += '<hr>\n'; idx++; continue }
+      // table
+      if (/^\s*\|/.test(line) && idx + 1 < end && /^\s*\|?\s*:?-{2,}:?\s*\|/.test(lines[idx + 1])) {
+        const header = splitTableRow(lines[idx])
+        idx += 2
+        const rows = []
+        while (idx < end && /^\s*\|/.test(lines[idx])) { rows.push(splitTableRow(lines[idx])); idx++ }
+        out += '<div class="table-wrap"><table><thead><tr>'
+        for (const c of header) out += `<th>${inlineMd(c, page)}</th>`
+        out += '</tr></thead><tbody>'
+        for (const r of rows) {
+          out += '<tr>'
+          for (let k = 0; k < header.length; k++) out += `<td>${inlineMd(r[k] ?? '', page)}</td>`
+          out += '</tr>'
+        }
+        out += '</tbody></table></div>\n'
+        continue
+      }
+      // blockquote
+      if (/^\s*>\s?/.test(line)) {
+        const buf = []
+        while (idx < end && /^\s*>\s?/.test(lines[idx])) {
+          buf.push(lines[idx].replace(/^\s*>\s?/, ''))
+          idx++
+        }
+        const inner = renderInlineMarkdown(buf.join('\n'), page)
+        out += `<blockquote>${inner}</blockquote>\n`
+        continue
+      }
+      // list
+      if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
+        const res = parseList(idx, end)
+        out += res.html
+        idx = res.next
+        continue
+      }
+      // paragraph
+      const buf = []
+      while (idx < end) {
+        const l = lines[idx]
+        if (/^\s*$/.test(l)) break
+        if (/^\s*```/.test(l)) break
+        if (/^#{1,4}\s+/.test(l)) break
+        if (/^\s*\|/.test(l) && idx + 1 < end && /^\s*\|?\s*:?-{2,}:?\s*\|/.test(lines[idx + 1])) break
+        if (/^\s*>\s?/.test(l)) break
+        if (/^\s*([-*+]|\d+[.)])\s+/.test(l)) break
+        if (/^\s*\{\{[A-Z_]+\}\}\s*$/.test(l)) break
+        if (/^(\s*)(---|\*\*\*|___)(\s*)$/.test(l)) break
+        buf.push(l.trim())
+        idx++
+      }
+      if (buf.length) {
+        const textHtml = inlineMd(buf.join(' '), page).replace(/  $/, '<br>')
+        out += `<p>${textHtml}</p>\n`
+      }
+    }
+    return out
+  }
+
+  function parseList(start, end) {
+    const first = lines[start].match(/^(\s*)([-*+]|\d+[.)])\s+/)
+    const baseIndent = first[1].length
+    const ordered = /\d/.test(first[2])
+    const items = []
+    let idx = start
+    let cur = null
+    while (idx < end) {
+      const line = lines[idx]
+      if (/^\s*$/.test(line)) {
+        // blank line: if next non-blank is not indented list continuation, stop
+        let j = idx + 1
+        while (j < end && /^\s*$/.test(lines[j])) j++
+        if (j >= end) { idx = j; break }
+        const nextIndent = (lines[j].match(/^(\s*)/) || ['', ''])[1].length
+        if (nextIndent > baseIndent && /^\s*([-*+]|\d+[.)])\s+/.test(lines[j])) { idx = j; continue }
+        if (nextIndent === baseIndent && /^\s*([-*+]|\d+[.)])\s+/.test(lines[j]) && !/^\s*$/.test(line)) { idx = j; continue }
+        break
+      }
+      const m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/)
+      const indent = (line.match(/^(\s*)/) || ['', ''])[1].length
+      if (m && indent <= baseIndent + 1) {
+        if (cur) items.push(cur)
+        cur = { text: m[3], children: [] }
+        idx++
+        continue
+      }
+      if (cur && indent > baseIndent + 1) {
+        // nested block: collect contiguous indented lines
+        const sub = []
+        while (idx < end) {
+          const l = lines[idx]
+          if (/^\s*$/.test(l)) {
+            let j = idx + 1
+            while (j < end && /^\s*$/.test(lines[j])) j++
+            if (j < end && (lines[j].match(/^(\s*)/) || ['', ''])[1].length > baseIndent + 1) { idx = j; continue }
+            break
+          }
+          const ind = (l.match(/^(\s*)/) || ['', ''])[1].length
+          if (ind <= baseIndent + 1) break
+          sub.push(l)
+          idx++
+        }
+        const dedent = Math.min(...sub.filter((l) => l.trim()).map((l) => l.match(/^(\s*)/)[1].length))
+        cur.children.push(sub.map((l) => l.slice(Math.min(dedent, l.length))).join('\n'))
+        continue
+      }
+      // lazy continuation
+      if (cur && line.trim() && !/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
+        cur.text += ' ' + line.trim()
+        idx++
+        continue
+      }
+      break
+    }
+    if (cur) items.push(cur)
+    const tag = ordered ? 'ol' : 'ul'
+    let html = `<${tag}>\n`
+    for (const it of items) {
+      html += `<li>${inlineMd(it.text, page)}`
+      for (const childMd of it.children) {
+        html += renderInlineMarkdown(childMd, page)
+      }
+      html += '</li>\n'
+    }
+    html += `</${tag}>\n`
+    return { html, next: idx }
+  }
+
+  function renderInlineMarkdown(subMd, pg) {
+    // parse a fragment with the same block rules by temporarily swapping source
+    const savedLines = lines.splice(0, lines.length, ...subMd.split('\n'))
+    const savedFirst = firstH1
+    firstH1 = false
+    const savedTocLen = toc.length
+    const inner = renderBlocks(0, lines.length)
+    lines.splice(0, lines.length, ...savedLines)
+    firstH1 = savedFirst
+    if (toc.length > savedTocLen) toc.splice(savedTocLen)
+    return inner
+  }
+
+  const body = renderBlocks(0, lines.length)
+  const plain = md
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/[#>*_|\[\]()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return { html: body, toc, title, plain }
+}
+
+// ---------------------------------------------------------------------------
+// Generated blocks
+// ---------------------------------------------------------------------------
+function moduleGroupsHtml(page) {
+  const groups = new Map()
+  for (const m of modules) {
+    if (!groups.has(m.group)) groups.set(m.group, [])
+    groups.get(m.group).push(m)
+  }
+  let out = '<div class="module-groups">'
+  for (const [group, list] of groups) {
+    out += `<div class="mg-group"><h3>${esc(group)}</h3><div class="mg-list">`
+    for (const m of list) {
+      out += `<a class="mg-card" href="${hrefBetween(page, `modules/${m.id}`)}"><span class="mg-title">${esc(m.title)}</span><span class="mg-ns">${esc(m.ns)}</span></a>`
+    }
+    out += '</div></div>'
+  }
+  out += '</div>'
+  return out
+}
+
+function moduleIndexHtml(page) {
+  const groups = new Map()
+  for (const m of modules) {
+    if (!groups.has(m.group)) groups.set(m.group, [])
+    groups.get(m.group).push(m)
+  }
+  let out = ''
+  for (const [group, list] of groups) {
+    out += `<h2 id="group-${slugify(group)}">${esc(group)}</h2><div class="table-wrap"><table class="module-table"><thead><tr><th>Module</th><th>Namespace</th><th>What it does</th></tr></thead><tbody>`
+    for (const m of list) {
+      out += `<tr><td><a href="${hrefBetween(page, `modules/${m.id}`)}"><strong>${esc(m.title)}</strong></a></td><td><code>${esc(m.ns)}</code></td><td>${esc(m.blurb)}</td></tr>`
+    }
+    out += '</tbody></table></div>'
+  }
+  return out
+}
+
+function eventCatalogHtml() {
+  let out = '<div class="event-catalog">'
+  for (const mod of catalog.modules) {
+    out += `<div class="ev-module"><h3 id="ev-${mod.id}">${esc(mod.title)} <span class="ev-ns">${esc(mod.ns)}</span></h3><ul class="ev-list">`
+    for (const ev of mod.events) {
+      out += `<li><code>artery:${mod.id}:${ev.name}</code><span class="ev-desc">${esc(ev.desc)}</span><span class="lvl lvl-${ev.level}">${ev.level}</span></li>`
+    }
+    out += '</ul></div>'
+  }
+  out += '</div>'
+  return out
+}
+
+function frameworkDiagramHtml() {
+  const groupColors = {
+    'Core': 'g-core', 'Resilience & state': 'g-state', 'Web': 'g-web', 'Security': 'g-sec',
+    'Observability': 'g-obs', 'Product': 'g-prod', 'Realtime': 'g-rt', 'Agent': 'g-agent', 'Ops': 'g-ops',
+  }
+  const groups = new Map()
+  for (const m of modules) {
+    if (!groups.has(m.group)) groups.set(m.group, [])
+    groups.get(m.group).push(m)
+  }
+  let chips = ''
+  for (const [group, list] of groups) {
+    chips += `<div class="fd-group ${groupColors[group] || ''}"><span class="fd-group-name">${esc(group)}</span><div class="fd-chips">`
+    for (const m of list) chips += `<span class="fd-chip">${esc(m.title)}</span>`
+    chips += '</div></div>'
+  }
+  return `<figure class="framework-diagram" aria-label="Artery architecture: built-in modules emit events to the bus, readers subscribe to it">
+  <div class="fd-col fd-left">
+    <div class="fd-label">Built-in modules</div>
+    <div class="fd-modules">${chips}</div>
+  </div>
+  <div class="fd-arrow" aria-hidden="true"><span>emit</span>&rarr;</div>
+  <div class="fd-col fd-mid">
+    <div class="fd-bus">
+      <div class="fd-bus-kicker">the core</div>
+      <div class="fd-bus-title">EVENT BUS</div>
+      <code>artery:&lt;module&gt;:&lt;event&gt;</code>
+      <div class="fd-bus-pulse" aria-hidden="true"></div>
+    </div>
+    <div class="fd-readers">
+      <div class="fd-label">Readers &mdash; anyone can subscribe</div>
+      <div class="fd-reader-row"><span>Diagnostics</span><span>Telescope</span><span>Audit handler</span><span>Metrics</span><span>Your code</span></div>
+    </div>
+  </div>
+  <div class="fd-arrow fd-arrow-rev" aria-hidden="true"><span>read</span>&larr;</div>
+  <div class="fd-col fd-right">
+    <div class="fd-label">Every operation</div>
+    <div class="fd-ops">
+      <span>request</span><span>hit</span><span>miss</span><span>acquired</span><span>blocked</span>
+      <span>evaluated</span><span>decided</span><span>published</span><span>rotated</span><span>step_completed</span>
+      <span>charged</span><span>published</span><span>saved</span><span>tool_called</span>
+    </div>
+    <p class="fd-caption">Events are emitted inside each module when work happens &mdash; not bolted on later.</p>
+  </div>
+</figure>`
+}
+
+// ---------------------------------------------------------------------------
+// Page templates
+// ---------------------------------------------------------------------------
+const FAVICON = 'assets/favicon.svg'
+const OG_IMAGE = `${SITE.url}assets/img/card.png`
+
+function head({ title, description, prefix, extra = '' }) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)}</title>
+<meta name="description" content="${esc(description)}">
+<meta name="theme-color" content="#090909">
+<meta property="og:title" content="${esc(title)}">
+<meta property="og:description" content="${esc(description)}">
+<meta property="og:type" content="website">
+<meta property="og:image" content="${OG_IMAGE}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:url" content="${SITE.url}${prefix}">
+<meta property="og:site_name" content="Artery">
+<meta name="twitter:image" content="${OG_IMAGE}">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="${prefix}${FAVICON}">
+<link rel="stylesheet" href="${prefix}assets/styles.css">
+<script defer src="${prefix}assets/site.js"></script>${extra}
+</head>`
+}
+
+function topbar(prefix, active = '') {
+  const link = (href, label, key) => `<a class="nav-link${active === key ? ' is-active' : ''}" href="${href}">${label}</a>`
+  return `<header class="topbar">
+  <a class="brand" href="${prefix}" aria-label="Artery home">
+    <img class="brand-drop" src="${prefix}assets/img/drop.svg" alt="" width="26" height="26">
+    <span class="brand-word">Artery</span>
+  </a>
+  <nav class="topnav" aria-label="Primary">
+    ${link(prefix + 'docs/start/', 'Docs', 'docs')}
+    ${link(prefix + 'docs/framework/', 'Framework', 'framework')}
+    ${link(prefix + 'docs/events/', 'Events', 'events')}
+    ${link(prefix + 'docs/modules/', 'Modules', 'modules')}
+  </nav>
+  <div class="topbar-right">
+    <button class="search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-trigger-label">Search</span><kbd>/</kbd>
+    </button>
+    <a class="topbar-icon" href="${SITE.repo}" target="_blank" rel="noopener" aria-label="Artery on GitHub" title="GitHub">
+      <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+    </a>
+    <a class="topbar-icon" href="${SITE.discord}" target="_blank" rel="noopener" aria-label="Blood Discord" title="Discord">
+      <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path fill="currentColor" d="M20.32 4.57A19.8 19.8 0 0015.36 3c-.21.38-.46.9-.63 1.31a18.3 18.3 0 00-5.46 0C9.1 3.9 8.85 3.38 8.63 3a19.7 19.7 0 00-4.96 1.57C1.6 8.48.86 12.3 1.23 16.06A19.9 19.9 0 007.3 19.2c.47-.64.89-1.32 1.25-2.03-.69-.26-1.35-.58-1.97-.96l.49-.38a14.2 14.2 0 0012.26 0l.49.38c-.62.38-1.28.7-1.98.96.36.71.78 1.39 1.25 2.03a19.8 19.8 0 006.08-3.14c.43-4.36-.73-8.15-3.05-11.49zM8.3 13.72c-1.18 0-2.15-1.08-2.15-2.41s.95-2.42 2.15-2.42c1.21 0 2.17 1.09 2.15 2.42 0 1.33-.95 2.41-2.15 2.41zm7.4 0c-1.18 0-2.15-1.08-2.15-2.41s.95-2.42 2.15-2.42c1.21 0 2.17 1.09 2.15 2.42 0 1.33-.94 2.41-2.15 2.41z"/></svg>
+    </a>
+    <button class="menu-btn" type="button" data-menu-toggle aria-label="Open documentation menu" aria-expanded="false">
+      <span></span><span></span><span></span>
+    </button>
+  </div>
+</header>`
+}
+
+function sidebar(prefix, currentSlug) {
+  let html = `<nav class="sidebar-nav" aria-label="Documentation">`
+  for (const s of sections) {
+    html += `<div class="nav-section"><div class="nav-section-title">${esc(s.name)}</div><ul>`
+    for (const it of s.items) {
+      const active = it.slug === currentSlug
+      html += `<li><a class="${active ? 'is-active' : ''}" href="${prefix}${it.urlFromRoot}"${active ? ' aria-current="page"' : ''}>${esc(it.title)}</a></li>`
+    }
+    if (s.modules) {
+      const groups = new Map()
+      for (const m of s.modules) {
+        const g = m.module.group
+        if (!groups.has(g)) groups.set(g, [])
+        groups.get(g).push(m)
+      }
+      for (const [group, list] of groups) {
+        html += `<li class="nav-sub-title">${esc(group)}</li>`
+        for (const m of list) {
+          const active = m.slug === currentSlug
+          html += `<li class="nav-sub"><a class="${active ? 'is-active' : ''}" href="${prefix}${m.urlFromRoot}"${active ? ' aria-current="page"' : ''}>${esc(m.title)}</a></li>`
+        }
+      }
+    }
+    html += `</ul></div>`
+  }
+  html += `</nav>`
+  return html
+}
+
+function pager(prefix, currentSlug) {
+  const idx = orderedPages.findIndex((p) => p.slug === currentSlug)
+  const prev = idx > 0 ? orderedPages[idx - 1] : null
+  const next = idx >= 0 && idx < orderedPages.length - 1 ? orderedPages[idx + 1] : null
+  return `<nav class="pager" aria-label="Pages">
+    ${prev ? `<a class="pager-prev" href="${prefix}${prev.urlFromRoot}"><span class="pager-dir">&larr; Previous</span><span class="pager-title">${esc(prev.title)}</span></a>` : '<span></span>'}
+    ${next ? `<a class="pager-next" href="${prefix}${next.urlFromRoot}"><span class="pager-dir">Next &rarr;</span><span class="pager-title">${esc(next.title)}</span></a>` : '<span></span>'}
+  </nav>`
+}
+
+function footer(prefix, isDocs) {
+  return `<footer class="site-footer${isDocs ? ' site-footer-docs' : ''}">
+  <div class="footer-brand">
+    <img src="${prefix}assets/img/drop.svg" alt="" width="22" height="22">
+    <span>Artery</span>
+    <span class="footer-dot">&middot;</span>
+    <span class="footer-muted">the framework for <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood</a> &mdash; built in, not bolted on. Every action emits an event on <code>artery:&lt;module&gt;:&lt;event&gt;</code>; anyone can read them.</span>
+  </div>
+  <div class="footer-links">
+    <a href="${SITE.repo}" target="_blank" rel="noopener">Artery source</a>
+    <a href="${SITE.github}" target="_blank" rel="noopener">Blood on GitHub</a>
+    <a href="${SITE.discord}" target="_blank" rel="noopener">Discord</a>
+    <a href="https://blood-lang.org/" target="_blank" rel="noopener">blood-lang.org</a>
+  </div>
+</footer>`
+}
+
+function docsTemplate(page, rendered) {
+  const prefix = prefixFor(page.dirs)
+  const isMod = page.kind === 'module'
+  const modBanner = isMod
+    ? `<div class="module-banner"><span class="badge badge-red">Built-in module</span><a href="${hrefBetween(page, 'modules')}">All modules</a><span class="ns">${esc(page.module.ns)}</span></div>`
+    : ''
+  const tocHtml = rendered.toc.length
+    ? `<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul>${rendered.toc.map((t) => `<li class="toc-l${t.level}"><a href="#${t.id}">${esc(t.text)}</a></li>`).join('')}</ul></aside>`
+    : `<aside class="toc" aria-hidden="true"></aside>`
+  const editUrl = `${SITE.repo}/blob/main/${page.file}`
+  const body = `${topbar(prefix, page.slug === 'framework' ? 'framework' : page.slug === 'events' ? 'events' : page.slug === 'modules' ? 'modules' : 'docs')}
+<a class="skip" href="#content">Skip to content</a>
+<div class="docs-shell">
+  <div class="sidebar-backdrop" data-menu-close></div>
+  <aside class="sidebar" id="sidebar" aria-label="Docs navigation">
+    ${sidebar(prefix, page.slug)}
+    <div class="sidebar-foot"><span class="badge badge-red">pre-alpha</span><span>toolchain 0.0.19</span></div>
+  </aside>
+  <main class="doc" id="content">
+    <div class="doc-crumbs"><span>${esc(page.section)}</span><span class="sep">/</span><span>${esc(page.title)}</span></div>
+    ${modBanner}
+    <article class="prose">
+      <h1>${esc(rendered.title)}</h1>
+      ${rendered.html}
+    </article>
+    <div class="doc-actions">
+      <a class="edit-link" href="${editUrl}" target="_blank" rel="noopener">Edit this page on GitHub</a>
+    </div>
+    ${pager(prefix, page.slug)}
+    ${footer(prefix, true)}
+  </main>
+  ${tocHtml}
+</div>
+<div class="search-modal" data-search-modal hidden>
+  <div class="search-panel" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M6.5 1a5.5 5.5 0 104.05 9.02l3.72 3.71.97-.97-3.71-3.72A5.5 5.5 0 006.5 1zm0 1.4a4.1 4.1 0 110 8.2 4.1 4.1 0 010-8.2z"/></svg>
+      <input type="search" placeholder="Search the docs&hellip;" data-search-input autocomplete="off" spellcheck="false" aria-label="Search the docs">
+      <kbd>esc</kbd>
+    </div>
+    <div class="search-results" data-search-results></div>
+  </div>
+</div>`
+  return `${head({ title: `${page.title} — Artery`, description: page.blurb || SITE.description, prefix })}<body class="docs" data-root="${prefix}">
+${body}
+</body>
+</html>`
+}
+
+// ---------------------------------------------------------------------------
+// Landing page
+// ---------------------------------------------------------------------------
+function statCard(value, unit, label, sub) {
+  return `<div class="stat-card reveal"><div class="stat-value">${value}${unit ? `<span class="stat-unit">${unit}</span>` : ''}</div><div class="stat-label">${label}</div><div class="stat-sub">${sub}</div></div>`
+}
+
+function featureCard(title, tag, body, code, extraClass = '') {
+  const codeHtml = code ? codeBlock(code.code, code.lang || 'blood') : ''
+  return `<article class="feat-card reveal ${extraClass}">
+    <div class="feat-top"><span class="feat-tag">${esc(tag)}</span><h3>${esc(title)}</h3></div>
+    <div class="feat-body">${body}</div>
+    ${codeHtml}
+  </article>`
+}
+
+function landingHtml() {
+  const prefix = ''
+  const moduleChips = modules
+    .map((m) => `<a class="mod-chip" href="docs/modules/${m.id}/" data-module="${m.id}">${esc(m.title)}</a>`)
+    .join('')
+  const totalEvents = catalog.modules.reduce((a, m) => a + m.events.length, 0)
+
+  const docCards = [
+    ['Getting started', 'Install Blood, clone Artery, and run the whole test suite in one go.', 'docs/start/'],
+    ['What is Artery?', 'The framework for Blood: what ships built in, and the three rules every module follows.', 'docs/framework/'],
+    ['Events', 'Everything Artery does emits an event. Anyone who wants to can read them.', 'docs/events/'],
+    ['Built-in modules', `All ${modules.length} modules that ship inside the framework, from cache to durable workflows.`, 'docs/modules/'],
+    ['Lock', 'The smallest complete module: named mutexes and leases with TTL and ownership tokens.', 'docs/modules/lock/'],
+    ['Telescope', 'Entries, sampling, redaction, fingerprints and alerts — a reader on the same bus as everyone else.', 'docs/modules/telescope/'],
+  ]
+    .map(([t, d, href]) => `<a class="doc-card reveal" href="${href}"><span class="doc-card-arrow" aria-hidden="true">&nearr;</span><h3>${esc(t)}</h3><p>${esc(d)}</p></a>`)
+    .join('')
+
+  const body = `${topbar(prefix, '')}
+
+<main id="main">
+<section class="hero" aria-labelledby="hero-title">
+  <div class="hero-bg" aria-hidden="true">
+    <div class="hero-glow"></div>
+    <div class="hero-scan"></div>
+    <div class="hero-grid"></div>
+  </div>
+  <div class="hero-inner">
+    <div class="hero-copy">
+      <div class="hero-kicker"><span class="pulse-dot"></span> early pre-alpha <span class="sep">/</span> toolchain 0.0.19 <span class="sep">/</span> 2027: the year of the blood</div>
+      <h1 class="hero-title" id="hero-title"><span class="hero-title-text" data-text="ARTERY">ARTERY</span></h1>
+      <p class="hero-tagline">the <em>framework</em> for Blood. Every action <span class="uline">emits an event</span>.</p>
+      <p class="hero-meta">${modules.length} modules built in <span>&middot;</span> one event bus <span>&middot;</span> anyone can read them <span>&middot;</span> written in Blood</p>
+      <div class="hero-cta">
+        <a class="btn btn-red" href="docs/framework/">Explore the framework <span aria-hidden="true">&rarr;</span></a>
+        <a class="btn btn-ghost" href="docs/start/">Read the docs</a>
+        <a class="btn btn-ghost" href="${SITE.repo}" target="_blank" rel="noopener">GitHub</a>
+      </div>
+      <div class="install-box">
+        <span class="install-prompt" aria-hidden="true">$</span>
+        <code>git clone https://github.com/DavideCarvalho/artery.git &amp;&amp; cd artery</code>
+        <button class="copy-btn copy-btn-inline" type="button" data-copy-text="git clone https://github.com/DavideCarvalho/artery.git && cd artery" aria-label="Copy clone command">copy</button>
+      </div>
+      <div class="hero-note">needs the Blood toolchain: <code>curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &amp;&amp; sh install.sh</code></div>
+    </div>
+    <div class="hero-art" aria-hidden="true">
+      <div class="hero-stage">
+        <div class="hero-ring hero-ring-a"></div>
+        <div class="hero-ring hero-ring-b"></div>
+        <div class="hero-year"><span>2027</span><small>the year of the blood</small></div>
+        <img class="hero-mascot" src="assets/img/mascot.svg" alt="" width="360" height="420">
+        <a class="hero-vhs" href="#reel" aria-label="Skip to the 2027 reel">PLAY &nbsp;&#9654;</a>
+        <div class="hero-rec"><span class="rec-dot"></span> REC</div>
+      </div>
+    </div>
+  </div>
+  <div class="hero-eventbar" aria-label="Live Artery events">
+    <div class="eventbar-head"><span class="ev-dot"></span><span>artery bus</span><span class="ev-sep">/</span><span>artery:&lt;module&gt;:&lt;event&gt;</span><span class="ev-sep">/</span><span data-event-counter>0 events read</span></div>
+    <div class="eventbar-feed" data-hero-feed aria-hidden="true"></div>
+  </div>
+</section>
+
+<div class="ticker" aria-hidden="true">
+  <div class="ticker-track">
+    ${'<span>built in, not bolted on</span><span class="t-star">&#10022;</span><span>25 modules</span><span class="t-star">&#10022;</span><span>one event bus</span><span class="t-star">&#10022;</span><span>every action emits an event</span><span class="t-star">&#10022;</span><span>anyone can read them</span><span class="t-star">&#10022;</span><span>artery:&lt;module&gt;:&lt;event&gt;</span><span class="t-star">&#10022;</span><span>written in Blood</span><span class="t-star">&#10022;</span><span>deterministic cores</span><span class="t-star">&#10022;</span>'.repeat(3)}
+  </div>
+</div>
+
+<section class="section section-framework" id="framework">
+  <div class="section-head reveal">
+    <span class="section-kicker">01 / the framework</span>
+    <h2>Built-in, <em>not bolted on.</em></h2>
+    <p>Artery is the framework for Blood. No plugin hunt, no glue packages: cache, locks, rate limits, sessions, flags, authorization, config, durable workflows, payments, media, CMS, collaboration and agents are part of the framework — and every action emits an event <strong>anyone can read</strong>.</p>
+  </div>
+  <div class="fw-rules reveal">
+    <div class="fw-rule"><span class="fw-num">01</span><h3>Events are the core</h3><p>Every module publishes typed events on one bus, right from its own code path. A cache hit, a lock taken, a route matched, a policy decision, a workflow step — all of it goes on the wire as <code>artery:&lt;module&gt;:&lt;event&gt;</code>.</p></div>
+    <div class="fw-rule"><span class="fw-num">02</span><h3>Anyone can read them</h3><p>There is no privileged observer. Diagnostics, Telescope, your audit log, a metrics exporter and a test double are all just <code>Handler</code>s subscribing to the same bus, with the same envelope and filters.</p></div>
+    <div class="fw-rule"><span class="fw-num">03</span><h3>Deterministic by construction</h3><p>Synchronous cores, explicit <code>now_ms: u64</code> clocks, caller-supplied randomness and in-memory stores behind traits. The same inputs produce the same events, every time.</p></div>
+  </div>
+
+  <div class="reveal">${frameworkDiagramHtml()}</div>
+
+  <div class="fw-explorer reveal" data-explorer>
+    <div class="fw-explorer-head">
+      <div>
+        <span class="panel-kicker">read the stream</span>
+        <h3>Pick a module. Watch it talk.</h3>
+      </div>
+      <div class="fw-explorer-stat"><strong>${totalEvents}</strong><span>events across ${catalog.modules.length} event namespaces</span></div>
+    </div>
+    <div class="fw-explorer-grid">
+      <div class="fw-module-list" data-explorer-list role="tablist" aria-label="Artery modules"></div>
+      <div class="fw-terminal">
+        <div class="term-head"><span class="term-dots"><i></i><i></i><i></i></span><span class="term-title" data-explorer-title>artery &middot; event bus</span><button class="copy-btn" type="button" data-explorer-copy>copy code</button></div>
+        <div class="term-feed" data-explorer-feed></div>
+        <pre class="term-code" data-explorer-code></pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="fw-modules-strip reveal">
+    <div class="fw-strip-head"><h3>${modules.length} modules ship inside Artery</h3><a href="docs/modules/">Read the reference <span aria-hidden="true">&rarr;</span></a></div>
+    <div class="mod-chips">${moduleChips}</div>
+  </div>
+</section>
+
+<section class="section section-features" id="features">
+  <div class="section-head reveal">
+    <span class="section-kicker">02 / events, built in</span>
+    <h2>Every action emits an event. <em>Anyone can read them.</em></h2>
+    <p>The event bus is not a plugin you switch on. It is Artery's nervous system: one envelope, one wire format, static dispatch, explicit time — and no privileged observer.</p>
+  </div>
+  <div class="feat-grid">
+    ${featureCard('One bus, every module', 'artery:<module>:<event>', 'Each module is the producer. A cache hit, a lock lease, a matched route, a policy decision, a workflow step: the event is emitted inside the module when the work happens, with a typed payload and an explicit timestamp.', { code: `let mut bus: Bus<Audit> = Bus.new<Audit>()\nlet _ = bus.subscribe_lib("cache", Audit.new())\n\n// inside the built-in cache module\nlet report = bus.emit("cache", "hit",\n    Payload.Text("key=orders:42"), trace_id, now_ms)` })}
+    ${featureCard('Subscribe to what you care about', 'Handler', 'A reader implements one method. Subscribe by module, by event, by phase, by exact channel or to everything. Dispatch is static and a failing reader is counted in <code>BusStats.handler_errors</code> — never thrown into the emitter.', { code: `impl Handler for Alerts {\n    fn on_event(mut h: Alerts, e: DiagnosticEvent) -> () fails { HandlerError } {\n        if e.lib == "limiter" && e.event == "blocked" {\n            h.blocked += 1\n        }\n    }\n}\n\nlet _ = bus.subscribe_event("blocked", Alerts.new())\nlet _ = bus.subscribe_channel("artery:lock:conflict", Alerts.new())` })}
+    ${featureCard('Spans for anything with a duration', 'start / finish / error', 'Start a span when work begins, finish it with the result or fail it with the error. Each span carries a <code>span_id</code> and shares the <code>trace_id</code> of everything else in the same piece of work.', { code: `let span = bus.start_span("durable", "run",\n    Payload.Text(run_id), trace_id, now_ms)\n// ... do the work ...\nlet report = span.finish_with(mut bus, now_ms + 12,\n    Payload.Text("ok"))` })}
+    ${featureCard('Record now, replay later', 'Relay', 'A <code>Relay</code> is just another <code>Handler</code>: it records envelopes instead of reacting to them. Publish or replay them into another bus without altering <code>ts</code>, <code>payload</code>, <code>trace_id</code>, <code>duration_ms</code>, <code>span_id</code> or <code>phase</code>.', { code: `let mut relay: Bus<Relay> = Bus.new<Relay>()\nlet _ = relay.subscribe_all(Relay.all())\n// ... later ...\nlet events = relay.take_handler(sub).events\nbus.replay(events)` })}
+    ${featureCard('Deterministic cores, explicit inputs', 'now_ms: u64', 'Time arrives as <code>now_ms: u64</code>. Randomness, ids and seeds come from the caller, and state lives in in-memory stores behind traits. Replace the clock and the same inputs produce the same events — in tests and everywhere else.', { code: `// no hidden clock: the caller passes time in\nlet report = bus.emit("limiter", "blocked",\n    Payload.Text("key=ip:1.2.3.4"), trace_id, now_ms)\n\n// the reader saw exactly the event that was emitted\nassert report.delivered == 1` })}
+    ${featureCard('Readers are built in too', 'diagnostics · telescope', 'Diagnostics is the bus itself. Telescope keeps entries, samples by rate, redacts secrets and raises alerts. Telescope server ingests centrally. Durable, authorization and agent governance consume the same stream — and your audit trail sits beside them.', { code: `let mut bus: Bus<Metrics> = Bus.new<Metrics>()\nlet _ = bus.subscribe_all(TelescopeFeed.new())\nlet _ = bus.subscribe_event("denied", AuthzAudit.new())\nlet _ = bus.subscribe_lib("payments", Ledger.new())` })}
+  </div>
+</section>
+
+<section class="section-cinema" id="reel" aria-labelledby="cinema-title">
+  <div class="cinema-bg" aria-hidden="true"></div>
+  <div class="cinema-inner">
+    <div class="cinema-kicker reveal">built in, not bolted on</div>
+    <p class="cinema-line cinema-serif reveal" id="cinema-title">2027 <span class="cinema-dash">&mdash;</span> <em>the year of the</em></p>
+    <p class="cinema-blood reveal" data-text="BLOOD">BLOOD</p>
+    <div class="cinema-cols reveal">
+      <div><span>${modules.length} MODULES</span><span>BUILT IN, NOT BOLTED ON</span></div>
+      <div><span>${totalEvents} EVENTS</span><span>${catalog.modules.length} EVENT NAMESPACES</span></div>
+      <div><span>ONE BUS</span><span>ANYONE CAN READ IT</span></div>
+    </div>
+  </div>
+</section>
+
+<section class="section section-docs" id="docs">
+  <div class="section-head reveal">
+    <span class="section-kicker">03 / read the docs</span>
+    <h2>One framework. <em>Every module documented.</em></h2>
+    <p>From your first <code>git clone</code> to the full event catalog: the docs cover Artery's rules, the bus every module speaks, and the reference for all ${modules.length} built-in modules.</p>
+  </div>
+  <div class="doc-cards">${docCards}</div>
+  <div class="cta-final reveal">
+    <div class="cta-copy">
+      <span class="section-kicker">start now</span>
+      <h2>Open a terminal.<br><em>Say hello to Artery.</em></h2>
+      <div class="cta-install">
+        <pre><code><span class="c-prompt">$</span> git clone https://github.com/DavideCarvalho/artery.git &amp;&amp; cd artery
+<span class="c-prompt">$</span> blood test</code></pre>
+        <button class="copy-btn" type="button" data-copy-text="git clone https://github.com/DavideCarvalho/artery.git && cd artery && blood test" aria-label="Copy quickstart command">copy</button>
+      </div>
+      <div class="hero-cta">
+        <a class="btn btn-red" href="docs/start/">Getting started <span aria-hidden="true">&rarr;</span></a>
+        <a class="btn btn-ghost" href="docs/events/">Read about events</a>
+      </div>
+    </div>
+    <div class="cta-art" aria-hidden="true">
+      <img src="assets/img/mascot.svg" alt="" width="260" height="300">
+    </div>
+  </div>
+</section>
+</main>
+
+${footer(prefix, false)}
+<script>window.__EVENTS__ = ${JSON.stringify({ modules: catalog.modules.map((m) => ({ id: m.id, title: m.title, ns: m.ns, events: m.events })) }).replace(/</g, '\\u003c')};</script>
+<div class="search-modal" data-search-modal hidden>
+  <div class="search-panel" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M6.5 1a5.5 5.5 0 104.05 9.02l3.72 3.71.97-.97-3.71-3.72A5.5 5.5 0 006.5 1zm0 1.4a4.1 4.1 0 110 8.2 4.1 4.1 0 010-8.2z"/></svg>
+      <input type="search" placeholder="Search the docs&hellip;" data-search-input autocomplete="off" spellcheck="false" aria-label="Search the docs">
+      <kbd>esc</kbd>
+    </div>
+    <div class="search-results" data-search-results></div>
+  </div>
+</div>
+`
+  return `${head({ title: SITE.title, description: SITE.description, prefix })}<body class="landing" data-root="./">
+<a class="skip" href="#main">Skip to content</a>
+${body}
+</body>
+</html>`
+}
+
+// ---------------------------------------------------------------------------
+// Build
+// ---------------------------------------------------------------------------
+rmSync(OUT, { recursive: true, force: true })
+mkdirSync(join(OUT, 'assets'), { recursive: true })
+cpSync(join(ROOT, 'assets'), join(OUT, 'assets'), { recursive: true })
+
+const searchIndex = []
+const pageMakers = {
+  EVENT_CATALOG: () => eventCatalogHtml(),
+  MODULE_INDEX: (page) => moduleIndexHtml(page),
+  MODULE_GROUPS: (page) => moduleGroupsHtml(page),
+  FRAMEWORK_DIAGRAM: () => frameworkDiagramHtml(),
+}
+
+for (const page of pages) {
+  const src = join(ROOT, page.file)
+  if (!existsSync(src)) {
+    console.warn('skipping missing content:', page.file)
+    continue
+  }
+  const md = readFileSync(src, 'utf8')
+  const rendered = renderMarkdown(md, page, {
+    title: page.title,
+    markers: {
+      EVENT_CATALOG: pageMakers.EVENT_CATALOG,
+      MODULE_INDEX: () => pageMakers.MODULE_INDEX(page),
+      MODULE_GROUPS: () => pageMakers.MODULE_GROUPS(page),
+      FRAMEWORK_DIAGRAM: pageMakers.FRAMEWORK_DIAGRAM,
+    },
+  })
+  const html = docsTemplate(page, rendered)
+  const outDir = join(OUT, ...page.dirs)
+  mkdirSync(outDir, { recursive: true })
+  writeFileSync(join(outDir, 'index.html'), html)
+  searchIndex.push({
+    slug: page.slug,
+    url: page.urlFromRoot,
+    title: page.title,
+    section: page.section,
+    blurb: page.blurb || '',
+    headings: rendered.toc.map((t) => t.text),
+    text: rendered.plain.slice(0, 3000),
+  })
+}
+
+// docs index redirects to /docs/start/
+mkdirSync(join(OUT, 'docs'), { recursive: true })
+writeFileSync(
+  join(OUT, 'docs', 'index.html'),
+  `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=start/"><link rel="canonical" href="start/"><title>Artery docs</title></head><body><p>Redirecting to <a href="start/">Getting started</a>&hellip;</p></body></html>`
+)
+
+// landing page
+writeFileSync(join(OUT, 'index.html'), landingHtml())
+
+// 404
+writeFileSync(
+  join(OUT, '404.html'),
+  `${head({ title: '404 — Artery', description: 'Lost in the bloodstream.', prefix: '' })}<body class="docs" data-root="">
+${topbar('./', '')}
+<main class="notfound">
+  <div class="nf-code">404</div>
+  <h1>Dead end in the bloodstream.</h1>
+  <p>That page is not here. Try the docs, or search them with <kbd>/</kbd>.</p>
+  <div class="hero-cta"><a class="btn btn-red" href="docs/start/">Getting started</a><a class="btn btn-ghost" href="docs/">Documentation</a></div>
+</main>
+${footer('./', true)}
+<div class="search-modal" data-search-modal hidden><div class="search-panel" role="dialog" aria-modal="true" aria-label="Search documentation"><div class="search-input-row"><input type="search" placeholder="Search the docs&hellip;" data-search-input aria-label="Search the docs"><kbd>esc</kbd></div><div class="search-results" data-search-results></div></div></div>
+</body></html>`
+)
+
+// client assets: search index + sitemap + llms.txt
+writeFileSync(join(OUT, 'assets', 'search-index.js'), `window.__SEARCH_INDEX__ = ${JSON.stringify(searchIndex)};\n`)
+const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${orderedPages
+  .filter((p) => existsSync(join(ROOT, p.file)))
+  .map((p) => `  <url><loc>${SITE.url}${p.urlFromRoot}</loc></url>`)
+  .join('\n')}\n</urlset>\n`
+writeFileSync(join(OUT, 'sitemap.xml'), sitemap)
+writeFileSync(
+  join(OUT, 'llms.txt'),
+  `# Artery\n\n> Artery is the framework for Blood (blood-lang.org): 25 modules built in — cache, locks, rate limits, sessions, HTTP, flags, authorization, durable workflows, payments, media, CMS, collaboration, agents and more.\n\nEverything is built into the framework: every action emits an event on \`artery:<module>:<event>\` (and \`:start\` / \`:end\` / \`:error\` for spans), and anyone who wants to can read them.\n\n## Pages\n\n${orderedPages
+    .filter((p) => existsSync(join(ROOT, p.file)))
+    .map((p) => `- [${p.title}](./${p.urlFromRoot}): ${p.blurb || ''}`)
+    .join('\n')}\n`
+)
+writeFileSync(join(OUT, '.nojekyll'), '')
+
+console.log(`built ${pages.filter((p) => existsSync(join(ROOT, p.file))).length} docs pages, ${modules.length} modules, ${catalog.modules.length} event namespaces -> site/dist/`)

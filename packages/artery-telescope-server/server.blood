@@ -1,0 +1,1422 @@
+namespace artery.telescope.server
+
+// ---------------------------------------------------------------------------
+// Constants and wire contract
+// ---------------------------------------------------------------------------
+
+pub const TYPE_REQUEST: str = "request"
+pub const TYPE_DIAGNOSTIC: str = "diagnostic"
+pub const TYPE_QUERY: str = "query"
+pub const TYPE_JOB: str = "job"
+pub const TYPE_EXCEPTION: str = "exception"
+pub const TYPE_MAIL: str = "mail"
+pub const TYPE_CACHE: str = "cache"
+pub const TYPE_REDIS: str = "redis"
+pub const TYPE_EVENT: str = "event"
+pub const TYPE_LOG: str = "log"
+pub const TYPE_HTTP_CLIENT: str = "http-client"
+pub const TYPE_PROFILE: str = "profile"
+pub const TYPE_SCHEDULED_TASK: str = "scheduled_task"
+pub const TYPE_CLIENT_EXCEPTION: str = "client_exception"
+pub const TYPE_CPU_PROFILE: str = "cpu_profile"
+pub const TYPE_SPAN: str = "span"
+
+pub const DEFAULT_MAX_ENTRIES: u64 = 1000
+pub const MAX_FUTURE_SKEW_MS: u64 = 300000
+pub const DEFAULT_LIST_PAGE_SIZE: u64 = 50
+pub const MAX_LIST_PAGE_SIZE: u64 = 500
+
+/// The default route prefix of a telescope server.
+pub const DEFAULT_INGEST_PATH: str = "/_telescope/v1"
+/// The ingest wire format version.
+pub const WIRE_VERSION: u64 = 1
+/// The resource URN a telescope server answers for (the token's `aud`).
+pub const TELESCOPE_RESOURCE: str = "urn:artery:telescope"
+/// The capability a token needs to send entries.
+pub const INGEST_CAPABILITY: str = "telescope:ingest"
+/// The wildcard telescope capability.
+pub const TELESCOPE_WILDCARD: str = "telescope:*"
+/// The header naming the sender's app (advisory: the token decides).
+pub const APP_HEADER: str = "x-telescope-app"
+
+// ---------------------------------------------------------------------------
+// Entry and store (self-contained core mirror of artery.telescope)
+// ---------------------------------------------------------------------------
+
+pub fn is_exception_type(entry_type: str) -> bool {
+    entry_type == TYPE_EXCEPTION || entry_type == TYPE_CLIENT_EXCEPTION
+}
+
+pub fn is_batch_origin(value: str) -> bool {
+    value == "http" || value == "queue" || value == "schedule" || value == "cli" || value == "manual"
+}
+
+pub struct Entry {
+    pub id: str
+    pub entry_type: str
+    pub family_hash: Option<str>
+    pub content: str
+    pub tags: Vec<str>
+    pub sequence: u64
+    pub duration_ms: Option<u64>
+    pub origin: str
+    pub trace_id: Option<str>
+    pub created_at: u64
+}
+
+pub struct RecordInput {
+    pub entry_type: str
+    pub content: str = "null"
+    pub family_hash: Option<str> = .None
+    pub tags: Vec<str> = []
+    pub duration_ms: Option<u64> = .None
+    pub trace_id: Option<str> = .None
+    pub origin: Option<str> = .None
+    pub created_at: Option<u64> = .None
+    pub id: Option<str> = .None
+}
+
+pub struct EntryFilter {
+    pub entry_type: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub any_tags: Option<Vec<str>> = .None
+    pub family_hash: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub trace_ids: Option<Vec<str>> = .None
+    pub before: Option<u64> = .None
+    pub after: Option<u64> = .None
+    pub search: Option<str> = .None
+    pub page: u64 = 1
+    pub size: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct PageMeta {
+    pub page: u64
+    pub size: u64
+    pub count: u64
+    pub has_more: bool
+}
+
+pub struct EntryPage {
+    pub data: Vec<Entry>
+    pub meta: PageMeta
+}
+
+pub struct CountBucket {
+    pub key: str
+    pub count: u64
+}
+
+struct RankedBucket {
+    key: str
+    count: u64
+}
+
+pub fn is_valid_entry_id(value: str) -> bool {
+    if value.len() == 0 || value.len() > 255 { return false }
+    for i in 0..value.len() {
+        let ch: u8 = value.byte(i)
+        if ch < 33 || ch > 126 { return false }
+    }
+    true
+}
+
+pub fn resolve_created_at(value: Option<u64>, now_ms: u64) -> u64 {
+    match value {
+        .Some(at) => {
+            if at > now_ms && at - now_ms > MAX_FUTURE_SKEW_MS { now_ms } else { at }
+        }
+        .None => now_ms
+    }
+}
+
+pub fn resolve_origin(value: Option<str>) -> str {
+    match value {
+        .Some(v) => if is_batch_origin(v) { v.clone() } else { "manual" },
+        .None => "manual"
+    }
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' { b.push_byte(ch + 32) } else { b.push_byte(ch) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn matches_search(e: Entry, needle_lower: str) -> bool {
+    for tag in e.tags {
+        if lower_ascii(tag).contains(needle_lower) { return true }
+    }
+    lower_ascii(e.content).contains(needle_lower)
+}
+
+priv fn entry_matches(e: Entry, filter: EntryFilter, search_lower: Option<str>) -> bool {
+    if filter.entry_type is .Some(want) {
+        if e.entry_type != want { return false }
+    }
+    if filter.tag is .Some(want_tag) {
+        if !e.tags.contains(want_tag.clone()) { return false }
+    }
+    if filter.any_tags is .Some(want_tags) {
+        let hit = for tag in e.tags {
+            if want_tags.contains(tag) {
+                break true
+            }
+        } else { false }
+        if !hit { return false }
+    }
+    if filter.family_hash is .Some(want_family) {
+        match e.family_hash {
+            .Some(have) => if have != want_family { return false },
+            .None => return false
+        }
+    }
+    if filter.trace_id is .Some(want_trace) {
+        match e.trace_id {
+            .Some(have) => if have != want_trace { return false },
+            .None => return false
+        }
+    }
+    if filter.trace_ids is .Some(want_traces) {
+        match e.trace_id {
+            .Some(have) => if !want_traces.contains(have) { return false },
+            .None => return false
+        }
+    }
+    if filter.before is .Some(bound) {
+        if !(e.created_at < bound) { return false }
+    }
+    if filter.after is .Some(bound) {
+        if !(e.created_at > bound) { return false }
+    }
+    if search_lower is .Some(needle) {
+        if !matches_search(e, needle) { return false }
+    }
+    true
+}
+
+/// Bounded in-process ring-buffer store mirroring `InMemoryTelescopeStore`.
+pub struct MemoryStore {
+    entries: Vec<Entry>
+    max_entries: u64
+    next_sequence: u64
+}
+
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore.with_cap(DEFAULT_MAX_ENTRIES)
+}
+
+pub fn MemoryStore.with_cap(max_entries: u64) -> MemoryStore {
+    let cap: u64 = if max_entries == 0 { DEFAULT_MAX_ENTRIES } else { max_entries }
+    MemoryStore { entries: [], max_entries: cap, next_sequence: 0 }
+}
+
+pub fn MemoryStore.cap(store: MemoryStore) -> u64 {
+    store.max_entries
+}
+
+priv fn store_has_id(store: MemoryStore, id: str) -> bool {
+    for e in store.entries {
+        if e.id == id { return true }
+    }
+    false
+}
+
+priv fn store_generated_id(store: MemoryStore, sequence: u64, created_at: u64) -> str {
+    let base = "tel-${created_at}-${sequence}"
+    if !store_has_id(store, base) { return base }
+    loop (n: u64 = 0) {
+        let candidate = "${base}-${n}"
+        if !store_has_id(store, candidate) { break candidate }
+        continue(n + 1)
+    }
+}
+
+pub fn MemoryStore.record(mut store: MemoryStore, input: RecordInput, now_ms: u64) -> Entry {
+    let explicit_id: Option<str> = match input.id.clone() {
+        .Some(given) => {
+            if is_valid_entry_id(given) {
+                if store.get(given) is .Some(existing) {
+                    return existing
+                }
+                .Some(given.clone())
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+    let created_at = resolve_created_at(input.created_at, now_ms)
+    let seq = store.next_sequence
+    let id = match explicit_id {
+        .Some(given) => given,
+        .None => store_generated_id(store, seq, created_at)
+    }
+    let entry = Entry {
+        id
+        entry_type: input.entry_type.clone()
+        family_hash: input.family_hash.clone()
+        content: input.content.clone()
+        tags: input.tags.clone()
+        sequence: seq
+        duration_ms: input.duration_ms
+        origin: resolve_origin(input.origin)
+        trace_id: input.trace_id.clone()
+        created_at
+    }
+    let idx: u64 = store.entries.len()
+    for i in 0..store.entries.len() {
+        if store.entries[i].created_at > created_at {
+            idx = i
+            break
+        }
+    }
+    store.next_sequence += 1
+    store.entries.insert(idx, entry.clone()) ?? ()
+    if store.entries.len() > store.max_entries {
+        let excess: u64 = store.entries.len() - store.max_entries
+        store.entries.drop_front(excess)
+    }
+    entry
+}
+
+pub fn MemoryStore.get(store: MemoryStore, id: str) -> Option<Entry> {
+    for e in store.entries {
+        if e.id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+pub fn MemoryStore.find(store: MemoryStore, id: str) -> Option<Entry> {
+    store.get(id)
+}
+
+pub fn MemoryStore.contains(store: MemoryStore, id: str) -> bool {
+    store_has_id(store, id)
+}
+
+pub fn MemoryStore.list(store: MemoryStore, filter: EntryFilter) -> Vec<Entry> {
+    let results: Vec<Entry> = []
+    let search_lower: Option<str> = match filter.search.clone() {
+        .Some(s) => .Some(lower_ascii(s)),
+        .None => .None
+    }
+    let size: Option<u64> = match filter.size {
+        .Some(s) if s > 0 => .Some(s),
+        _ => .None
+    }
+    let resolved_page: u64 = if filter.page == 0 { 1 } else { filter.page }
+    let to_skip: u64 = match size {
+        .Some(s) => (resolved_page - 1) * s,
+        .None => 0
+    }
+    let skip_left = to_skip
+    let n: u64 = store.entries.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let entry = store.entries[i]
+        if !entry_matches(entry, filter, search_lower) { continue }
+        if skip_left > 0 {
+            skip_left -= 1
+            continue
+        }
+        results.push(entry.clone())
+        if size is .Some(s) && results.len() >= s { break }
+    }
+    results
+}
+
+priv fn collect_matches(store: MemoryStore, filter: EntryFilter) -> Vec<Entry> {
+    let results: Vec<Entry> = []
+    let search_lower: Option<str> = match filter.search.clone() {
+        .Some(s) => .Some(lower_ascii(s)),
+        .None => .None
+    }
+    let n: u64 = store.entries.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let entry = store.entries[i]
+        if entry_matches(entry, filter, search_lower) {
+            results.push(entry.clone())
+        }
+    }
+    results
+}
+
+pub fn MemoryStore.list_page(store: MemoryStore, filter: EntryFilter) -> EntryPage {
+    let page: u64 = if filter.page == 0 { 1 } else { filter.page }
+    let raw_size: u64 = match filter.size {
+        .Some(s) if s > 0 => s,
+        _ => DEFAULT_LIST_PAGE_SIZE
+    }
+    let size: u64 = if raw_size > MAX_LIST_PAGE_SIZE { MAX_LIST_PAGE_SIZE } else { raw_size }
+    let all = collect_matches(store, filter)
+    let total: u64 = all.len()
+    let offset: u64 = (page - 1) * size
+    let data: Vec<Entry> = []
+    if offset < total {
+        let end: u64 = if offset + size < total { offset + size } else { total }
+        for i in offset..end {
+            data.push(all[i].clone())
+        }
+    }
+    let count: u64 = data.len()
+    let has_more: bool = offset + count < total
+    EntryPage { data, meta: PageMeta { page, size, count, has_more } }
+}
+
+pub fn MemoryStore.by_trace(store: MemoryStore, trace_id: str) -> Vec<Entry> {
+    let filter = EntryFilter { trace_id: .Some(trace_id.clone()) }
+    let out = store.list(filter)
+    out.reverse()
+    out
+}
+
+pub fn MemoryStore.top_families(
+    store: MemoryStore,
+    limit: u64,
+    type_filter: Option<str>,
+    since_ms: Option<u64>,
+) -> Vec<CountBucket> {
+    let ranked: Vec<RankedBucket> = []
+    let n: u64 = store.entries.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let entry = store.entries[i]
+        if type_filter is .Some(want) && entry.entry_type != want { continue }
+        if since_ms is .Some(since) && entry.created_at < since { continue }
+        let key: str = match entry.family_hash {
+            .Some(f) if !f.is_empty() => f.clone(),
+            _ => continue
+        }
+        let found = for b in mut ranked {
+            if b.key == key {
+                b.count += 1
+                break true
+            }
+        } else { false }
+        if !found {
+            ranked.push(RankedBucket { key, count: 1 })
+        }
+    }
+    ranked.sort_by { a, b => b.count.cmp(a.count) }
+    let out: Vec<CountBucket> = []
+    let cap: u64 = if ranked.len() < limit { ranked.len() } else { limit }
+    for i in 0..cap {
+        out.push(CountBucket { key: ranked[i].key.clone(), count: ranked[i].count })
+    }
+    out
+}
+
+pub fn MemoryStore.top_tags(
+    store: MemoryStore,
+    limit: u64,
+    prefix: Option<str>,
+    since_ms: Option<u64>,
+) -> Vec<CountBucket> {
+    let ranked: Vec<RankedBucket> = []
+    let n: u64 = store.entries.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let entry = store.entries[i]
+        if since_ms is .Some(since) && entry.created_at < since { continue }
+        for tag in entry.tags {
+            if prefix is .Some(p) && !tag.starts_with(p) { continue }
+            let found = for b in mut ranked {
+                if b.key == tag {
+                    b.count += 1
+                    break true
+                }
+            } else { false }
+            if !found {
+                ranked.push(RankedBucket { key: tag.clone(), count: 1 })
+            }
+        }
+    }
+    ranked.sort_by { a, b => b.count.cmp(a.count) }
+    let out: Vec<CountBucket> = []
+    let cap: u64 = if ranked.len() < limit { ranked.len() } else { limit }
+    for i in 0..cap {
+        out.push(CountBucket { key: ranked[i].key.clone(), count: ranked[i].count })
+    }
+    out
+}
+
+pub fn MemoryStore.count(store: MemoryStore) -> u64 {
+    store.entries.len()
+}
+
+/// Delete entries older than `older_than`; when `keep_last` is set, the newest
+/// N of the doomed entries are retained. Returns the number deleted.
+pub fn MemoryStore.prune(mut store: MemoryStore, older_than: u64, keep_last: Option<u64>) -> u64 {
+    let doomed: u64 = 0
+    for e in store.entries {
+        if e.created_at < older_than { doomed += 1 }
+    }
+    let retained_doomed: u64 = match keep_last {
+        .Some(k) => if k < doomed { k } else { doomed },
+        .None => 0
+    }
+    let to_delete: u64 = doomed - retained_doomed
+    if to_delete == 0 { return 0 }
+    let kept: Vec<Entry> = []
+    for i in to_delete..store.entries.len() {
+        kept.push(store.entries[i].clone())
+    }
+    store.entries = kept
+    to_delete
+}
+
+pub fn MemoryStore.clear(mut store: MemoryStore) {
+    store.entries.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Tenant verification and token registry
+// ---------------------------------------------------------------------------
+
+/// What a telescope server trusts about a sender. Everything comes from the
+/// verified token, never from the request.
+pub struct VerifiedTenant {
+    pub partition: str
+    pub environment: Option<str> = .None
+    pub capabilities: Vec<str> = []
+    pub client_id: Option<str> = .None
+    pub expires_at: Option<u64> = .None
+}
+
+pub struct TenantAuthRequest {
+    pub token: Option<str> = .None
+    pub partition: Option<str> = .None
+    pub tenant: Option<str> = .None
+}
+
+/// One app's registered secret, with what it may do. `previous_secret` keeps
+/// the prior value accepted while a rotation rolls out.
+pub struct SecretRecord {
+    pub partition: str
+    pub secret: str
+    pub previous_secret: Option<str> = .None
+    pub capabilities: Vec<str> = ["telescope:ingest"]
+    pub environment: Option<str> = .None
+    pub expires_at: Option<u64> = .None
+}
+
+pub fn can_ingest(capabilities: Vec<str>) -> bool {
+    capabilities.contains(INGEST_CAPABILITY.clone()) || capabilities.contains(TELESCOPE_WILDCARD.clone())
+}
+
+/// Constant-time byte comparison: no early return on the first differing byte.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0
+}
+
+/// In-memory registry of shared-secret tenants with rotation support.
+pub struct TokenRegistry {
+    pub tenants: Vec<SecretRecord>
+}
+
+pub fn TokenRegistry.new() -> TokenRegistry {
+    TokenRegistry { tenants: [] }
+}
+
+pub fn TokenRegistry.add(mut r: TokenRegistry, partition: str, secret: str) -> bool {
+    TokenRegistry.add_record(mut r, SecretRecord {
+        partition: partition.clone()
+        secret: secret.clone()
+        previous_secret: .None
+        capabilities: [INGEST_CAPABILITY.clone()]
+        environment: .None
+        expires_at: .None
+    })
+}
+
+pub fn TokenRegistry.add_record(mut r: TokenRegistry, record: SecretRecord) -> bool {
+    if record.partition.len() == 0 || record.secret.len() == 0 { return false }
+    for t in r.tenants {
+        if t.partition == record.partition { return false }
+    }
+    r.tenants.push(record.clone())
+    true
+}
+
+/// Insert or replace an app's secret record.
+pub fn TokenRegistry.upsert(mut r: TokenRegistry, record: SecretRecord) {
+    for i in 0..r.tenants.len() {
+        if r.tenants[i].partition == record.partition {
+            r.tenants[i] = record.clone()
+            return
+        }
+    }
+    r.tenants.push(record.clone())
+}
+
+/// Replace an app's active secret, keeping the old one valid as
+/// `previous_secret` until `revoke_previous` is called.
+pub fn TokenRegistry.rotate(mut r: TokenRegistry, partition: str, new_secret: str) -> bool {
+    if new_secret.len() == 0 { return false }
+    for i in 0..r.tenants.len() {
+        if r.tenants[i].partition == partition {
+            let old = r.tenants[i].secret.clone()
+            r.tenants[i].previous_secret = .Some(old)
+            r.tenants[i].secret = new_secret.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn TokenRegistry.revoke_previous(mut r: TokenRegistry, partition: str) -> bool {
+    for i in 0..r.tenants.len() {
+        if r.tenants[i].partition == partition {
+            r.tenants[i].previous_secret = .None
+            return true
+        }
+    }
+    false
+}
+
+pub fn TokenRegistry.remove(mut r: TokenRegistry, partition: str) -> bool {
+    let kept: Vec<SecretRecord> = []
+    let removed = false
+    for t in r.tenants {
+        if t.partition == partition {
+            removed = true
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    r.tenants = kept
+    removed
+}
+
+pub fn TokenRegistry.tenant(r: TokenRegistry, partition: str) -> Option<SecretRecord> {
+    for t in r.tenants {
+        if t.partition == partition { return .Some(t.clone()) }
+    }
+    .None
+}
+
+pub fn TokenRegistry.partitions(r: TokenRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in r.tenants {
+        out.push(t.partition.clone())
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Verify a bearer token for an app. Unknown app, missing token, wrong or
+/// revoked secret all return None; the token's record supplies partition,
+/// environment and capabilities.
+pub fn TokenRegistry.verify(r: TokenRegistry, token: str, app: Option<str>) -> Option<VerifiedTenant> {
+    if token.len() == 0 { return .None }
+    let claimed = match app {
+        .Some(a) if a.len() > 0 => a.clone(),
+        _ => return .None
+    }
+    for t in r.tenants {
+        if t.partition == claimed {
+            let active = constant_time_eq(token, t.secret)
+            let previous = match t.previous_secret {
+                .Some(prev) => constant_time_eq(token, prev),
+                .None => false
+            }
+            if !active && !previous { return .None }
+            return .Some(VerifiedTenant {
+                partition: t.partition.clone()
+                environment: t.environment.clone()
+                capabilities: t.capabilities.clone()
+                client_id: .None
+                expires_at: t.expires_at
+            })
+        }
+    }
+    .None
+}
+
+pub fn shared_secret_verify(tenants: Vec<SecretRecord>, request: TenantAuthRequest) -> Option<VerifiedTenant> {
+    let registry = TokenRegistry { tenants: tenants.clone() }
+    let token = match request.token.clone() {
+        .Some(t) => t,
+        .None => return .None
+    }
+    let app: Option<str> = match request.partition.clone() {
+        .Some(p) => .Some(p),
+        .None => request.tenant.clone()
+    }
+    registry.verify(token, app)
+}
+
+/// Whether a verified tenant is still valid at `now_ms`.
+pub fn tenant_is_current(tenant: VerifiedTenant, now_ms: u64) -> bool {
+    match tenant.expires_at {
+        .Some(at) => at > now_ms,
+        .None => true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+pub struct IngestLimits {
+    pub path: str = "/_telescope/v1"
+    pub max_entries: u64 = 1000
+    pub max_body_bytes: u64 = 2097152
+    pub max_entry_bytes: u64 = 262144
+    pub dedupe_window: u64 = 100000
+}
+
+pub fn IngestLimits.new() -> IngestLimits {
+    IngestLimits {
+        path: DEFAULT_INGEST_PATH.clone()
+        max_entries: 1000
+        max_body_bytes: 2097152
+        max_entry_bytes: 262144
+        dedupe_window: 100000
+    }
+}
+
+priv fn positive_or(value: u64, fallback: u64) -> u64 {
+    if value > 0 { value } else { fallback }
+}
+
+/// Apply defaults and normalize the route prefix (leading slash, no trailing
+/// slash).
+pub fn resolve_ingest_limits(limits: IngestLimits) -> IngestLimits {
+    let raw_path = limits.path.trim()
+    let start: u64 = 0
+    while start < raw_path.len() && raw_path.byte(start) == '/' {
+        start += 1
+    }
+    let end: u64 = raw_path.len()
+    let mut_end = end
+    while mut_end > start && raw_path.byte(mut_end - 1) == '/' {
+        mut_end -= 1
+    }
+    let trimmed = raw_path[start..mut_end].clone()
+    let path: str = if trimmed.len() == 0 {
+        DEFAULT_INGEST_PATH.clone()
+    } else {
+        "/${trimmed}"
+    }
+    IngestLimits {
+        path
+        max_entries: positive_or(limits.max_entries, 1000)
+        max_body_bytes: positive_or(limits.max_body_bytes, 2097152)
+        max_entry_bytes: positive_or(limits.max_entry_bytes, 262144)
+        dedupe_window: positive_or(limits.dedupe_window, 100000)
+    }
+}
+
+/// The server's route prefix from a tenant URL (an origin gets the default
+/// path; trailing slashes are stripped).
+pub fn server_prefix(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    let scheme_end: Option<u64> = try {
+        .Some(trimmed.find("://")?)
+    } catch {
+        std.NotFound => .None
+    }
+    let sep = match scheme_end {
+        .Some(i) => i,
+        .None => return .None
+    }
+    let scheme = lower_ascii(trimmed[0..sep].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest_start: u64 = sep + 3
+    if rest_start >= trimmed.len() { return .None }
+    let rest = trimmed[rest_start..trimmed.len()].clone()
+    let path_start: Option<u64> = try {
+        .Some(rest.find("/")?)
+    } catch {
+        std.NotFound => .None
+    }
+    let (authority, raw_path): (str, str) = match path_start {
+        .Some(i) => (rest[0..i].clone(), rest[i..rest.len()].clone()),
+        .None => (rest.clone(), "")
+    }
+    if authority.len() == 0 { return .None }
+    let mut_path = raw_path
+    while mut_path.ends_with("/") && mut_path.len() > 0 {
+        mut_path = mut_path[0..mut_path.len() - 1].clone()
+    }
+    let path: str = if mut_path.len() == 0 { DEFAULT_INGEST_PATH.clone() } else { mut_path }
+    .Some("${scheme}://${authority}${path}")
+}
+
+// ---------------------------------------------------------------------------
+// ISO-8601 createdAt parsing
+// ---------------------------------------------------------------------------
+
+priv fn digit_at(s: str, i: u64) -> Option<u64> {
+    if i >= s.len() { return .None }
+    let c: u8 = s.byte(i)
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u64()) } else { .None }
+}
+
+priv fn digits_value(s: str, start: u64, count: u64) -> Option<u64> {
+    if start + count > s.len() { return .None }
+    let value: u64 = 0
+    for i in 0..count {
+        match digit_at(s, start + i) {
+            .Some(d) => value = value * 10 + d,
+            .None => return .None
+        }
+    }
+    .Some(value)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+/// civil-from-days inverse).
+priv fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+            if leap { 29 } else { 28 }
+        },
+        _ => 0
+    }
+}
+
+/// Parse an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM]`) into
+/// epoch milliseconds. Returns None when malformed or out of range.
+pub fn parse_iso8601_ms(value: str) -> Option<u64> {
+    let s = value.trim()
+    if s.len() < 19 { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let sep: u8 = s.byte(10)
+    if sep != 'T' && sep != 't' && sep != ' ' { return .None }
+    if s.byte(13) != ':' || s.byte(16) != ':' { return .None }
+    let year = match digits_value(s, 0, 4) { .Some(v) => v, .None => return .None }
+    let month = match digits_value(s, 5, 2) { .Some(v) => v, .None => return .None }
+    let day = match digits_value(s, 8, 2) { .Some(v) => v, .None => return .None }
+    let hour = match digits_value(s, 11, 2) { .Some(v) => v, .None => return .None }
+    let minute = match digits_value(s, 14, 2) { .Some(v) => v, .None => return .None }
+    let second = match digits_value(s, 17, 2) { .Some(v) => v, .None => return .None }
+    if year < 1970 || month < 1 || month > 12 || day < 1 { return .None }
+    if day > days_in_month(year, month) { return .None }
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let mut_pos: u64 = 19
+    let mut_millis: u64 = 0
+    if mut_pos < s.len() && s.byte(mut_pos) == '.' {
+        mut_pos += 1
+        let frac_start = mut_pos
+        while mut_pos < s.len() {
+            let c: u8 = s.byte(mut_pos)
+            if c < '0' || c > '9' { break }
+            mut_pos += 1
+        }
+        let frac_len = mut_pos - frac_start
+        if frac_len == 0 { return .None }
+        let first3: u64 = if frac_len >= 3 { 3 } else { frac_len }
+        let base = match digits_value(s, frac_start, first3) { .Some(v) => v, .None => return .None }
+        let mut_ms = base
+        if first3 < 3 {
+            let mut_pad: u64 = 0
+            while mut_pad < 3 - first3 {
+                mut_ms *= 10
+                mut_pad += 1
+            }
+        }
+        mut_millis = mut_ms
+    }
+    let mut_offset_ms: u64 = 0
+    let mut_negative = false
+    if mut_pos < s.len() {
+        let marker: u8 = s.byte(mut_pos)
+        if marker == 'Z' || marker == 'z' {
+            mut_pos += 1
+        } else if marker == '+' || marker == '-' {
+            mut_negative = marker == '-'
+            mut_pos += 1
+            if mut_pos + 5 > s.len() || s.byte(mut_pos + 2) != ':' { return .None }
+            let oh = match digits_value(s, mut_pos, 2) { .Some(v) => v, .None => return .None }
+            let om = match digits_value(s, mut_pos + 3, 2) { .Some(v) => v, .None => return .None }
+            if oh > 23 || om > 59 { return .None }
+            mut_offset_ms = (oh * 60 + om) * 60000
+            mut_pos += 5
+        } else {
+            return .None
+        }
+    }
+    if mut_pos != s.len() { return .None }
+    let days = days_from_civil(year, month, day)
+    let mut_secs = days * 86400 + hour * 3600 + minute * 60 + second
+    let offset_secs = mut_offset_ms / 1000
+    if mut_negative {
+        mut_secs += offset_secs
+    } else {
+        if mut_secs < offset_secs { return .None }
+        mut_secs -= offset_secs
+    }
+    .Some(mut_secs * 1000 + mut_millis)
+}
+
+// ---------------------------------------------------------------------------
+// Wire validation and ingest
+// ---------------------------------------------------------------------------
+
+/// A framework-free ingest request: what the route reads off the request.
+pub struct IngestRequest {
+    pub token: Option<str> = .None
+    pub app: Option<str> = .None
+    pub content_length: Option<u64> = .None
+    pub body: str = ""
+}
+
+/// What the route answers. `error` is set for 4xx/5xx responses; the
+/// accepted/duplicates/rejected counters are for 202 responses.
+pub struct IngestResponse {
+    pub status: u64
+    pub error: Option<str> = .None
+    pub accepted: u64 = 0
+    pub duplicates: u64 = 0
+    pub rejected: u64 = 0
+    pub partition: Option<str> = .None
+    pub environment: Option<str> = .None
+}
+
+pub fn IngestResponse.is_ok(r: IngestResponse) -> bool {
+    r.status == 202 || r.status == 200
+}
+
+fn push_json_string(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c < 32 {
+            b.push_str("\\u00")
+            let hi: u8 = c / 16
+            let lo: u8 = c % 16
+            b.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10) })
+            b.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+}
+
+/// Encode the response body in the same shape the HTTP route returns.
+pub fn IngestResponse.body_json(r: IngestResponse) -> str {
+    let b = std.bytes.Bytes.new()
+    if r.error is .Some(err) {
+        b.push_str("{\"error\":")
+        push_json_string(mut b, err)
+        b.push_byte('}')
+        return b.to_str() ?? ""
+    }
+    if r.status == 200 {
+        b.push_str("{\"partition\":")
+        push_json_string(mut b, r.partition ?? "")
+        if r.environment is .Some(env) {
+            b.push_str(",\"environment\":")
+            push_json_string(mut b, env)
+        }
+        b.push_byte('}')
+        return b.to_str() ?? ""
+    }
+    b.push_str("{\"accepted\":")
+    b.push_u64(r.accepted)
+    b.push_str(",\"duplicates\":")
+    b.push_u64(r.duplicates)
+    b.push_str(",\"rejected\":")
+    b.push_u64(r.rejected)
+    b.push_byte('}')
+    b.to_str() ?? ""
+}
+
+priv fn deny(status: u64, error: str) -> IngestResponse {
+    IngestResponse { status, error: .Some(error.clone()) }
+}
+
+priv fn all_digits_or_word(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        || c == '_' || c == '.' || c == ':' || c == '-'
+}
+
+pub fn is_valid_wire_type(value: str) -> bool {
+    if value.len() == 0 || value.len() > 64 { return false }
+    for i in 0..value.len() {
+        if !all_digits_or_word(value.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_valid_wire_id(value: str) -> bool {
+    if value.len() == 0 || value.len() > 128 { return false }
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if c < 0x21 || c > 0x7e { return false }
+    }
+    true
+}
+
+priv fn json_string_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(f) => match f {
+            .Str { value } => .Some(value.clone()),
+            _ => .None
+        },
+        .None => .None
+    }
+}
+
+/// Nullable string: absent or null -> Some(None); string -> Some(Some(value));
+/// anything else -> None (invalid).
+priv fn json_nullable_string(v: std.json.Value, key: str, max_len: u64) -> Option<Option<str>> {
+    match v.get_view(key) {
+        .None => .Some(.None),
+        .Some(f) => match f {
+            .Null => .Some(.None),
+            .Str { value } => {
+                if value.len() > max_len {
+                    .None
+                } else {
+                    .Some(.Some(value.clone()))
+                }
+            }
+            _ => .None
+        }
+    }
+}
+
+struct NormalizedEntry {
+    id: str
+    entry_type: str
+    family_hash: Option<str>
+    content: str
+    tags: Vec<str>
+    duration_ms: Option<u64>
+    origin: str
+    trace_id: Option<str>
+    created_at: Option<u64>
+}
+
+priv fn normalize_entry(
+    raw: std.json.Value,
+    tenant: VerifiedTenant,
+    limits: IngestLimits,
+) -> Option<NormalizedEntry> {
+    let is_object = match raw {
+        .Object { .. } => true,
+        _ => false
+    }
+    if !is_object { return .None }
+
+    let id = match json_string_field(raw, "id") {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if !is_valid_wire_id(id) { return .None }
+
+    let entry_type = match json_string_field(raw, "type") {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if !is_valid_wire_type(entry_type) { return .None }
+
+    let family_hash = match json_nullable_string(raw, "familyHash", 512) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let trace_id = match json_nullable_string(raw, "traceId", 128) {
+        .Some(v) => v,
+        .None => return .None
+    }
+
+    let duration_ms: Option<u64> = match raw.get_view("durationMs") {
+        .None => .None,
+        .Some(f) => match f {
+            .Null => .None,
+            .Number { value } => {
+                let parsed: Option<u64> = try {
+                    .Some(std.json.decode<u64>(value.text.clone())?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                match parsed {
+                    .Some(n) => .Some(n),
+                    .None => return .None
+                }
+            }
+            _ => return .None
+        }
+    }
+
+    let created_at: Option<u64> = match raw.get_view("createdAt") {
+        .None => .None,
+        .Some(f) => match f {
+            .Null => .None,
+            .Str { value } => parse_iso8601_ms(value),
+            _ => return .None
+        }
+    }
+
+    let origin = match raw.get_view("origin") {
+        .Some(f) => match f {
+            .Str { value } => if is_batch_origin(value) { value.clone() } else { "manual" },
+            _ => "manual"
+        },
+        .None => "manual"
+    }
+
+    let tags: Vec<str> = []
+    match raw.get_view("tags") {
+        .None => {}
+        .Some(f) => match f {
+            .Null => {}
+            .List { items } => {
+                if items.len() > 100 { return .None }
+                for i in 0..items.len() {
+                    match items.get(i) {
+                        .Str { value } => {
+                            if value.len() == 0 || value.len() > 256 { return .None }
+                            tags.push(value.clone())
+                        }
+                        _ => return .None
+                    }
+                }
+            }
+            _ => return .None
+        }
+    }
+
+    let content: str = match raw.get_view("content") {
+        .Some(f) => std.json.encode(f.clone()),
+        .None => "null"
+    }
+    if content.len() > limits.max_entry_bytes { return .None }
+
+    let kept: Vec<str> = []
+    for tag in tags {
+        if tag.starts_with("app:") || tag.starts_with("env:") { continue }
+        if !kept.contains(tag.clone()) {
+            kept.push(tag.clone())
+        }
+    }
+    let app_tag = "app:${tenant.partition}"
+    if !kept.contains(app_tag.clone()) {
+        kept.push(app_tag.clone())
+    }
+    match tenant.environment.clone() {
+        .Some(env) if env.len() > 0 => {
+            let env_tag = "env:${env}"
+            if !kept.contains(env_tag.clone()) {
+                kept.push(env_tag)
+            }
+        }
+        _ => {}
+    }
+
+    .Some(NormalizedEntry {
+        id
+        entry_type
+        family_hash
+        content
+        tags: kept
+        duration_ms
+        origin
+        trace_id
+        created_at
+    })
+}
+
+/// The central server: verifies senders from a token registry, validates and
+/// dedupes batches, and stores entries in its in-process ring-buffer store.
+pub struct TelescopeServer {
+    pub limits: IngestLimits
+    pub registry: TokenRegistry
+    pub store: MemoryStore
+    pub recent: Vec<str>
+}
+
+pub fn TelescopeServer.new(registry: TokenRegistry) -> TelescopeServer {
+    TelescopeServer.with_limits(registry, IngestLimits.new())
+}
+
+pub fn TelescopeServer.with_limits(registry: TokenRegistry, limits: IngestLimits) -> TelescopeServer {
+    let resolved = resolve_ingest_limits(limits)
+    TelescopeServer {
+        limits: resolved
+        registry: registry.clone()
+        store: MemoryStore.new()
+        recent: []
+    }
+}
+
+pub fn TelescopeServer.with_store(registry: TokenRegistry, limits: IngestLimits, store: MemoryStore) -> TelescopeServer {
+    let resolved = resolve_ingest_limits(limits)
+    TelescopeServer {
+        limits: resolved
+        registry: registry.clone()
+        store: store.clone()
+        recent: []
+    }
+}
+
+priv fn authenticate(
+    server: TelescopeServer,
+    request: IngestRequest,
+    now_ms: u64,
+) -> Option<VerifiedTenant> {
+    let token = match request.token {
+        .Some(t) if t.len() > 0 => t,
+        _ => return .None
+    }
+    let verified = match server.registry.verify(token, request.app) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if !tenant_is_current(verified, now_ms) { return .None }
+    .Some(verified)
+}
+
+priv fn recent_has(server: TelescopeServer, key: str) -> bool {
+    server.recent.contains(key)
+}
+
+priv fn recent_add(mut server: TelescopeServer, key: str) {
+    server.recent.push(key.clone())
+    if server.recent.len() > server.limits.dedupe_window {
+        let excess: u64 = server.recent.len() - server.limits.dedupe_window
+        server.recent.drop_front(excess)
+    }
+}
+
+/// `POST <path>/ingest`. The body is the JSON wire batch. A batch sent twice
+/// is stored once; entries are tagged with the app and environment from the
+/// token and stored under `<app>:<id>`.
+pub fn TelescopeServer.ingest(
+    mut server: TelescopeServer,
+    request: IngestRequest,
+    now_ms: u64,
+) -> IngestResponse {
+    if request.content_length is .Some(len) {
+        if len > server.limits.max_body_bytes {
+            return deny(413, "the body is over ${server.limits.max_body_bytes} bytes")
+        }
+    }
+    let tenant = match authenticate(server, request, now_ms) {
+        .Some(t) => t,
+        .None => return deny(401, "unauthenticated")
+    }
+    if !can_ingest(tenant.capabilities) {
+        return deny(403, "forbidden")
+    }
+    if request.body.len() > server.limits.max_body_bytes {
+        return deny(413, "the body is over ${server.limits.max_body_bytes} bytes")
+    }
+
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(request.body)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let body = match parsed {
+        .Some(v) => v,
+        .None => return deny(400, "expected { version: 1, entries: [...] }")
+    }
+    let is_object = match body {
+        .Object { .. } => true,
+        _ => false
+    }
+    if !is_object {
+        return deny(400, "expected { version: 1, entries: [...] }")
+    }
+    match body.get_view("version") {
+        .Some(f) => match f {
+            .Null => {}
+            .Number { value } => {
+                let version = match f.as_u64() {
+                    .Some(v) => v,
+                    .None => return deny(400, "unsupported version")
+                }
+                if version != WIRE_VERSION {
+                    return deny(400, "unsupported version ${version}")
+                }
+            }
+            _ => return deny(400, "unsupported version")
+        },
+        .None => {}
+    }
+    let entries = match body.get_view("entries") {
+        .Some(f) => match f {
+            .List { items } => items.clone(),
+            _ => return deny(400, "expected { version: 1, entries: [...] }")
+        },
+        .None => return deny(400, "expected { version: 1, entries: [...] }")
+    }
+    if entries.len() > server.limits.max_entries {
+        return deny(413, "at most ${server.limits.max_entries} entries per batch")
+    }
+
+    let accepted: u64 = 0
+    let duplicates: u64 = 0
+    let rejected: u64 = 0
+    for i in 0..entries.len() {
+        let raw = entries.get(i).clone()
+        let entry = match normalize_entry(raw, tenant, server.limits) {
+            .Some(e) => e,
+            .None => {
+                rejected += 1
+                continue
+            }
+        }
+        let key = "${tenant.partition}|${entry.id}"
+        if recent_has(server, key) {
+            duplicates += 1
+            continue
+        }
+        let namespaced = "${tenant.partition}:${entry.id}"
+        let input = RecordInput {
+            entry_type: entry.entry_type.clone()
+            content: entry.content.clone()
+            family_hash: entry.family_hash.clone()
+            tags: entry.tags.clone()
+            duration_ms: entry.duration_ms
+            trace_id: entry.trace_id.clone()
+            origin: .Some(entry.origin.clone())
+            created_at: entry.created_at
+            id: .Some(namespaced)
+        }
+        let _ = server.store.record(input, now_ms)
+        recent_add(mut server, key)
+        accepted += 1
+    }
+    IngestResponse { status: 202, accepted, duplicates, rejected }
+}
+
+/// Free-function form of `TelescopeServer.ingest`.
+pub fn ingest(mut server: TelescopeServer, request: IngestRequest, now_ms: u64) -> IngestResponse {
+    server.ingest(request, now_ms)
+}
+
+/// `GET <path>/whoami`: who the token says the sender is.
+pub fn TelescopeServer.whoami(server: TelescopeServer, request: IngestRequest, now_ms: u64) -> IngestResponse {
+    let tenant = match authenticate(server, request, now_ms) {
+        .Some(t) => t,
+        .None => return deny(401, "unauthenticated")
+    }
+    IngestResponse {
+        status: 200
+        partition: .Some(tenant.partition.clone())
+        environment: tenant.environment.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stats and helpers
+// ---------------------------------------------------------------------------
+
+pub struct StoreStats {
+    pub total: u64
+    pub apps: Vec<CountBucket>
+    pub types: Vec<CountBucket>
+    pub tags: Vec<CountBucket>
+}
+
+fn count_type_buckets(store: MemoryStore) -> Vec<CountBucket> {
+    let ranked: Vec<RankedBucket> = []
+    let n = store.entries.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let key = store.entries[i].entry_type.clone()
+        let found = for b in mut ranked {
+            if b.key == key {
+                b.count += 1
+                break true
+            }
+        } else { false }
+        if !found {
+            ranked.push(RankedBucket { key, count: 1 })
+        }
+    }
+    ranked.sort_by { a, b => b.count.cmp(a.count) }
+    let out: Vec<CountBucket> = []
+    for b in ranked {
+        out.push(CountBucket { key: b.key.clone(), count: b.count })
+    }
+    out
+}
+
+/// The apps a store has entries for (`app:<id>` tags), most entries first.
+pub fn apps_in_store(store: MemoryStore) -> Vec<CountBucket> {
+    let ranked: Vec<RankedBucket> = []
+    let n = store.entries.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let entry = store.entries[i]
+        let seen_apps: Vec<str> = []
+        for tag in entry.tags {
+            if !tag.starts_with("app:") { continue }
+            let app = tag[4..tag.len()].clone()
+            // One entry counts once per app even if tagged twice.
+            if seen_apps.contains(app.clone()) { continue }
+            seen_apps.push(app.clone())
+            let found = for b in mut ranked {
+                if b.key == app {
+                    b.count += 1
+                    break true
+                }
+            } else { false }
+            if !found {
+                ranked.push(RankedBucket { key: app, count: 1 })
+            }
+        }
+    }
+    ranked.sort_by { a, b => b.count.cmp(a.count) }
+    let out: Vec<CountBucket> = []
+    for b in ranked {
+        out.push(CountBucket { key: b.key.clone(), count: b.count })
+    }
+    out
+}
+
+pub fn server_stats(store: MemoryStore) -> StoreStats {
+    StoreStats {
+        total: store.count()
+        apps: apps_in_store(store)
+        types: count_type_buckets(store)
+        tags: store.top_tags(1000, .None, .None)
+    }
+}

@@ -1,0 +1,589 @@
+namespace artery.encryption
+
+// AdonisJS compatible authenticated encryption (AES-256-GCM and
+// ChaCha20-Poly1305) built on the pre-alpha, unaudited `std.crypto` AEADs.
+// Wire format: `id.v1:<base64url(cipher)>.<base64url(iv)>.<base64url(tag)>`.
+// Purpose is bound inside the AEAD-encrypted envelope:
+// `[purpose_len:u32 BE][purpose UTF-8][message UTF-8]`.
+
+/// Errors raised by key construction, encryption, decryption and the manager.
+@derive(Copy, Eq, Show)
+pub enum EncryptionError {
+    MissingEncrypterKey
+    InsecureEncrypterKey
+    MissingEncrypterKeys
+    MissingEncrypterId
+    InvalidEncrypterId
+    InvalidKey
+    InvalidPayload
+    InvalidPurpose
+    Tampered
+    CryptoFailure
+    NoDefaultEncrypter
+    EncrypterNotFound
+}
+
+/// Supported AEAD algorithms.
+@derive(Copy, Eq, Show)
+pub enum Algorithm {
+    Aes256Gcm
+    ChaCha20Poly1305
+}
+
+/// Canonical algorithm name used in HKDF info strings and documentation.
+pub fn Algorithm.name(a: Algorithm) -> str {
+    match a {
+        .Aes256Gcm => "aes-256-gcm",
+        .ChaCha20Poly1305 => "chacha20-poly1305",
+    }
+}
+
+/// Per-driver HKDF info string (`<algorithm>:v1:<id>`).
+pub fn Algorithm.info(a: Algorithm, id: str) -> str {
+    match a {
+        .Aes256Gcm => "aes-256-gcm:v1:$id",
+        .ChaCha20Poly1305 => "chacha20-poly1305:v1:$id",
+    }
+}
+
+/// Key material derived from one user secret: `base` is the raw base key
+/// (SHA-256 of the secret) used for legacy unversioned payloads, `derived` is
+/// the per-driver key `HKDF-SHA256(ikm=base, salt="", info=<algorithm>:v1:<id>, 32)`.
+@derive(Copy, Eq, Show)
+struct KeyMaterial {
+    base: [u8; 32]
+    derived: [u8; 32]
+}
+
+/// An encrypter bound to one algorithm, one id and an ordered key ring. The
+/// first key encrypts; decryption tries every key in order (rotation).
+pub struct Encryption {
+    pub algorithm: Algorithm
+    pub id: str
+    keys: Vec<KeyMaterial>
+}
+
+/// Copy a borrowed byte slice into an owned `Vec<u8>`.
+priv fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+/// Validate an encrypter id against the AdonisJS rules: non-empty, not
+/// whitespace-only and without the `.` separator.
+priv fn validate_id(id: str) fails { EncryptionError } {
+    if id.len() == 0 { fail EncryptionError.MissingEncrypterId }
+    if id.trim().len() == 0 || id.contains(".") { fail EncryptionError.InvalidEncrypterId }
+}
+
+/// Validate key bytes: an empty key is missing, a key shorter than 16 bytes is
+/// considered insecure (matches `E_MISSING_ENCRYPTER_KEY` / `E_INSECURE_ENCRYPTER_KEY`).
+priv fn validate_key_bytes(raw: [u8]) fails { EncryptionError } {
+    if raw.len() == 0 { fail EncryptionError.MissingEncrypterKey }
+    if raw.len() < 16 { fail EncryptionError.InsecureEncrypterKey }
+}
+
+/// Derive the base key and per-driver key for one secret.
+priv fn derive_material(algorithm: Algorithm, id: str, raw: [u8]) -> KeyMaterial fails { EncryptionError } {
+    let base: [u8; 32] = std.crypto.sha256(raw)
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(b"", base)
+    let info: str = Algorithm.info(algorithm, id)
+    let info_bytes: Vec<u8> = std.bytes.of_str(info)
+    let derived: [u8; 32] = [0u8; 32]
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk, info_bytes, mut derived)?
+    } catch {
+        _ => fail EncryptionError.CryptoFailure,
+    }
+    KeyMaterial { base, derived }
+}
+
+/// Shared constructor: validate id and raw key bytes, then derive every key.
+priv fn build_encryption(algorithm: Algorithm, id: str, keys: Vec<Vec<u8>>) -> Encryption fails { EncryptionError } {
+    validate_id(id)?
+    if keys.len() == 0 { fail EncryptionError.MissingEncrypterKeys }
+    let materials: Vec<KeyMaterial> = Vec.with_capacity<KeyMaterial>(keys.len())
+    for raw in keys {
+        validate_key_bytes(raw)?
+        materials.push(derive_material(algorithm, id, raw)?)
+    }
+    Encryption { algorithm, id: id.clone(), keys: materials }
+}
+
+/// Build an encrypter from raw secret strings (UTF-8 bytes are the secret).
+pub fn Encryption.new(algorithm: Algorithm, id: str, keys: Vec<str>) -> Encryption fails { EncryptionError } {
+    let raw_keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(keys.len())
+    for key in keys {
+        raw_keys.push(std.bytes.of_str(key))
+    }
+    build_encryption(algorithm, id, raw_keys)?
+}
+
+/// Build an encrypter from raw secret byte buffers.
+pub fn Encryption.from_bytes(algorithm: Algorithm, id: str, keys: Vec<Vec<u8>>) -> Encryption fails { EncryptionError } {
+    build_encryption(algorithm, id, keys)?
+}
+
+/// Build an AES-256-GCM encrypter with the AdonisJS defaults.
+pub fn Encryption.aes_256_gcm(id: str, keys: Vec<str>) -> Encryption fails { EncryptionError } {
+    Encryption.new(.Aes256Gcm, id, keys)?
+}
+
+/// Build a ChaCha20-Poly1305 encrypter with the AdonisJS defaults.
+pub fn Encryption.chacha20_poly1305(id: str, keys: Vec<str>) -> Encryption fails { EncryptionError } {
+    Encryption.new(.ChaCha20Poly1305, id, keys)?
+}
+
+/// Attempt one strict base64 decode, returning `None` on malformed input.
+priv fn try_decode_base64(encoded: str, alphabet: std.enc.Base64) -> Option<Vec<u8>> {
+    let result: Option<Vec<u8>> = try {
+        let decoded: Vec<u8> = std.enc.base64_decode_vec(encoded, alphabet)?
+        .Some(decoded)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    result
+}
+
+/// Decode a base64 key. Accepts strict standard (padded or unpadded) and
+/// URL-safe (padded or unpadded) base64; malformed input fails `InvalidKey`.
+pub fn decode_key_base64(encoded: str) -> Vec<u8> fails { EncryptionError } {
+    if encoded.len() == 0 { return Vec.new<u8>() }
+    match try_decode_base64(encoded, .Standard) {
+        .Some(raw) => return raw,
+        .None => {}
+    }
+    match try_decode_base64(encoded, .StandardNoPad) {
+        .Some(raw) => return raw,
+        .None => {}
+    }
+    match try_decode_base64(encoded, .Url) {
+        .Some(raw) => return raw,
+        .None => {}
+    }
+    match try_decode_base64(encoded, .UrlNoPad) {
+        .Some(raw) => return raw,
+        .None => {}
+    }
+    fail EncryptionError.InvalidKey
+}
+
+/// Decode a hexadecimal key (either case, even number of digits); malformed
+/// input fails `InvalidKey`.
+pub fn decode_key_hex(encoded: str) -> Vec<u8> fails { EncryptionError } {
+    try {
+        std.enc.hex_decode_vec(encoded)?
+    } catch {
+        std.Malformed { .. } => fail EncryptionError.InvalidKey,
+    }
+}
+
+/// Build an encrypter whose keys are base64-encoded raw key bytes.
+pub fn Encryption.from_base64_keys(algorithm: Algorithm, id: str, keys: Vec<str>) -> Encryption fails { EncryptionError } {
+    let raw_keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(keys.len())
+    for encoded in keys {
+        raw_keys.push(decode_key_base64(encoded)?)
+    }
+    build_encryption(algorithm, id, raw_keys)?
+}
+
+/// Build an encrypter whose keys are hex-encoded raw key bytes.
+pub fn Encryption.from_hex_keys(algorithm: Algorithm, id: str, keys: Vec<str>) -> Encryption fails { EncryptionError } {
+    let raw_keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(keys.len())
+    for encoded in keys {
+        raw_keys.push(decode_key_hex(encoded)?)
+    }
+    build_encryption(algorithm, id, raw_keys)?
+}
+
+/// `n` cryptographically random bytes from `std.sys.Random`.
+pub fn generate_key_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(n)?
+}
+
+/// Generate a 32-byte random key encoded as unpadded base64url.
+pub fn generate_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32)?
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+/// Generate a 32-byte random key encoded as lowercase hex.
+pub fn generate_key_hex() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32)?
+    std.enc.hex_str(raw)
+}
+
+/// Encrypted envelope bytes: `[purpose_len:u32 BE][purpose UTF-8][message UTF-8]`.
+priv fn encode_envelope(plaintext: str, purpose: Option<str>) -> Vec<u8> fails { EncryptionError } {
+    let purpose_str: str = match purpose {
+        .Some(p) => p,
+        .None => "",
+    }
+    let plen: u64 = purpose_str.len()
+    if plen > 4294967295u64 { fail EncryptionError.InvalidPurpose }
+    let message: Vec<u8> = std.bytes.of_str(plaintext)
+    let purpose_bytes: Vec<u8> = std.bytes.of_str(purpose_str)
+    let out: Vec<u8> = Vec.with_capacity<u8>(4 + plen + message.len())
+    out.push_byte(((plen >> 24) & 255).to_u8())
+    out.push_byte(((plen >> 16) & 255).to_u8())
+    out.push_byte(((plen >> 8) & 255).to_u8())
+    out.push_byte((plen & 255).to_u8())
+    out.push_bytes(purpose_bytes)
+    out.push_bytes(message)
+    out
+}
+
+/// Copy a valid UTF-8 byte slice into a fresh owned `str`.
+priv fn own_utf8(bytes: [u8]) -> str fails { EncryptionError } {
+    let out: str = std.text.with_capacity(bytes.len())
+    try {
+        std.text.push_utf8(mut out, bytes)?
+    } catch {
+        std.Malformed { .. } => fail EncryptionError.InvalidPayload,
+    }
+    out
+}
+
+/// Decoded envelope: the authenticated purpose and the plaintext message.
+struct PlainEnvelope {
+    purpose: str
+    message: str
+}
+
+/// Parse and validate an envelope, failing `InvalidPayload` on truncation or
+/// invalid UTF-8 in either field.
+priv fn decode_envelope(bytes: [u8]) -> PlainEnvelope fails { EncryptionError } {
+    if bytes.len() < 4 { fail EncryptionError.InvalidPayload }
+    let plen: u64 = (bytes[0].to_u64() << 24)
+        | (bytes[1].to_u64() << 16)
+        | (bytes[2].to_u64() << 8)
+        | bytes[3].to_u64()
+    if plen > bytes.len() - 4 { fail EncryptionError.InvalidPayload }
+    let p_end: u64 = 4 + plen
+    let purpose_bytes: [u8] = bytes[4..p_end]
+    let message_bytes: [u8] = bytes[p_end..bytes.len()]
+    if !std.bytes.is_valid_utf8(purpose_bytes) || !std.bytes.is_valid_utf8(message_bytes) {
+        fail EncryptionError.InvalidPayload
+    }
+    let purpose: str = own_utf8(purpose_bytes)?
+    let message: str = own_utf8(message_bytes)?
+    PlainEnvelope { purpose, message }
+}
+
+/// Encrypt `plaintext` with a random 12-byte nonce from `std.sys.Random`.
+pub fn Encryption.encrypt(e: Encryption, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno } {
+    let raw_nonce: Vec<u8> = std.sys.Random.bytes(12)?
+    if raw_nonce.len() != 12 { fail EncryptionError.CryptoFailure }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 {
+        nonce[i] = raw_nonce[i]
+    }
+    Encryption.encrypt_with_nonce(e, plaintext, purpose, nonce)?
+}
+
+/// Deterministically encrypt `plaintext` with the supplied 12-byte nonce.
+/// Never reuse a nonce with the same key outside tests/vectors.
+pub fn Encryption.encrypt_with_nonce(e: Encryption, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str fails { EncryptionError } {
+    let envelope: Vec<u8> = encode_envelope(plaintext, purpose)?
+    let key: KeyMaterial = e.keys[0]
+    let sealed_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    match e.algorithm {
+        .Aes256Gcm => {
+            try {
+                std.crypto.aes_gcm_seal(key.derived, nonce, b"", envelope, mut sealed_buf)?
+            } catch {
+                _ => fail EncryptionError.CryptoFailure,
+            }
+        }
+        .ChaCha20Poly1305 => {
+            try {
+                std.crypto.chacha20_poly1305_seal(key.derived, nonce, b"", envelope, mut sealed_buf)?
+            } catch {
+                _ => fail EncryptionError.CryptoFailure,
+            }
+        }
+    }
+    let sealed: Vec<u8> = sealed_buf.into_vec()
+    if sealed.len() < 16 { fail EncryptionError.CryptoFailure }
+    let split: u64 = sealed.len() - 16
+    let ciphertext: [u8] = sealed[0..split]
+    let tag: [u8] = sealed[split..sealed.len()]
+    let cipher_b64: str = std.enc.base64_str(ciphertext, .UrlNoPad)
+    let iv_b64: str = std.enc.base64_str(nonce, .UrlNoPad)
+    let tag_b64: str = std.enc.base64_str(tag, .UrlNoPad)
+    "${e.id}.v1:$cipher_b64.$iv_b64.$tag_b64"
+}
+
+/// Compare a byte range of `s` with an owned string.
+priv fn slice_equals(s: str, start: u64, end: u64, target: str) -> bool {
+    if end - start != target.len() { return false }
+    for i in start..end {
+        if s.byte(i) != target.byte(i - start) { return false }
+    }
+    true
+}
+
+/// Parsed wire frame.
+struct ParsedFrame {
+    versioned: bool
+    cipher: Vec<u8>
+    nonce: [u8; 12]
+    tag: [u8; 16]
+}
+
+/// Parse `id[.v1:<cipher>].<iv>.<tag>` and validate base64url, id, nonce and
+/// tag lengths. Any structural problem fails `InvalidPayload`.
+priv fn parse_frame(e: Encryption, payload: str) -> ParsedFrame fails { EncryptionError } {
+    let n: u64 = payload.len()
+    if n == 0 { fail EncryptionError.InvalidPayload }
+    let p1: u64 = 0
+    let p2: u64 = 0
+    let p3: u64 = 0
+    let dots: u64 = 0
+    for i in 0..n {
+        if payload.byte(i) == '.' {
+            dots += 1
+            if dots == 1 {
+                p1 = i
+            } else if dots == 2 {
+                p2 = i
+            } else if dots == 3 {
+                p3 = i
+            } else {
+                fail EncryptionError.InvalidPayload
+            }
+        }
+    }
+    if dots != 3 { fail EncryptionError.InvalidPayload }
+    if p1 == 0 || p2 <= p1 + 1 || p3 <= p2 + 1 || n <= p3 + 1 { fail EncryptionError.InvalidPayload }
+    if !slice_equals(payload, 0, p1, e.id) { fail EncryptionError.InvalidPayload }
+
+    let c_start_raw: u64 = p1 + 1
+    let c_end: u64 = p2
+    let versioned: bool = (c_end - c_start_raw) >= 3
+        && payload.byte(c_start_raw) == 'v'
+        && payload.byte(c_start_raw + 1) == '1'
+        && payload.byte(c_start_raw + 2) == ':'
+    let c_start: u64 = if versioned { c_start_raw + 3 } else { c_start_raw }
+    if c_end <= c_start { fail EncryptionError.InvalidPayload }
+    let cipher: Vec<u8> = try {
+        std.enc.base64_decode_vec(payload[c_start..c_end], .UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail EncryptionError.InvalidPayload,
+    }
+
+    let iv_start: u64 = p2 + 1
+    let tag_start: u64 = p3 + 1
+    let iv_bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(payload[iv_start..p3], .UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail EncryptionError.InvalidPayload,
+    }
+    if iv_bytes.len() != 12 { fail EncryptionError.InvalidPayload }
+    let tag_bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(payload[tag_start..n], .UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail EncryptionError.InvalidPayload,
+    }
+    if tag_bytes.len() != 16 { fail EncryptionError.InvalidPayload }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 { nonce[i] = iv_bytes[i] }
+    let tag: [u8; 16] = [0u8; 16]
+    for i in 0..16 { tag[i] = tag_bytes[i] }
+    ParsedFrame { versioned, cipher, nonce, tag }
+}
+
+/// Try opening an AES-256-GCM sealed message; any authentication or length
+/// failure is represented as `None` so the key ring can try the next key.
+priv fn try_open_aes(key: [u8; 32], nonce: [u8; 12], sealed: [u8]) -> Option<Vec<u8>> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let result: Option<Vec<u8>> = try {
+        std.crypto.aes_gcm_open(key, nonce, b"", sealed, mut out)?
+        .Some(out.into_vec())
+    } catch {
+        std.crypto.AeadError.BadTag => Option.None,
+        std.crypto.AeadError.InvalidKeyLength => Option.None,
+        std.crypto.AeadError.InvalidNonceLength => Option.None,
+        std.crypto.AeadError.InputTooLong => Option.None,
+    }
+    result
+}
+
+/// Try opening a ChaCha20-Poly1305 sealed message; failures become `None`.
+priv fn try_open_chacha(key: [u8; 32], nonce: [u8; 12], sealed: [u8]) -> Option<Vec<u8>> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let result: Option<Vec<u8>> = try {
+        std.crypto.chacha20_poly1305_open(key, nonce, b"", sealed, mut out)?
+        .Some(out.into_vec())
+    } catch {
+        std.crypto.AeadOpenError.BadTag => Option.None,
+        std.crypto.AeadOpenError.InputTooLong => Option.None,
+    }
+    result
+}
+
+/// Decrypt a payload with any key in the ring (current first, then previous).
+/// Structural problems fail `InvalidPayload`, a valid AEAD open whose bound
+/// purpose differs fails `InvalidPurpose`, and a payload that fails to open
+/// under every key fails `Tampered`.
+pub fn Encryption.decrypt(e: Encryption, payload: str, purpose: Option<str>) -> str fails { EncryptionError } {
+    let frame: ParsedFrame = parse_frame(e, payload)?
+    let expected_purpose: str = match purpose {
+        .Some(p) => p,
+        .None => "",
+    }
+    let found: bool = false
+    let plain: Vec<u8> = Vec.new<u8>()
+    for i in 0..e.keys.len() {
+        if found { break }
+        let key: KeyMaterial = e.keys[i]
+        let key_bytes: [u8; 32] = if frame.versioned { key.derived } else { key.base }
+        let sealed: Vec<u8> = Vec.with_capacity<u8>(frame.cipher.len() + 16)
+        sealed.push_bytes(frame.cipher)
+        sealed.push_bytes(frame.tag)
+        let opened: Option<Vec<u8>> = match e.algorithm {
+            .Aes256Gcm => try_open_aes(key_bytes, frame.nonce, sealed),
+            .ChaCha20Poly1305 => try_open_chacha(key_bytes, frame.nonce, sealed),
+        }
+        match opened {
+            .Some(bytes) => {
+                plain = bytes
+                found = true
+            }
+            .None => {}
+        }
+    }
+    if !found { fail EncryptionError.Tampered }
+    let env: PlainEnvelope = decode_envelope(plain)?
+    if env.purpose != expected_purpose { fail EncryptionError.InvalidPurpose }
+    env.message
+}
+
+/// Encrypt a `@derive(std.Json)` value (serialized with `std.json.encode`).
+pub fn Encryption.encrypt_json<T: std.Json>(e: Encryption, value: T, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno } {
+    let text: str = std.json.encode<T>(value)
+    Encryption.encrypt(e, text, purpose)?
+}
+
+/// Decrypt a payload and decode it as a `@derive(std.Json)` value.
+pub fn Encryption.decrypt_json<T: std.Json>(e: Encryption, payload: str, purpose: Option<str>) -> T fails { EncryptionError, std.json.Bad } {
+    let text: str = Encryption.decrypt(e, payload, purpose)?
+    std.json.decode<T>(text)?
+}
+
+/// HMAC-SHA256 generator/comparator matching `@boringnode/encryption`'s
+/// `Hmac` (base64url without padding, constant-time comparison).
+pub struct Hmac {
+    key: Vec<u8>
+}
+
+/// Build an HMAC helper from a secret string.
+pub fn Hmac.new(key: str) -> Hmac {
+    Hmac { key: std.bytes.of_str(key) }
+}
+
+/// Build an HMAC helper from raw key bytes.
+pub fn Hmac.from_bytes(key: [u8]) -> Hmac {
+    Hmac { key: copy_bytes(key) }
+}
+
+/// Generate the unpadded base64url HMAC-SHA256 of `value`.
+pub fn Hmac.generate(h: Hmac, value: str) -> str {
+    let data: Vec<u8> = std.bytes.of_str(value)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(h.key, data)
+    std.enc.base64_str(mac, .UrlNoPad)
+}
+
+/// Compare `value` against an existing HMAC in constant time.
+pub fn Hmac.compare(h: Hmac, value: str, existing: str) -> bool {
+    let generated: str = Hmac.generate(h, value)
+    let expected: Vec<u8> = std.bytes.of_str(generated)
+    let actual: Vec<u8> = std.bytes.of_str(existing)
+    std.crypto.ct_eq(expected, actual)
+}
+
+/// Alias for `Hmac.compare`.
+pub fn Hmac.verify(h: Hmac, value: str, existing: str) -> bool {
+    Hmac.compare(h, value, existing)
+}
+
+/// Registry of named encrypters with a default, mirroring AdonisJS's
+/// `EncryptionManager`. Named encrypter values are cloned out on `use`.
+pub struct EncryptionManager {
+    default_name: Option<str>
+    encrypters: Map<str, Encryption>
+}
+
+/// An empty manager with no default and no encrypters.
+pub fn EncryptionManager.new() -> EncryptionManager {
+    EncryptionManager { default_name: .None, encrypters: Map.new() }
+}
+
+/// Register an encrypter under `name` (replacing any previous one).
+pub fn EncryptionManager.register(mut m: EncryptionManager, name: str, encrypter: Encryption) {
+    m.encrypters.insert(name.clone(), encrypter.clone())
+}
+
+/// Set the default encrypter name.
+pub fn EncryptionManager.set_default(mut m: EncryptionManager, name: str) {
+    m.default_name = .Some(name.clone())
+}
+
+/// The configured default name, if any.
+pub fn EncryptionManager.default_name(m: EncryptionManager) -> Option<str> {
+    match m.default_name {
+        .Some(n) => .Some(n.clone()),
+        .None => .None,
+    }
+}
+
+/// Whether an encrypter is registered under `name`.
+pub fn EncryptionManager.has(m: EncryptionManager, name: str) -> bool {
+    m.encrypters.contains_str(name)
+}
+
+/// Resolve `name`, or the default when `None`.
+pub fn EncryptionManager.use(m: EncryptionManager, name: Option<str>) -> Encryption fails { EncryptionError } {
+    let selected: str = match name {
+        .Some(n) => n.clone(),
+        .None => match m.default_name {
+            .Some(d) => d.clone(),
+            .None => fail EncryptionError.NoDefaultEncrypter,
+        },
+    }
+    match m.encrypters.get_cloned(selected) {
+        .Some(e) => e,
+        .None => fail EncryptionError.EncrypterNotFound,
+    }
+}
+
+/// Encrypt using the default encrypter.
+pub fn EncryptionManager.encrypt(m: EncryptionManager, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno } {
+    let e: Encryption = EncryptionManager.use(m, .None)?
+    Encryption.encrypt(e, plaintext, purpose)?
+}
+
+/// Deterministically encrypt using the default encrypter and a caller nonce.
+pub fn EncryptionManager.encrypt_with_nonce(m: EncryptionManager, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str fails { EncryptionError } {
+    let e: Encryption = EncryptionManager.use(m, .None)?
+    Encryption.encrypt_with_nonce(e, plaintext, purpose, nonce)?
+}
+
+/// Decrypt using the default encrypter.
+pub fn EncryptionManager.decrypt(m: EncryptionManager, payload: str, purpose: Option<str>) -> str fails { EncryptionError } {
+    let e: Encryption = EncryptionManager.use(m, .None)?
+    Encryption.decrypt(e, payload, purpose)?
+}
+
+/// Encrypt a JSON value using the default encrypter.
+pub fn EncryptionManager.encrypt_json<T: std.Json>(m: EncryptionManager, value: T, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno } {
+    let e: Encryption = EncryptionManager.use(m, .None)?
+    Encryption.encrypt_json<T>(e, value, purpose)?
+}
+
+/// Decrypt and decode a JSON value using the default encrypter.
+pub fn EncryptionManager.decrypt_json<T: std.Json>(m: EncryptionManager, payload: str, purpose: Option<str>) -> T fails { EncryptionError, std.json.Bad } {
+    let e: Encryption = EncryptionManager.use(m, .None)?
+    Encryption.decrypt_json<T>(e, payload, purpose)?
+}

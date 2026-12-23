@@ -1,0 +1,3777 @@
+namespace artery.http
+
+// ---- types ----
+
+// Failures raised while parsing HTTP values or serializing cookies.
+@derive(Copy, Eq, Show)
+pub enum HttpError {
+    MalformedUri
+    InvalidCookieName
+    InvalidCookieValue
+    InvalidCookieOption
+}
+
+// Failures raised while registering, committing or resolving routes.
+@derive(Eq, Show)
+pub enum RouterError {
+    DuplicateRoute { method: str, pattern: str }
+    DuplicateName { name: str }
+    DuplicateParam { param: str, pattern: str }
+    MissingRoute { identifier: str }
+    MissingParam { name: str, pattern: str }
+    InvalidWildcard { pattern: str }
+    UnnamedRouteInNamedGroup
+    InvalidResourceName { resource: str }
+    InvalidPattern { pattern: str }
+    MissingMiddleware { name: str }
+}
+
+// Built-in route param matchers from AdonisJS `RouteMatchers`.
+@derive(Copy, Eq, Show)
+pub enum ParamMatcherKind {
+    Any
+    Number
+    Uuid
+    Slug
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParamMatcher {
+    pub kind: ParamMatcherKind
+}
+
+pub fn ParamMatcher.any() -> ParamMatcher {
+    ParamMatcher { kind: .Any }
+}
+
+pub fn ParamMatcher.number() -> ParamMatcher {
+    ParamMatcher { kind: .Number }
+}
+
+pub fn ParamMatcher.uuid() -> ParamMatcher {
+    ParamMatcher { kind: .Uuid }
+}
+
+pub fn ParamMatcher.slug() -> ParamMatcher {
+    ParamMatcher { kind: .Slug }
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_slug_char(b: u8) -> bool {
+    !is_space(b) && b != 95 && b != 45
+}
+
+priv fn slug_link_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 92
+}
+
+fn match_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    for i in 0..36u64 {
+        let b = value.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash {
+            if b != 45 {
+                return false
+            }
+        } else if !is_hex_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn match_slug(value: str) -> bool {
+    if value.len() < 3 {
+        return false
+    }
+    let first = value.byte(0)
+    if is_space(first) || first == 95 || first == 45 {
+        return false
+    }
+    if !slug_link_char(value.byte(1)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 45 || b == 95 {
+            if i + 1 >= value.len() || !is_slug_char(value.byte(i + 1)) {
+                return false
+            }
+            i += 2
+        } else if is_space(b) {
+            return false
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+// Test a value against a built-in matcher.
+pub fn ParamMatcher.matches(m: ParamMatcher, value: str) -> bool {
+    match m.kind {
+        .Any => true
+        .Number => {
+            if value.is_empty() {
+                false
+            } else {
+                let ok = true
+                for i in 0..value.len() {
+                    let b = value.byte(i)
+                    if b < 48 || b > 57 {
+                        ok = false
+                    }
+                }
+                ok
+            }
+        }
+        .Uuid => match_uuid(value)
+        .Slug => match_slug(value)
+    }
+}
+
+// Route parameters extracted from a request path. Regular params live in
+// `values`; wildcard captures are arrays keyed by the wildcard name (`*`).
+@derive(Eq, Show)
+pub struct Params {
+    pub values: Map<str, str>
+    pub wildcards: Map<str, Vec<str>>
+}
+
+pub fn Params.new() -> Params {
+    Params { values: Map.new(), wildcards: Map.new() }
+}
+
+pub fn Params.get(p: Params, name: str) -> Option<str> {
+    p.values.get_cloned(name)
+}
+
+pub fn Params.get_or(p: Params, name: str, fallback: str) -> str {
+    p.values.get_cloned(name) ?? fallback.clone()
+}
+
+pub fn Params.has(p: Params, name: str) -> bool {
+    p.values.contains(name)
+}
+
+pub fn Params.wildcard(p: Params) -> Vec<str> {
+    p.wildcards.get_cloned("*") ?? []
+}
+
+pub fn Params.wildcard_named(p: Params, name: str) -> Vec<str> {
+    p.wildcards.get_cloned(name) ?? []
+}
+
+pub fn Params.has_wildcard(p: Params, name: str) -> bool {
+    p.wildcards.contains(name)
+}
+
+pub fn Params.set(mut p: Params, name: str, value: str) {
+    p.values.insert(name.clone(), value.clone())
+}
+
+pub fn Params.set_wildcard(mut p: Params, name: str, values: Vec<str>) {
+    p.wildcards.insert(name.clone(), values.clone())
+}
+
+pub fn Params.len(p: Params) -> u64 {
+    p.values.len()
+}
+
+
+// Safe UTF-8 substring helper (`[from, to)` clamped to the string length).
+pub fn slice_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || from >= s.len() {
+        return ""
+    }
+    let end: u64 = if to > s.len() { s.len() } else { to }
+    let b = std.bytes.Bytes.new()
+    b.push_str_range(s, from, end - from)
+    b.to_str() ?? ""
+}
+
+// Index of the first occurrence of `needle`, or `None`.
+pub fn find_text(s: str, needle: str) -> Option<u64> {
+    std.text.find_sub_in(s, 0, s.len(), needle)
+}
+
+// Index of the last occurrence of `needle`, or `None`.
+pub fn rfind_text(s: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > s.len() {
+        return .None
+    }
+    let i = s.len() - needle.len() + 1
+    while i > 0 {
+        let start = i - 1
+        let sub = slice_str(s, start, start + needle.len())
+        if sub == needle {
+            return .Some(start)
+        }
+        i -= 1
+    }
+    .None
+}
+
+pub fn upper_str(s: str) -> str {
+    std.text.upper(s)
+}
+
+
+// ---- headers ----
+
+@derive(Eq, Show)
+struct HeaderEntry {
+    name: str
+    values: Vec<str>
+}
+
+// Case-insensitive, insertion-ordered multi-value HTTP header map.
+@derive(Eq, Show)
+pub struct Headers {
+    entries: Vec<HeaderEntry>
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_entry(h: Headers, key: str) -> Option<u64> {
+    for i in 0..h.entries.len() {
+        if h.entries[i].name == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Headers.new() -> Headers {
+    Headers { entries: [] }
+}
+
+// Replace every value for `name`.
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    let key = ascii_lower(name)
+    match find_entry(h, key) {
+        .Some(i) => {
+            h.entries[i].values = [value.clone()]
+        }
+        .None => {
+            h.entries.push(HeaderEntry { name: key.clone(), values: [value.clone()] })
+        }
+    }
+}
+
+// Append a value for `name`, preserving any previous values.
+pub fn Headers.add(mut h: Headers, name: str, value: str) {
+    let key = ascii_lower(name)
+    match find_entry(h, key) {
+        .Some(i) => {
+            h.entries[i].values.push(value.clone())
+        }
+        .None => {
+            h.entries.push(HeaderEntry { name: key.clone(), values: [value.clone()] })
+        }
+    }
+}
+
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    let key = ascii_lower(name)
+    match find_entry(h, key) {
+        .Some(i) => {
+            let vals = h.entries[i].values
+            match vals.get_view(0) {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn Headers.get_all(h: Headers, name: str) -> Vec<str> {
+    let key = ascii_lower(name)
+    match find_entry(h, key) {
+        .Some(i) => h.entries[i].values.clone()
+        .None => []
+    }
+}
+
+pub fn Headers.has(h: Headers, name: str) -> bool {
+    let key = ascii_lower(name)
+    find_entry(h, key).is_some()
+}
+
+pub fn Headers.remove(mut h: Headers, name: str) -> bool {
+    let key = ascii_lower(name)
+    match find_entry(h, key) {
+        .Some(i) => {
+            let kept: Vec<HeaderEntry> = []
+            let j: u64 = 0
+            while j < h.entries.len() {
+                if j != i {
+                    kept.push(h.entries[j].clone())
+                }
+                j += 1
+            }
+            h.entries = kept
+            true
+        }
+        .None => false
+    }
+}
+
+// Number of distinct header names.
+pub fn Headers.len(h: Headers) -> u64 {
+    h.entries.len()
+}
+
+// Header names in insertion order, lower-cased.
+pub fn Headers.names(h: Headers) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in h.entries {
+        out.push(e.name.clone())
+    }
+    out
+}
+
+
+// ---- query ----
+
+// A decoded query-string value. Repeated keys and bracket indices become lists,
+// bracket keys become maps and scalar values remain strings.
+@derive(Eq, Show)
+pub enum QueryValue {
+    Str(str)
+    List(Vec<QueryValue>)
+    Map(Map<str, QueryValue>)
+}
+
+pub fn QueryValue.as_str(v: QueryValue) -> Option<str> {
+    match v.clone() {
+        .Str(s) => .Some(s)
+        .List(_) => .None
+        .Map(_) => .None
+    }
+}
+
+pub fn QueryValue.is_str(v: QueryValue) -> bool {
+    match v {
+        .Str(_) => true
+        _ => false
+    }
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        .Some(b - 48)
+    } else if b >= 65 && b <= 70 {
+        .Some(b - 55)
+    } else if b >= 97 && b <= 102 {
+        .Some(b - 87)
+    } else {
+        .None
+    }
+}
+
+priv fn push_percent_byte(mut b: std.bytes.Bytes, x: u8) {
+    let hi = x / 16u8
+    let lo = x % 16u8
+    b.push_byte(37)
+    if hi < 10u8 {
+        b.push_byte(hi + 48u8)
+    } else {
+        b.push_byte(hi + 55u8)
+    }
+    if lo < 10u8 {
+        b.push_byte(lo + 48u8)
+    } else {
+        b.push_byte(lo + 55u8)
+    }
+}
+
+// Percent-encode like `encodeURIComponent`: letters, digits and `-_.!~*'()` stay literal.
+pub fn encode_component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41
+        if keep {
+            out.push_byte(b)
+        } else {
+            push_percent_byte(mut out, b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Decode percent sequences; `plus_as_space` is used for query strings.
+// Malformed UTF-8 yields a lossy string.
+pub fn percent_decode(s: str, plus_as_space: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            let hi = hex_value(s.byte(i + 1))
+            let lo = hex_value(s.byte(i + 2))
+            match hi {
+                .Some(h) => match lo {
+                    .Some(l) => {
+                        out.push_byte(h * 16u8 + l)
+                        i += 3
+                    }
+                    .None => {
+                        out.push_byte(b)
+                        i += 1
+                    }
+                }
+                .None => {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+        } else if b == 43 && plus_as_space {
+            out.push_byte(32)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn decode_component(s: str) -> str {
+    percent_decode(s, false)
+}
+
+fn hex_pair_value(hi: u8, lo: u8) -> Option<u8> {
+    match hex_value(hi) {
+        .Some(h) => match hex_value(lo) {
+            .Some(l) => .Some(h * 16u8 + l)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+fn is_uri_reserved(b: u8) -> bool {
+    b == 59 || b == 44 || b == 47 || b == 63 || b == 58 || b == 64 || b == 38 || b == 61 || b == 43 || b == 36 || b == 35
+}
+
+// Port of JavaScript `decodeURI`: percent sequences for reserved characters stay encoded.
+pub fn decode_uri(s: str, decode_reserved: bool) -> str fails { HttpError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            match hex_pair_value(s.byte(i + 1), s.byte(i + 2)) {
+                .Some(decoded) => {
+                    if !decode_reserved && is_uri_reserved(decoded) {
+                        out.push_str_range(s, i, 3)
+                    } else {
+                        out.push_byte(decoded)
+                    }
+                    i += 3
+                }
+                .None => {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let raw: Vec<u8> = out.into_vec()
+    let text: str = std.text.from_utf8(raw) ?? { fail HttpError.MalformedUri }
+    text
+}
+
+// Port of `safeDecodeURI` from `http-server/src/utils.ts`.
+pub fn safe_decode_uri(path_in: str, use_semicolon_delimiter: bool) -> ParsedUrl fails { HttpError } {
+    let split_at: Option<u64> = .None
+    let f: u64 = 0
+    while f < path_in.len() {
+        let b = path_in.byte(f)
+        if b == 63 || b == 35 || (use_semicolon_delimiter && b == 59) {
+            split_at = .Some(f)
+            break
+        }
+        f += 1
+    }
+    let path_part = match split_at {
+        .Some(idx) => slice_str(path_in, 0, idx)
+        .None => path_in.clone()
+    }
+    let qs_part = match split_at {
+        .Some(idx) => slice_str(path_in, idx + 1, path_in.len())
+        .None => ""
+    }
+    let has_percent = false
+    let should_decode_param = false
+    let i: u64 = 0
+    while i < path_part.len() {
+        if path_part.byte(i) == 37 {
+            has_percent = true
+            if i + 2 < path_part.len() {
+                match hex_pair_value(path_part.byte(i + 1), path_part.byte(i + 2)) {
+                    .Some(code) => {
+                        if code == 37 || code == 35 || code == 36 || code == 38 || code == 43 || code == 44 || code == 47 || code == 58 || code == 59 || code == 61 || code == 63 || code == 64 {
+                            should_decode_param = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1
+    }
+    let decoded = if has_percent {
+        let d = decode_uri(path_part, false)?
+        d
+    } else {
+        path_part
+    }
+    ParsedUrl { path: decoded, qs: qs_part, needs_param_decode: should_decode_param }
+}
+
+// The split result of a request URL.
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub path: str
+    pub qs: str
+    pub needs_param_decode: bool
+}
+
+// Decode a route parameter when the request URL asked for it.
+pub fn decode_param(value: str, should_decode: bool) -> str fails { HttpError } {
+    if !should_decode {
+        return value.clone()
+    }
+    let out = decode_uri(value, true) ?? { fail HttpError.MalformedUri }
+    out.clone()
+}
+
+@derive(Eq, Show)
+enum KeySegment {
+    Key(str)
+    Index(u64)
+    Append
+}
+
+fn tail_segments(segs: Vec<KeySegment>, from: u64) -> Vec<KeySegment> {
+    let out: Vec<KeySegment> = []
+    let i = from
+    while i < segs.len() {
+        out.push(segs[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn parse_key_segments(raw: str) -> Vec<KeySegment> {
+    let out: Vec<KeySegment> = []
+    let base_end = find_text(raw, "[") ?? raw.len()
+    // split by '[' scanning manually
+    let first = std.bytes.Bytes.new()
+    first.push_str_range(raw, 0, base_end)
+    out.push(KeySegment.Key(first.to_str() ?? raw))
+    let i = base_end
+    while i < raw.len() {
+        if raw.byte(i) == 91 {
+            let close = i + 1
+            let found = false
+            let name = std.bytes.Bytes.new()
+            while close < raw.len() {
+                let b = raw.byte(close)
+                if b == 93 {
+                    found = true
+                    break
+                }
+                name.push_byte(b)
+                close += 1
+            }
+            if found {
+                let text = name.to_str() ?? ""
+                if text.is_empty() {
+                    out.push(KeySegment.Append)
+                } else {
+                    let numeric = number_value(text)
+                    match numeric {
+                        .Some(n) => out.push(KeySegment.Index(n))
+                        .None => out.push(KeySegment.Key(text))
+                    }
+                }
+                i = close + 1
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn number_value(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    .Some(value)
+}
+
+fn assign_value(existing: Option<QueryValue>, move rest: Vec<KeySegment>, move value_in: QueryValue) -> QueryValue {
+    let value = value_in
+    if rest.is_empty() {
+        match existing.clone() {
+            .None => value.clone()
+            .Some(prev) => {
+                match prev.clone() {
+                    .List(xs) => {
+                        let items = xs.clone()
+                        match value.clone() {
+                            .List(more) => {
+                                let mi: u64 = 0
+                                while mi < more.len() {
+                                    items.push(more[mi].clone())
+                                    mi += 1
+                                }
+                            }
+                            scalar => items.push(scalar.clone()),
+                        }
+                        QueryValue.List(items)
+                    }
+                    other => {
+                        let items: Vec<QueryValue> = []
+                        items.push(other.clone())
+                        match value.clone() {
+                            .List(more) => {
+                                let mi: u64 = 0
+                                while mi < more.len() {
+                                    items.push(more[mi].clone())
+                                    mi += 1
+                                }
+                            }
+                            scalar => items.push(scalar.clone()),
+                        }
+                        QueryValue.List(items)
+                    }
+                }
+            }
+        }
+    } else {
+        let head = rest[0].clone()
+        let tail = tail_segments(rest, 1)
+        match head {
+            .Key(k) => {
+                let m = match existing.clone() {
+                    .Some(prev) => match prev.clone() {
+                        .Map(existing_map) => existing_map.clone()
+                        _ => Map.new()
+                    }
+                    .None => Map.new()
+                }
+                let child = m.get_cloned(k.clone())
+                let updated = assign_value(child, move tail, move value.clone())
+                m.insert(k.clone(), updated)
+                QueryValue.Map(m)
+            }
+            .Append => {
+                let xs = match existing.clone() {
+                    .Some(prev) => match prev.clone() {
+                        .List(items) => items.clone()
+                        _ => {
+                            let one: Vec<QueryValue> = []
+                            one.push(prev.clone())
+                            one
+                        }
+                    }
+                    .None => []
+                }
+                let updated = assign_value(.None, move tail, move value.clone())
+                xs.push(updated)
+                QueryValue.List(xs)
+            }
+            .Index(n) => {
+                let xs = match existing.clone() {
+                    .Some(prev) => match prev.clone() {
+                        .List(items) => items.clone()
+                        _ => {
+                            let one: Vec<QueryValue> = []
+                            one.push(prev.clone())
+                            one
+                        }
+                    }
+                    .None => []
+                }
+                if n < xs.len() {
+                    let old = xs[n].clone()
+                    let updated = assign_value(.Some(old), move tail, move value.clone())
+                    let rebuilt: Vec<QueryValue> = []
+                    let j: u64 = 0
+                    while j < xs.len() {
+                        if j == n {
+                            rebuilt.push(updated.clone())
+                        } else {
+                            rebuilt.push(xs[j].clone())
+                        }
+                        j += 1
+                    }
+                    QueryValue.List(rebuilt)
+                } else {
+                    let updated = assign_value(.None, move tail, move value.clone())
+                    xs.push(updated)
+                    QueryValue.List(xs)
+                }
+            }
+        }
+    }
+}
+
+// Parsed query string supporting repeated keys, `[]`, `[index]` and nested `[key]` brackets.
+pub struct QueryParams {
+    pub root: Map<str, QueryValue>
+}
+
+pub fn QueryParams.new() -> QueryParams {
+    QueryParams { root: Map.new() }
+}
+
+pub fn QueryParams.parse(value: str) -> QueryParams {
+    let q = QueryParams.new()
+    if value.is_empty() {
+        return q
+    }
+    for pair in std.text.split(value, "&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq = find_text(pair, "=")
+        let raw_key = match eq {
+            .Some(i) => slice_str(pair, 0, i)
+            .None => pair
+        }
+        let raw_value = match eq {
+            .Some(i) => slice_str(pair, i + 1, pair.len())
+            .None => ""
+        }
+        let key = percent_decode(raw_key, true)
+        let segs = parse_key_segments(key)
+        if segs.is_empty() {
+            continue
+        }
+        let value_part = if std.text.contains(raw_value, ",") {
+            let parts: Vec<QueryValue> = []
+            for raw in std.text.split(raw_value, ",") {
+                parts.push(QueryValue.Str(percent_decode(raw, true)))
+            }
+            QueryValue.List(parts)
+        } else {
+            QueryValue.Str(percent_decode(raw_value, true))
+        }
+        match segs[0].clone() {
+            .Key(k) => {
+                let rest = tail_segments(segs, 1)
+                let existing = q.root.get_cloned(k)
+                let updated = assign_value(existing, move rest, move value_part)
+                q.root.insert(k, updated)
+            }
+            _ => {}
+        }
+    }
+    q
+}
+
+pub fn QueryParams.get(q: QueryParams, key: str) -> Option<QueryValue> {
+    q.root.get_cloned(key)
+}
+
+pub fn QueryParams.get_str(q: QueryParams, key: str) -> Option<str> {
+    match q.root.get_cloned(key) {
+        .Some(.Str(s)) => .Some(s)
+        .Some(.List(items)) => {
+            if items.is_empty() {
+                .None
+            } else {
+                match items[0].clone() {
+                    .Str(s) => .Some(s)
+                    _ => .None
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn QueryParams.get_or(q: QueryParams, key: str, fallback: str) -> str {
+    match QueryParams.get_str(q, key) {
+        .Some(s) => s
+        .None => fallback
+    }
+}
+
+pub fn QueryParams.get_list(q: QueryParams, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match q.root.get_cloned(key) {
+        .Some(.List(items)) => {
+            for item in items {
+                match item {
+                    .Str(s) => out.push(s.clone())
+                    _ => {}
+                }
+            }
+        }
+        .Some(.Str(s)) => out.push(s)
+        _ => {}
+    }
+    out
+}
+
+pub fn QueryParams.has(q: QueryParams, key: str) -> bool {
+    q.root.contains(key)
+}
+
+pub fn QueryParams.len(q: QueryParams) -> u64 {
+    q.root.len()
+}
+
+pub fn QueryParams.keys(q: QueryParams) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in q.root.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+pub fn QueryParams.set(mut q: QueryParams, key: str, value: str) {
+    q.root.insert(key.clone(), QueryValue.Str(value.clone()))
+}
+
+pub fn QueryParams.set_value(mut q: QueryParams, key: str, value: QueryValue) {
+    q.root.insert(key.clone(), value.clone())
+}
+
+pub fn QueryParams.remove(mut q: QueryParams, key: str) -> bool {
+    match q.root.remove(key) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn QueryParams.values(q: QueryParams) -> Vec<QueryValue> {
+    let out: Vec<QueryValue> = []
+    for k in q.root.keys_view() {
+        match q.root.get_cloned(k) {
+            .Some(v) => out.push(v)
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_pair(mut out: std.bytes.Bytes, mut first: bool, key: str, value: str) {
+    if !first {
+        out.push_byte(38)
+    }
+    first = false
+    out.push_str(key)
+    out.push_byte(61)
+    out.push_str(encode_component(value))
+}
+
+fn stringify_prefix(key_prefix: str, value: QueryValue, mut out: std.bytes.Bytes, first: bool) -> bool {
+    let is_first = first
+    match value {
+        .Str(s) => {
+            if !is_first {
+                out.push_byte(38)
+            }
+            is_first = false
+            out.push_str(key_prefix)
+            out.push_byte(61)
+            out.push_str(encode_component(s))
+        }
+        .List(items) => {
+            for i in 0..items.len() {
+                let child_key = "${key_prefix}%5B${i}%5D"
+                is_first = stringify_prefix(child_key, items[i].clone(), mut out, is_first)
+            }
+        }
+        .Map(m) => {
+            for k in m.keys_view() {
+                let child_key = "${key_prefix}%5B${encode_component(k)}%5D"
+                match m.get_view(k) {
+                    .Some(v) => {
+                        is_first = stringify_prefix(child_key, v, mut out, is_first)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    is_first
+}
+
+// Serialize the query using qs' `indices` array format and bracket-encoded map keys.
+pub fn QueryParams.stringify(q: QueryParams) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for k in q.root.keys_view() {
+        match q.root.get_view(k) {
+            .Some(v) => {
+                first = stringify_prefix(encode_component(k), v, mut out, first)
+            }
+            .None => {}
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Merge `extra` into the query string appended to a URI (`appendQueryString`).
+pub fn QueryParams.merge(mut q: QueryParams, move other: QueryParams) {
+    for k in other.root.keys_view() {
+        match other.root.get_cloned(k) {
+            .Some(v) => q.root.insert(k.clone(), v)
+            .None => {}
+        }
+    }
+}
+
+
+// ---- cookies ----
+
+@derive(Copy, Eq, Show)
+pub enum SameSite {
+    Strict
+    Lax
+    None
+}
+
+pub fn SameSite.as_str(s: SameSite) -> str {
+    match s {
+        .Strict => "Strict"
+        .Lax => "Lax"
+        .None => "None"
+    }
+}
+
+// Options for serializing a `Set-Cookie` header. Defaults mirror AdonisJS'
+// `cookie` config defaults (`path=/`, `httpOnly=true`, `sameSite=Lax`).
+@derive(Eq, Show)
+pub struct CookieOptions {
+    pub max_age: Option<u64> = .None
+    pub domain: Option<str> = .None
+    pub path: Option<str> = .Some("/")
+    pub expires: Option<u64> = .None
+    pub http_only: bool = true
+    pub secure: bool = false
+    pub same_site: Option<SameSite> = .Some(.Lax)
+}
+
+pub fn CookieOptions.new() -> CookieOptions {
+    CookieOptions {}
+}
+
+pub fn CookieOptions.max_age(move o: CookieOptions, seconds: u64) -> CookieOptions {
+    o.max_age = .Some(seconds)
+    o
+}
+
+pub fn CookieOptions.domain(move o: CookieOptions, domain: str) -> CookieOptions {
+    o.domain = .Some(domain.clone())
+    o
+}
+
+pub fn CookieOptions.path(move o: CookieOptions, path: str) -> CookieOptions {
+    o.path = .Some(path.clone())
+    o
+}
+
+// Set `Expires` from a Unix timestamp in seconds.
+pub fn CookieOptions.expires(move o: CookieOptions, epoch_seconds: u64) -> CookieOptions {
+    o.expires = .Some(epoch_seconds)
+    o
+}
+
+pub fn CookieOptions.http_only(move o: CookieOptions, enabled: bool) -> CookieOptions {
+    o.http_only = enabled
+    o
+}
+
+pub fn CookieOptions.secure(move o: CookieOptions, enabled: bool) -> CookieOptions {
+    o.secure = enabled
+    o
+}
+
+pub fn CookieOptions.same_site(move o: CookieOptions, value: SameSite) -> CookieOptions {
+    o.same_site = .Some(value)
+    o
+}
+
+pub fn CookieOptions.no_same_site(move o: CookieOptions) -> CookieOptions {
+    o.same_site = .None
+    o
+}
+
+pub fn CookieOptions.no_path(move o: CookieOptions) -> CookieOptions {
+    o.path = .None
+    o
+}
+
+fn is_valid_cookie_name_char(b: u8) -> bool {
+    if b <= 31 || b == 127 {
+        return false
+    }
+    let sep = b == 40 || b == 41 || b == 60 || b == 62 || b == 64 || b == 44 || b == 59 || b == 58 || b == 92 || b == 34 || b == 47 || b == 91 || b == 93 || b == 63 || b == 61 || b == 123 || b == 125 || b == 32 || b == 9
+    !sep
+}
+
+// Validate a cookie name, including the `__Secure-` and `__Host-` prefix rules.
+pub fn validate_cookie_name(name: str, options: CookieOptions) -> bool fails { HttpError } {
+    if name.is_empty() {
+        fail HttpError.InvalidCookieName
+    }
+    for i in 0..name.len() {
+        if !is_valid_cookie_name_char(name.byte(i)) {
+            fail HttpError.InvalidCookieName
+        }
+    }
+    if std.text.starts_with(name, "__Secure-") || std.text.starts_with(name, "__Host-") {
+        if !options.secure {
+            fail HttpError.InvalidCookieOption
+        }
+    }
+    if std.text.starts_with(name, "__Host-") {
+        if options.domain.is_some() {
+            fail HttpError.InvalidCookieOption
+        }
+        match options.path.clone() {
+            .Some(p) => {
+                if p != "/" {
+                    fail HttpError.InvalidCookieOption
+                }
+            }
+            .None => fail HttpError.InvalidCookieOption
+        }
+    }
+    true
+}
+
+// Format Unix epoch seconds as an IMF-fixdate (`Thu, 01 Jan 1970 00:00:01 GMT`).
+pub fn http_date(epoch_seconds: u64) -> str {
+    let days: u64 = epoch_seconds / 86400
+    let secs_of_day: u64 = epoch_seconds % 86400
+    let hour: u64 = secs_of_day / 3600
+    let minute: u64 = (secs_of_day % 3600) / 60
+    let second: u64 = secs_of_day % 60
+    let z: u64 = days + 719468
+    let era: u64 = z / 146097
+    let doe: u64 = z - era * 146097
+    let yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: u64 = yoe + era * 400
+    let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: u64 = (5 * doy + 2) / 153
+    let d: u64 = doy - (153 * mp + 2) / 5 + 1
+    let m: u64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: u64 = if m <= 2 { y + 1 } else { y }
+    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let wd: u64 = (days + 4) % 7
+    let w = weekdays[wd]
+    let mon = months[m - 1]
+    let dd = pad2(d)
+    let hh = pad2(hour)
+    let mm = pad2(minute)
+    let ss = pad2(second)
+    let yyyy = pad4(year)
+    "${w}, ${dd} ${mon} ${yyyy} ${hh}:${mm}:${ss} GMT"
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+fn pad4(n: u64) -> str {
+    if n < 10 {
+        "000${n}"
+    } else if n < 100 {
+        "00${n}"
+    } else if n < 1000 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+const COOKIE_MAX_AGE_LIMIT: u64 = 34_560_000
+
+// Serialize a `Set-Cookie` header value. Attribute order follows `cookie-es`:
+// `Max-Age`, `Domain`, `Path`, `Expires`, `HttpOnly`, `Secure`, `SameSite`.
+pub fn serialize_cookie(name: str, value: str, options: CookieOptions) -> str fails { HttpError } {
+    let _ = validate_cookie_name(name, options)?
+    match options.same_site {
+        .Some(.None) => {
+            if !options.secure {
+                fail HttpError.InvalidCookieOption
+            }
+        }
+        _ => {}
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(name)
+    out.push_byte(61)
+    out.push_str(encode_component(value))
+    match options.max_age {
+        .Some(age) => {
+            let clamped: u64 = if age > COOKIE_MAX_AGE_LIMIT { COOKIE_MAX_AGE_LIMIT } else { age }
+            out.push_str("; Max-Age=${clamped}")
+        }
+        .None => {}
+    }
+    match options.domain {
+        .Some(domain) => {
+            out.push_str("; Domain=${domain}")
+        }
+        .None => {}
+    }
+    match options.path {
+        .Some(path) => {
+            out.push_str("; Path=${path}")
+        }
+        .None => {}
+    }
+    match options.expires {
+        .Some(epoch) => {
+            out.push_str("; Expires=${http_date(epoch)}")
+        }
+        .None => {}
+    }
+    if options.http_only {
+        out.push_str("; HttpOnly")
+    }
+    if options.secure {
+        out.push_str("; Secure")
+    }
+    match options.same_site {
+        .Some(site) => {
+            out.push_str("; SameSite=${site.as_str()}")
+        }
+        .None => {}
+    }
+    out.to_str() ?? ""
+}
+
+// Request `Cookie` header parser (subset of `cookie-es` `parse`).
+pub struct Cookies {
+    pub values: Map<str, str>
+}
+
+pub fn Cookies.new() -> Cookies {
+    Cookies { values: Map.new() }
+}
+
+pub fn Cookies.parse(header: str) -> Cookies {
+    let jar = Cookies.new()
+    if header.is_empty() {
+        return jar
+    }
+    for part in std.text.split(header, ";") {
+        let piece = std.text.trim(part)
+        if piece.is_empty() {
+            continue
+        }
+        let eq = find_text(piece, "=")
+        match eq {
+            .Some(i) => {
+                let raw_name = std.text.trim(slice_str(piece, 0, i))
+                let raw_value = std.text.trim(slice_str(piece, i + 1, piece.len()))
+                let name = percent_decode(raw_name, false)
+                let value = percent_decode(strip_quotes(raw_value), false)
+                if !name.is_empty() {
+                    jar.values.insert(name, value)
+                }
+            }
+            .None => {
+                let name = percent_decode(piece, false)
+                if !name.is_empty() {
+                    jar.values.insert(name, "")
+                }
+            }
+        }
+    }
+    jar
+}
+
+fn strip_quotes(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == 34 && s.byte(s.len() - 1) == 34 {
+        slice_str(s, 1, s.len() - 1)
+    } else {
+        s
+    }
+}
+
+pub fn Cookies.get(c: Cookies, name: str) -> Option<str> {
+    c.values.get_cloned(name)
+}
+
+pub fn Cookies.get_or(c: Cookies, name: str, fallback: str) -> str {
+    c.values.get_cloned(name) ?? fallback.clone()
+}
+
+pub fn Cookies.has(c: Cookies, name: str) -> bool {
+    c.values.contains(name)
+}
+
+pub fn Cookies.set(mut c: Cookies, name: str, value: str) {
+    c.values.insert(name.clone(), value.clone())
+}
+
+pub fn Cookies.remove(mut c: Cookies, name: str) -> bool {
+    match c.values.remove(name) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn Cookies.clear(mut c: Cookies) {
+    c.values = Map.new()
+}
+
+pub fn Cookies.len(c: Cookies) -> u64 {
+    c.values.len()
+}
+
+pub fn Cookies.names(c: Cookies) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in c.values.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+pub fn Cookies.all(c: Cookies) -> Map<str, str> {
+    c.values.clone()
+}
+
+// Encode a string cookie value as a plain AdonisJS cookie:
+// `base64url({"message": <json string>})` without padding.
+pub fn encode_cookie_value(value: str) -> str {
+    let payload = "{\"message\":${std.json.encode(value)}}"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(payload)
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+// Decode a plain AdonisJS cookie value, returning `None` on malformed input.
+pub fn decode_cookie_value(encoded: str) -> Option<str> {
+    if encoded.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(encoded)
+    let raw: Vec<u8> = try { std.enc.base64_decode_vec_with(bytes, .Url, .Lenient)? } catch { std.Malformed => { return .None } }
+    let text: str = try { std.text.from_utf8(raw)? } catch { std.Malformed => { return .None } }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let inner_opt: Option<std.json.Cursor> = try { cursor.get_field("message")? } catch { std.json.Bad => .None }
+    match inner_opt {
+        .Some(inner) => {
+            let value: str = try { inner.as_str()? } catch { std.json.Bad => { return .None } }
+            .Some(value)
+        }
+        .None => .None
+    }
+}
+
+
+// ---- request ----
+
+// Synchronous value object describing an incoming HTTP request.
+pub struct HttpRequest {
+    pub intended_method: str
+    pub parsed: ParsedUrl
+    pub headers: Headers
+    pub query: QueryParams
+    pub body_data: Map<str, QueryValue>
+    pub original_query: Map<str, QueryValue>
+    pub params: Params
+    pub raw_body: Option<str> = .None
+    pub ip_addr: str = "127.0.0.1"
+    pub ip_chain: Vec<str> = []
+    pub protocol_name: str = "http"
+    pub host_name: Option<str> = .None
+}
+
+// Create a request value object from a method and a raw URL.
+pub fn HttpRequest.create(method: str, url: str) -> HttpRequest fails { HttpError } {
+    let parsed = safe_decode_uri(url, false)?
+    let query = QueryParams.parse(parsed.qs)
+    HttpRequest {
+        intended_method: upper_str(method)
+        parsed
+        headers: Headers.new()
+        query
+        body_data: Map.new()
+        original_query: QueryParams.parse(parsed.qs).root
+        params: Params.new()
+    }
+}
+
+// Start building a request for tests; defaults to `GET /`.
+pub fn HttpRequest.get(url: str) -> HttpRequest fails { HttpError } {
+    let out = HttpRequest.create("GET", url)?
+    out
+}
+
+pub fn HttpRequest.post(url: str) -> HttpRequest fails { HttpError } {
+    let out = HttpRequest.create("POST", url)?
+    out
+}
+
+pub fn HttpRequest.with_header(move r: HttpRequest, name: str, value: str) -> HttpRequest {
+    r.headers.set(name, value)
+    r
+}
+
+pub fn HttpRequest.with_added_header(move r: HttpRequest, name: str, value: str) -> HttpRequest {
+    r.headers.add(name, value)
+    r
+}
+
+pub fn HttpRequest.with_param(move r: HttpRequest, name: str, value: str) -> HttpRequest {
+    r.params.set(name, value)
+    r
+}
+
+pub fn HttpRequest.with_params(move r: HttpRequest, params: Params) -> HttpRequest {
+    r.params = params.clone()
+    r
+}
+
+pub fn HttpRequest.with_body(move r: HttpRequest, body: Map<str, QueryValue>) -> HttpRequest {
+    r.body_data = body.clone()
+    r
+}
+
+pub fn HttpRequest.with_raw_body(move r: HttpRequest, raw: str) -> HttpRequest {
+    r.raw_body = .Some(raw.clone())
+    r
+}
+
+pub fn HttpRequest.with_ip(move r: HttpRequest, ip: str) -> HttpRequest {
+    r.ip_addr = ip.clone()
+    r
+}
+
+pub fn HttpRequest.with_ips(move r: HttpRequest, ips: Vec<str>) -> HttpRequest {
+    r.ip_chain = ips.clone()
+    r
+}
+
+pub fn HttpRequest.with_protocol(move r: HttpRequest, protocol: str) -> HttpRequest {
+    r.protocol_name = protocol.clone()
+    r
+}
+
+pub fn HttpRequest.with_host(move r: HttpRequest, host: str) -> HttpRequest {
+    r.host_name = .Some(host.clone())
+    r
+}
+
+fn lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn map_get_all(r: HttpRequest, key: str) -> Option<QueryValue> {
+    let body_hit = r.body_data.get_cloned(key)
+    match body_hit {
+        .Some(v) => .Some(v)
+        .None => r.query.root.get_cloned(key)
+    }
+}
+
+// QueryParams string as a parsed `QueryParams` object.
+pub fn HttpRequest.qs(r: HttpRequest) -> QueryParams {
+    r.query.clone()
+}
+
+pub fn HttpRequest.body(r: HttpRequest) -> Map<str, QueryValue> {
+    r.body_data.clone()
+}
+
+// Merged body + query data; query values win like `{ ...body, ...qs }`.
+pub fn HttpRequest.all(r: HttpRequest) -> Map<str, QueryValue> {
+    let merged: Map<str, QueryValue> = Map.new()
+    for k in r.body_data.keys_view() {
+        match r.body_data.get_cloned(k) {
+            .Some(v) => merged.insert(k.clone(), v)
+            .None => {}
+        }
+    }
+    for k in r.query.root.keys_view() {
+        match r.query.root.get_cloned(k) {
+            .Some(v) => merged.insert(k.clone(), v)
+            .None => {}
+        }
+    }
+    merged
+}
+
+pub fn HttpRequest.original(r: HttpRequest) -> Map<str, QueryValue> {
+    r.original_query.clone()
+}
+
+pub fn HttpRequest.raw(r: HttpRequest) -> Option<str> {
+    r.raw_body.clone()
+}
+
+fn lookup_parts(value: QueryValue, parts: Vec<str>, idx: u64) -> Option<QueryValue> {
+    if idx >= parts.len() {
+        return .Some(value.clone())
+    }
+    let part = parts[idx].clone()
+    match value {
+        .Map(m) => match m.get_cloned(part) {
+            .Some(child) => lookup_parts(child, parts, idx + 1)
+            .None => .None
+        }
+        .List(items) => {
+            let n = numeric_index(part)
+            match n {
+                .Some(i) => {
+                    if i < items.len() {
+                        lookup_parts(items[i].clone(), parts, idx + 1)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        .Str(_) => .None
+    }
+}
+
+fn numeric_index(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    .Some(value)
+}
+
+fn lookup_dotted(map: Map<str, QueryValue>, key: str) -> Option<QueryValue> {
+    let parts = std.text.split(key, ".")
+    if parts.len() == 1 {
+        return map.get_cloned(key)
+    }
+    let first = parts[0]
+    let head = map.get_cloned(first) ?? { return .None }
+    lookup_parts(head, parts, 1)
+}
+
+// Read a body/query value by key, supporting dot notation (`user.name`, `tags.0`).
+pub fn HttpRequest.input(r: HttpRequest, key: str) -> Option<QueryValue> {
+    let data = HttpRequest.all(r)
+    lookup_dotted(data, key)
+}
+
+pub fn HttpRequest.input_or(r: HttpRequest, key: str, fallback: str) -> str {
+    match HttpRequest.input(r, key) {
+        .Some(QueryValue.Str(s)) => s
+        .Some(QueryValue.List(items)) => {
+            if items.is_empty() {
+                fallback
+            } else {
+                match items[0].clone() {
+                    .Str(s) => s
+                    _ => fallback
+                }
+            }
+        }
+        _ => fallback
+    }
+}
+
+pub fn HttpRequest.input_str(r: HttpRequest, key: str) -> Option<str> {
+    match HttpRequest.input(r, key) {
+        .Some(QueryValue.Str(s)) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn HttpRequest.input_list(r: HttpRequest, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let input = HttpRequest.input(r, key)
+    match input {
+        .Some(v) => {
+            match v.clone() {
+                QueryValue.List(items) => {
+                    for item in items.clone() {
+                        match item.clone() {
+                            QueryValue.Str(s) => out.push(s.clone())
+                            _ => {}
+                        }
+                    }
+                }
+                QueryValue.Str(s) => out.push(s.clone())
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn HttpRequest.param(r: HttpRequest, key: str) -> Option<str> {
+    r.params.get(key)
+}
+
+pub fn HttpRequest.param_or(r: HttpRequest, key: str, fallback: str) -> str {
+    r.params.get_or(key, fallback)
+}
+
+pub fn HttpRequest.params(r: HttpRequest) -> Params {
+    r.params.clone()
+}
+
+pub fn HttpRequest.only(r: HttpRequest, keys: Vec<str>) -> Map<str, QueryValue> {
+    let data = HttpRequest.all(r)
+    let out: Map<str, QueryValue> = Map.new()
+    for key in keys {
+        match data.get_cloned(key) {
+            .Some(v) => out.insert(key.clone(), v)
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn HttpRequest.except(r: HttpRequest, keys: Vec<str>) -> Map<str, QueryValue> {
+    let data = HttpRequest.all(r)
+    for key in keys {
+        let _ = data.remove(key)
+    }
+    data
+}
+
+pub fn HttpRequest.intended(r: HttpRequest) -> str {
+    r.intended_method.clone()
+}
+
+// Request method. Supports POST `_method` spoofing via body/query.
+pub fn HttpRequest.method(r: HttpRequest) -> str {
+    if r.intended_method == "POST" {
+        match HttpRequest.input(r, "_method") {
+            .Some(QueryValue.Str(s)) => {
+                if !s.is_empty() {
+                    return upper_str(s)
+                }
+            }
+            _ => {}
+        }
+    }
+    r.intended_method.clone()
+}
+
+pub fn HttpRequest.id(r: HttpRequest) -> Option<str> {
+    r.headers.get("x-request-id")
+}
+
+pub fn HttpRequest.headers(r: HttpRequest) -> Headers {
+    r.headers.clone()
+}
+
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> Option<str> {
+    let key = lowercase(name)
+    if key == "referer" || key == "referrer" {
+        match r.headers.get("referer") {
+            .Some(v) => return .Some(v)
+            .None => return r.headers.get("referrer")
+        }
+    }
+    r.headers.get(key)
+}
+
+pub fn HttpRequest.header_or(r: HttpRequest, name: str, fallback: str) -> str {
+    match HttpRequest.header(r, name) {
+        .Some(v) => v
+        .None => fallback
+    }
+}
+
+pub fn HttpRequest.header_all(r: HttpRequest, name: str) -> Vec<str> {
+    r.headers.get_all(name)
+}
+
+// Raw cookies parsed from the `cookie` header.
+pub fn HttpRequest.cookies(r: HttpRequest) -> Cookies {
+    Cookies.parse(HttpRequest.header(r, "cookie") ?? "")
+}
+
+// Raw cookie value (not decoded).
+pub fn HttpRequest.raw_cookie(r: HttpRequest, name: str) -> Option<str> {
+    Cookies.get(HttpRequest.cookies(r), name)
+}
+
+// Decode a plain cookie value (base64url JSON message). Returns `None` if absent or malformed.
+pub fn HttpRequest.cookie(r: HttpRequest, name: str) -> Option<str> {
+    match HttpRequest.raw_cookie(r, name) {
+        .Some(raw) => decode_cookie_value(raw)
+        .None => .None
+    }
+}
+
+pub fn HttpRequest.cookie_or(r: HttpRequest, name: str, fallback: str) -> str {
+    match HttpRequest.cookie(r, name) {
+        .Some(v) => v
+        .None => fallback
+    }
+}
+
+pub fn HttpRequest.plain_cookie(r: HttpRequest, name: str, encoded: bool) -> Option<str> {
+    match HttpRequest.raw_cookie(r, name) {
+        .Some(raw) => {
+            if encoded {
+                .Some(percent_decode(raw, false))
+            } else {
+                .Some(raw)
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn HttpRequest.ip(r: HttpRequest) -> str {
+    r.ip_addr.clone()
+}
+
+pub fn HttpRequest.ips(r: HttpRequest) -> Vec<str> {
+    match HttpRequest.header(r, "x-forwarded-for") {
+        .Some(v) => {
+            let out: Vec<str> = []
+            for part in std.text.split(v, ",") {
+                out.push(std.text.trim(part))
+            }
+            out
+        }
+        .None => r.ip_chain.clone()
+    }
+}
+
+pub fn HttpRequest.protocol(r: HttpRequest) -> str {
+    match HttpRequest.header(r, "x-forwarded-proto") {
+        .Some(v) => {
+            if v == "https" {
+                return "https"
+            }
+            let _ = v
+            r.protocol_name.clone()
+        }
+        .None => r.protocol_name.clone()
+    }
+}
+
+pub fn HttpRequest.secure(r: HttpRequest) -> bool {
+    HttpRequest.protocol(r) == "https"
+}
+
+pub fn HttpRequest.host(r: HttpRequest) -> Option<str> {
+    match HttpRequest.header(r, "host") {
+        .Some(v) => .Some(v)
+        .None => r.host_name.clone()
+    }
+}
+
+pub fn HttpRequest.authority(r: HttpRequest) -> Option<str> {
+    HttpRequest.host(r)
+}
+
+pub fn HttpRequest.hostname(r: HttpRequest) -> Option<str> {
+    match HttpRequest.host(r) {
+        .Some(h) => {
+            if h.len() > 0 && h.byte(0) == 91 {
+                // IPv6 literal: find closing bracket
+                let i = 1
+                while i < h.len() && h.byte(i) != 93 {
+                    i += 1
+                }
+                .Some(slice_str(h, 0, i + 1))
+            } else {
+                let colon = find_text(h, ":")
+                match colon {
+                    .Some(i) => .Some(slice_str(h, 0, i))
+                    .None => .Some(h)
+                }
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn HttpRequest.subdomains(r: HttpRequest) -> Vec<str> {
+    let out: Vec<str> = []
+    let _ = r
+    out
+}
+
+// URL pathname with the query string (when non-empty) when `include_query` is true.
+pub fn HttpRequest.url_with(r: HttpRequest, include_query: bool) -> str {
+    if include_query && !r.parsed.qs.is_empty() {
+        let out = "${r.parsed.path}?${r.parsed.qs}"
+        out
+    } else {
+        r.parsed.path.clone()
+    }
+}
+
+pub fn HttpRequest.url(r: HttpRequest) -> str {
+    HttpRequest.url_with(r, true)
+}
+
+pub fn HttpRequest.pathname(r: HttpRequest) -> str {
+    r.parsed.path.clone()
+}
+
+pub fn HttpRequest.query_string(r: HttpRequest) -> str {
+    r.parsed.qs.clone()
+}
+
+pub fn HttpRequest.complete_url(r: HttpRequest) -> str {
+    let host = HttpRequest.host(r) ?? "localhost"
+    let path = HttpRequest.url_with(r, true)
+    "${HttpRequest.protocol(r)}://${host}${path}"
+}
+
+pub fn HttpRequest.content_type(r: HttpRequest) -> Option<str> {
+    match HttpRequest.header(r, "content-type") {
+        .Some(v) => {
+            let semi = find_text(v, ";")
+            let base = match semi {
+                .Some(i) => slice_str(v, 0, i)
+                .None => v
+            }
+            let lower = lowercase(std.text.trim(base))
+            if lower.is_empty() { .None } else { .Some(lower) }
+        }
+        .None => .None
+    }
+}
+
+fn matches_type(content_type: str, candidate: str) -> bool {
+    let cand = lowercase(candidate)
+    if cand == content_type {
+        return true
+    }
+    if cand == "json" {
+        return content_type == "application/json" || std.text.ends_with(content_type, "+json")
+    }
+    if cand == "html" {
+        return content_type == "text/html"
+    }
+    if cand == "text" || cand == "txt" {
+        return content_type == "text/plain"
+    }
+    if cand == "xml" {
+        return content_type == "application/xml" || content_type == "text/xml" || std.text.ends_with(content_type, "+xml")
+    }
+    if cand == "form" {
+        return content_type == "application/x-www-form-urlencoded"
+    }
+    if cand == "multipart" {
+        return std.text.starts_with(content_type, "multipart/")
+    }
+    if std.text.ends_with(cand, "/*") {
+        let prefix = slice_str(cand, 0, cand.len() - 1)
+        return std.text.starts_with(content_type, prefix)
+    }
+    false
+}
+
+// Check the content type against one or more short names (`json`, `html`, `text`,
+// `form`, `multipart`, `xml`) or MIME patterns (`application/*`). Returns the matched type.
+pub fn HttpRequest.is(r: HttpRequest, types: Vec<str>) -> Option<str> {
+    match HttpRequest.content_type(r) {
+        .Some(ct) => {
+            for candidate in types {
+                if matches_type(ct, candidate) {
+                    return .Some(candidate.clone())
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn HttpRequest.has_body(r: HttpRequest) -> bool {
+    if r.raw_body.is_some() {
+        return true
+    }
+    if !r.body_data.is_empty() {
+        return true
+    }
+    match HttpRequest.header(r, "content-length") {
+        .Some(v) => v != "0" && !v.is_empty()
+        .None => HttpRequest.header(r, "transfer-encoding").is_some()
+    }
+}
+
+pub fn HttpRequest.ajax(r: HttpRequest) -> bool {
+    HttpRequest.header(r, "x-requested-with") == .Some("XMLHttpRequest")
+}
+
+pub fn HttpRequest.pjax(r: HttpRequest) -> bool {
+    match HttpRequest.header(r, "x-pjax") {
+        .Some(v) => v == "true"
+        .None => false
+    }
+}
+
+pub fn HttpRequest.prefetch(r: HttpRequest) -> bool {
+    match HttpRequest.header(r, "purpose") {
+        .Some(v) => v == "prefetch"
+        .None => match HttpRequest.header(r, "sec-purpose") {
+            .Some(v) => v == "prefetch"
+            .None => false
+        }
+    }
+}
+
+// Simple Accept-header content negotiation: returns true when any candidate is acceptable.
+pub fn HttpRequest.accepts(r: HttpRequest, types: Vec<str>) -> bool {
+    match HttpRequest.header(r, "accept") {
+        .Some(accept) => {
+            if accept.is_empty() || std.text.contains(accept, "*/*") {
+                return true
+            }
+            for candidate in types {
+                let lower_cand = lowercase(candidate)
+                let parts = std.text.split(accept, ",")
+                for part in parts {
+                    let raw = std.text.trim(part)
+                    let semi = find_text(raw, ";")
+                    let mime = match semi {
+                        .Some(i) => std.text.trim(slice_str(raw, 0, i))
+                        .None => raw
+                    }
+                    if lowercase(mime) == lower_cand {
+                        return true
+                    }
+                    if std.text.ends_with(lowercase(mime), "/*") {
+                        let prefix = slice_str(mime, 0, mime.len() - 1)
+                        if std.text.starts_with(lower_cand, lowercase(prefix)) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .None => true
+    }
+}
+
+
+// ---- response ----
+
+// Body payload kind carried by an `HttpResponse`.
+@derive(Eq, Show)
+pub enum ResponseBody {
+    Empty
+    Text(str)
+    Json(str)
+    Html(str)
+}
+
+// Plain snapshot of a response for assertions and host adapters.
+@derive(Eq, Show)
+pub struct ResponseSnapshot {
+    pub status: u16
+    pub body: str
+    pub body_kind: str
+    pub headers: Headers
+    pub set_cookies: Vec<str>
+    pub content_type: Option<str>
+    pub location: Option<str>
+}
+
+// Synchronous mutable HTTP response builder.
+pub struct HttpResponse {
+    pub status_code: u16 = 200
+    pub explicit_status: bool = false
+    pub headers: Headers = Headers.new()
+    pub body: ResponseBody = .Empty
+}
+
+pub fn HttpResponse.new() -> HttpResponse {
+    HttpResponse { headers: Headers.new() }
+}
+
+pub fn HttpResponse.get_status(r: HttpResponse) -> u16 {
+    r.status_code
+}
+
+pub fn HttpResponse.status(move r: HttpResponse, code: u16) -> HttpResponse {
+    r.status_code = code
+    r.explicit_status = true
+    r
+}
+
+pub fn HttpResponse.safe_status(move r: HttpResponse, code: u16) -> HttpResponse {
+    if !r.explicit_status {
+        r.status_code = code
+        r.explicit_status = true
+    }
+    r
+}
+
+pub fn HttpResponse.header(move r: HttpResponse, name: str, value: str) -> HttpResponse {
+    r.headers.set(name, value)
+    r
+}
+
+pub fn HttpResponse.append(move r: HttpResponse, name: str, value: str) -> HttpResponse {
+    r.headers.add(name, value)
+    r
+}
+
+pub fn HttpResponse.remove_header(move r: HttpResponse, name: str) -> HttpResponse {
+    let _ = r.headers.remove(name)
+    r
+}
+
+pub fn HttpResponse.get_header(r: HttpResponse, name: str) -> Option<str> {
+    r.headers.get(name)
+}
+
+pub fn HttpResponse.get_headers(r: HttpResponse) -> Headers {
+    r.headers.clone()
+}
+
+pub fn HttpResponse.has_header(r: HttpResponse, name: str) -> bool {
+    r.headers.has(name)
+}
+
+fn short_mime(name: str) -> str {
+    let n = lowercase(name)
+    let trimmed = if std.text.starts_with(n, ".") { slice_str(n, 1, n.len()) } else { n }
+    if trimmed == "json" {
+        "application/json; charset=utf-8"
+    } else if trimmed == "html" || trimmed == "htm" {
+        "text/html; charset=utf-8"
+    } else if trimmed == "text" || trimmed == "txt" {
+        "text/plain; charset=utf-8"
+    } else if trimmed == "js" || trimmed == "mjs" {
+        "text/javascript; charset=utf-8"
+    } else if trimmed == "css" {
+        "text/css; charset=utf-8"
+    } else if trimmed == "xml" {
+        "application/xml; charset=utf-8"
+    } else if trimmed == "csv" {
+        "text/csv; charset=utf-8"
+    } else if trimmed == "form" {
+        "application/x-www-form-urlencoded"
+    } else if std.text.contains(trimmed, "/") {
+        name.clone()
+    } else {
+        "application/octet-stream"
+    }
+}
+
+// Set `Content-Type` from a short name (`json`, `html`, `text`, `.json`) or a full MIME type.
+pub fn HttpResponse.type(move r: HttpResponse, type_name: str) -> HttpResponse {
+    r.headers.set("content-type", short_mime(type_name))
+    r
+}
+
+pub fn HttpResponse.send(move r: HttpResponse, body: str) -> HttpResponse {
+    r.body = ResponseBody.Text(body.clone())
+    if !r.headers.has("content-type") {
+        r.headers.set("content-type", "text/html; charset=utf-8")
+    }
+    r
+}
+
+pub fn HttpResponse.text(move r: HttpResponse, body: str) -> HttpResponse {
+    r.body = ResponseBody.Text(body.clone())
+    if !r.headers.has("content-type") {
+        r.headers.set("content-type", "text/plain; charset=utf-8")
+    }
+    r
+}
+
+pub fn HttpResponse.html(move r: HttpResponse, body: str) -> HttpResponse {
+    r.body = ResponseBody.Html(body.clone())
+    if !r.headers.has("content-type") {
+        r.headers.set("content-type", "text/html; charset=utf-8")
+    }
+    r
+}
+
+// Serialize any `std.Json` value into the JSON body.
+pub fn HttpResponse.json<T: std.Json>(move r: HttpResponse, value: T) -> HttpResponse {
+    let encoded = std.json.encode(value)
+    r.body = ResponseBody.Json(encoded)
+    r.headers.set("content-type", "application/json; charset=utf-8")
+    r
+}
+
+// Set an already-encoded JSON body (e.g. from a `QueryValue` JSON).
+pub fn HttpResponse.json_raw(move r: HttpResponse, encoded: str) -> HttpResponse {
+    r.body = ResponseBody.Json(encoded.clone())
+    r.headers.set("content-type", "application/json; charset=utf-8")
+    r
+}
+
+pub fn HttpResponse.location(move r: HttpResponse, url: str) -> HttpResponse {
+    r.headers.set("location", url)
+    r
+}
+
+pub fn HttpResponse.redirect(move r: HttpResponse, path: str) -> HttpResponse {
+    r.status_code = 302
+    r.explicit_status = true
+    r.headers.set("location", path)
+    r.body = ResponseBody.Empty
+    r
+}
+
+pub fn HttpResponse.redirect_with(move r: HttpResponse, path: str, status_code: u16) -> HttpResponse {
+    r.status_code = status_code
+    r.explicit_status = true
+    r.headers.set("location", path)
+    r.body = ResponseBody.Empty
+    r
+}
+
+pub fn HttpResponse.set_cookie(move r: HttpResponse, name: str, value: str, options: CookieOptions) -> HttpResponse fails { HttpError } {
+    let encoded = encode_cookie_value(value)
+    let serialized = serialize_cookie(name, encoded, options)?
+    r.headers.add("set-cookie", serialized)
+    r
+}
+
+// Set an unsigned (plain, base64url JSON encoded) cookie, mirroring `response.cookie`.
+pub fn HttpResponse.cookie(move r: HttpResponse, name: str, value: str, options: CookieOptions) -> HttpResponse fails { HttpError } {
+    let out = HttpResponse.set_cookie(move r, name, value, options)?
+    out
+}
+
+pub fn HttpResponse.plain_cookie(move r: HttpResponse, name: str, value: str, stringify: bool, options: CookieOptions) -> HttpResponse fails { HttpError } {
+    let raw = if stringify { encode_cookie_value(value) } else { value }
+    let serialized = serialize_cookie(name, raw, options)?
+    r.headers.add("set-cookie", serialized)
+    r
+}
+
+// Expire a cookie: empty value, `Max-Age=0`, `Expires=Thu, 01 Jan 1970 00:00:01 GMT`.
+pub fn HttpResponse.clear_cookie(move r: HttpResponse, name: str, options_in: CookieOptions) -> HttpResponse fails { HttpError } {
+    let options = options_in.clone()
+    options.expires = .Some(1)
+    options.max_age = .Some(0)
+    let serialized = serialize_cookie(name, "", options)?
+    r.headers.add("set-cookie", serialized)
+    r
+}
+
+pub fn HttpResponse.get_body(r: HttpResponse) -> ResponseBody {
+    r.body.clone()
+}
+
+pub fn HttpResponse.body_text(r: HttpResponse) -> str {
+    match r.body {
+        .Empty => ""
+        .Text(s) => s.clone()
+        .Json(s) => s.clone()
+        .Html(s) => s.clone()
+    }
+}
+
+pub fn HttpResponse.body_kind(r: HttpResponse) -> str {
+    match r.body {
+        .Empty => "empty"
+        .Text(_) => "text"
+        .Json(_) => "json"
+        .Html(_) => "html"
+    }
+}
+
+pub fn HttpResponse.set_cookie_headers(r: HttpResponse) -> Vec<str> {
+    r.headers.get_all("set-cookie")
+}
+
+// Convert the response into a plain record for tests or host adapters.
+pub fn HttpResponse.snapshot(r: HttpResponse) -> ResponseSnapshot {
+    ResponseSnapshot {
+        status: r.status_code
+        body: HttpResponse.body_text(r)
+        body_kind: HttpResponse.body_kind(r)
+        headers: r.headers.clone()
+        set_cookies: r.headers.get_all("set-cookie")
+        content_type: r.headers.get("content-type")
+        location: r.headers.get("location")
+    }
+}
+
+// ---- Status helpers mirroring `HttpResponse.ok(...)`, `created(...)`, etc. ----
+
+pub fn HttpResponse.ok(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 200)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.created(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 201)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.accepted(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 202)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.no_content(move r: HttpResponse) -> HttpResponse {
+    let out = HttpResponse.status(move r, 204)
+    out.body = ResponseBody.Empty
+    out
+}
+
+pub fn HttpResponse.moved_permanently(move r: HttpResponse, path: str) -> HttpResponse {
+    HttpResponse.redirect_with(move r, path, 301)
+}
+
+pub fn HttpResponse.moved_temporarily(move r: HttpResponse, path: str) -> HttpResponse {
+    HttpResponse.redirect_with(move r, path, 302)
+}
+
+pub fn HttpResponse.found(move r: HttpResponse, path: str) -> HttpResponse {
+    HttpResponse.redirect_with(move r, path, 302)
+}
+
+pub fn HttpResponse.see_other(move r: HttpResponse, path: str) -> HttpResponse {
+    HttpResponse.redirect_with(move r, path, 303)
+}
+
+pub fn HttpResponse.temporary_redirect(move r: HttpResponse, path: str) -> HttpResponse {
+    HttpResponse.redirect_with(move r, path, 307)
+}
+
+pub fn HttpResponse.permanent_redirect(move r: HttpResponse, path: str) -> HttpResponse {
+    HttpResponse.redirect_with(move r, path, 308)
+}
+
+pub fn HttpResponse.bad_request(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 400)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.unauthorized(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 401)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.forbidden(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 403)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.not_found(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 404)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.method_not_allowed(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 405)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.conflict(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 409)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.unprocessable_entity(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 422)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.too_many_requests(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 429)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.internal_server_error(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 500)
+    HttpResponse.send(move out, body)
+}
+
+pub fn HttpResponse.not_implemented(move r: HttpResponse, body: str) -> HttpResponse {
+    let out = HttpResponse.status(move r, 501)
+    HttpResponse.send(move out, body)
+}
+
+// Standard HTTP response status codes from `response_status.ts`.
+@derive(Copy)
+pub struct ResponseStatus {}
+
+pub fn ResponseStatus.continue_() -> u16 { 100 }
+pub fn ResponseStatus.switching_protocols() -> u16 { 101 }
+pub fn ResponseStatus.processing() -> u16 { 102 }
+pub fn ResponseStatus.early_hints() -> u16 { 103 }
+pub fn ResponseStatus.ok() -> u16 { 200 }
+pub fn ResponseStatus.created() -> u16 { 201 }
+pub fn ResponseStatus.accepted() -> u16 { 202 }
+pub fn ResponseStatus.non_authoritative_information() -> u16 { 203 }
+pub fn ResponseStatus.no_content() -> u16 { 204 }
+pub fn ResponseStatus.reset_content() -> u16 { 205 }
+pub fn ResponseStatus.partial_content() -> u16 { 206 }
+pub fn ResponseStatus.multi_status() -> u16 { 207 }
+pub fn ResponseStatus.already_reported() -> u16 { 208 }
+pub fn ResponseStatus.im_used() -> u16 { 226 }
+pub fn ResponseStatus.multiple_choices() -> u16 { 300 }
+pub fn ResponseStatus.moved_permanently() -> u16 { 301 }
+pub fn ResponseStatus.found() -> u16 { 302 }
+pub fn ResponseStatus.see_other() -> u16 { 303 }
+pub fn ResponseStatus.not_modified() -> u16 { 304 }
+pub fn ResponseStatus.use_proxy() -> u16 { 305 }
+pub fn ResponseStatus.temporary_redirect() -> u16 { 307 }
+pub fn ResponseStatus.permanent_redirect() -> u16 { 308 }
+pub fn ResponseStatus.bad_request() -> u16 { 400 }
+pub fn ResponseStatus.unauthorized() -> u16 { 401 }
+pub fn ResponseStatus.payment_required() -> u16 { 402 }
+pub fn ResponseStatus.forbidden() -> u16 { 403 }
+pub fn ResponseStatus.not_found() -> u16 { 404 }
+pub fn ResponseStatus.method_not_allowed() -> u16 { 405 }
+pub fn ResponseStatus.not_acceptable() -> u16 { 406 }
+pub fn ResponseStatus.proxy_authentication_required() -> u16 { 407 }
+pub fn ResponseStatus.request_timeout() -> u16 { 408 }
+pub fn ResponseStatus.conflict() -> u16 { 409 }
+pub fn ResponseStatus.gone() -> u16 { 410 }
+pub fn ResponseStatus.length_required() -> u16 { 411 }
+pub fn ResponseStatus.precondition_failed() -> u16 { 412 }
+pub fn ResponseStatus.payload_too_large() -> u16 { 413 }
+pub fn ResponseStatus.uri_too_long() -> u16 { 414 }
+pub fn ResponseStatus.unsupported_media_type() -> u16 { 415 }
+pub fn ResponseStatus.range_not_satisfiable() -> u16 { 416 }
+pub fn ResponseStatus.expectation_failed() -> u16 { 417 }
+pub fn ResponseStatus.im_a_teapot() -> u16 { 418 }
+pub fn ResponseStatus.misdirected_request() -> u16 { 421 }
+pub fn ResponseStatus.unprocessable_entity() -> u16 { 422 }
+pub fn ResponseStatus.locked() -> u16 { 423 }
+pub fn ResponseStatus.failed_dependency() -> u16 { 424 }
+pub fn ResponseStatus.too_early() -> u16 { 425 }
+pub fn ResponseStatus.upgrade_required() -> u16 { 426 }
+pub fn ResponseStatus.precondition_required() -> u16 { 428 }
+pub fn ResponseStatus.too_many_requests() -> u16 { 429 }
+pub fn ResponseStatus.request_header_fields_too_large() -> u16 { 431 }
+pub fn ResponseStatus.unavailable_for_legal_reasons() -> u16 { 451 }
+pub fn ResponseStatus.internal_server_error() -> u16 { 500 }
+pub fn ResponseStatus.not_implemented() -> u16 { 501 }
+pub fn ResponseStatus.bad_gateway() -> u16 { 502 }
+pub fn ResponseStatus.service_unavailable() -> u16 { 503 }
+pub fn ResponseStatus.gateway_timeout() -> u16 { 504 }
+pub fn ResponseStatus.http_version_not_supported() -> u16 { 505 }
+pub fn ResponseStatus.variant_also_negotiates() -> u16 { 506 }
+pub fn ResponseStatus.insufficient_storage() -> u16 { 507 }
+pub fn ResponseStatus.loop_detected() -> u16 { 508 }
+pub fn ResponseStatus.not_extended() -> u16 { 510 }
+pub fn ResponseStatus.network_authentication_required() -> u16 { 511 }
+
+// Reason phrase for a status code (used by the minimal fallback error responses).
+pub fn status_reason(code: u16) -> str {
+    if code == 200 { "OK" }
+    else if code == 201 { "Created" }
+    else if code == 204 { "No Content" }
+    else if code == 301 { "Moved Permanently" }
+    else if code == 302 { "Found" }
+    else if code == 400 { "Bad Request" }
+    else if code == 401 { "Unauthorized" }
+    else if code == 403 { "Forbidden" }
+    else if code == 404 { "Not Found" }
+    else if code == 405 { "Method Not Allowed" }
+    else if code == 500 { "Internal Server Error" }
+    else if code == 501 { "Not Implemented" }
+    else { "Unknown" }
+}
+
+
+// ---- context ----
+
+// Per-request context passed to middleware and route handlers.
+pub struct HttpContext {
+    pub request: HttpRequest
+    pub response: HttpResponse
+    pub params: Params
+    pub route: Option<RouteInfo> = .None
+    pub route_key: str = ""
+    pub subdomains: Params = Params.new()
+    pub state: Map<str, str> = Map.new()
+}
+
+pub fn HttpContext.new(request: HttpRequest) -> HttpContext {
+    HttpContext {
+        request: request.clone()
+        response: HttpResponse.new()
+        params: Params.new()
+    }
+}
+
+pub fn HttpContext.param(c: HttpContext, name: str) -> Option<str> {
+    c.params.get(name)
+}
+
+pub fn HttpContext.param_or(c: HttpContext, name: str, fallback: str) -> str {
+    c.params.get_or(name, fallback)
+}
+
+pub fn HttpContext.set_state(mut c: HttpContext, key: str, value: str) {
+    c.state.insert(key.clone(), value.clone())
+}
+
+pub fn HttpContext.get_state(c: HttpContext, key: str) -> Option<str> {
+    c.state.get_cloned(key)
+}
+
+// Append to a comma-separated state trace (used by middleware order tests).
+pub fn HttpContext.push_trace(mut c: HttpContext, key: str, value: str) {
+    match c.state.get_cloned(key) {
+        .Some(prev) => {
+            if prev.is_empty() {
+                c.state.insert(key.clone(), value.clone())
+            } else {
+                c.state.insert(key.clone(), "${prev},${value}")
+            }
+        }
+        .None => c.state.insert(key.clone(), value.clone()),
+    }
+}
+
+
+// ---- route ----
+
+// Token kinds produced by a route pattern (mirrors `@poppinss/matchit` tokens).
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Static
+    Param
+    Wildcard
+    Optional
+}
+
+@derive(Eq, Show)
+pub struct RouteToken {
+    pub kind: TokenKind
+    pub val: str
+    pub end: str = ""
+}
+
+// Normalize a path/prefix to a single leading slash and no trailing slash.
+pub fn drop_slash(input: str) -> str {
+    if input == "/" || input.is_empty() {
+        return "/"
+    }
+    let out = input.clone()
+    if std.text.starts_with(out, "/") {
+        out = slice_str(out, 1, out.len())
+    }
+    if std.text.ends_with(out, "/") && out.len() > 0 {
+        out = slice_str(out, 0, out.len() - 1)
+    }
+    "/${out}"
+}
+
+// Parse a route pattern into matchit-style tokens.
+pub fn parse_route(pattern: str) -> Vec<RouteToken> fails { RouterError } {
+    let out: Vec<RouteToken> = []
+    let normalized = drop_slash(pattern)
+    if normalized == "/" {
+        return out
+    }
+    let body = slice_str(normalized, 1, normalized.len())
+    let segments = std.text.split(body, "/")
+    let i = 0
+    while i < segments.len() {
+        let seg = segments[i]
+        if seg.is_empty() {
+            i += 1
+            continue
+        }
+        if seg.byte(0) == 58 {
+            // :param, :param?, :param.ext
+            let j: u64 = 1
+            let nlen = seg.len()
+            while j < nlen {
+                let b = seg.byte(j)
+                if b == 63 || b == 46 {
+                    break
+                }
+                j += 1
+            }
+            let name = slice_str(seg, 1, j)
+            if name.is_empty() {
+                fail RouterError.InvalidPattern { pattern: pattern.clone() }
+            }
+            let optional = false
+            let suffix = ""
+            let k = j
+            while k < nlen {
+                let b = seg.byte(k)
+                if b == 63 && suffix.is_empty() {
+                    optional = true
+                    k += 1
+                } else if b == 46 && suffix.is_empty() {
+                    let sb = std.bytes.Bytes.new()
+                    sb.push_str_range(seg, k, nlen - k)
+                    suffix = sb.to_str() ?? ""
+                    k = nlen
+                } else {
+                    fail RouterError.InvalidPattern { pattern: pattern.clone() }
+                }
+            }
+            if optional {
+                out.push(RouteToken { kind: .Optional, val: name, end: suffix })
+            } else {
+                out.push(RouteToken { kind: .Param, val: name, end: suffix })
+            }
+        } else if seg.byte(0) == 42 {
+            // * or *splat
+            let name = if seg.len() == 1 {
+                "*"
+            } else {
+                slice_str(seg, 1, seg.len())
+            }
+            if i + 1 != segments.len() {
+                fail RouterError.InvalidWildcard { pattern: pattern.clone() }
+            }
+            out.push(RouteToken { kind: .Wildcard, val: name, end: "" })
+        } else {
+            out.push(RouteToken { kind: .Static, val: seg.clone(), end: "" })
+        }
+        i += 1
+    }
+    out
+}
+
+// Route pattern with the router's priority: static > param > optional > wildcard,
+// compared token-by-token from left to right, with exact termination beating a
+// trailing wildcard or optional. Ties keep registration order.
+pub fn token_rank(kind: TokenKind) -> u8 {
+    match kind {
+        .Static => 3
+        .Param => 2
+        .Optional => 1
+        .Wildcard => 0
+    }
+}
+
+// Metadata view of a route (no handler pointer, so it is comparable and showable).
+@derive(Eq, Show)
+pub struct RouteInfo {
+    pub pattern: str
+    pub methods: Vec<str>
+    pub name: Option<str>
+    pub middleware: Vec<str>
+    pub matchers: Map<str, ParamMatcher>
+    pub deleted: bool
+}
+
+// A route declaration. Builder methods consume and return the route so they can
+// be chained and then registered with `Router.add`.
+pub struct Route {
+    pub pattern: str
+    pub methods: Vec<str>
+    pub handler: fn(HttpContext) -> HttpResponse
+    pub name: Option<str> = .None
+    pub prefixes: Vec<str> = []
+    pub matchers: Map<str, ParamMatcher> = Map.new()
+    pub route_middleware: Vec<str> = []
+    pub group_middleware: Vec<Vec<str>> = []
+    pub deleted: bool = false
+}
+
+pub fn Route.new(pattern: str, methods: Vec<str>, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route {
+        pattern: pattern.clone()
+        methods: methods.clone()
+        handler
+    }
+}
+
+pub fn Route.get(pattern: str, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route.new(pattern, ["GET", "HEAD"], handler)
+}
+
+pub fn Route.post(pattern: str, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route.new(pattern, ["POST"], handler)
+}
+
+pub fn Route.put(pattern: str, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route.new(pattern, ["PUT"], handler)
+}
+
+pub fn Route.patch(pattern: str, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route.new(pattern, ["PATCH"], handler)
+}
+
+pub fn Route.delete(pattern: str, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route.new(pattern, ["DELETE"], handler)
+}
+
+pub fn Route.options(pattern: str, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route.new(pattern, ["OPTIONS"], handler)
+}
+
+pub fn Route.head(pattern: str, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route.new(pattern, ["HEAD"], handler)
+}
+
+pub fn Route.query(pattern: str, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route.new(pattern, ["QUERY"], handler)
+}
+
+pub fn Route.any(pattern: str, handler: fn(HttpContext) -> HttpResponse) -> Route {
+    Route.new(pattern, ["HEAD", "OPTIONS", "GET", "POST", "PUT", "PATCH", "DELETE"], handler)
+}
+
+pub fn Route.as(move r: Route, name: str) -> Route {
+    r.name = .Some(name.clone())
+    r
+}
+
+// Prepend a group name prefix (`prefix.routeName`). Fails when the route is unnamed.
+pub fn Route.with_name_prefix(move r: Route, prefix: str) -> Route fails { RouterError } {
+    match r.name.clone() {
+        .Some(current) => {
+            let base = if std.text.ends_with(prefix, ".") {
+                slice_str(prefix, 0, prefix.len() - 1)
+            } else {
+                prefix.clone()
+            }
+            r.name = .Some("${base}.${current}")
+            r
+        }
+        .None => fail RouterError.UnnamedRouteInNamedGroup
+    }
+}
+
+pub fn Route.where(move r: Route, param: str, matcher: ParamMatcher) -> Route {
+    if !r.matchers.contains(param) {
+        r.matchers.insert(param.clone(), matcher)
+    }
+    r
+}
+
+pub fn Route.prefix(move r: Route, prefix: str) -> Route {
+    r.prefixes.push(prefix.clone())
+    r
+}
+
+// Register middleware on this route (appended after group middleware).
+pub fn Route.use(move r: Route, tag: str) -> Route {
+    r.route_middleware.push(tag.clone())
+    r
+}
+
+// Prepend a group middleware layer (outer groups are prepended before inner groups).
+pub fn Route.prepend_group_middleware(move r: Route, tags: Vec<str>) -> Route {
+    if !tags.is_empty() {
+        let layer: Vec<str> = []
+        let i: u64 = 0
+        while i < tags.len() {
+            layer.push(tags[i].clone())
+            i += 1
+        }
+        let rebuilt: Vec<Vec<str>> = []
+        rebuilt.push(layer)
+        for existing in r.group_middleware.clone() {
+            rebuilt.push(existing.clone())
+        }
+        r.group_middleware = rebuilt
+    }
+    r
+}
+
+pub fn Route.mark_deleted(move r: Route) -> Route {
+    r.deleted = true
+    r
+}
+
+pub fn Route.is_deleted(r: Route) -> bool {
+    r.deleted
+}
+
+pub fn Route.get_name(r: Route) -> Option<str> {
+    r.name.clone()
+}
+
+pub fn Route.get_pattern(r: Route) -> str {
+    r.pattern.clone()
+}
+
+pub fn Route.get_methods(r: Route) -> Vec<str> {
+    r.methods.clone()
+}
+
+pub fn Route.get_handler(r: Route) -> fn(HttpContext) -> HttpResponse {
+    r.handler
+}
+
+pub fn Route.has_method(r: Route, method: str) -> bool {
+    for m in r.methods {
+        if m == method {
+            return true
+        }
+    }
+    false
+}
+
+// Apply accumulated prefixes in reverse order (innermost first) like `Route.#computePattern`.
+pub fn Route.final_pattern(r: Route) -> str {
+    let pattern = drop_slash(r.pattern)
+    let prefix = std.bytes.Bytes.new()
+    let i = r.prefixes.len()
+    while i > 0 {
+        let p = drop_slash(r.prefixes[i - 1])
+        if p == "/" {
+            // dropSlash('/') contributes nothing extra unless no other prefix
+        } else {
+            prefix.push_str(p)
+        }
+        i -= 1
+    }
+    let pstr = prefix.to_str() ?? ""
+    if pstr.is_empty() {
+        pattern
+    } else if pattern == "/" {
+        pstr
+    } else {
+        "${pstr}${pattern}"
+    }
+}
+
+// Flattened middleware tags in execution order: group layers (outer first), then route tags.
+pub fn Route.middleware_chain(r: Route) -> Vec<str> {
+    let out: Vec<str> = []
+    for layer in r.group_middleware {
+        for tag in layer {
+            out.push(tag.clone())
+        }
+    }
+    for tag in r.route_middleware {
+        out.push(tag.clone())
+    }
+    out
+}
+
+pub fn Route.to_info(r: Route) -> RouteInfo {
+    RouteInfo {
+        pattern: Route.final_pattern(r)
+        methods: r.methods.clone()
+        name: r.name.clone()
+        middleware: Route.middleware_chain(r)
+        matchers: r.matchers.clone()
+        deleted: r.deleted
+    }
+}
+
+
+// ---- group ----
+
+// A declarative route group that applies a prefix, name prefix, middleware tags
+// and param matchers to every route it wraps.
+pub struct RouteGroup {
+    pub items: Vec<Route>
+    pub prefixes: Vec<str> = []
+    pub name_prefixes: Vec<str> = []
+    pub middleware_tags: Vec<str> = []
+    pub matchers: Map<str, ParamMatcher> = Map.new()
+}
+
+pub fn RouteGroup.new(move routes: Vec<Route>) -> RouteGroup {
+    RouteGroup { items: routes }
+}
+
+pub fn RouteGroup.prefix(move g: RouteGroup, prefix: str) -> RouteGroup {
+    g.prefixes.push(prefix.clone())
+    g
+}
+
+pub fn RouteGroup.as(move g: RouteGroup, name: str) -> RouteGroup {
+    g.name_prefixes.push(name.clone())
+    g
+}
+
+pub fn RouteGroup.use(move g: RouteGroup, tag: str) -> RouteGroup {
+    g.middleware_tags.push(tag.clone())
+    g
+}
+
+pub fn RouteGroup.where(move g: RouteGroup, param: str, matcher: ParamMatcher) -> RouteGroup {
+    g.matchers.insert(param.clone(), matcher)
+    g
+}
+
+// Produce the rewritten routes. Prefixes and name prefixes are applied in call
+// order (which places outer groups first), and the group middleware is prepended
+// as a single layer before inner route middleware.
+pub fn RouteGroup.materialize(g: RouteGroup) -> Vec<Route> fails { RouterError } {
+    let out: Vec<Route> = []
+    let items = g.items.clone()
+    let group_tags: Vec<str> = g.middleware_tags.clone()
+    let i: u64 = 0
+    while i < items.len() {
+        let route = items[i].clone()
+        let pi: u64 = 0
+        while pi < g.prefixes.len() {
+            let p = g.prefixes[pi].clone()
+            route = Route.prefix(move route, p)
+            pi += 1
+        }
+        let ni: u64 = 0
+        while ni < g.name_prefixes.len() {
+            let n = g.name_prefixes[ni].clone()
+            route = Route.with_name_prefix(move route, n)?
+            ni += 1
+        }
+        if !group_tags.is_empty() {
+            route = Route.prepend_group_middleware(move route, group_tags)
+        }
+        let keys = g.matchers.keys_view()
+        let ki: u64 = 0
+        while ki < keys.len() {
+            let key = keys[ki].clone()
+            match g.matchers.get_cloned(key.clone()) {
+                .Some(m) => {
+                    route = Route.where(move route, key.clone(), m)
+                }
+                .None => {}
+            }
+            ki += 1
+        }
+        out.push(route)
+        i += 1
+    }
+    out
+}
+
+pub fn RouteGroup.routes(g: RouteGroup) -> Vec<Route> fails { RouterError } {
+    let out = RouteGroup.materialize(g)?
+    out
+}
+
+
+// ---- resource ----
+
+priv fn snake_token(token: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b >= 65 && b <= 90 {
+            if !first {
+                out.push_byte(95)
+            }
+            out.push_byte(b + 32)
+        } else if b == 45 || b == 32 {
+            out.push_byte(95)
+        } else {
+            out.push_byte(b)
+        }
+        first = false
+    }
+    out.to_str() ?? token
+}
+
+priv fn singularize(token: str) -> str {
+    if std.text.ends_with(token, "ies") && token.len() > 3 {
+        let base = slice_str(token, 0, token.len() - 3)
+        return "${base}y"
+    }
+    if std.text.ends_with(token, "ss") || std.text.ends_with(token, "us") || std.text.ends_with(token, "is") {
+        return token.clone()
+    }
+    if std.text.ends_with(token, "s") && token.len() > 1 {
+        return slice_str(token, 0, token.len() - 1)
+    }
+    token.clone()
+}
+
+priv fn comma_join(values: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for v in values {
+        if !first {
+            out.push_byte(46)
+        }
+        first = false
+        out.push_str(v)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn route_action(route: Route) -> str {
+    match Route.get_name(route) {
+        .Some(name) => {
+            match rfind_text(name, ".") {
+                .Some(i) => slice_str(name, i + 1, name.len())
+                .None => name
+            }
+        }
+        .None => ""
+    }
+}
+
+// Builds the seven RESTful routes for a resource (index, create, store, show,
+// edit, update, destroy) with AdonisJS naming and nested-resource conventions.
+pub struct Resource {
+    pub resource_name: str
+    pub base_name: str
+    pub shallow: bool
+    pub items: Vec<Route>
+    pub deleted_actions: Vec<str> = []
+    pub name_override: Option<str> = .None
+    pub prefixes: Vec<str> = []
+    pub middleware_tags: Vec<str> = []
+    pub matchers: Map<str, ParamMatcher> = Map.new()
+    pub handler: fn(HttpContext) -> HttpResponse
+}
+
+pub fn Resource.new(resource: str, handler: fn(HttpContext) -> HttpResponse) -> Resource fails { RouterError } {
+    let out = Resource.new_with(resource, handler, false)?
+    out
+}
+
+pub fn Resource.new_with(resource: str, handler: fn(HttpContext) -> HttpResponse, shallow: bool) -> Resource fails { RouterError } {
+    let original = resource
+    let trimmed = std.text.trim_matches(resource, "/")
+    if trimmed.is_empty() {
+        fail RouterError.InvalidResourceName { resource: original.clone() }
+    }
+    let tokens = std.text.split(trimmed, ".")
+    let names: Vec<str> = []
+    for t in tokens {
+        names.push(snake_token(t))
+    }
+    let base = comma_join(names)
+    let res = Resource {
+        resource_name: trimmed
+        base_name: base
+        shallow
+        items: []
+        handler
+    }
+    Resource.build_routes(move res)
+}
+
+priv fn Resource.build_routes(move res: Resource) -> Resource {
+    let parts = std.text.split(res.resource_name, ".")
+    // remove last as main resource
+    let main = parts[parts.len() - 1]
+    let base_path = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let one: u64 = 1
+    while i + one < parts.len() {
+        let parent = parts[i]
+        let parent_singular = singularize(snake_token(parent))
+        base_path.push_byte(47)
+        base_path.push_str(parent)
+        base_path.push_str("/:${parent_singular}_id")
+        i += 1
+    }
+    base_path.push_byte(47)
+    base_path.push_str(main)
+    let base_uri = base_path.to_str() ?? ""
+    let main_uri = if res.shallow {
+        "/${main}"
+    } else {
+        base_uri.clone()
+    }
+    let base_name = res.base_name
+    let h = res.handler
+    let routes: Vec<Route> = []
+    routes.push(Route { pattern: base_uri.clone(), methods: ["GET", "HEAD"], handler: h }.as("${base_name}.index"))
+    routes.push(Route { pattern: "${base_uri}/create", methods: ["GET", "HEAD"], handler: h }.as("${base_name}.create"))
+    routes.push(Route { pattern: base_uri.clone(), methods: ["POST"], handler: h }.as("${base_name}.store"))
+    routes.push(Route { pattern: "${main_uri}/:id", methods: ["GET", "HEAD"], handler: h }.as("${base_name}.show"))
+    routes.push(Route { pattern: "${main_uri}/:id/edit", methods: ["GET", "HEAD"], handler: h }.as("${base_name}.edit"))
+    routes.push(Route { pattern: "${main_uri}/:id", methods: ["PUT", "PATCH"], handler: h }.as("${base_name}.update"))
+    routes.push(Route { pattern: "${main_uri}/:id", methods: ["DELETE"], handler: h }.as("${base_name}.destroy"))
+    res.items = routes
+    res
+}
+
+fn contains_key(keys: Vec<str>, key: str) -> bool {
+    for k in keys {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+// Mark every action not listed as deleted.
+pub fn Resource.only(move res: Resource, actions: Vec<str>) -> Resource {
+    let updated: Vec<Route> = []
+    let items = res.items.clone()
+    let i: u64 = 0
+    while i < items.len() {
+        let owned = items[i].clone()
+        let action = route_action(owned)
+        if contains_key(actions, action) {
+            updated.push(owned.clone())
+        } else {
+            updated.push(Route.mark_deleted(move owned))
+        }
+        i += 1
+    }
+    res.items = updated
+    res
+}
+
+// Mark the listed actions as deleted.
+pub fn Resource.except(move res: Resource, actions: Vec<str>) -> Resource {
+    let updated: Vec<Route> = []
+    let items = res.items.clone()
+    let i: u64 = 0
+    while i < items.len() {
+        let owned = items[i].clone()
+        let action = route_action(owned)
+        if contains_key(actions, action) {
+            updated.push(Route.mark_deleted(move owned))
+        } else {
+            updated.push(owned.clone())
+        }
+        i += 1
+    }
+    res.items = updated
+    res
+}
+
+pub fn Resource.api_only(move res: Resource) -> Resource {
+    let actions: Vec<str> = ["create", "edit"]
+    Resource.except(move res, actions)
+}
+
+pub fn Resource.prefix(move res: Resource, prefix: str) -> Resource {
+    res.prefixes.push(prefix.clone())
+    res
+}
+
+pub fn Resource.as(move res: Resource, name: str) -> Resource {
+    res.name_override = .Some(snake_token(name))
+    res
+}
+
+pub fn Resource.use(move res: Resource, tag: str) -> Resource {
+    res.middleware_tags.push(tag.clone())
+    res
+}
+
+pub fn Resource.where(move res: Resource, param: str, matcher: ParamMatcher) -> Resource {
+    res.matchers.insert(param.clone(), matcher)
+    res
+}
+
+// Produce final routes with all resource-level prefixes, names, middleware and matchers.
+pub fn Resource.routes(res: Resource) -> Vec<Route> {
+    let base_name = match res.name_override.clone() {
+        .Some(n) => n
+        .None => res.base_name.clone()
+    }
+    let out: Vec<Route> = []
+    let items = res.items.clone()
+    let res_tags: Vec<str> = res.middleware_tags.clone()
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        let action = route_action(item)
+        let renamed = Route.as(move item, "${base_name}.${action}")
+        let prefixed = renamed
+        let pi: u64 = 0
+        while pi < res.prefixes.len() {
+            let p = res.prefixes[pi].clone()
+            prefixed = Route.prefix(move prefixed, p)
+            pi += 1
+        }
+        let with_mw = prefixed
+        if !res_tags.is_empty() {
+            with_mw = Route.prepend_group_middleware(move with_mw, res_tags)
+        }
+        let with_where = with_mw
+        let keys = res.matchers.keys_view()
+        let ki: u64 = 0
+        while ki < keys.len() {
+            let key = keys[ki].clone()
+            match res.matchers.get_cloned(key.clone()) {
+                .Some(m) => {
+                    with_where = Route.where(move with_where, key.clone(), m)
+                }
+                .None => {}
+            }
+            ki += 1
+        }
+        out.push(with_where)
+        i += 1
+    }
+    out
+}
+
+
+// ---- router ----
+
+// A committed route entry in the router store.
+struct StoreEntry {
+    route: Route
+    pattern: str
+    tokens: Vec<RouteToken>
+    methods: Vec<str>
+    name: Option<str>
+    middleware: Vec<str>
+}
+
+// A route matched for a request method and path.
+pub struct MatchedRoute {
+    pub route: Route
+    pub params: Params
+    pub route_key: str
+    pub middleware: Vec<str>
+}
+
+// Result of matching a method + path against the committed router.
+pub enum MatchOutcome {
+    Matched(MatchedRoute)
+    MethodNotAllowed { allowed: Vec<str> }
+    NotFound
+}
+
+// Result of dispatching a request through the middleware pipeline and handler.
+pub struct DispatchResult {
+    pub response: HttpResponse
+    pub status: u16
+    pub matched: bool
+    pub route_key: str
+    pub allowed_methods: Vec<str>
+    pub error: Option<str>
+    pub params: Params
+}
+
+pub fn DispatchResult.is_matched(r: DispatchResult) -> bool {
+    r.matched
+}
+
+pub fn DispatchResult.is_not_found(r: DispatchResult) -> bool {
+    r.status == 404
+}
+
+pub fn DispatchResult.is_method_not_allowed(r: DispatchResult) -> bool {
+    r.status == 405
+}
+
+// Parameters for named URL generation. Regular params go in `values`, wildcard
+// captures in `wildcards` keyed by the wildcard name (`*` for `*`/`/*`), and
+// extra query-string pairs in `query`.
+pub struct UrlParams {
+    pub values: Map<str, str>
+    pub wildcards: Map<str, Vec<str>>
+    pub query: QueryParams
+}
+
+pub fn UrlParams.new() -> UrlParams {
+    UrlParams { values: Map.new(), wildcards: Map.new(), query: QueryParams.new() }
+}
+
+pub fn UrlParams.set(move p: UrlParams, name: str, value: str) -> UrlParams {
+    p.values.insert(name.clone(), value.clone())
+    p
+}
+
+pub fn UrlParams.set_wildcard(move p: UrlParams, name: str, values: Vec<str>) -> UrlParams {
+    p.wildcards.insert(name.clone(), values.clone())
+    p
+}
+
+pub fn UrlParams.with_query(move p: UrlParams, query: QueryParams) -> UrlParams {
+    p.query = query.clone()
+    p
+}
+
+pub fn UrlParams.query_kv(move p: UrlParams, key: str, value: str) -> UrlParams {
+    p.query.set(key, value)
+    p
+}
+
+fn path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = std.text.trim_matches(path, "/")
+    if trimmed.is_empty() {
+        return out
+    }
+    for seg in std.text.split(trimmed, "/") {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+fn push_allowed(mut allowed: Vec<str>, methods: Vec<str>) {
+    for m in methods.clone() {
+        if !allowed.contains(m.clone()) {
+            allowed.push(m.clone())
+        }
+    }
+}
+
+fn match_tokens(tokens: Vec<RouteToken>, segs: Vec<str>, should_decode_param: bool, matchers: Map<str, ParamMatcher>, pattern: str) -> Option<Params> {
+    let params = Params.new()
+    let ti = 0
+    let si = 0
+    while ti < tokens.len() {
+        let token = tokens[ti]
+        match token.kind {
+            .Static => {
+                if si >= segs.len() {
+                    return .None
+                }
+                if segs[si] != token.val {
+                    return .None
+                }
+                si += 1
+            }
+            .Param => {
+                if si >= segs.len() {
+                    return .None
+                }
+                let seg = segs[si]
+                let raw = strip_suffix(seg, token.end) ?? { return .None }
+                if raw.is_empty() {
+                    return .None
+                }
+                let decoded: str = decode_param(raw, should_decode_param) ?? { return .None }
+                match matchers.get_cloned(token.val) {
+                    .Some(m) => {
+                        if !m.matches(decoded) {
+                            return .None
+                        }
+                    }
+                    .None => {}
+                }
+                params.set(token.val, decoded)
+                si += 1
+            }
+            .Optional => {
+                if si >= segs.len() {
+                    if token.end.is_empty() && ti + 1 == tokens.len() {
+                        // omitted optional trailing param
+                    } else {
+                        return .None
+                    }
+                } else {
+                    let seg = segs[si]
+                    let raw = strip_suffix(seg, token.end) ?? { return .None }
+                    if raw.is_empty() {
+                        return .None
+                    }
+                    let decoded: str = decode_param(raw, should_decode_param) ?? { return .None }
+                    match matchers.get_cloned(token.val) {
+                        .Some(m) => {
+                            if !m.matches(decoded) {
+                                return .None
+                            }
+                        }
+                        .None => {}
+                    }
+                    params.set(token.val, decoded)
+                    si += 1
+                }
+            }
+            .Wildcard => {
+                let captured: Vec<str> = []
+                while si < segs.len() {
+                    let seg = segs[si]
+                    let decoded: str = decode_param(seg, should_decode_param) ?? seg.clone()
+                    captured.push(decoded)
+                    si += 1
+                }
+                params.set_wildcard(token.val, captured)
+                break
+            }
+        }
+        ti += 1
+    }
+    if si == segs.len() {
+        .Some(params)
+    } else {
+        let _ = pattern
+        .None
+    }
+}
+
+fn strip_suffix(seg: str, suffix: str) -> Option<str> {
+    if suffix.is_empty() {
+        return .Some(seg.clone())
+    }
+    if std.text.ends_with(seg, suffix) && seg.len() >= suffix.len() {
+        .Some(slice_str(seg, 0, seg.len() - suffix.len()))
+    } else {
+        .None
+    }
+}
+
+// True when candidate `a` has strictly higher specificity than incumbent `b`.
+fn beats(a: Vec<RouteToken>, b: Vec<RouteToken>) -> bool {
+    let max_len: u64 = if a.len() > b.len() { a.len() } else { b.len() }
+    let i = 0
+    while i < max_len {
+        if i >= a.len() {
+            // a ended exactly; b has remaining tokens (wildcard/optional/etc.)
+            return true
+        }
+        if i >= b.len() {
+            return false
+        }
+        let ra = token_rank(a[i].kind)
+        let rb = token_rank(b[i].kind)
+        if ra != rb {
+            return ra > rb
+        }
+        i += 1
+    }
+    false
+}
+
+fn entry_supports_method(route: Route, method: str) -> bool {
+    if Route.has_method(route, method) {
+        return true
+    }
+    method == "HEAD" && Route.has_method(route, "GET")
+}
+
+// The HTTP router. Register routes with `add`, `add_group`, `add_resource`,
+// register named middleware with `middleware`, then call `commit`.
+pub struct MiddlewareEntry {
+    pub name: str
+    pub handler: fn(mut HttpContext) -> Option<HttpResponse>
+}
+
+pub struct Router {
+    pub pending: Vec<Route> = []
+    entries: Vec<StoreEntry> = []
+    names: Map<str, u64> = Map.new()
+    pub committed: bool = false
+    pub global_middleware: Vec<str> = []
+    pub middleware_registry: Vec<MiddlewareEntry> = []
+}
+
+pub fn Router.new() -> Router {
+    Router {}
+}
+
+pub fn Router.add(mut r: Router, move route: Route) {
+    r.pending.push(move route)
+    r.committed = false
+}
+
+pub fn Router.add_group(mut r: Router, group: RouteGroup) fails { RouterError } {
+    let routes = RouteGroup.materialize(group)?
+    let i: u64 = 0
+    while i < routes.len() {
+        let route = routes[i].clone()
+        Router.add(mut r, move route)
+        i += 1
+    }
+}
+
+pub fn Router.add_resource(mut r: Router, res: Resource) {
+    let routes = Resource.routes(res)
+    let i: u64 = 0
+    while i < routes.len() {
+        let route = routes[i].clone()
+        Router.add(mut r, move route)
+        i += 1
+    }
+}
+
+// Register a named middleware handler tag.
+pub fn Router.middleware(mut r: Router, name: str, handler: fn(mut HttpContext) -> Option<HttpResponse>) {
+    r.middleware_registry.push(MiddlewareEntry { name: name.clone(), handler: handler })
+}
+
+fn has_middleware(r: Router, tag: str) -> bool {
+    let i: u64 = 0
+    while i < r.middleware_registry.len() {
+        if r.middleware_registry[i].name == tag {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Add a global middleware tag (runs before group and route middleware, in order).
+pub fn Router.use(mut r: Router, tag: str) {
+    r.global_middleware.push(tag.clone())
+}
+
+fn push_middleware_tag(mut out: Vec<str>, tag: str) {
+    out.push(tag.clone())
+}
+
+// Finalize all queued routes: compute final patterns, parse tokens, validate
+// duplicates (route, name, param), apply global matchers and resolve middleware tags.
+pub fn Router.commit(mut r: Router) fails { RouterError } {
+    let entries: Vec<StoreEntry> = []
+    let names: Map<str, u64> = Map.new()
+    for tag in r.global_middleware.clone() {
+        if !has_middleware(r, tag) {
+            fail RouterError.MissingMiddleware { name: tag.clone() }
+        }
+    }
+    let pi: u64 = 0
+    while pi < r.pending.len() {
+        let route = r.pending[pi].clone()
+        if !Route.is_deleted(route) {
+            let pattern = Route.final_pattern(route)
+            let tokens = parse_route(pattern)?
+            let seen: Vec<str> = []
+            let ti: u64 = 0
+            while ti < tokens.len() {
+                let token = tokens[ti].clone()
+                if token.kind == .Param || token.kind == .Optional {
+                    if seen.contains(token.val.clone()) {
+                        fail RouterError.DuplicateParam { param: token.val.clone(), pattern: pattern.clone() }
+                    }
+                    seen.push(token.val.clone())
+                }
+                ti += 1
+            }
+            route.pattern = pattern.clone()
+            route.prefixes = []
+            let middleware_chain: Vec<str> = []
+            let gi: u64 = 0
+            while gi < r.global_middleware.len() {
+                push_middleware_tag(mut middleware_chain, r.global_middleware[gi].clone())
+                gi += 1
+            }
+            for tag in Route.middleware_chain(route) {
+                push_middleware_tag(mut middleware_chain, tag)
+            }
+            let mi: u64 = 0
+            while mi < middleware_chain.len() {
+                if !has_middleware(r, middleware_chain[mi].clone()) {
+                    fail RouterError.MissingMiddleware { name: middleware_chain[mi].clone() }
+                }
+                mi += 1
+            }
+            let method_i: u64 = 0
+            while method_i < route.methods.len() {
+                let method = route.methods[method_i].clone()
+                let ei: u64 = 0
+                while ei < entries.len() {
+                    if entries[ei].pattern == pattern && entries[ei].methods.contains(method) {
+                        fail RouterError.DuplicateRoute { method: method.clone(), pattern: pattern.clone() }
+                    }
+                    ei += 1
+                }
+                method_i += 1
+            }
+            match route.name.clone() {
+                .Some(n) => {
+                    if names.contains(n.clone()) {
+                        fail RouterError.DuplicateName { name: n.clone() }
+                    }
+                }
+                .None => {}
+            }
+            let index: u64 = entries.len()
+            match route.name.clone() {
+                .Some(n) => {
+                    names.insert(n, index)
+                }
+                .None => {}
+            }
+            let entry = StoreEntry {
+                methods: route.methods.clone()
+                name: route.name.clone()
+                route: route.clone()
+                pattern: pattern.clone()
+                tokens: tokens.clone()
+                middleware: middleware_chain.clone()
+            }
+            entries.push(entry)
+        }
+        pi += 1
+    }
+    r.entries = entries
+    r.names = names
+    r.committed = true
+}
+
+fn lookup_entry_index(r: Router, name: str) -> Option<u64> {
+    r.names.get_cloned(name)
+}
+
+// Match a raw pathname and HTTP method. Follows AdonisJS `Router.match(uri, method, shouldDecodeParam)`.
+pub fn Router.match(r: Router, uri: str, method: str, should_decode_param: bool) -> MatchOutcome {
+    let segs = path_segments(uri)
+    let m = upper_str(method)
+    let best_index: Option<u64> = .None
+    let best_params: Option<Params> = .None
+    let path_matched = false
+    let allowed: Vec<str> = []
+    let i = 0
+    while i < r.entries.len() {
+        let entry = r.entries[i]
+        let matched = match_tokens(entry.tokens, segs, should_decode_param, entry.route.matchers, entry.pattern)
+        match matched {
+            .Some(params) => {
+                path_matched = true
+                if entry_supports_method(entry.route, m) {
+                    let take = match best_index {
+                        .None => true
+                        .Some(bi) => beats(entry.tokens, r.entries[bi].tokens)
+                    }
+                    if take {
+                        best_index = .Some(i)
+                        best_params = .Some(params)
+                    }
+                } else {
+                    push_allowed(mut allowed, entry.methods)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    match best_index {
+        .Some(index) => {
+            let entry = r.entries[index]
+            let params = match best_params {
+                .Some(p) => p
+                .None => Params.new()
+            }
+            MatchOutcome.Matched(MatchedRoute {
+                route: entry.route.clone()
+                params
+                route_key: "${m}-${entry.pattern}"
+                middleware: entry.middleware.clone()
+            })
+        }
+        .None => {
+            if path_matched {
+                MatchOutcome.MethodNotAllowed { allowed }
+            } else {
+                MatchOutcome.NotFound
+            }
+        }
+    }
+}
+
+// Convenience match with `should_decode_param = false`.
+pub fn Router.match_path(r: Router, method: str, uri: str) -> MatchOutcome {
+    Router.match(r, uri, method, false)
+}
+
+fn append_segment(mut segs: Vec<str>, value: str) {
+    segs.push(value.clone())
+}
+
+fn join_segments(segs: Vec<str>) -> str {
+    if segs.is_empty() {
+        return "/"
+    }
+    let out = std.bytes.Bytes.new()
+    for s in segs {
+        out.push_byte(47)
+        out.push_str(s)
+    }
+    out.to_str() ?? "/"
+}
+
+// Generate a URL for a named route, encoding params like `encodeURIComponent`
+// and appending the provided query string.
+pub fn Router.url_for(r: Router, name: str, params: UrlParams) -> str fails { RouterError } {
+    let index = lookup_entry_index(r, name) ?? { fail RouterError.MissingRoute { identifier: name.clone() } }
+    let entry = r.entries[index].clone()
+    let pattern_name = entry.pattern.clone()
+    let tokens = entry.tokens.clone()
+    let segments: Vec<str> = []
+    let tok_i: u64 = 0
+    while tok_i < tokens.len() {
+        let token = tokens[tok_i].clone()
+        let token_name = token.val.clone()
+        let suffix = token.end.clone()
+        match token.kind {
+            .Static => {
+                append_segment(mut segments, token_name)
+            }
+            .Param => {
+                let value = match params.values.get_cloned(token_name.clone()) {
+                    .Some(v) => v
+                    .None => fail RouterError.MissingParam { name: token_name.clone(), pattern: pattern_name.clone() }
+                }
+                append_segment(mut segments, "${encode_component(value)}${suffix}")
+            }
+            .Optional => {
+                match params.values.get_view(token_name.clone()) {
+                    .Some(v) => append_segment(mut segments, "${encode_component(v)}${suffix}")
+                    .None => {}
+                }
+            }
+            .Wildcard => {
+                let values = match params.wildcards.get_cloned(token_name.clone()) {
+                    .Some(v) => v
+                    .None => match params.wildcards.get_cloned("*") {
+                        .Some(v) => v
+                        .None => match params.values.get_cloned(token_name.clone()) {
+                            .Some(v) => {
+                                let one: Vec<str> = []
+                                one.push(v)
+                                one
+                            }
+                            .None => fail RouterError.MissingParam { name: token_name.clone(), pattern: pattern_name.clone() }
+                        }
+                    }
+                }
+                if values.is_empty() {
+                    fail RouterError.MissingParam { name: token_name.clone(), pattern: pattern_name.clone() }
+                }
+                let vi: u64 = 0
+                while vi < values.len() {
+                    append_segment(mut segments, "${encode_component(values[vi].clone())}${suffix}")
+                    vi += 1
+                }
+                tok_i = tokens.len()
+            }
+        }
+        tok_i += 1
+    }
+    let path = join_segments(segments)
+    let qs = QueryParams.stringify(params.query)
+    if qs.is_empty() {
+        path
+    } else {
+        "${path}?${qs}"
+    }
+}
+
+// Alias for `url_for` mirroring `router.makeUrl`.
+pub fn Router.make_url(r: Router, name: str, params: UrlParams) -> str fails { RouterError } {
+    let out = Router.url_for(r, name, params)?
+    out
+}
+
+// Generate a URL for a named route without parameters.
+pub fn Router.url_for_name(r: Router, name: str) -> str fails { RouterError } {
+    let out = Router.url_for(r, name, UrlParams.new())?
+    out
+}
+
+pub fn Router.find_route(r: Router, name: str) -> Option<RouteInfo> {
+    match lookup_entry_index(r, name) {
+        .Some(i) => {
+            let entry = r.entries[i]
+            let info = Route.to_info(entry.route)
+            let patched = RouteInfo {
+                pattern: info.pattern
+                methods: info.methods
+                name: info.name
+                middleware: entry.middleware.clone()
+                matchers: info.matchers
+                deleted: info.deleted
+            }
+            .Some(patched)
+        }
+        .None => .None
+    }
+}
+
+pub fn Router.routes(r: Router) -> Vec<RouteInfo> {
+    let out: Vec<RouteInfo> = []
+    for entry in r.entries {
+        let info = Route.to_info(entry.route)
+        out.push(RouteInfo {
+            pattern: info.pattern
+            methods: info.methods
+            name: info.name
+            middleware: entry.middleware.clone()
+            matchers: info.matchers
+            deleted: info.deleted
+        })
+    }
+    out
+}
+
+pub fn Router.route_count(r: Router) -> u64 {
+    r.entries.len()
+}
+
+pub fn Router.has_route(r: Router, name: str) -> bool {
+    r.names.contains(name)
+}
+
+fn minimal_error_response(code: u16, text: str) -> HttpResponse {
+    HttpResponse.new().status(code).text(text)
+}
+
+// Run a request through matching, middleware (global, group, route order) and
+// the matched handler. Missing routes produce a minimal 404 response, method
+// mismatches a 405 response with an `Allow` header.
+pub fn Router.dispatch(r: Router, request: HttpRequest) -> DispatchResult {
+    let method = HttpRequest.method(request)
+    let uri = request.parsed.path
+    let decode = request.parsed.needs_param_decode
+    match Router.match(r, uri, method, decode) {
+        .Matched(matched) => {
+            let req = request.clone()
+            req.params = matched.params.clone()
+            let ctx = HttpContext.new(req)
+            ctx.params = matched.params.clone()
+            ctx.route = .Some(Route.to_info(matched.route))
+            ctx.route_key = matched.route_key.clone()
+            let short_circuit: Option<HttpResponse> = .None
+            let idx = 0
+            while idx < matched.middleware.len() {
+                let tag = matched.middleware[idx].clone()
+                let found: Option<u64> = .None
+                let mi: u64 = 0
+                while mi < r.middleware_registry.len() {
+                    if r.middleware_registry[mi].name == tag {
+                        found = .Some(mi)
+                        break
+                    }
+                    mi += 1
+                }
+                match found {
+                    .Some(fi) => {
+                        let f = r.middleware_registry[fi].handler
+                        match f(mut ctx) {
+                            .Some(resp) => {
+                                let owned: HttpResponse = resp.clone()
+                                short_circuit = .Some(owned)
+                                break
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                idx += 1
+            }
+            let response: HttpResponse = match short_circuit.clone() {
+                .Some(resp) => {
+                    let out: HttpResponse = resp.clone()
+                    out
+                }
+                .None => {
+                    let handler = matched.route.handler
+                    let raw: HttpResponse = handler(ctx)
+                    let owned: HttpResponse = raw.clone()
+                    owned
+                }
+            }
+            let status = response.status_code
+            DispatchResult {
+                response
+                status
+                matched: true
+                route_key: matched.route_key
+                allowed_methods: []
+                error: .None
+                params: matched.params
+            }
+        }
+        .MethodNotAllowed { allowed } => {
+            let allow = join_allowed(allowed)
+            let resp = HttpResponse.new()
+                .status(405)
+                .header("allow", allow)
+                .text("Method Not Allowed")
+            DispatchResult {
+                response: resp
+                status: 405
+                matched: false
+                route_key: ""
+                allowed_methods: allowed
+                error: .Some("method_not_allowed")
+                params: Params.new()
+            }
+        }
+        .NotFound => {
+            let resp = minimal_error_response(404, "Not Found")
+            DispatchResult {
+                response: resp
+                status: 404
+                matched: false
+                route_key: ""
+                allowed_methods: []
+                error: .Some("not_found")
+                params: Params.new()
+            }
+        }
+    }
+}
+
+fn join_allowed(allowed: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for m in allowed {
+        if !first {
+            out.push_str(", ")
+        }
+        first = false
+        out.push_str(m)
+    }
+    out.to_str() ?? ""
+}
+

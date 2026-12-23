@@ -1,0 +1,268 @@
+namespace artery.agent
+
+/// Rough token estimate: ~4 bytes per token over content and serialized tool calls/results, plus
+/// a 4-token per-message envelope. Pure, so it can run inside history selection.
+pub fn estimate_message_tokens(message: Message) -> u64 {
+    let extras: u64 = 0
+    match message.tool_calls.clone() {
+        .Some(calls) => extras += std.json.encode(calls).len(),
+        .None => {}
+    }
+    match message.tool_results.clone() {
+        .Some(results) => extras += std.json.encode(results).len(),
+        .None => {}
+    }
+    ((message.content.len() + extras + 3) / 4) + 4
+}
+
+/// Sliding history window. Both limits apply; whichever drops more wins. The newest non-system
+/// message always rides (even over budget), and a kept tail never starts with a dangling tool
+/// message (its assistant request is pulled back in with it).
+@derive(Eq, Show, Copy, std.Json)
+pub struct HistoryWindow {
+    pub max_messages: u64 = 40
+    /// 0 = no token limit.
+    pub max_tokens: u64 = 0
+    /// Always keep leading system messages, outside the count/token budget.
+    pub keep_system: bool = true
+}
+
+pub struct HistorySelection {
+    pub keep: Vec<Message> = []
+    pub drop: Vec<Message> = []
+}
+
+pub fn HistoryWindow.select(w: HistoryWindow, messages: Vec<Message>) -> HistorySelection {
+    let n = messages.len()
+    if n == 0 {
+        return HistorySelection { keep: [], drop: [] }
+    }
+    let pinned: u64 = if w.keep_system {
+        let p: u64 = 0
+        while p < n && messages[p].role == .System {
+            p += 1
+        }
+        p
+    } else {
+        0
+    }
+    if pinned == n {
+        return HistorySelection { keep: messages.clone(), drop: [] }
+    }
+    let rest_len = n - pinned
+    let count_cut: u64 = if w.max_messages > 0 && rest_len > w.max_messages {
+        rest_len - w.max_messages
+    } else {
+        0
+    }
+    let token_cut: u64 = if w.max_tokens > 0 {
+        let total: u64 = 0
+        let taken: u64 = 0
+        let i = n
+        while i > pinned {
+            i -= 1
+            let cost = estimate_message_tokens(messages[i].clone())
+            if taken > 0 && total + cost > w.max_tokens {
+                break
+            }
+            total += cost
+            taken += 1
+        }
+        rest_len - taken
+    } else {
+        0
+    }
+    let cut_extra = if count_cut > token_cut { count_cut } else { token_cut }
+    let cut = pinned + cut_extra
+    if cut >= n {
+        cut = n - 1
+    }
+    // Never start the kept tail on a tool result: walk back to include the assistant request.
+    while cut > 0 && messages[cut].role == .Tool {
+        cut -= 1
+    }
+    let keep: Vec<Message> = []
+    let drop: Vec<Message> = []
+    for i in 0..n {
+        if i < pinned || i >= cut {
+            keep.push(messages[i].clone())
+        } else {
+            drop.push(messages[i].clone())
+        }
+    }
+    HistorySelection { keep, drop }
+}
+
+/// Status of a tool call read back from a store.
+@derive(Copy, Eq, Show)
+pub enum ToolCallStatus {
+    Executed
+    AutoExecuted
+    Failed
+    Rejected
+    Expired
+}
+
+/// What a store knows about a tool call whose message carries no result.
+@derive(Eq, Show)
+pub struct ToolCallOutcome {
+    pub call_id: str
+    pub status: ToolCallStatus
+    pub output: str = "null"
+    pub error: Option<str> = .None
+}
+
+pub fn ToolCallOutcome.new(call_id: str, status: ToolCallStatus) -> ToolCallOutcome {
+    ToolCallOutcome { call_id: call_id.clone(), status, output: "null", error: .None }
+}
+
+/// What the model is told about a call whose turn died before the call was settled.
+pub const UNFINISHED_TOOL_CALL: str =
+    "This tool call was never completed: the turn it belonged to ended unexpectedly before it was settled. Do not assume it ran, and do not assume it did not — check the current state with a read tool if one exists, tell the person plainly what is and is not confirmed, and do it again only if they still want it."
+
+pub const DECLINED_TOOL_CALL: str =
+    "The person was asked to approve this action and declined it. Nothing ran and nothing changed."
+
+pub const EXPIRED_TOOL_CALL: str =
+    "This action needed approval, and the request expired before anyone decided. Nothing ran."
+
+/// The ids of every tool call in `messages` that the message asking for it holds no result for.
+pub fn dangling_tool_call_ids(messages: Vec<Message>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if message.role != .Assistant {
+            continue
+        }
+        let calls = match message.tool_calls.clone() {
+            .Some(calls) => calls,
+            .None => []
+        }
+        if calls.len() == 0 {
+            continue
+        }
+        let settled = settled_ids(message)
+        for call in calls {
+            if !settled.contains(call.id.clone()) {
+                ids.push(call.id.clone())
+            }
+        }
+    }
+    ids
+}
+
+/// Give every assistant tool call a result, using `outcomes` where known and the "never completed"
+/// result otherwise. Messages with nothing dangling are returned unchanged.
+pub fn settle_dangling_tool_calls(
+    messages: Vec<Message>,
+    outcomes: Vec<ToolCallOutcome>,
+) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if message.role != .Assistant {
+            out.push(message)
+            continue
+        }
+        let calls = match message.tool_calls.clone() {
+            .Some(calls) => calls,
+            .None => []
+        }
+        if calls.len() == 0 {
+            out.push(message)
+            continue
+        }
+        let results: Vec<ToolResult> = match message.tool_results.clone() {
+            .Some(results) => results,
+            .None => []
+        }
+        let settled = settled_ids(message)
+        let changed = false
+        for call in calls {
+            if settled.contains(call.id.clone()) {
+                continue
+            }
+            changed = true
+            let outcome = lookup_outcome(outcomes, call.id)
+            results.push(result_for(call, outcome))
+        }
+        if changed {
+            out.push(Message { tool_results: .Some(results), ..message.clone() })
+        } else {
+            out.push(message)
+        }
+    }
+    out
+}
+
+priv fn settled_ids(message: Message) -> Vec<str> {
+    let ids: Vec<str> = []
+    match message.tool_results.clone() {
+        .Some(results) => {
+            for result in results {
+                ids.push(result.tool_call_id.clone())
+            }
+        }
+        .None => {}
+    }
+    ids
+}
+
+priv fn lookup_outcome(outcomes: Vec<ToolCallOutcome>, call_id: str) -> Option<ToolCallOutcome> {
+    for outcome in outcomes {
+        if outcome.call_id == call_id {
+            return .Some(outcome.clone())
+        }
+    }
+    .None
+}
+
+priv fn result_for(call: ToolCall, outcome: Option<ToolCallOutcome>) -> ToolResult {
+    match outcome {
+        .None => ToolResult {
+            tool_call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "null",
+            error: .Some(UNFINISHED_TOOL_CALL.clone()),
+            denied: false,
+            expired: false,
+        },
+        .Some(o) => match o.status {
+            .Executed | .AutoExecuted => {
+                let output = if o.output.len() == 0 { "null" } else { o.output.clone() }
+                ToolResult {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output,
+                    error: .None,
+                    denied: false,
+                    expired: false,
+                }
+            }
+            .Failed => ToolResult {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: "null",
+                error: .Some(o.error.clone() ?? UNFINISHED_TOOL_CALL.clone()),
+                denied: false,
+                expired: false,
+            },
+            .Rejected => ToolResult {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: "{\"rejected\":true}",
+                error: .Some(DECLINED_TOOL_CALL.clone()),
+                denied: true,
+                expired: false,
+            },
+            .Expired => ToolResult {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: "{\"rejected\":true,\"expired\":true}",
+                error: .Some(EXPIRED_TOOL_CALL.clone()),
+                denied: true,
+                expired: true,
+            },
+        },
+    }
+}

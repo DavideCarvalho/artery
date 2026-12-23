@@ -1,0 +1,173 @@
+> **Built into Artery.** `artery.config` is not a separate library to install or version: it ships inside Artery, the framework for Blood. Central configuration with masking, versioning and diffs.
+
+Everything below is the reference for the built-in module: public API, behaviour, design choices, what is deliberately left out, and the tests that cover it. The core is synchronous and deterministic — time arrives as `now_ms: u64`, randomness comes from the caller, and state lives in in-memory stores behind the module's contracts.
+
+## Module layout
+
+Package `artery-config` (implementation in `config.blood`; tests in `config_tests.blood`).
+
+## Public API
+
+| TypeScript / reference | Blood |
+| --- | --- |
+| config key validation, scope names | `assert_config_key`, `is_reserved_key_segment`, `assert_scope_name`, `is_valid_scope_name` |
+| vault references | `VaultReference`, `is_vault_reference`, `parse_vault_reference`, `vault_reference` |
+| env mapping / coercion | `env_name_of`, `key_from_env_name`, `parse_config_value`, `serialize_config_value`, `env_value_of`, `coerce_env_value` |
+| canonical JSON | `CanonicalJson` (`canonical_json`), `json_stringify`, `value_eq`, `config_value_from_json_text` |
+| flatten / unflatten | `flatten_object`, `unflatten_object` |
+| fingerprint / etag | `fingerprint_of`, `etag_of`, `etag_matches` |
+| masking | `MaskOptions`, `is_hidden_entry`, `mask_entry`, `mask_entry_with`, `mask_document`, `mask_document_with` |
+| diff | `ConfigDiffKind`, `ConfigDiffRow`, `diff_documents`, `diff_summary` |
+| capabilities | `CONFIG_READ`, `CONFIG_SECRETS_READ`, `CONFIG_WRITE`, `CONFIG_RESOURCE`, `capability_allows` |
+| `applyChanges` | `apply_changes` |
+| `MemoryStore` | `MemoryStore.{new,read,latest_version,read_version,list_versions,list_scopes,write,put,delete,rollback,record_reveal,list_audit,resolve}` |
+| resolved config | `ResolvedConfig.{get,nested}` |
+| browser-visible values | `is_browser_key`, `browser_values` |
+| env-file helpers (subset) | `is_valid_env_name`, `shell_quote`, `dotenv_value` |
+
+### Public signatures
+
+```blood
+// Models
+pub struct ConfigScope { app: str, environment: str, label: str }
+pub struct ConfigSealedTo { app: str, kid: str }
+pub struct ConfigEntryState { value, vault, sealed_to, secret, reloadable, browser, description, created_at, updated_at, updated_by }
+pub struct ConfigEntryView { /* state fields */ masked: bool }
+pub struct ConfigDocument { app, environment, label, version, entries, created_at, created_by, message, fingerprint }
+pub struct ConfigDocumentView { /* document fields */ entries: Map<str, ConfigEntryView> }
+pub struct ConfigEntryInput { key, value, vault, sealed_to, secret, reloadable, browser, description, clear_description }
+pub struct PutFlags { secret: bool, reloadable: bool }
+pub struct WriteContext { actor: str, now: str, message: Option<str> }
+pub struct TouchedEntry { key: str, before, after }
+pub struct WriteResult { document: ConfigDocument, changed: bool, touched: Vec<TouchedEntry> }
+pub struct VersionSummary { version, created_at, created_by, message, entries, secrets, fingerprint }
+pub enum ConfigAuditAction { Set, Unset, Rollback, Reveal }
+pub struct ConfigAuditRecord { id, app, environment, label, actor, action, key, version, message, at, before, after }
+pub enum ConfigDiffKind { Added, Changed, Removed }
+pub struct ConfigDiffRow { key: str, kind: ConfigDiffKind, before, after }
+pub struct ResolvedConfig { scope, version, fingerprint, etag, entries, values }
+pub struct MaskOptions { serve_sealed: bool }
+pub struct VaultReference { provider: str, path: str, field: str }
+pub enum ConfigValue { Null, Bool(bool), Number(f64), Str(str), Array(Vec<ConfigValue>), Object(Map<str, ConfigValue>) }
+pub enum ConfigError { MissingKey, KeyTooLong, InvalidKey, ReservedSegment, InvalidScopeName, InvalidVaultReference, InvalidVaultParts, InvalidValue, InvalidEntry, KeyConflict, InvalidEnvName, NotFound, VersionNotFound, BrowserConflict }
+
+// Keys, scopes, vault
+pub fn assert_config_key(key: str) -> () fails { ConfigError }
+pub fn is_reserved_key_segment(segment: str) -> bool
+pub fn assert_scope_name(name: str) -> () fails { ConfigError }
+pub fn is_valid_scope_name(name: str) -> bool
+pub fn is_vault_reference(value: str) -> bool
+pub fn parse_vault_reference(reference: str) -> VaultReference fails { ConfigError }
+pub fn vault_reference(provider: str, path: str, field: str) -> str fails { ConfigError }
+pub fn percent_encode(s: str) -> str
+
+// Env, JSON, coercion
+pub fn env_name_of(key: str, prefix: str) -> str
+pub fn key_from_env_name(name: str) -> str
+pub fn value_eq(a: ConfigValue, b: ConfigValue) -> bool
+pub fn canonical_json(value: ConfigValue) -> str
+pub fn json_stringify(value: ConfigValue) -> str
+pub fn parse_json_value(text: str) -> Option<std.json.Value>
+pub fn config_value_from_json_text(text: str) -> ConfigValue fails { ConfigError }
+pub fn parse_config_value(text: str, as_string: bool) -> ConfigValue
+pub fn serialize_config_value(value: ConfigValue) -> str
+pub fn env_value_of(value: ConfigValue) -> str
+pub fn coerce_env_value(text: str, reference: ConfigValue) -> ConfigValue
+pub fn flatten_object(value: ConfigValue) -> Map<str, ConfigValue> fails { ConfigError }
+pub fn unflatten_object(flat: Map<str, ConfigValue>) -> ConfigValue fails { ConfigError }
+pub fn document_values(entries: Map<str, ConfigEntryState>) -> Map<str, ConfigValue>
+
+// Versioning, masking, diff, capabilities
+pub fn fingerprint_of(entries: Map<str, ConfigEntryState>) -> str
+pub fn etag_of(app: str, environment: str, label: str, version: u64) -> str
+pub fn etag_matches(header: Option<str>, etag: str) -> bool
+pub fn is_hidden_entry(entry: ConfigEntryState) -> bool
+pub fn mask_entry(entry: ConfigEntryState, can_read_secrets: bool) -> ConfigEntryView
+pub fn mask_entry_with(entry: ConfigEntryState, can_read_secrets: bool, options: MaskOptions) -> ConfigEntryView
+pub fn mask_document(document: ConfigDocument, can_read_secrets: bool) -> ConfigDocumentView
+pub fn mask_document_with(document: ConfigDocument, can_read_secrets: bool, options: MaskOptions) -> ConfigDocumentView
+pub fn diff_documents(from: ConfigDocumentView, to: ConfigDocumentView) -> Vec<ConfigDiffRow>
+pub fn diff_summary(rows: [ConfigDiffRow]) -> str
+pub fn capability_allows(granted: [str], required: str) -> bool
+
+// Store
+pub fn apply_changes(current: Option<ConfigDocument>, changes: [ConfigEntryInput], context: WriteContext) -> WriteResult fails { ConfigError }
+pub fn MemoryStore.new() -> MemoryStore
+pub fn MemoryStore.read(store: MemoryStore, scope: ConfigScope) -> Option<ConfigDocument>
+pub fn MemoryStore.latest_version(store: MemoryStore, scope: ConfigScope) -> u64
+pub fn MemoryStore.read_version(store: MemoryStore, scope: ConfigScope, version: u64) -> Option<ConfigDocument>
+pub fn MemoryStore.list_versions(store: MemoryStore, scope: ConfigScope) -> Vec<VersionSummary>
+pub fn MemoryStore.list_scopes(store: MemoryStore) -> Vec<ConfigScope>
+pub fn MemoryStore.write(mut store: MemoryStore, scope: ConfigScope, changes: [ConfigEntryInput], context: WriteContext) -> WriteResult fails { ConfigError }
+pub fn MemoryStore.put(mut store: MemoryStore, scope: ConfigScope, key: str, value: ConfigValue, flags: PutFlags, context: WriteContext) -> WriteResult fails { ConfigError }
+pub fn MemoryStore.delete(mut store: MemoryStore, scope: ConfigScope, key: str, context: WriteContext) -> WriteResult fails { ConfigError }
+pub fn MemoryStore.rollback(mut store: MemoryStore, scope: ConfigScope, to_version: u64, context: WriteContext) -> WriteResult fails { ConfigError }
+pub fn MemoryStore.record_reveal(mut store: MemoryStore, scope: ConfigScope, key: str, version: u64, actor: str, now: str)
+pub fn MemoryStore.list_audit(store: MemoryStore, scope: ConfigScope) -> Vec<ConfigAuditRecord>
+pub fn MemoryStore.resolve(store: MemoryStore, scope: ConfigScope, can_read_secrets: bool) -> Option<ResolvedConfig>
+pub fn ResolvedConfig.get(config: ResolvedConfig, key: str) -> Option<ConfigValue>
+pub fn ResolvedConfig.nested(config: ResolvedConfig) -> ConfigValue fails { ConfigError }
+
+// Browser + env helpers
+pub fn is_browser_key(patterns: [str], key: str) -> bool
+pub fn browser_values(view: ConfigDocumentView, patterns: [str]) -> Map<str, ConfigValue>
+pub fn is_valid_env_name(name: str) -> bool
+pub fn shell_quote(value: str) -> str
+pub fn dotenv_value(value: str) -> str fails { ConfigError }
+```
+
+## Design choices
+
+- `ConfigValue` is an affine recursive enum (no implicit sharing); helpers take
+  read borrows and return owned values.
+- Canonical JSON sorts object keys at every depth and emits no whitespace;
+  numbers follow JavaScript `JSON.stringify` formatting for integers and the
+  tested float cases. `fingerprint_of` hashes canonical JSON with real
+  `std.crypto.sha256` and keeps the first 16 hex chars (matches TypeScript
+  vector `8da000618d10e72b`).
+- ETags are strong quoted tags `"app:environment:label:version"` with
+  percent-encoded scope parts; `etag_matches` handles lists, weak `W/` tags,
+  `*` and missing headers.
+- `ConfigEntryInput` uses `Option` fields for `secret`, `reloadable` and
+  `browser`; omitted flags inherit the existing entry, matching the TS patch
+  semantics. `clear_description` models `description: null`.
+- A `value` that is a `vault://` string is stored as a vault reference and
+  defaults to `secret = true`. `value` and `vault` together are rejected;
+  both absent unsets the entry. Secret entries marked `browser` fail with
+  `BrowserConflict`.
+- `MemoryStore` ports `MemoryStore` + `applyChanges`: every changed write
+  creates a new immutable version, no-op writes keep the existing version,
+  and rollback copies the target version's entries into a new version.
+  Scope keys join `app`, `environment` and `label` with newlines (scope names
+  forbid newlines). Audit ids are deterministic (`audit-N`); audit rows are
+  appended only for effective changes, plus explicit reveal rows.
+- `MaskOptions.serve_sealed` serves sealed ciphertext to a secret reader (the
+  tenant API mode); sealed entries stay hidden from non-secret readers.
+- Capabilities match `:`-separated segments; `*` matches exactly one segment
+  unless it is the trailing segment, which matches zero or more segments.
+
+## Deliberately left out
+
+- Multi-tenant token signing / federation, bootstrap and tenant clients.
+- HTTP routes, console commands, admin/dashboard, realtime transports and the
+  AdonisJS service provider/commands.
+- Encryption/sealing codecs, vault resolvers (AWS/GCP/etc.), and keyed
+  fingerprint option (`secretDigest`).
+- Lucid/SQL persistence, audit pagination/seek, and database-backed stores.
+- Config file `upsert_config_block` / Sail block and `ensure_gitignore`;
+  only the safe quoting/value subset of `env_file` is ported.
+- FFI and cross-package dependencies: this package is self-contained in
+  Blood stdlib.
+
+## Tests
+
+46 tests cover key/scope matrix, env mapping and coercion, vault references,
+canonical JSON vectors, flatten/unflatten, fingerprints/ETags, masking,
+diffing, capability wildcards, store lifecycle (write/put/delete/rollback/
+resolve/audit/scopes/isolation), browser values, and env helpers.
+
+```sh
+blood test packages/artery-config
+blood test --engine vm packages/artery-config
+blood lint packages/artery-config
+```

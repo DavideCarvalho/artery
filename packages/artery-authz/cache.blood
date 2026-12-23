@@ -1,0 +1,276 @@
+namespace artery.authz
+
+/// Cache counters, entry counts and generation exposed by `PermissionCache.stats`.
+@derive(Copy, Eq, Show)
+pub struct CacheStats {
+    pub hits: u64
+    pub misses: u64
+    pub invalidations: u64
+    pub role_entries: u64
+    pub permission_entries: u64
+    pub direct_entries: u64
+    pub role_permission_entries: u64
+    pub version: u64
+}
+
+@derive(Eq, Show)
+pub struct CacheEntry {
+    pub value: Vec<str>
+    pub stored_at: u64
+}
+
+/// Per-request memoization of a subject's roles, permissions, direct grants and
+/// role permissions, ported from the TS `PermissionCache`.
+///
+/// At most one store read per `(subject, tenant)` per dimension, so all checks
+/// sharing a cache pay one read. A cache never invalidates itself: every check
+/// in a request decides against the same state. Call `clear` or `invalidate`
+/// (or use `AuthzService` mutations on a service built `with_cache`) to refresh.
+///
+/// Optional TTL support: build with `with_ttl(ttl_ms)` and use the `_at`
+/// readers with an explicit `now_ms` (deterministic, no hidden clock). Entries
+/// are live while `now_ms - stored_at < ttl_ms` (and are dropped lazily on a
+/// read once expired). `ttl_ms == 0` means no expiry, matching the TS cache.
+pub struct PermissionCache {
+    roles: Map<str, CacheEntry>
+    permissions: Map<str, CacheEntry>
+    direct: Map<str, CacheEntry>
+    role_permissions: Map<str, CacheEntry>
+    ttl_ms: u64
+    version: u64
+    hits: u64
+    misses: u64
+    invalidations: u64
+}
+
+pub fn PermissionCache.new() -> PermissionCache {
+    PermissionCache {
+        roles: Map.new(),
+        permissions: Map.new(),
+        direct: Map.new(),
+        role_permissions: Map.new(),
+        ttl_ms: 0,
+        version: 0,
+        hits: 0,
+        misses: 0,
+        invalidations: 0,
+    }
+}
+
+/// Build a cache whose entries expire `ttl_ms` milliseconds after being stored.
+pub fn PermissionCache.with_ttl(ttl_ms: u64) -> PermissionCache {
+    PermissionCache {
+        roles: Map.new(),
+        permissions: Map.new(),
+        direct: Map.new(),
+        role_permissions: Map.new(),
+        ttl_ms: ttl_ms,
+        version: 0,
+        hits: 0,
+        misses: 0,
+        invalidations: 0,
+    }
+}
+
+pub fn PermissionCache.ttl_ms(c: PermissionCache) -> u64 {
+    c.ttl_ms
+}
+
+/// Collision-free key over host-controlled strings (length-prefixed).
+pub fn cache_key(user: SubjectRef, tenant: str) -> str {
+    "${user.kind.len()}:${user.kind}|${user.id.len()}:${user.id}|${tenant.len()}:$tenant"
+}
+
+priv fn role_key(role: str) -> str {
+    "${role.len()}:$role"
+}
+
+priv fn entry_is_live(entry: CacheEntry, ttl_ms: u64, now_ms: u64) -> bool {
+    if ttl_ms == 0 {
+        true
+    } else if now_ms < entry.stored_at {
+        // Clock skew / caller rewinding time: keep the entry until it can expire.
+        true
+    } else {
+        now_ms - entry.stored_at < ttl_ms
+    }
+}
+
+/// Drop every memoized entry, keeping counters and bumping generation.
+pub fn PermissionCache.clear(mut c: PermissionCache) {
+    c.roles.clear()
+    c.permissions.clear()
+    c.direct.clear()
+    c.role_permissions.clear()
+    c.version += 1
+    c.invalidations += 1
+}
+
+/// Drop the memoized entries for one `(subject, tenant)` pair. Role permission
+/// entries are global to roles, so they are dropped too (safe over-approximation).
+pub fn PermissionCache.invalidate(mut c: PermissionCache, user: SubjectRef, tenant: str) {
+    let k = cache_key(user, tenant)
+    let _ = c.roles.remove(k)
+    let _ = c.permissions.remove(k)
+    let _ = c.direct.remove(k)
+    c.role_permissions.clear()
+    c.version += 1
+    c.invalidations += 1
+}
+
+/// The subject's stored role names in `tenant`, memoized at `now_ms`. Falls
+/// back to `store.get_roles_for_subject` (the TS standalone-cache behavior).
+pub fn PermissionCache.get_roles_at<S: PermissionStore>(
+    mut c: PermissionCache,
+    store: S,
+    user: SubjectRef,
+    tenant: str,
+    now_ms: u64,
+) -> Vec<str> {
+    let k = cache_key(user, tenant)
+    match c.roles.get_cloned(k) {
+        .Some(entry) => {
+            if entry_is_live(entry, c.ttl_ms, now_ms) {
+                c.hits += 1
+                return entry.value
+            }
+            let _ = c.roles.remove(k)
+        }
+        .None => {}
+    }
+    c.misses += 1
+    let v = store.get_roles_for_subject(user, tenant)
+    c.roles.insert(k, CacheEntry { value: v.clone(), stored_at: now_ms })
+    v
+}
+
+/// The subject's stored role names in `tenant`, memoized (no TTL clock).
+pub fn PermissionCache.get_roles<S: PermissionStore>(
+    mut c: PermissionCache,
+    store: S,
+    user: SubjectRef,
+    tenant: str,
+) -> Vec<str> {
+    c.get_roles_at(store, user, tenant, 0)
+}
+
+/// The subject's stored effective permissions in `tenant`, memoized at `now_ms`.
+pub fn PermissionCache.get_permissions_at<S: PermissionStore>(
+    mut c: PermissionCache,
+    store: S,
+    user: SubjectRef,
+    tenant: str,
+    now_ms: u64,
+) -> Vec<str> {
+    let k = cache_key(user, tenant)
+    match c.permissions.get_cloned(k) {
+        .Some(entry) => {
+            if entry_is_live(entry, c.ttl_ms, now_ms) {
+                c.hits += 1
+                return entry.value
+            }
+            let _ = c.permissions.remove(k)
+        }
+        .None => {}
+    }
+    c.misses += 1
+    let v = store.get_permissions_for_subject(user, tenant)
+    c.permissions.insert(k, CacheEntry { value: v.clone(), stored_at: now_ms })
+    v
+}
+
+/// The subject's stored effective permissions in `tenant`, memoized (no TTL clock).
+pub fn PermissionCache.get_permissions<S: PermissionStore>(
+    mut c: PermissionCache,
+    store: S,
+    user: SubjectRef,
+    tenant: str,
+) -> Vec<str> {
+    c.get_permissions_at(store, user, tenant, 0)
+}
+
+/// The subject's direct grants, memoized at `now_ms`.
+pub fn PermissionCache.get_direct_permissions_at<S: PermissionStore>(
+    mut c: PermissionCache,
+    store: S,
+    user: SubjectRef,
+    tenant: str,
+    now_ms: u64,
+) -> Vec<str> {
+    let k = cache_key(user, tenant)
+    match c.direct.get_cloned(k) {
+        .Some(entry) => {
+            if entry_is_live(entry, c.ttl_ms, now_ms) {
+                c.hits += 1
+                return entry.value
+            }
+            let _ = c.direct.remove(k)
+        }
+        .None => {}
+    }
+    c.misses += 1
+    let v = store.get_direct_permissions(user)
+    c.direct.insert(k, CacheEntry { value: v.clone(), stored_at: now_ms })
+    v
+}
+
+/// The subject's direct grants, memoized (no TTL clock).
+pub fn PermissionCache.get_direct_permissions<S: PermissionStore>(
+    mut c: PermissionCache,
+    store: S,
+    user: SubjectRef,
+    tenant: str,
+) -> Vec<str> {
+    c.get_direct_permissions_at(store, user, tenant, 0)
+}
+
+/// A role's permission names, memoized at `now_ms`.
+pub fn PermissionCache.get_role_permissions_at<S: PermissionStore>(
+    mut c: PermissionCache,
+    store: S,
+    role: str,
+    now_ms: u64,
+) -> Vec<str> {
+    let k = role_key(role)
+    match c.role_permissions.get_cloned(k) {
+        .Some(entry) => {
+            if entry_is_live(entry, c.ttl_ms, now_ms) {
+                c.hits += 1
+                return entry.value
+            }
+            let _ = c.role_permissions.remove(k)
+        }
+        .None => {}
+    }
+    c.misses += 1
+    let v = store.get_role_permissions(role)
+    c.role_permissions.insert(k, CacheEntry { value: v.clone(), stored_at: now_ms })
+    v
+}
+
+/// A role's permission names, memoized (no TTL clock).
+pub fn PermissionCache.get_role_permissions<S: PermissionStore>(
+    mut c: PermissionCache,
+    store: S,
+    role: str,
+) -> Vec<str> {
+    c.get_role_permissions_at(store, role, 0)
+}
+
+/// Whether a role read is memoized for `(subject, tenant)`.
+pub fn PermissionCache.contains(c: PermissionCache, user: SubjectRef, tenant: str) -> bool {
+    c.roles.contains(cache_key(user, tenant))
+}
+
+pub fn PermissionCache.stats(c: PermissionCache) -> CacheStats {
+    CacheStats {
+        hits: c.hits,
+        misses: c.misses,
+        invalidations: c.invalidations,
+        role_entries: c.roles.len(),
+        permission_entries: c.permissions.len(),
+        direct_entries: c.direct.len(),
+        role_permission_entries: c.role_permissions.len(),
+        version: c.version,
+    }
+}

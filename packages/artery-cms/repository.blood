@@ -1,0 +1,1397 @@
+namespace artery.cms
+
+@derive(Copy, Eq, Show)
+pub enum DocStatus {
+    Draft
+    Published
+}
+
+pub fn DocStatus.as_str(status: DocStatus) -> str {
+    match status {
+        .Draft => "draft",
+        .Published => "published"
+    }
+}
+
+/// One collection or global document. `data` holds the validated field values; localized
+/// fields are stored as `{ locale: value }` maps and projected on read.
+pub struct Document {
+    pub id: str
+    pub collection: str
+    pub status: DocStatus
+    pub data: Value
+    pub created_at: u64
+    pub updated_at: u64
+    pub published_at: Option<u64>
+    pub version: u64
+    pub has_draft: bool
+    pub pending_data: Option<Value>
+}
+
+/// Builds a plain JSON-like view (`id`, `createdAt`, `updatedAt`, `_status`, `_hasDraft` + fields).
+pub fn Document.to_value(doc: Document) -> Value {
+    let out: Map<str, Value> = match doc.data {
+        .Object { entries } => entries.clone(),
+        _ => Map.new()
+    }
+    out.insert("id", Value.from_str(doc.id))
+    out.insert("collection", Value.from_str(doc.collection))
+    out.insert("status", Value.from_str(DocStatus.as_str(doc.status)))
+    out.insert("createdAt", Value.from_u64(doc.created_at))
+    out.insert("updatedAt", Value.from_u64(doc.updated_at))
+    out.insert("publishedAt", match doc.published_at {
+        .Some(v) => Value.from_u64(v),
+        .None => .Null
+    })
+    out.insert("_status", Value.from_str(DocStatus.as_str(doc.status)))
+    out.insert("_hasDraft", Value.from_bool(doc.has_draft))
+    Value.from_object(out)
+}
+
+/// One version row. `snapshot` is `{ doc: ..., schemaHash: ... }` like the TS record.
+pub struct VersionRecord {
+    pub id: u64
+    pub collection: str
+    pub document_id: str
+    pub version: u64
+    pub status: DocStatus
+    pub autosave: bool
+    pub locale: Option<str>
+    pub created_by: Option<str>
+    pub created_at: u64
+    pub is_latest: bool
+    pub snapshot: Value
+}
+
+/// Returns the document snapshot stored inside a version record.
+pub fn VersionRecord.doc_snapshot(record: VersionRecord) -> Value {
+    match record.snapshot {
+        .Object { entries } => match entries.get_cloned("doc") {
+            .Some(v) => v,
+            .None => .Null
+        },
+        .Null => .Null,
+        _ => record.snapshot.clone()
+    }
+}
+
+/// Options for create/update/restore.
+/// - `status`: explicit resulting status.
+/// - `draft`: create as draft when `status` is unset.
+/// - `as_draft`: on a published document of a drafts-enabled collection, keep the edit pending.
+/// - `replace`: replace data instead of deep-merging the patch (used by restore).
+/// - `locale`: returned document projection locale.
+@derive(Eq, Show)
+pub struct WriteOptions {
+    pub status: Option<DocStatus> = .None
+    pub draft: bool = false
+    pub as_draft: bool = false
+    pub replace: bool = false
+    pub locale: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ReadOptions {
+    pub locale: Option<str> = .None
+    /// Overlay a pending draft on published documents.
+    pub draft: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ListQuery {
+    pub status: Option<DocStatus> = .None
+    pub locale: Option<str> = .None
+    pub page: u64 = 1
+    pub limit: u64 = 20
+    /// Include drafts and overlay pending edits on published documents.
+    pub draft: bool = false
+}
+
+pub struct ListResult {
+    pub docs: Vec<Document>
+    pub total_docs: u64
+    pub limit: u64
+    pub page: u64
+    pub total_pages: u64
+    pub has_next_page: bool
+    pub has_prev_page: bool
+}
+
+@derive(Eq, Show)
+pub struct VersionQuery {
+    pub locale: Option<str> = .None
+    pub limit: u64 = 20
+    pub page: u64 = 1
+}
+
+pub struct VersionPage {
+    pub docs: Vec<VersionRecord>
+    pub total_docs: u64
+    pub limit: u64
+    pub page: u64
+    pub total_pages: u64
+    pub has_next_page: bool
+    pub has_prev_page: bool
+}
+
+pub struct SnapshotChange {
+    pub path: str
+    pub before: Value
+    pub after: Value
+}
+
+/// In-memory CMS repository: collections, globals, versions and drafts with no storage driver.
+pub struct MemoryRepository {
+    config: CmsConfig
+    docs: Vec<Document>
+    globals: Vec<Document>
+    versions: Vec<VersionRecord>
+    next_id: u64
+    next_version_id: u64
+}
+
+pub fn MemoryRepository.new(move config: CmsConfig) -> MemoryRepository {
+    MemoryRepository {
+        config,
+        docs: [],
+        globals: [],
+        versions: [],
+        next_id: 1,
+        next_version_id: 0,
+    }
+}
+
+pub fn MemoryRepository.config(repo: MemoryRepository) -> CmsConfig {
+    repo.config.clone()
+}
+
+// ------------------------------------------------------------- errors + lookups
+
+fn require_collection(repo: MemoryRepository, slug: str) -> Collection fails { CmsError } {
+    match find_collection(repo.config, slug) {
+        .Some(c) => c,
+        .None => fail CmsError.NotFound { message: "collection \"$slug\" not found" }
+    }
+}
+
+fn require_global(repo: MemoryRepository, slug: str) -> Global fails { CmsError } {
+    match find_global(repo.config, slug) {
+        .Some(g) => g,
+        .None => fail CmsError.NotFound { message: "global \"$slug\" not found" }
+    }
+}
+
+fn require_slug_fields(repo: MemoryRepository, slug: str) -> Vec<Field> fails { CmsError } {
+    let col = find_collection(repo.config, slug)
+    if col is .Some(c) {
+        return c.fields.clone()
+    }
+    let glob = find_global(repo.config, slug)
+    if glob is .Some(g) {
+        return g.fields.clone()
+    }
+    fail CmsError.NotFound { message: "collection or global \"$slug\" not found" }
+}
+
+fn doc_index(docs: Vec<Document>, collection: str, id: str) -> Option<u64> {
+    for i in 0..docs.len() {
+        let match_id = match docs.get_view(i) {
+            .Some(d) => d.collection == collection && d.id == id,
+            .None => false
+        }
+        if match_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn is_global_doc(repo: MemoryRepository, slug: str) -> bool {
+    find_global(repo.config, slug) is .Some(_)
+}
+
+fn run_validation(fields: Vec<Field>, input: Value, config: CmsConfig) -> Value fails { CmsError } {
+    let opts = ValidationOptions.from_config(config)
+    let result = validate_document(fields, input, opts)
+    if result.errors.len() > 0 {
+        let errors = result.errors.clone()
+        fail CmsError.Validation { errors }
+    }
+    result.data
+}
+
+// --------------------------------------------------------------- localization
+
+fn complete_locale_map(entries: Map<str, Value>, locales: Vec<str>) -> Value {
+    let out: Map<str, Value> = Map.new()
+    for locale in locales {
+        let value: Value = match entries.get_cloned(locale) {
+            .Some(v) => v,
+            .None => .Null
+        }
+        out.insert(locale.clone(), value)
+    }
+    Value.from_object(out)
+}
+
+fn pick_locale(entries: Map<str, Value>, locale: str, default_locale: str, fallback: bool) -> Value {
+    match entries.get_cloned(locale) {
+        .Some(v) => {
+            if !Value.is_empty(v) {
+                return v
+            }
+            if fallback {
+                return match entries.get_cloned(default_locale) {
+                    .Some(d) => d,
+                    .None => .Null
+                }
+            }
+            v
+        }
+        .None => {
+            if fallback {
+                match entries.get_cloned(default_locale) {
+                    .Some(d) => d,
+                    .None => .Null
+                }
+            } else {
+                .Null
+            }
+        }
+    }
+}
+
+fn localize_map(
+    fields: Vec<Field>,
+    move out: Map<str, Value>,
+    original: Map<str, Value>,
+    locale: Option<str>,
+    loc: Localization,
+) -> Map<str, Value> {
+    let flat = flatten_fields(fields)
+    for f in flat {
+        if f.kind == .Group {
+            let nested = original.get_cloned(f.name)
+            if nested is .Some(nv) {
+                if nv is .Object { .. } {
+                    let nested_entries = object_entries(nv)
+                    let mapped = localize_map(f.fields, nested_entries.clone(), nested_entries, locale, loc)
+                    out.insert(f.name.clone(), Value.from_object(mapped))
+                }
+            }
+            continue
+        }
+        if !f.localized {
+            continue
+        }
+        let field_value = original.get_cloned(f.name)
+        if field_value is .Some(fv) {
+            if fv is .Object { .. } {
+                let entries = object_entries(fv)
+                let selected: Value = match locale {
+                    .Some(locale_name) => pick_locale(entries, locale_name, loc.default_locale, loc.fallback),
+                    .None => complete_locale_map(entries, loc.locales)
+                }
+                out.insert(f.name.clone(), selected)
+            }
+        }
+    }
+    out
+}
+
+fn localize_fields(fields: Vec<Field>, data: Value, locale: Option<str>, config: CmsConfig) -> Value {
+    let loc = resolve_localization(config)
+    let original = object_entries(data)
+    let mapped = localize_map(fields, original.clone(), original, locale, loc)
+    Value.from_object(mapped)
+}
+
+// -------------------------------------------------------------- unique/relations
+
+fn unique_conflict(
+    config: CmsConfig,
+    docs: Vec<Document>,
+    slug: str,
+    own_id: Option<str>,
+    fields: Vec<Field>,
+    data: Value,
+) -> Option<str> {
+    let locales = resolve_localization(config).locales
+    for f in fields {
+        if !f.unique {
+            continue
+        }
+        if f.localized {
+            let new_value = data.get(f.name)
+            if new_value is .Some(map_value) {
+                let entries = object_entries(map_value)
+                for locale in locales {
+                    let candidate_op = entries.get_view(locale)
+                    if candidate_op is .Some(cv) {
+                        if Value.is_empty(cv) {
+                            continue
+                        }
+                        for i in 0..docs.len() {
+                            let other = match docs.get_cloned(i) {
+                                .Some(d) => d,
+                                .None => continue
+                            }
+                            if other.collection != slug {
+                                continue
+                            }
+                            let same_doc = match own_id {
+                                .Some(id) => other.id == id,
+                                .None => false
+                            }
+                            if same_doc {
+                                continue
+                            }
+                            let other_value = other.data.get(f.name)
+                            if other_value is .Some(ov) {
+                                let other_map = object_entries(ov)
+                                let existing_op = other_map.get_view(locale)
+                                if existing_op is .Some(existing) {
+                                    if values_equal(existing, cv) {
+                                        return .Some(f.name.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let candidate_op = data.get(f.name)
+            if candidate_op is .Some(cv) {
+                if Value.is_empty(cv) {
+                    continue
+                }
+                for i in 0..docs.len() {
+                    let other = match docs.get_cloned(i) {
+                        .Some(d) => d,
+                        .None => continue
+                    }
+                    if other.collection != slug {
+                        continue
+                    }
+                    let same_doc = match own_id {
+                        .Some(id) => other.id == id,
+                        .None => false
+                    }
+                    if same_doc {
+                        continue
+                    }
+                    let other_value = other.data.get(f.name)
+                    if other_value is .Some(ov) {
+                        if values_equal(ov, cv) {
+                            return .Some(f.name.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn doc_exists(docs: Vec<Document>, collection: str, id: str) -> bool {
+    for i in 0..docs.len() {
+        let found = match docs.get_view(i) {
+            .Some(d) => d.collection == collection && d.id == id,
+            .None => false
+        }
+        if found {
+            return true
+        }
+    }
+    false
+}
+
+fn relation_item_error(docs: Vec<Document>, field: Field, item: Value, path: str) -> Option<FieldError> {
+    match item {
+        .Str { value } => {
+            let found = false
+            let first_target: str = match field.relation_to.get_view(0) {
+                .Some(t) => t.to_owned(),
+                .None => ""
+            }
+            for target in field.relation_to {
+                if doc_exists(docs, target, value) {
+                    found = true
+                }
+            }
+            if found {
+                .None
+            } else {
+                .Some(FieldError { path: path.clone(), message: "relation \"${value}\" does not exist in \"${first_target}\"" })
+            }
+        }
+        .Object { .. } => {
+            let id = match item.get("id") {
+                .Some(v) => Value.as_str(v) ?? "",
+                .None => ""
+            }
+            let target = match item.get("collection") {
+                .Some(v) => Value.as_str(v) ?? "",
+                .None => match item.get("relationTo") {
+                    .Some(v) => Value.as_str(v) ?? "",
+                    .None => ""
+                }
+            }
+            if id.is_empty() {
+                return .None
+            }
+            if target.is_empty() {
+                let first: str = match field.relation_to.get_view(0) {
+                    .Some(t) => t.to_owned(),
+                    .None => ""
+                }
+                if doc_exists(docs, first, id) {
+                    .None
+                } else {
+                    .Some(FieldError { path: path.clone(), message: "relation \"${id}\" does not exist in \"${first}\"" })
+                }
+            } else if doc_exists(docs, target, id) {
+                .None
+            } else {
+                .Some(FieldError { path: path.clone(), message: "relation \"${id}\" does not exist in \"${target}\"" })
+            }
+        }
+        _ => .None
+    }
+}
+
+fn relation_errors(docs: Vec<Document>, fields: Vec<Field>, data: Value, path: str) -> Vec<FieldError> {
+    let errors: Vec<FieldError> = []
+    for f in fields {
+        let field_path = if path.is_empty() {
+            f.name.clone()
+        } else {
+            "${path}.${f.name}"
+        }
+        if f.kind == .Tabs {
+            for t in f.tabs {
+                let more = relation_errors(docs, t.fields, data, path)
+                for e in more {
+                    errors.push(e.clone())
+                }
+            }
+            continue
+        }
+        if f.kind == .Row || f.kind == .Collapsible {
+            let more = relation_errors(docs, f.fields, data, path)
+            for e in more {
+                errors.push(e.clone())
+            }
+            continue
+        }
+        if f.kind == .Group {
+            let nested = data.get(f.name)
+            if nested is .Some(nv) {
+                if nv is .Object { .. } {
+                    let more = relation_errors(docs, f.fields, nv, field_path)
+                    for e in more {
+                        errors.push(e.clone())
+                    }
+                }
+            }
+            continue
+        }
+        if f.kind != .Relation {
+            continue
+        }
+        let value_op = data.get(f.name)
+        if value_op is .Some(value) {
+            if f.has_many {
+                if value is .List { .. } {
+                    let items_op = value.as_list()
+                    if items_op is .Some(items) {
+                        for i in 0..items.len() {
+                            let err = relation_item_error(docs, f, items[i], field_path)
+                            if err is .Some(e) {
+                                errors.push(e.clone())
+                            }
+                        }
+                    }
+                }
+            } else {
+                let err = relation_item_error(docs, f, value, field_path)
+                if err is .Some(e) {
+                    errors.push(e.clone())
+                }
+            }
+        }
+    }
+    errors
+}
+
+// ---------------------------------------------------------------- view helpers
+
+fn strip_system_fields(data: Value) -> Value {
+    match data {
+        .Object { entries } => {
+            let out: Map<str, Value> = Map.new()
+            for key in entries.keys_view() {
+                if key == "id" || key == "createdAt" || key == "updatedAt" || key == "_status" || key == "_hasDraft" || key == "collection" || key == "status" || key == "publishedAt" {
+                    continue
+                }
+                let value: Value = match entries.get_cloned(key) {
+                    .Some(v) => v,
+                    .None => .Null
+                }
+                out.insert(key.clone(), value)
+            }
+            Value.from_object(out)
+        }
+        _ => data.clone()
+    }
+}
+
+fn MemoryRepository.view_document(repo: MemoryRepository, slug: str, doc: Document, locale: Option<str>) -> Document {
+    let fields = document_fields(repo.config, slug)
+    let localized = localize_fields(fields, doc.data, locale, repo.config)
+    Document {
+        id: doc.id.clone(),
+        collection: doc.collection.clone(),
+        status: doc.status,
+        data: localized,
+        created_at: doc.created_at,
+        updated_at: doc.updated_at,
+        published_at: doc.published_at,
+        version: doc.version,
+        has_draft: doc.has_draft,
+        pending_data: doc.pending_data.clone(),
+    }
+}
+
+// ------------------------------------------------------------------ versions
+
+fn MemoryRepository.prune_versions(mut repo: MemoryRepository, collection: str, document_id: str) {
+    let cfg = versions_for(repo.config, collection)
+    let retention: u64 = match cfg.retention {
+        .Some(n) => n,
+        .None => return
+    }
+    if retention == 0 {
+        return
+    }
+    let numbers: Vec<u64> = []
+    let latest_pub_version: u64 = 0
+    let has_pub: bool = false
+    for i in 0..repo.versions.len() {
+        let rec = match repo.versions.get_view(i) {
+            .Some(r) => r,
+            .None => continue
+        }
+        if rec.collection == collection && rec.document_id == document_id {
+            numbers.push(rec.version)
+            if rec.status == .Published && rec.version > latest_pub_version {
+                latest_pub_version = rec.version
+                has_pub = true
+            }
+        }
+    }
+    if numbers.len() <= retention {
+        return
+    }
+    numbers.sort()
+    let threshold = numbers[numbers.len() - retention]
+    let kept: Vec<VersionRecord> = []
+    for i in 0..repo.versions.len() {
+        let rec = match repo.versions.get_cloned(i) {
+            .Some(r) => r,
+            .None => continue
+        }
+        if rec.collection == collection && rec.document_id == document_id {
+            let keep = rec.version >= threshold || (has_pub && rec.version == latest_pub_version)
+            if keep {
+                kept.push(rec)
+            }
+        } else {
+            kept.push(rec)
+        }
+    }
+    repo.versions = kept
+}
+
+fn MemoryRepository.record_version(
+    mut repo: MemoryRepository,
+    collection: str,
+    document_id: str,
+    status: DocStatus,
+    move snapshot: Value,
+    autosave: bool,
+    locale: Option<str>,
+    now_ms: u64,
+) -> u64 {
+    let max_version: u64 = 0
+    for i in 0..repo.versions.len() {
+        let rec = match repo.versions.get_view(i) {
+            .Some(r) => r,
+            .None => continue
+        }
+        if rec.collection == collection && rec.document_id == document_id && rec.version > max_version {
+            max_version = rec.version
+        }
+    }
+
+    let cleared: Vec<VersionRecord> = []
+    for i in 0..repo.versions.len() {
+        let rec = match repo.versions.get_cloned(i) {
+            .Some(r) => r,
+            .None => continue
+        }
+        if rec.collection == collection && rec.document_id == document_id && rec.is_latest {
+            cleared.push(VersionRecord { is_latest: false, ..rec })
+        } else {
+            cleared.push(rec)
+        }
+    }
+    repo.versions = cleared
+
+    let snap_entries: Map<str, Value> = Map.new()
+    snap_entries.insert("doc", snapshot)
+    snap_entries.insert("schemaHash", Value.from_str(""))
+    let record_id = repo.next_version_id + 1
+    repo.next_version_id = record_id
+    let version = max_version + 1
+    repo.versions.push(VersionRecord {
+        id: record_id,
+        collection: collection.clone(),
+        document_id: document_id.clone(),
+        version,
+        status,
+        autosave,
+        locale: locale.clone(),
+        created_by: .None,
+        created_at: now_ms,
+        is_latest: true,
+        snapshot: Value.from_object(snap_entries),
+    })
+    repo.prune_versions(collection, document_id)
+    version
+}
+
+// ------------------------------------------------------------------ create
+
+pub fn MemoryRepository.create(mut repo: MemoryRepository, slug: str, input: Value, now_ms: u64, options: WriteOptions) -> Document fails { CmsError } {
+    let col = require_collection(repo, slug)?
+    let fields = col.fields.clone()
+    let validated = run_validation(fields, input, repo.config)?
+    let conflict = unique_conflict(repo.config, repo.docs, slug, .None, fields, validated)
+    if conflict is .Some(name) {
+        fail CmsError.Conflict { message: "\"${name}\" must be unique" }
+    }
+    let rels = relation_errors(repo.docs, fields, validated, "")
+    if rels.len() > 0 {
+        fail CmsError.Validation { errors: rels }
+    }
+    let status: DocStatus = match options.status {
+        .Some(s) => s,
+        .None => if options.draft { .Draft } else { .Published }
+    }
+    let id = "${slug}-${repo.next_id}"
+    repo.next_id += 1
+    let version = repo.record_version(slug, id, status, validated.clone(), false, options.locale, now_ms)
+    let published_at: Option<u64> = if status == .Published { .Some(now_ms) } else { .None }
+    let doc = Document {
+        id: id.clone(),
+        collection: slug.clone(),
+        status,
+        data: validated.clone(),
+        created_at: now_ms,
+        updated_at: now_ms,
+        published_at,
+        version,
+        has_draft: false,
+        pending_data: .None,
+    }
+    repo.docs.push(doc.clone())
+    repo.view_document(slug, doc, options.locale)
+}
+
+// ------------------------------------------------------------------ read
+
+pub fn MemoryRepository.find(repo: MemoryRepository, slug: str, query: ListQuery) -> ListResult fails { CmsError } {
+    let _col = require_collection(repo, slug)?
+    let limit_raw = if query.limit == 0 { 1 } else { if query.limit > 200 { 200 } else { query.limit } }
+    let page = if query.page == 0 { 1 } else { query.page }
+    let drafts_on = drafts_enabled(repo.config, slug)
+    let matched: Vec<Document> = []
+    for offset in 0..repo.docs.len() {
+        let idx = repo.docs.len() - 1 - offset
+        let doc = match repo.docs.get_cloned(idx) {
+            .Some(d) => d,
+            .None => continue
+        }
+        if doc.collection != slug {
+            continue
+        }
+        let status_ok = match query.status {
+            .Some(wanted) => doc.status == wanted,
+            .None => if drafts_on && !query.draft { doc.status == .Published } else { true }
+        }
+        if !status_ok {
+            continue
+        }
+        let working = if query.draft && doc.status == .Published && doc.has_draft {
+            match doc.pending_data.clone() {
+                .Some(p) => Document { data: p, ..doc },
+                .None => doc
+            }
+        } else {
+            doc
+        }
+        matched.push(repo.view_document(slug, working, query.locale))
+    }
+    let total = matched.len()
+    let total_pages = if total == 0 { 1 } else { (total + limit_raw - 1) / limit_raw }
+    let start = if page > 1 { (page - 1) * limit_raw } else { 0 }
+    let page_docs: Vec<Document> = []
+    if start < total {
+        let end_raw = start + limit_raw
+        let end = if end_raw < total { end_raw } else { total }
+        for i in start..end {
+            match matched.get_cloned(i) {
+                .Some(d) => page_docs.push(d),
+                .None => {}
+            }
+        }
+    }
+    ListResult {
+        docs: page_docs,
+        total_docs: total,
+        limit: limit_raw,
+        page,
+        total_pages,
+        has_next_page: page < total_pages,
+        has_prev_page: page > 1,
+    }
+}
+
+pub fn MemoryRepository.find_by_id(repo: MemoryRepository, slug: str, id: str, options: ReadOptions) -> Option<Document> fails { CmsError } {
+    let _col = require_collection(repo, slug)?
+    let idx = match doc_index(repo.docs, slug, id) {
+        .Some(i) => i,
+        .None => return .None
+    }
+    let doc = match repo.docs.get_cloned(idx) {
+        .Some(d) => d,
+        .None => return .None
+    }
+    let working = if options.draft && doc.status == .Published && doc.has_draft {
+        match doc.pending_data.clone() {
+            .Some(p) => Document { data: p, ..doc },
+            .None => doc
+        }
+    } else {
+        doc
+    }
+    .Some(repo.view_document(slug, working, options.locale))
+}
+
+// ------------------------------------------------------------------ update
+
+pub fn MemoryRepository.update(mut repo: MemoryRepository, slug: str, id: str, patch: Value, now_ms: u64, options: WriteOptions) -> Document fails { CmsError } {
+    let col = require_collection(repo, slug)?
+    let fields = col.fields.clone()
+    let idx = match doc_index(repo.docs, slug, id) {
+        .Some(i) => i,
+        .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let current = match repo.docs.get_cloned(idx) {
+        .Some(d) => d,
+        .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let drafts_on = drafts_enabled(repo.config, slug)
+    let keep_live = current.status == .Published && drafts_on && options.as_draft && options.status is .None
+    let base = if keep_live {
+        match current.pending_data.clone() {
+            .Some(p) => p,
+            .None => current.data.clone()
+        }
+    } else {
+        current.data.clone()
+    }
+    let merged = if options.replace { patch.clone() } else { merge_values(base, patch) }
+    let validated = run_validation(fields, merged, repo.config)?
+    let conflict = unique_conflict(repo.config, repo.docs, slug, .Some(id.clone()), fields, validated)
+    if conflict is .Some(name) {
+        fail CmsError.Conflict { message: "\"${name}\" must be unique" }
+    }
+    let rels = relation_errors(repo.docs, fields, validated, "")
+    if rels.len() > 0 {
+        fail CmsError.Validation { errors: rels }
+    }
+    if keep_live {
+        let version = repo.record_version(slug, id, .Draft, validated.clone(), false, options.locale, now_ms)
+        let stored = Document {
+            id: current.id.clone(),
+            collection: current.collection.clone(),
+            status: current.status,
+            data: current.data.clone(),
+            created_at: current.created_at,
+            updated_at: current.updated_at,
+            published_at: current.published_at,
+            version,
+            has_draft: true,
+            pending_data: .Some(validated.clone()),
+        }
+        let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+        let response = Document { data: validated, ..stored }
+        repo.view_document(slug, response, options.locale)
+    } else {
+        let status: DocStatus = match options.status {
+            .Some(s) => s,
+            .None => current.status
+        }
+        let published_at: Option<u64> = if status == .Published {
+            match current.published_at {
+                .Some(p) => .Some(p),
+                .None => .Some(now_ms)
+            }
+        } else {
+            .None
+        }
+        let version = repo.record_version(slug, id, status, validated.clone(), false, options.locale, now_ms)
+        let stored = Document {
+            id: current.id.clone(),
+            collection: current.collection.clone(),
+            status,
+            data: validated.clone(),
+            created_at: current.created_at,
+            updated_at: now_ms,
+            published_at,
+            version,
+            has_draft: false,
+            pending_data: .None,
+        }
+        let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+        let response = Document { data: validated, ..stored }
+        repo.view_document(slug, response, options.locale)
+    }
+}
+
+// ------------------------------------------------------------------ delete
+
+pub fn MemoryRepository.delete(mut repo: MemoryRepository, slug: str, id: str) -> () fails { CmsError } {
+    let _col = require_collection(repo, slug)?
+    let idx = match doc_index(repo.docs, slug, id) {
+        .Some(i) => i,
+        .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let remaining: Vec<Document> = []
+    for i in 0..repo.docs.len() {
+        if i == idx {
+            continue
+        }
+        match repo.docs.get_cloned(i) {
+            .Some(d) => remaining.push(d),
+            .None => {}
+        }
+    }
+    repo.docs = remaining
+    let versions_left: Vec<VersionRecord> = []
+    for i in 0..repo.versions.len() {
+        let rec = match repo.versions.get_cloned(i) {
+            .Some(r) => r,
+            .None => continue
+        }
+        if rec.collection != slug || rec.document_id != id {
+            versions_left.push(rec)
+        }
+    }
+    repo.versions = versions_left
+}
+
+// ------------------------------------------------------------- publish flow
+
+pub fn MemoryRepository.publish(mut repo: MemoryRepository, slug: str, id: str, now_ms: u64) -> Document fails { CmsError } {
+    let col = require_collection(repo, slug)?
+    let fields = col.fields.clone()
+    let idx = match doc_index(repo.docs, slug, id) {
+        .Some(i) => i,
+        .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let current = match repo.docs.get_cloned(idx) {
+        .Some(d) => d,
+        .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let data = match current.pending_data.clone() {
+        .Some(p) => p,
+        .None => current.data.clone()
+    }
+    let validated = run_validation(fields, data, repo.config)?
+    let conflict = unique_conflict(repo.config, repo.docs, slug, .Some(id.clone()), fields, validated)
+    if conflict is .Some(name) {
+        fail CmsError.Conflict { message: "\"${name}\" must be unique" }
+    }
+    let rels = relation_errors(repo.docs, fields, validated, "")
+    if rels.len() > 0 {
+        fail CmsError.Validation { errors: rels }
+    }
+    let version = repo.record_version(slug, id, .Published, validated.clone(), false, .None, now_ms)
+    let stored = Document {
+        id: current.id.clone(),
+        collection: current.collection.clone(),
+        status: .Published,
+        data: validated,
+        created_at: current.created_at,
+        updated_at: now_ms,
+        published_at: .Some(now_ms),
+        version,
+        has_draft: false,
+        pending_data: .None,
+    }
+    let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    repo.view_document(slug, stored, .None)
+}
+
+pub fn MemoryRepository.unpublish(mut repo: MemoryRepository, slug: str, id: str, now_ms: u64) -> Document fails { CmsError } {
+    let col = require_collection(repo, slug)?
+    let fields = col.fields.clone()
+    let idx = match doc_index(repo.docs, slug, id) {
+        .Some(i) => i,
+        .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let current = match repo.docs.get_cloned(idx) {
+        .Some(d) => d,
+        .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let data = match current.pending_data.clone() {
+        .Some(p) => p,
+        .None => current.data.clone()
+    }
+    let validated = run_validation(fields, data, repo.config)?
+    let conflict = unique_conflict(repo.config, repo.docs, slug, .Some(id.clone()), fields, validated)
+    if conflict is .Some(name) {
+        fail CmsError.Conflict { message: "\"${name}\" must be unique" }
+    }
+    let rels = relation_errors(repo.docs, fields, validated, "")
+    if rels.len() > 0 {
+        fail CmsError.Validation { errors: rels }
+    }
+    let version = repo.record_version(slug, id, .Draft, validated.clone(), false, .None, now_ms)
+    let stored = Document {
+        id: current.id.clone(),
+        collection: current.collection.clone(),
+        status: .Draft,
+        data: validated,
+        created_at: current.created_at,
+        updated_at: now_ms,
+        published_at: .None,
+        version,
+        has_draft: false,
+        pending_data: .None,
+    }
+    let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    repo.view_document(slug, stored, .None)
+}
+
+pub fn MemoryRepository.discard_draft(mut repo: MemoryRepository, slug: str, id: str, now_ms: u64) -> Document fails { CmsError } {
+    let _col = require_collection(repo, slug)?
+    let idx = match doc_index(repo.docs, slug, id) {
+        .Some(i) => i,
+        .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let current = match repo.docs.get_cloned(idx) {
+        .Some(d) => d,
+        .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let has_pending = match current.pending_data {
+        .Some(_) => true,
+        .None => current.has_draft
+    }
+    if !has_pending {
+        return repo.view_document(slug, current, .None)
+    }
+    let version = repo.record_version(slug, id, current.status, current.data.clone(), false, .None, now_ms)
+    let stored = Document {
+        id: current.id.clone(),
+        collection: current.collection.clone(),
+        status: current.status,
+        data: current.data.clone(),
+        created_at: current.created_at,
+        updated_at: current.updated_at,
+        published_at: current.published_at,
+        version,
+        has_draft: false,
+        pending_data: .None,
+    }
+    let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    repo.view_document(slug, stored, .None)
+}
+
+// ------------------------------------------------------------------ versions
+
+pub fn MemoryRepository.list_versions(repo: MemoryRepository, slug: str, id: str, query: VersionQuery) -> VersionPage fails { CmsError } {
+    let _fields = require_slug_fields(repo, slug)?
+    let in_docs = match doc_index(repo.docs, slug, id) {
+        .Some(_) => true,
+        .None => false
+    }
+    let in_globals = match doc_index(repo.globals, slug, id) {
+        .Some(_) => true,
+        .None => false
+    }
+    if !in_docs && !in_globals {
+        fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+    }
+    let limit_raw = if query.limit == 0 { 1 } else { if query.limit > 100 { 100 } else { query.limit } }
+    let page = if query.page == 0 { 1 } else { query.page }
+    let matched: Vec<VersionRecord> = []
+    for offset in 0..repo.versions.len() {
+        let idx = repo.versions.len() - 1 - offset
+        let rec = match repo.versions.get_cloned(idx) {
+            .Some(r) => r,
+            .None => continue
+        }
+        if rec.collection != slug || rec.document_id != id {
+            continue
+        }
+        let locale_ok = match query.locale {
+            .Some(locale) => match rec.locale {
+                .Some(rl) => rl == locale,
+                .None => false
+            },
+            .None => true
+        }
+        if !locale_ok {
+            continue
+        }
+        matched.push(VersionRecord { snapshot: .Null, ..rec })
+    }
+    let total = matched.len()
+    let total_pages = if total == 0 { 1 } else { (total + limit_raw - 1) / limit_raw }
+    let start = if page > 1 { (page - 1) * limit_raw } else { 0 }
+    let page_docs: Vec<VersionRecord> = []
+    if start < total {
+        let end_raw = start + limit_raw
+        let end = if end_raw < total { end_raw } else { total }
+        for i in start..end {
+            match matched.get_cloned(i) {
+                .Some(r) => page_docs.push(r),
+                .None => {}
+            }
+        }
+    }
+    VersionPage {
+        docs: page_docs,
+        total_docs: total,
+        limit: limit_raw,
+        page,
+        total_pages,
+        has_next_page: page < total_pages,
+        has_prev_page: page > 1,
+    }
+}
+
+pub fn MemoryRepository.get_version(repo: MemoryRepository, slug: str, id: str, version: u64) -> Option<VersionRecord> {
+    for i in 0..repo.versions.len() {
+        let rec = match repo.versions.get_cloned(i) {
+            .Some(r) => r,
+            .None => continue
+        }
+        if rec.collection == slug && rec.document_id == id && rec.version == version {
+            return .Some(rec)
+        }
+    }
+    .None
+}
+
+pub fn MemoryRepository.restore_version(mut repo: MemoryRepository, slug: str, id: str, version_number: u64, now_ms: u64, options: WriteOptions) -> Document fails { CmsError } {
+    let fields = require_slug_fields(repo, slug)?
+    let is_global = is_global_doc(repo, slug)
+    let idx = if is_global {
+        match doc_index(repo.globals, slug, id) {
+            .Some(i) => i,
+            .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+        }
+    } else {
+        match doc_index(repo.docs, slug, id) {
+            .Some(i) => i,
+            .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+        }
+    }
+    let current = if is_global {
+        match repo.globals.get_cloned(idx) {
+            .Some(d) => d,
+            .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+        }
+    } else {
+        match repo.docs.get_cloned(idx) {
+            .Some(d) => d,
+            .None => fail CmsError.NotFound { message: "\"$slug\" $id not found" }
+        }
+    }
+    let record = match repo.get_version(slug, id, version_number) {
+        .Some(r) => r,
+        .None => fail CmsError.NotFound { message: "version ${version_number} of \"$slug\" $id not found" }
+    }
+    let snap = VersionRecord.doc_snapshot(record)
+    if snap is .Null {
+        fail CmsError.NotFound { message: "version ${version_number} has no snapshot" }
+    }
+    let data = strip_system_fields(snap)
+    let validated = run_validation(fields, data, repo.config)?
+    let conflict = if is_global {
+        unique_conflict(repo.config, repo.globals, slug, .Some(id.clone()), fields, validated)
+    } else {
+        unique_conflict(repo.config, repo.docs, slug, .Some(id.clone()), fields, validated)
+    }
+    if conflict is .Some(name) {
+        fail CmsError.Conflict { message: "\"${name}\" must be unique" }
+    }
+    let rels = relation_errors(repo.docs, fields, validated, "")
+    if rels.len() > 0 {
+        fail CmsError.Validation { errors: rels }
+    }
+    let status = record.status
+    let published_at: Option<u64> = if status == .Published { .Some(now_ms) } else { .None }
+    let new_version = repo.record_version(slug, id, status, validated.clone(), false, options.locale, now_ms)
+    let stored = Document {
+        id: current.id.clone(),
+        collection: current.collection.clone(),
+        status,
+        data: validated.clone(),
+        created_at: current.created_at,
+        updated_at: now_ms,
+        published_at,
+        version: new_version,
+        has_draft: false,
+        pending_data: .None,
+    }
+    if is_global {
+        let _ = try { repo.globals.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    } else {
+        let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    }
+    let response = Document { data: validated, ..stored }
+    repo.view_document(slug, response, options.locale)
+}
+
+// ------------------------------------------------------------------ globals
+
+pub fn MemoryRepository.get_global(repo: MemoryRepository, slug: str, locale: Option<str>) -> Option<Document> fails { CmsError } {
+    let _glob = require_global(repo, slug)?
+    let idx = match doc_index(repo.globals, slug, slug) {
+        .Some(i) => i,
+        .None => return .None
+    }
+    let doc = match repo.globals.get_cloned(idx) {
+        .Some(d) => d,
+        .None => return .None
+    }
+    .Some(repo.view_document(slug, doc, locale))
+}
+
+pub fn MemoryRepository.update_global(mut repo: MemoryRepository, slug: str, patch: Value, now_ms: u64, options: WriteOptions) -> Document fails { CmsError } {
+    let glob = require_global(repo, slug)?
+    let fields = glob.fields.clone()
+    let idx_op = doc_index(repo.globals, slug, slug)
+    if idx_op is .None {
+        let validated = run_validation(fields, patch, repo.config)?
+        let conflict = unique_conflict(repo.config, repo.globals, slug, .None, fields, validated)
+        if conflict is .Some(name) {
+            fail CmsError.Conflict { message: "\"${name}\" must be unique" }
+        }
+        let rels = relation_errors(repo.docs, fields, validated, "")
+        if rels.len() > 0 {
+            fail CmsError.Validation { errors: rels }
+        }
+        let status: DocStatus = match options.status {
+            .Some(s) => s,
+            .None => if options.draft { .Draft } else { .Published }
+        }
+        let version = repo.record_version(slug, slug, status, validated.clone(), false, options.locale, now_ms)
+        let published_at: Option<u64> = if status == .Published { .Some(now_ms) } else { .None }
+        let doc = Document {
+            id: slug.clone(),
+            collection: slug.clone(),
+            status,
+            data: validated.clone(),
+            created_at: now_ms,
+            updated_at: now_ms,
+            published_at,
+            version,
+            has_draft: false,
+            pending_data: .None,
+        }
+        repo.globals.push(doc.clone())
+        return repo.view_document(slug, doc, options.locale)
+    }
+    let idx = match idx_op {
+        .Some(i) => i,
+        .None => fail CmsError.NotFound { message: "global \"$slug\" not found" }
+    }
+    let current = match repo.globals.get_cloned(idx) {
+        .Some(d) => d,
+        .None => fail CmsError.NotFound { message: "global \"$slug\" not found" }
+    }
+    let merged = if options.replace { patch.clone() } else { merge_values(current.data, patch) }
+    let validated = run_validation(fields, merged, repo.config)?
+    let conflict = unique_conflict(repo.config, repo.globals, slug, .Some(slug.clone()), fields, validated)
+    if conflict is .Some(name) {
+        fail CmsError.Conflict { message: "\"${name}\" must be unique" }
+    }
+    let rels = relation_errors(repo.docs, fields, validated, "")
+    if rels.len() > 0 {
+        fail CmsError.Validation { errors: rels }
+    }
+    let status: DocStatus = match options.status {
+        .Some(s) => s,
+        .None => current.status
+    }
+    let published_at: Option<u64> = if status == .Published {
+        match current.published_at {
+            .Some(p) => .Some(p),
+            .None => .Some(now_ms)
+        }
+    } else {
+        .None
+    }
+    let version = repo.record_version(slug, slug, status, validated.clone(), false, options.locale, now_ms)
+    let stored = Document {
+        id: current.id.clone(),
+        collection: current.collection.clone(),
+        status,
+        data: validated.clone(),
+        created_at: current.created_at,
+        updated_at: now_ms,
+        published_at,
+        version,
+        has_draft: false,
+        pending_data: .None,
+    }
+    let _ = try { repo.globals.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    let response = Document { data: validated, ..stored }
+    repo.view_document(slug, response, options.locale)
+}
+
+pub fn MemoryRepository.publish_global(mut repo: MemoryRepository, slug: str, now_ms: u64) -> Document fails { CmsError } {
+    let glob = require_global(repo, slug)?
+    let fields = glob.fields.clone()
+    let idx = match doc_index(repo.globals, slug, slug) {
+        .Some(i) => i,
+        .None => fail CmsError.NotFound { message: "global \"$slug\" not found" }
+    }
+    let current = match repo.globals.get_cloned(idx) {
+        .Some(d) => d,
+        .None => fail CmsError.NotFound { message: "global \"$slug\" not found" }
+    }
+    let validated = run_validation(fields, current.data, repo.config)?
+    let conflict = unique_conflict(repo.config, repo.globals, slug, .Some(slug.clone()), fields, validated)
+    if conflict is .Some(name) {
+        fail CmsError.Conflict { message: "\"${name}\" must be unique" }
+    }
+    let rels = relation_errors(repo.docs, fields, validated, "")
+    if rels.len() > 0 {
+        fail CmsError.Validation { errors: rels }
+    }
+    let version = repo.record_version(slug, slug, .Published, validated.clone(), false, .None, now_ms)
+    let stored = Document {
+        id: current.id.clone(),
+        collection: current.collection.clone(),
+        status: .Published,
+        data: validated,
+        created_at: current.created_at,
+        updated_at: now_ms,
+        published_at: .Some(now_ms),
+        version,
+        has_draft: false,
+        pending_data: .None,
+    }
+    let _ = try { repo.globals.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    repo.view_document(slug, stored, .None)
+}
+
+// ------------------------------------------------------------------ diff
+
+fn diff_at(before: Option<Value>, after: Option<Value>, path: str) -> Vec<SnapshotChange> {
+    match before {
+        .None => match after {
+            .None => [],
+            .Some(b) => [SnapshotChange { path: path.clone(), before: .Null, after: b.clone() }]
+        },
+        .Some(a) => match after {
+            .None => [SnapshotChange { path: path.clone(), before: a.clone(), after: .Null }],
+            .Some(b) => diff_present(a, b, path)
+        }
+    }
+}
+
+fn diff_present(before: Value, after: Value, path: str) -> Vec<SnapshotChange> {
+    if before is .List { .. } && after is .List { .. } {
+        let before_len = before.len()
+        let after_len = after.len()
+        let max = if before_len > after_len { before_len } else { after_len }
+        let out: Vec<SnapshotChange> = []
+        for i in 0..max {
+            let b_item = before.at_view(i)
+            let a_item = after.at_view(i)
+            let child_path = if path.is_empty() {
+                "[${i}]"
+            } else {
+                "${path}[${i}]"
+            }
+            let before_owned: Option<Value> = match b_item {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None
+            }
+            let after_owned: Option<Value> = match a_item {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None
+            }
+            let more = diff_at(before_owned, after_owned, child_path)
+            for c in more {
+                out.push(c.clone())
+            }
+        }
+        return out
+    }
+    if before is .Object { .. } && after is .Object { .. } {
+        let keys: Vec<str> = []
+        for key in before.keys() {
+            keys.push(key.clone())
+        }
+        for key in after.keys() {
+            if !keys.contains(key) {
+                keys.push(key.clone())
+            }
+        }
+        let out: Vec<SnapshotChange> = []
+        for key in keys {
+            let child_path = if path.is_empty() {
+                key.clone()
+            } else {
+                "${path}.${key}"
+            }
+            let more = diff_at(before.get(key), after.get(key), child_path)
+            for c in more {
+                out.push(c.clone())
+            }
+        }
+        return out
+    }
+    if !values_equal(before, after) {
+        return [SnapshotChange { path: path.clone(), before: before.clone(), after: after.clone() }]
+    }
+    []
+}
+
+/// Structural diff between two snapshots, path by path (arrays use `tags[0].label`).
+pub fn diff_snapshots(before: Value, after: Value) -> Vec<SnapshotChange> {
+    diff_at(.Some(before.clone()), .Some(after.clone()), "")
+}
+
+pub fn MemoryRepository.diff_versions(repo: MemoryRepository, slug: str, id: str, before_version: u64, after_version: u64) -> Vec<SnapshotChange> fails { CmsError } {
+    let before_rec = match repo.get_version(slug, id, before_version) {
+        .Some(r) => r,
+        .None => fail CmsError.NotFound { message: "version ${before_version} of \"$slug\" $id not found" }
+    }
+    let after_rec = match repo.get_version(slug, id, after_version) {
+        .Some(r) => r,
+        .None => fail CmsError.NotFound { message: "version ${after_version} of \"$slug\" $id not found" }
+    }
+    diff_snapshots(VersionRecord.doc_snapshot(before_rec), VersionRecord.doc_snapshot(after_rec))
+}

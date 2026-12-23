@@ -1,0 +1,512 @@
+namespace artery.payments
+
+priv struct NamedDriver<D: PaymentsDriver> {
+    name: str
+    driver: D
+}
+
+priv struct MethodRoute {
+    method: str
+    driver: str
+}
+
+/// The result of `PaymentsManager.create_subscription`, in whichever mode resolved.
+@derive(Eq, Show)
+pub struct SubscriptionResult {
+    pub id: str
+    pub status: SubscriptionStatus
+    pub mode: SubscriptionMode
+    pub provider: str
+    pub gateway_id: Option<str>
+    pub current_period_start_ms: Option<u64>
+    pub current_period_end_ms: Option<u64>
+    pub charge: Option<Payment>
+}
+
+/// The payment manager: holds named drivers, a method routing table, the subscription-mode
+/// config and an in-memory `BillingStore`, and mirrors driver results into the store.
+///
+/// Blood has no trait objects, so the manager is generic over one concrete driver type `D`
+/// (any `PaymentsDriver + Clone`). Every operation clones the selected driver, runs it, and
+/// writes the mutated clone back into the registry so gateway state (id counters, idempotency
+/// caches, welded subscriptions) survives across calls.
+pub struct PaymentsManager<D: PaymentsDriver + Clone> {
+    priv drivers: Vec<NamedDriver<D>>
+    priv routes: Vec<MethodRoute>
+    priv config: SubscriptionsConfig
+    priv default_name: Option<str>
+    /// The billing store populated by manager operations (customers, payments, subscriptions,
+    /// refunds, invoices and disputes; public so callers can query and page it directly).
+    pub store: BillingStore
+}
+
+pub fn PaymentsManager.new<D: PaymentsDriver + Clone>(driver: D) -> PaymentsManager<D> {
+    let name: str = driver.provider()
+    PaymentsManager {
+        drivers: [NamedDriver { name, driver: driver.clone() }]
+        routes: []
+        config: SubscriptionsConfig.new()
+        default_name: .None
+        store: BillingStore.new()
+    }
+}
+
+/// Register another driver under `name`. A later registration with the same name replaces it.
+pub fn PaymentsManager.register<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, name: str, driver: D) {
+    for i in 0..m.drivers.len() {
+        if m.drivers[i].name == name {
+            m.drivers[i].driver = driver.clone()
+            return
+        }
+    }
+    m.drivers.push(NamedDriver { name: name.clone(), driver: driver.clone() })
+}
+
+/// Route payments of `method` to the driver registered under `driver_name`.
+pub fn PaymentsManager.route<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, method: str, driver_name: str) {
+    for i in 0..m.routes.len() {
+        if m.routes[i].method == method {
+            m.routes[i].driver = driver_name.clone()
+            return
+        }
+    }
+    m.routes.push(MethodRoute { method: method.clone(), driver: driver_name.clone() })
+}
+
+/// Configure subscription mode globally or per provider: set `config.mode` / `set_provider`
+/// directly on a `SubscriptionsConfig`; this replaces the manager's config.
+pub fn PaymentsManager.set_subscriptions_config<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, config: SubscriptionsConfig) {
+    m.config = config.clone()
+}
+
+/// Names of every registered driver, in registration order.
+pub fn PaymentsManager.names<D: PaymentsDriver + Clone>(m: PaymentsManager<D>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in m.drivers {
+        out.push(d.name.clone())
+    }
+    out
+}
+
+/// Effective default driver name: the one selected with `set_default`/`use`, else the first
+/// registered driver; `.None` when no drivers are registered.
+pub fn PaymentsManager.default_name<D: PaymentsDriver + Clone>(m: PaymentsManager<D>) -> Option<str> {
+    match m.default_name.clone() {
+        .Some(name) => {
+            if find_driver_index(m, name.clone()) is .Some(_) { .Some(name) } else if m.drivers.len() > 0u64 { .Some(m.drivers[0u64].name.clone()) } else { .None }
+        }
+        .None => if m.drivers.len() > 0u64 { .Some(m.drivers[0u64].name.clone()) } else { .None }
+    }
+}
+
+fn find_driver_index<D: PaymentsDriver + Clone>(m: PaymentsManager<D>, target: str) -> Option<u64> {
+    for i in 0..m.drivers.len() {
+        if m.drivers[i].name == target {
+            return .Some(i)
+        }
+    }
+    for i in 0..m.drivers.len() {
+        if m.drivers[i].driver.provider() == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn routed_driver_index<D: PaymentsDriver + Clone>(m: PaymentsManager<D>, method: str) -> Option<u64> {
+    for route in m.routes {
+        if route.method == method {
+            return find_driver_index(m, route.driver.clone())
+        }
+    }
+    .None
+}
+
+fn resolve_driver_index<D: PaymentsDriver + Clone>(m: PaymentsManager<D>, target: Option<str>) -> Option<u64> {
+    match target {
+        .Some(name) => {
+            if name.is_empty() {
+                return default_driver_index(m)
+            }
+            match find_driver_index(m, name.clone()) {
+                .Some(i) => .Some(i)
+                .None => routed_driver_index(m, name)
+            }
+        }
+        .None => default_driver_index(m)
+    }
+}
+
+fn default_driver_index<D: PaymentsDriver + Clone>(m: PaymentsManager<D>) -> Option<u64> {
+    match m.default_name.clone() {
+        .Some(name) => match find_driver_index(m, name) {
+            .Some(i) => .Some(i)
+            .None => if m.drivers.len() > 0u64 { .Some(0u64) } else { .None }
+        }
+        .None => if m.drivers.len() > 0u64 { .Some(0u64) } else { .None }
+    }
+}
+
+/// Resolve a driver (cloned). With no name, returns the default driver. With a name, checks
+/// registered driver names first, then providers, then the `route(method, driver)` table.
+/// Fails `UnknownDriver` when nothing resolves.
+pub fn PaymentsManager.driver<D: PaymentsDriver + Clone>(m: PaymentsManager<D>, name: Option<str>) -> D fails { PaymentError } {
+    match resolve_driver_index(m, name) {
+        .Some(i) => m.drivers[i].driver.clone()
+        .None => fail PaymentError.UnknownDriver
+    }
+}
+
+/// Make a driver the default for the following calls and return it. Passing `.None` returns
+/// the current default without changing it; passing a name that resolves via driver name,
+/// provider name or method route sets it as default first.
+pub fn PaymentsManager.use<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, name: Option<str>) -> D fails { PaymentError } {
+    match name.clone() {
+        .Some(target) => {
+            let idx: u64 = match resolve_driver_index(m, .Some(target)) {
+                .Some(i) => i
+                .None => fail PaymentError.UnknownDriver
+            }
+            m.default_name = .Some(m.drivers[idx].name.clone())
+            m.drivers[idx].driver.clone()
+        }
+        .None => match default_driver_index(m) {
+            .Some(i) => m.drivers[i].driver.clone()
+            .None => fail PaymentError.UnknownDriver
+        }
+    }
+}
+
+/// Explicitly select the default driver by registered name or provider name.
+pub fn PaymentsManager.set_default<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, name: str) -> () fails { PaymentError } {
+    let idx: u64 = match find_driver_index(m, name) {
+        .Some(i) => i
+        .None => fail PaymentError.UnknownDriver
+    }
+    m.default_name = .Some(m.drivers[idx].name.clone())
+}
+
+/// Create a customer on the default driver (or routed by `input`? customers are not
+/// method-routed, so the default is used) and upsert it into the billing store.
+pub fn PaymentsManager.create_customer<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, input: CreateCustomerInput, now_ms: u64) -> Customer fails { PaymentError } {
+    let idx: u64 = match default_driver_index(m) {
+        .Some(i) => i
+        .None => fail PaymentError.UnknownDriver
+    }
+    let working: D = m.drivers[idx].driver.clone()
+    let working_store: BillingStore = m.store.clone()
+    let customer: Customer = working.create_customer(input, now_ms)?
+    m.drivers[idx].driver = working
+    let stored = working_store.upsert_customer(customer)
+    m.store = working_store
+    stored
+}
+
+/// Charge a customer (looked up by local id, gateway id, or owner id in the store). If
+/// `options.method` is set and routed via `route`, the routed driver is used; otherwise the
+/// default driver is charged and must advertise support for that method. Declines come back
+/// as a `Failed` payment (the payment is still stored).
+pub fn PaymentsManager.charge<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, customer_id: str, money: Money, options: ChargeOptions, now_ms: u64) -> Payment fails { PaymentError } {
+    if money.amount <= 0i64 {
+        fail PaymentError.InvalidAmount
+    }
+    let customer: Customer = match m.store.customer_by_id(customer_id) {
+        .Some(c) => c
+        .None => fail PaymentError.NotFound
+    }
+    let idx: u64 = match options.method.clone() {
+        .Some(method) => match routed_driver_index(m, method.clone()) {
+            .Some(i) => i
+            .None => match default_driver_index(m) {
+                .Some(i) => i
+                .None => fail PaymentError.UnknownDriver
+            }
+        }
+        .None => match default_driver_index(m) {
+            .Some(i) => i
+            .None => fail PaymentError.UnknownDriver
+        }
+    }
+    let working: D = m.drivers[idx].driver.clone()
+    if options.method is .Some(method) {
+        if !working.supported_methods().contains(method) {
+            fail PaymentError.CapabilityUnsupported
+        }
+    }
+    let req = ChargeRequest {
+        customer_id: .Some(customer.gateway_id.clone())
+        money: money.clone()
+        method: options.method.clone()
+        description: options.description.clone()
+        external_reference: options.external_reference.clone()
+        subscription_id: .None
+        payment_method_id: options.payment_method_id.clone()
+        idempotency_key: options.idempotency_key.clone()
+        confirm: options.confirm
+        off_session: options.off_session
+        setup_future_usage: options.setup_future_usage.clone()
+    }
+    let payment: Payment = working.charge(req, now_ms)
+    m.drivers[idx].driver = working
+    let working_store: BillingStore = m.store.clone()
+    let stored = working_store.save_payment(payment)
+    m.store = working_store
+    stored
+}
+
+fn driver_index_for_provider<D: PaymentsDriver + Clone>(m: PaymentsManager<D>, provider: str) -> Option<u64> {
+    match find_driver_index(m, provider.clone()) {
+        .Some(i) => .Some(i)
+        .None => default_driver_index(m)
+    }
+}
+
+/// Refund a payment fully (`amount = None`) or partially (`amount = Some(m)` in the payment's
+/// currency). The driver validates the remaining balance and the refund is applied to the
+/// store (partial refunds keep the payment `Paid`; the full amount flips it to `Refunded`).
+/// Retrying with the same driver idempotency key returns the first refund without double
+/// counting it in the store.
+pub fn PaymentsManager.refund<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, payment_id: str, amount: Option<Money>, idempotency_key: Option<str>, now_ms: u64) -> Refund fails { PaymentError } {
+    let payment: Payment = match m.store.payment_by_id(payment_id) {
+        .Some(p) => p
+        .None => fail PaymentError.NotFound
+    }
+    let driver_amount: Option<i64> = match amount.clone() {
+        .Some(money) => {
+            if !Money.same_currency(money, payment.amount) {
+                fail PaymentError.CurrencyMismatch
+            }
+            if money.amount <= 0i64 {
+                fail PaymentError.InvalidAmount
+            }
+            .Some(money.amount)
+        }
+        .None => .None
+    }
+    let idx: u64 = match driver_index_for_provider(m, payment.provider.clone()) {
+        .Some(i) => i
+        .None => fail PaymentError.UnknownDriver
+    }
+    let working: D = m.drivers[idx].driver.clone()
+    let caps: DriverCapabilities = working.capabilities()
+    if !caps.refunds {
+        fail PaymentError.CapabilityUnsupported
+    }
+    let refund: Refund = working.refund(payment.gateway_id.clone(), driver_amount, idempotency_key, now_ms)?
+    m.drivers[idx].driver = working
+    let working_store: BillingStore = m.store.clone()
+    if working_store.refund_by_id(refund.gateway_id) is .None {
+        let _ = working_store.apply_refund(refund.clone())
+    }
+    m.store = working_store
+    refund
+}
+
+/// Create a subscription in gateway mode or managed mode according to
+/// `resolve_subscription_mode(config, provider, request.managed)`. Gateway mode requires the
+/// provider to perform the create operation; managed mode charges through the driver and
+/// owns recurrence locally.
+pub fn PaymentsManager.create_subscription<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, request: SubscriptionRequest, now_ms: u64) -> SubscriptionResult fails { PaymentError } {
+    let target: Option<str> = match request.via.clone() {
+        .Some(v) => .Some(v)
+        .None => match request.method.clone() {
+            .Some(method) => match routed_driver_index(m, method) {
+                .Some(i) => .Some(m.drivers[i].name.clone())
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    let idx: u64 = match resolve_driver_index(m, target) {
+        .Some(i) => i
+        .None => fail PaymentError.UnknownDriver
+    }
+    let working: D = m.drivers[idx].driver.clone()
+    let provider: str = working.provider()
+    if request.method is .Some(method) {
+        if !working.supported_methods().contains(method) {
+            fail PaymentError.CapabilityUnsupported
+        }
+    }
+    let caps: DriverCapabilities = working.capabilities()
+    let mode: SubscriptionMode = resolve_subscription_mode(m.config, provider, request.managed)
+    if mode is .Gateway {
+        if !gateway_performs(caps, .Create) {
+            fail PaymentError.CapabilityUnsupported
+        }
+        let sub: Subscription = working.create_subscription(request, now_ms)?
+        m.drivers[idx].driver = working
+        let working_store: BillingStore = m.store.clone()
+        let stored = working_store.save_gateway_subscription(sub)
+        m.store = working_store
+        return SubscriptionResult {
+            id: stored.id.clone()
+            status: stored.status
+            mode: .Gateway
+            provider
+            gateway_id: stored.gateway_id.clone()
+            current_period_start_ms: stored.current_period_start_ms
+            current_period_end_ms: stored.current_period_end_ms
+            charge: .None
+        }
+    }
+    let working_store: BillingStore = m.store.clone()
+    let result: ManagedSubscriptionResult = create_managed_subscription(mut working, mut working_store, request, now_ms)?
+    m.drivers[idx].driver = working
+    m.store = working_store
+    SubscriptionResult {
+        id: result.id.clone()
+        status: result.status
+        mode: .Managed
+        provider
+        gateway_id: .None
+        current_period_start_ms: .Some(result.current_period_start_ms)
+        current_period_end_ms: .Some(result.current_period_end_ms)
+        charge: result.charge.clone()
+    }
+}
+
+/// Cancel a subscription. Managed rows are cancelled locally (at period end or immediately);
+/// gateway rows delegate to the driver when it performs cancellation.
+pub fn PaymentsManager.cancel<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, subscription_id: str, at_period_end: bool, now_ms: u64) -> Subscription fails { PaymentError } {
+    let sub: Subscription = match m.store.find_subscription(subscription_id) {
+        .Some(s) => s
+        .None => fail PaymentError.NotFound
+    }
+    if sub.managed {
+        let working_store: BillingStore = m.store.clone()
+        let updated: Subscription = cancel_managed_subscription(mut working_store, subscription_id, at_period_end, now_ms)?
+        m.store = working_store
+        return updated
+    }
+    let idx: u64 = match driver_index_for_provider(m, sub.provider.clone()) {
+        .Some(i) => i
+        .None => fail PaymentError.UnknownDriver
+    }
+    let working: D = m.drivers[idx].driver.clone()
+    if !gateway_performs(working.capabilities(), .Cancel) {
+        fail PaymentError.CapabilityUnsupported
+    }
+    let gateway_id: str = match sub.gateway_id.clone() {
+        .Some(gw) => gw
+        .None => fail PaymentError.NotFound
+    }
+    let updated: Subscription = working.cancel_subscription(gateway_id, at_period_end, now_ms)?
+    m.drivers[idx].driver = working
+    let working_store: BillingStore = m.store.clone()
+    let stored = working_store.save_gateway_subscription(updated)
+    m.store = working_store
+    stored
+}
+
+/// Resume a subscription. Managed rows undo a cancel-at-period-end (must still be `Active`);
+/// gateway rows delegate to the driver's resume.
+pub fn PaymentsManager.resume<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, subscription_id: str, now_ms: u64) -> Subscription fails { PaymentError } {
+    let sub: Subscription = match m.store.find_subscription(subscription_id) {
+        .Some(s) => s
+        .None => fail PaymentError.NotFound
+    }
+    if sub.managed {
+        let working_store: BillingStore = m.store.clone()
+        let updated: Subscription = resume_managed_subscription(mut working_store, subscription_id)?
+        m.store = working_store
+        return updated
+    }
+    let idx: u64 = match driver_index_for_provider(m, sub.provider.clone()) {
+        .Some(i) => i
+        .None => fail PaymentError.UnknownDriver
+    }
+    let working: D = m.drivers[idx].driver.clone()
+    let gateway_id: str = match sub.gateway_id.clone() {
+        .Some(gw) => gw
+        .None => fail PaymentError.NotFound
+    }
+    let updated: Subscription = working.resume_subscription(gateway_id, now_ms)?
+    m.drivers[idx].driver = working
+    let working_store: BillingStore = m.store.clone()
+    let stored = working_store.save_gateway_subscription(updated)
+    m.store = working_store
+    stored
+}
+
+/// Update a subscription's amount/description/cycle. Managed rows patch locally (next cycle);
+/// gateway rows delegate amount/description to the driver and refuse cycle changes.
+pub fn PaymentsManager.update_subscription<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, subscription_id: str, update: SubscriptionUpdate, now_ms: u64) -> Subscription fails { PaymentError } {
+    let sub: Subscription = match m.store.find_subscription(subscription_id) {
+        .Some(s) => s
+        .None => fail PaymentError.NotFound
+    }
+    if sub.managed {
+        let working_store: BillingStore = m.store.clone()
+        let updated: Subscription = update_managed_subscription(mut working_store, subscription_id, update)?
+        m.store = working_store
+        return updated
+    }
+    if update.cycle is .Some(_) {
+        fail PaymentError.CapabilityUnsupported
+    }
+    let idx: u64 = match driver_index_for_provider(m, sub.provider.clone()) {
+        .Some(i) => i
+        .None => fail PaymentError.UnknownDriver
+    }
+    let working: D = m.drivers[idx].driver.clone()
+    if !gateway_performs(working.capabilities(), .Update) {
+        fail PaymentError.CapabilityUnsupported
+    }
+    let gateway_id: str = match sub.gateway_id.clone() {
+        .Some(gw) => gw
+        .None => fail PaymentError.NotFound
+    }
+    let amount_raw: Option<i64> = match update.amount.clone() {
+        .Some(money) => {
+            if money.amount <= 0i64 {
+                fail PaymentError.InvalidAmount
+            }
+            .Some(money.amount)
+        }
+        .None => .None
+    }
+    let updated: Subscription = working.update_subscription(gateway_id, amount_raw, update.description.clone(), now_ms)?
+    m.drivers[idx].driver = working
+    let working_store: BillingStore = m.store.clone()
+    let stored = working_store.save_gateway_subscription(updated)
+    m.store = working_store
+    stored
+}
+
+/// Run one managed renewal pass across every registered driver, up to `limit` due rows per
+/// driver, and return all outcomes (driver order, then due order).
+pub fn PaymentsManager.renew_due<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, now_ms: u64, limit: u64) -> Vec<RenewalOutcome> {
+    let outcomes: Vec<RenewalOutcome> = []
+    for element in mut m.drivers {
+        let working: D = element.driver.clone()
+        let working_store: BillingStore = m.store.clone()
+        let batch: Vec<RenewalOutcome> = renew_due_managed_subscriptions(mut working, mut working_store, now_ms, limit)
+        element.driver = working
+        m.store = working_store
+        for outcome in batch {
+            outcomes.push(outcome.clone())
+        }
+    }
+    outcomes
+}
+
+/// Fetch a payment from a driver by gateway id and upsert it into the store (webhook sync
+/// style). Returns `.None` when the driver is unknown or does not know the payment.
+pub fn PaymentsManager.sync_payment<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, payment_gateway_id: str, driver_name: Option<str>) -> Option<Payment> {
+    let idx: Option<u64> = resolve_driver_index(m, driver_name)
+    let i: u64 = match idx {
+        .Some(v) => v
+        .None => return .None
+    }
+    let working: D = m.drivers[i].driver.clone()
+    match working.find_payment(payment_gateway_id) {
+        .Some(payment) => {
+            let working_store: BillingStore = m.store.clone()
+            let stored = working_store.save_payment(payment)
+            m.store = working_store
+            .Some(stored)
+        }
+        .None => .None
+    }
+}

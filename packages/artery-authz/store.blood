@@ -1,0 +1,538 @@
+namespace artery.authz
+
+/// The RBAC store contract, ported from the TS `PermissionStore` interface.
+///
+/// Semantics every implementation MUST preserve:
+/// - all writes are idempotent;
+/// - role assignments are tenant-aware (global request sees only global rows;
+///   a tenant request sees global rows AND that tenant's rows);
+/// - direct subject permission grants are tenant-independent;
+/// - role assignments carry a `source` (default `manual`): one
+///   `(subject, role, tenant)` may be held via several sources;
+/// - permission-name matching is exact here; wildcard expansion is the gate's
+///   job (it reads effective permissions and runs the matcher).
+pub trait PermissionStore {
+    /// Create/upgrade the RBAC tables (no-op for the memory store).
+    fn ensure_schema(s: Self)
+    /// Idempotently create a role by name; returns its id.
+    fn create_role(mut s: Self, name: str) -> str
+    /// Idempotently create a permission by name; returns its id.
+    fn create_permission(mut s: Self, name: str) -> str
+    /// Grant a permission to a role (creating either by name as needed).
+    fn give_permission_to_role(mut s: Self, role: str, permission: str)
+    /// Revoke a permission from a role; no-op when either is absent.
+    fn revoke_permission_from_role(mut s: Self, role: str, permission: str)
+    /// Assign a role to a subject (optionally tenant-scoped), recorded under
+    /// `scope.source` (default `manual`). Idempotent per (subject, role, tenant, source).
+    fn assign_role(mut s: Self, user: SubjectRef, role: str, scope: AssignmentScope) -> () fails { AuthzError }
+    /// Remove role assignments matching the exact tenant scope. Without
+    /// `scope.source` the role is removed from every source; with it only that
+    /// source's assignment goes.
+    fn remove_role(mut s: Self, user: SubjectRef, role: str, scope: AssignmentScope) -> () fails { AuthzError }
+    /// Replace ONE source's role assignments for a subject in ONE tenant scope
+    /// with `role_names`; other sources and tenants are untouched.
+    fn set_subject_roles(mut s: Self, user: SubjectRef, role_names: [str], options: AssignmentScope) -> () fails { AuthzError }
+    /// Every role assignment of a subject visible in the requested tenant.
+    fn get_role_assignments(s: Self, user: SubjectRef, tenant: str) -> Vec<RoleAssignment>
+    /// Delete a role outright (grants, assignments, role row); keeps permissions.
+    fn delete_role(mut s: Self, name: str) -> bool
+    /// Replace a role's permission set with exactly `permission_names`.
+    fn sync_role_permissions(mut s: Self, role: str, permission_names: [str])
+    /// Raw role assignments matching `filter`, deterministically ordered.
+    fn list_role_assignments(s: Self, filter: RoleAssignmentFilter) -> Vec<SubjectRoleAssignment>
+    /// Forget a subject: all role assignments and direct permission grants.
+    fn remove_subject(mut s: Self, user: SubjectRef)
+    /// Grant a permission directly to a subject (tenant-independent).
+    fn give_subject_permission(mut s: Self, user: SubjectRef, permission: str)
+    /// Revoke a direct subject grant (role-derived permissions survive).
+    fn revoke_subject_permission(mut s: Self, user: SubjectRef, permission: str)
+    /// DISTINCT role names visible for a subject in `tenant`.
+    fn get_roles_for_subject(s: Self, user: SubjectRef, tenant: str) -> Vec<str>
+    /// Reverse of `get_roles_for_subject`, deduped by `(kind, id)`.
+    fn get_subjects_for_role(s: Self, role: str, tenant: str) -> Vec<SubjectRef>
+    /// Distinct subjects holding `role`, tenant-filtered like `get_subjects_for_role`.
+    fn count_subjects_for_role(s: Self, role: str, tenant: str) -> u64
+    /// Every role with its distinct member count (roles nobody holds count 0).
+    fn count_subjects_by_role(s: Self, tenant: str) -> Map<str, u64>
+    /// Effective permission names for a subject (role-derived union direct).
+    fn get_permissions_for_subject(s: Self, user: SubjectRef, tenant: str) -> Vec<str>
+    /// Direct subject grants only (used by the gate to attribute decisions).
+    fn get_direct_permissions(s: Self, user: SubjectRef) -> Vec<str>
+    /// Exact-name check: held via a role (tenant-aware) or a direct grant.
+    fn subject_has_permission(s: Self, user: SubjectRef, permission: str, tenant: str) -> bool
+    /// List every role name known to the store.
+    fn list_roles(s: Self) -> Vec<str>
+    /// List every permission name known to the store.
+    fn list_permissions(s: Self) -> Vec<str>
+    /// List the permission names attached to a role.
+    fn get_role_permissions(s: Self, role: str) -> Vec<str>
+    /// The permission names of each EXISTING requested role, sorted; missing
+    /// roles are absent from the map.
+    fn get_permissions_for_roles(s: Self, roles: [str]) -> Map<str, Vec<str>>
+    /// Deterministic inspection snapshot of the store.
+    fn snapshot(s: Self) -> StoreSnapshot
+}
+
+priv struct RolePermissionPair {
+    role: str
+    permission: str
+}
+
+priv struct SubjectRoleRow {
+    subject_kind: str
+    subject_id: str
+    role: str
+    tenant: str
+    source: str
+}
+
+priv struct SubjectPermissionRow {
+    subject_kind: str
+    subject_id: str
+    permission: str
+}
+
+/// Zero-peer, in-process `PermissionStore`. Faithful to the TS
+/// `MemoryPermissionStore` semantics: idempotency, tenant visibility,
+/// direct-grant rules, assignment sources and deterministic listings.
+pub struct MemoryStore {
+    roles: Vec<str>
+    permissions: Vec<str>
+    role_permissions: Vec<RolePermissionPair>
+    subject_roles: Vec<SubjectRoleRow>
+    subject_permissions: Vec<SubjectPermissionRow>
+}
+
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore {
+        roles: [],
+        permissions: [],
+        role_permissions: [],
+        subject_roles: [],
+        subject_permissions: [],
+    }
+}
+
+priv fn push_unique(mut items: Vec<str>, value: str) {
+    if !vec_contains_str(items, value) {
+        items.push(value.clone())
+    }
+}
+
+priv fn subject_matches(row_kind: str, row_id: str, user: SubjectRef) -> bool {
+    row_kind == user.kind && row_id == user.id
+}
+
+priv fn tenant_visible(row_tenant: str, requested: str) -> bool {
+    if requested == GLOBAL_TENANT {
+        row_tenant == GLOBAL_TENANT
+    } else {
+        row_tenant == GLOBAL_TENANT || row_tenant == requested
+    }
+}
+
+/// Resolve the source for a write: `None` defaults to `manual`.
+pub fn resolve_scope_source(scope: AssignmentScope) -> str fails { AuthzError } {
+    match scope.source {
+        .None => DEFAULT_ROLE_SOURCE.clone()
+        .Some(s) => normalize_role_source(.Some(s.clone()))?
+    }
+}
+
+/// Resolve an optional remove source: `None` removes from every source.
+pub fn resolve_remove_source(source: Option<str>) -> Option<str> fails { AuthzError } {
+    match source {
+        .None => .None
+        .Some(s) => .Some(normalize_role_source(.Some(s.clone()))?)
+    }
+}
+
+impl PermissionStore for MemoryStore {
+    fn ensure_schema(_s: MemoryStore) {}
+
+    fn create_role(mut s: MemoryStore, name: str) -> str {
+        if !vec_contains_str(s.roles, name) {
+            s.roles.push(name.clone())
+        }
+        name.clone()
+    }
+
+    fn create_permission(mut s: MemoryStore, name: str) -> str {
+        if !vec_contains_str(s.permissions, name) {
+            s.permissions.push(name.clone())
+        }
+        name.clone()
+    }
+
+    fn give_permission_to_role(mut s: MemoryStore, role: str, permission: str) {
+        let _ = s.create_role(role)
+        let _ = s.create_permission(permission)
+        for p in s.role_permissions {
+            if p.role == role && p.permission == permission {
+                return
+            }
+        }
+        s.role_permissions.push(RolePermissionPair { role: role.clone(), permission: permission.clone() })
+    }
+
+    fn revoke_permission_from_role(mut s: MemoryStore, role: str, permission: str) {
+        let mut_i: u64 = 0
+        while mut_i < s.role_permissions.len() {
+            if s.role_permissions[mut_i].role == role && s.role_permissions[mut_i].permission == permission {
+                let _ = s.role_permissions.try_remove(mut_i)
+                return
+            }
+            mut_i += 1
+        }
+    }
+
+    fn assign_role(mut s: MemoryStore, user: SubjectRef, role: str, scope: AssignmentScope) -> () fails { AuthzError } {
+        let source = resolve_scope_source(scope)?
+        let _ = s.create_role(role)
+        s.add_assignment(user, role, scope.tenant, source)
+    }
+
+    fn remove_role(mut s: MemoryStore, user: SubjectRef, role: str, scope: AssignmentScope) -> () fails { AuthzError } {
+        let source = resolve_remove_source(scope.source)?
+        if !vec_contains_str(s.roles, role) {
+            return
+        }
+        let out: Vec<SubjectRoleRow> = []
+        for row in s.subject_roles {
+            let matches_subject = subject_matches(row.subject_kind, row.subject_id, user)
+            let matches_role = row.role == role
+            let matches_tenant = row.tenant == scope.tenant
+            let matches_source = match source {
+                .None => true
+                .Some(src) => row.source == src
+            }
+            if matches_subject && matches_role && matches_tenant && matches_source {
+                // drop this assignment
+            } else {
+                out.push(row.clone())
+            }
+        }
+        s.subject_roles = out
+    }
+
+    fn set_subject_roles(mut s: MemoryStore, user: SubjectRef, role_names: [str], options: AssignmentScope) -> () fails { AuthzError } {
+        let source = resolve_scope_source(options)?
+        let wanted: Vec<str> = []
+        for name in role_names {
+            let _ = s.create_role(name)
+            push_unique(mut wanted, name)
+        }
+        let out: Vec<SubjectRoleRow> = []
+        for row in s.subject_roles {
+            let same_scope = subject_matches(row.subject_kind, row.subject_id, user)
+                && row.tenant == options.tenant
+                && row.source == source
+            let keep = !(same_scope && !vec_contains_str(wanted, row.role))
+            if keep {
+                out.push(row.clone())
+            }
+        }
+        s.subject_roles = out
+        for role in wanted {
+            s.add_assignment(user, role, options.tenant, source)
+        }
+    }
+
+    fn get_role_assignments(s: MemoryStore, user: SubjectRef, tenant: str) -> Vec<RoleAssignment> {
+        let out: Vec<RoleAssignment> = []
+        for row in s.subject_roles {
+            if !subject_matches(row.subject_kind, row.subject_id, user) { continue }
+            if !tenant_visible(row.tenant, tenant) { continue }
+            if !vec_contains_str(s.roles, row.role) { continue }
+            let tenant_field: Option<str> = if row.tenant == GLOBAL_TENANT { .None } else { .Some(row.tenant.clone()) }
+            out.push(RoleAssignment { role: row.role.clone(), source: row.source.clone(), tenant: tenant_field })
+        }
+        out
+    }
+
+    fn delete_role(mut s: MemoryStore, name: str) -> bool {
+        if !vec_contains_str(s.roles, name) {
+            return false
+        }
+        let roles_out: Vec<str> = []
+        for r in s.roles {
+            if r != name { roles_out.push(r.clone()) }
+        }
+        s.roles = roles_out
+        let rows_out: Vec<SubjectRoleRow> = []
+        for row in s.subject_roles {
+            if row.role != name { rows_out.push(row.clone()) }
+        }
+        s.subject_roles = rows_out
+        let pairs_out: Vec<RolePermissionPair> = []
+        for p in s.role_permissions {
+            if p.role != name { pairs_out.push(p.clone()) }
+        }
+        s.role_permissions = pairs_out
+        true
+    }
+
+    fn sync_role_permissions(mut s: MemoryStore, role: str, permission_names: [str]) {
+        let _ = s.create_role(role)
+        let wanted: Vec<str> = []
+        for name in permission_names {
+            let _ = s.create_permission(name)
+            push_unique(mut wanted, name)
+        }
+        let pairs_out: Vec<RolePermissionPair> = []
+        for p in s.role_permissions {
+            if p.role != role { pairs_out.push(p.clone()) }
+        }
+        s.role_permissions = pairs_out
+        for perm in wanted {
+            s.role_permissions.push(RolePermissionPair { role: role.clone(), permission: perm.clone() })
+        }
+    }
+
+    fn list_role_assignments(s: MemoryStore, filter: RoleAssignmentFilter) -> Vec<SubjectRoleAssignment> {
+        let raw: Vec<SubjectRoleAssignment> = []
+        for row in s.subject_roles {
+            if !vec_contains_str(s.roles, row.role) { continue }
+            if !filter_matches(filter, row) { continue }
+            let tenant_field: Option<str> = if row.tenant == GLOBAL_TENANT { .None } else { .Some(row.tenant.clone()) }
+            raw.push(SubjectRoleAssignment {
+                subject_kind: row.subject_kind.clone(),
+                subject_id: row.subject_id.clone(),
+                role: row.role.clone(),
+                source: row.source.clone(),
+                tenant: tenant_field,
+            })
+        }
+        raw.sort_by { a, b => compare_subject_role_assignments(a, b) }
+        raw
+    }
+
+    fn remove_subject(mut s: MemoryStore, user: SubjectRef) {
+        let rows_out: Vec<SubjectRoleRow> = []
+        for row in s.subject_roles {
+            if !subject_matches(row.subject_kind, row.subject_id, user) {
+                rows_out.push(row.clone())
+            }
+        }
+        s.subject_roles = rows_out
+        let perms_out: Vec<SubjectPermissionRow> = []
+        for row in s.subject_permissions {
+            if !subject_matches(row.subject_kind, row.subject_id, user) {
+                perms_out.push(row.clone())
+            }
+        }
+        s.subject_permissions = perms_out
+    }
+
+    fn give_subject_permission(mut s: MemoryStore, user: SubjectRef, permission: str) {
+        let _ = s.create_permission(permission)
+        for row in s.subject_permissions {
+            if subject_matches(row.subject_kind, row.subject_id, user) && row.permission == permission {
+                return
+            }
+        }
+        s.subject_permissions.push(SubjectPermissionRow {
+            subject_kind: user.kind.clone(),
+            subject_id: user.id.clone(),
+            permission: permission.clone(),
+        })
+    }
+
+    fn revoke_subject_permission(mut s: MemoryStore, user: SubjectRef, permission: str) {
+        let out: Vec<SubjectPermissionRow> = []
+        for row in s.subject_permissions {
+            let matches = subject_matches(row.subject_kind, row.subject_id, user) && row.permission == permission
+            if !matches {
+                out.push(row.clone())
+            }
+        }
+        s.subject_permissions = out
+    }
+
+    fn get_roles_for_subject(s: MemoryStore, user: SubjectRef, tenant: str) -> Vec<str> {
+        let out: Vec<str> = []
+        for row in s.subject_roles {
+            if !subject_matches(row.subject_kind, row.subject_id, user) { continue }
+            if !tenant_visible(row.tenant, tenant) { continue }
+            if !vec_contains_str(s.roles, row.role) { continue }
+            push_unique(mut out, row.role)
+        }
+        out
+    }
+
+    fn get_subjects_for_role(s: MemoryStore, role: str, tenant: str) -> Vec<SubjectRef> {
+        let out: Vec<SubjectRef> = []
+        if !vec_contains_str(s.roles, role) {
+            return out
+        }
+        for row in s.subject_roles {
+            if row.role != role { continue }
+            if !tenant_visible(row.tenant, tenant) { continue }
+            if !subject_in_refs(out, row.subject_kind, row.subject_id) {
+                out.push(SubjectRef.new(row.subject_kind, row.subject_id))
+            }
+        }
+        out
+    }
+
+    fn count_subjects_for_role(s: MemoryStore, role: str, tenant: str) -> u64 {
+        s.get_subjects_for_role(role, tenant).len()
+    }
+
+    fn count_subjects_by_role(s: MemoryStore, tenant: str) -> Map<str, u64> {
+        let out: Map<str, u64> = Map.new()
+        for role in s.roles {
+            let n = s.get_subjects_for_role(role, tenant).len()
+            out.insert(role.clone(), n)
+        }
+        out
+    }
+
+    fn get_permissions_for_subject(s: MemoryStore, user: SubjectRef, tenant: str) -> Vec<str> {
+        let out: Vec<str> = []
+        let roles = s.get_roles_for_subject(user, tenant)
+        for pair in s.role_permissions {
+            if vec_contains_str(roles, pair.role) {
+                push_unique(mut out, pair.permission)
+            }
+        }
+        for row in s.subject_permissions {
+            if subject_matches(row.subject_kind, row.subject_id, user) {
+                push_unique(mut out, row.permission)
+            }
+        }
+        out
+    }
+
+    fn get_direct_permissions(s: MemoryStore, user: SubjectRef) -> Vec<str> {
+        let out: Vec<str> = []
+        for row in s.subject_permissions {
+            if subject_matches(row.subject_kind, row.subject_id, user) {
+                push_unique(mut out, row.permission)
+            }
+        }
+        out
+    }
+
+    fn subject_has_permission(s: MemoryStore, user: SubjectRef, permission: str, tenant: str) -> bool {
+        vec_contains_str(s.get_permissions_for_subject(user, tenant), permission)
+    }
+
+    fn list_roles(s: MemoryStore) -> Vec<str> {
+        let out: Vec<str> = []
+        for r in s.roles {
+            out.push(r.clone())
+        }
+        out
+    }
+
+    fn list_permissions(s: MemoryStore) -> Vec<str> {
+        let out: Vec<str> = []
+        for p in s.permissions {
+            out.push(p.clone())
+        }
+        out
+    }
+
+    fn get_role_permissions(s: MemoryStore, role: str) -> Vec<str> {
+        let out: Vec<str> = []
+        for pair in s.role_permissions {
+            if pair.role == role {
+                push_unique(mut out, pair.permission)
+            }
+        }
+        out
+    }
+
+    fn get_permissions_for_roles(s: MemoryStore, roles: [str]) -> Map<str, Vec<str>> {
+        let out: Map<str, Vec<str>> = Map.new()
+        let seen: Vec<str> = []
+        for name in roles {
+            if vec_contains_str(seen, name) { continue }
+            seen.push(name.clone())
+            if !vec_contains_str(s.roles, name) { continue }
+            let perms = s.get_role_permissions(name)
+            perms.sort()
+            out.insert(name.clone(), perms)
+        }
+        out
+    }
+
+    fn snapshot(s: MemoryStore) -> StoreSnapshot {
+        let role_grants: Vec<RolePermissionGrant> = []
+        for role in s.roles {
+            let perms = s.get_role_permissions(role)
+            role_grants.push(RolePermissionGrant { role: role.clone(), permissions: perms })
+        }
+        let assignments = s.list_role_assignments(RoleAssignmentFilter {})
+        let direct_grants: Vec<SubjectPermissionGrant> = []
+        for row in s.subject_permissions {
+            direct_grants.push(SubjectPermissionGrant {
+                subject_kind: row.subject_kind.clone(),
+                subject_id: row.subject_id.clone(),
+                permission: row.permission.clone(),
+            })
+        }
+        StoreSnapshot {
+            roles: s.list_roles(),
+            permissions: s.list_permissions(),
+            role_grants,
+            assignments,
+            direct_grants,
+        }
+    }
+}
+
+priv fn subject_in_refs(refs: Vec<SubjectRef>, kind: str, id: str) -> bool {
+    for r in refs {
+        if r.kind == kind && r.id == id { return true }
+    }
+    false
+}
+
+priv fn filter_matches(filter: RoleAssignmentFilter, row: SubjectRoleRow) -> bool {
+    match filter.tenant {
+        .None => {}
+        .Some(t) => {
+            if row.tenant != t { return false }
+        }
+    }
+    match filter.roles {
+        .None => {}
+        .Some(roles) => {
+            if !vec_contains_str(roles, row.role) { return false }
+        }
+    }
+    match filter.subject {
+        .None => {}
+        .Some(subject) => {
+            if !subject_matches(row.subject_kind, row.subject_id, subject) { return false }
+        }
+    }
+    match filter.source {
+        .None => {}
+        .Some(src) => {
+            if row.source != src { return false }
+        }
+    }
+    true
+}
+
+priv fn MemoryStore.add_assignment(mut s: MemoryStore, user: SubjectRef, role: str, tenant: str, source: str) {
+    for row in s.subject_roles {
+        if subject_matches(row.subject_kind, row.subject_id, user)
+            && row.role == role
+            && row.tenant == tenant
+            && row.source == source
+        {
+            return
+        }
+    }
+    s.subject_roles.push(SubjectRoleRow {
+        subject_kind: user.kind.clone(),
+        subject_id: user.id.clone(),
+        role: role.clone(),
+        tenant: tenant.clone(),
+        source: source.clone(),
+    })
+}

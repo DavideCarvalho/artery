@@ -1,0 +1,832 @@
+namespace artery.limiter
+
+priv fn cfg(requests: u64, duration_ms: u64) -> Config {
+    Config { requests, duration_ms }
+}
+
+priv fn cfg_block(requests: u64, duration_ms: u64, block_duration_ms: u64) -> Config {
+    Config { requests, duration_ms, block_duration_ms: .Some(block_duration_ms) }
+}
+
+priv fn empty_response() -> LimiterResponse {
+    LimiterResponse { limit: 0, remaining: 0, consumed: 0, available_in: 0 }
+}
+
+priv fn expect_ok(result: Result<LimiterResponse, RateLimitExceeded>) -> LimiterResponse {
+    match result {
+        .Ok(response) => response
+        .Err(_) => {
+            assert false
+            empty_response()
+        }
+    }
+}
+
+priv fn expect_err(result: Result<LimiterResponse, RateLimitExceeded>) -> LimiterResponse {
+    match result {
+        .Ok(_) => {
+            assert false
+            empty_response()
+        }
+        .Err(exceeded) => exceeded.response
+    }
+}
+
+priv fn expect_mgr_ok(result: Result<LimiterResponse, LimiterError>) -> LimiterResponse {
+    match result {
+        .Ok(response) => response
+        .Err(_) => {
+            assert false
+            empty_response()
+        }
+    }
+}
+
+priv fn expect_mgr_err(result: Result<LimiterResponse, LimiterError>) -> LimiterResponse {
+    match result {
+        .Ok(_) => {
+            assert false
+            empty_response()
+        }
+        .Err(err) => match err.rate_limit_response() {
+            .Some(response) => response
+            .None => {
+                assert false
+                empty_response()
+            }
+        }
+    }
+}
+
+priv fn expect_list(result: Result<Vec<LimiterResponse>, LimiterError>) -> Vec<LimiterResponse> {
+    match result {
+        .Ok(list) => list.clone()
+        .Err(_) => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+priv fn expect_opt_list(result: Result<Vec<Option<LimiterResponse>>, LimiterError>) -> Vec<Option<LimiterResponse>> {
+    match result {
+        .Ok(list) => list.clone()
+        .Err(_) => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+priv fn expect_flags(result: Result<Vec<bool>, LimiterError>) -> Vec<bool> {
+    match result {
+        .Ok(list) => list.clone()
+        .Err(_) => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+test "consume returns decreasing remaining within the window" {
+    let store = MemoryStore.new(cfg(3, 60_000))
+    let first = expect_ok(store.consume("user:1", 1, 0))
+    assert first.limit == 3
+    assert first.consumed == 1
+    assert first.remaining == 2
+    assert first.available_in == 60
+    assert !first.is_blocked()
+    let second = expect_ok(store.consume("user:1", 1, 1_000))
+    assert second.consumed == 2
+    assert second.remaining == 1
+    assert second.available_in == 59
+    let third = expect_ok(store.consume("user:1", 1, 2_000))
+    assert third.consumed == 3
+    assert third.remaining == 0
+    assert third.available_in == 58
+    assert third.is_blocked()
+}
+
+test "consume past the limit fails with RateLimitExceeded and available_in" {
+    let store = MemoryStore.new(cfg(2, 60_000))
+    let _ = expect_ok(store.consume("ip", 1, 0))
+    let _ = expect_ok(store.consume("ip", 1, 1_000))
+    let exceeded = expect_err(store.consume("ip", 1, 2_000))
+    assert exceeded.limit == 2
+    assert exceeded.remaining == 0
+    assert exceeded.consumed == 3
+    assert exceeded.available_in == 58
+    assert exceeded.is_blocked()
+    match store.get("ip", 2_000) {
+        .Some(got) => assert got == exceeded
+        .None => assert false
+    }
+}
+
+test "window resets after duration_ms from the first request" {
+    let store = MemoryStore.new(cfg(2, 60_000))
+    let _ = expect_ok(store.consume("k", 1, 0))
+    let _ = expect_ok(store.consume("k", 1, 59_999))
+    let refused = expect_err(store.consume("k", 1, 59_999))
+    assert refused.consumed == 3
+    assert refused.available_in == 1
+    assert store.get("k", 59_999) is .Some(_)
+    assert store.get("k", 60_000) is .None
+    let fresh = expect_ok(store.consume("k", 1, 60_000))
+    assert fresh.consumed == 1
+    assert fresh.remaining == 1
+    assert fresh.available_in == 60
+}
+
+test "block_duration extends refusal beyond the window reset" {
+    let store = MemoryStore.new(cfg_block(2, 60_000, 120_000))
+    let _ = expect_ok(store.consume("k", 1, 0))
+    let _ = expect_ok(store.consume("k", 1, 1_000))
+    let blocked = expect_err(store.consume("k", 1, 2_000))
+    assert blocked.consumed == 3
+    assert blocked.remaining == 0
+    assert blocked.available_in == 120
+    let still = expect_err(store.consume("k", 1, 70_000))
+    assert still.consumed == 4
+    assert still.available_in == 52
+    assert store.available_in("k", 70_000) == 52
+    assert store.is_blocked("k", 70_000)
+    let almost = expect_err(store.consume("k", 1, 121_500))
+    assert almost.available_in == 1
+    let fresh = expect_ok(store.consume("k", 1, 122_000))
+    assert fresh.consumed == 1
+    assert fresh.remaining == 1
+    assert fresh.available_in == 60
+}
+
+test "block_duration is applied only on the first overflow" {
+    let store = MemoryStore.new(cfg_block(1, 60_000, 10_000))
+    let _ = expect_ok(store.consume("k", 1, 0))
+    let first = expect_err(store.consume("k", 1, 1_000))
+    assert first.consumed == 2
+    assert first.available_in == 10
+    let second = expect_err(store.consume("k", 1, 5_000))
+    assert second.consumed == 3
+    assert second.available_in == 6
+}
+
+test "consume supports weighted points and treats zero as one" {
+    let store = MemoryStore.new(cfg(5, 60_000))
+    let weighted = expect_ok(store.consume("k", 3, 0))
+    assert weighted.consumed == 3
+    assert weighted.remaining == 2
+    let exceeded = expect_err(store.consume("k", 3, 500))
+    assert exceeded.consumed == 6
+    assert exceeded.remaining == 0
+    assert exceeded.available_in == 60
+    let zero = expect_ok(store.consume("other", 0, 0))
+    assert zero.consumed == 1
+    assert zero.remaining == 4
+}
+
+test "weighted consume blocks on first overflow when block_duration is set" {
+    let store = MemoryStore.new(cfg_block(5, 60_000, 30_000))
+    let _ = expect_ok(store.consume("k", 4, 0))
+    let overflow = expect_err(store.consume("k", 3, 1_000))
+    assert overflow.consumed == 7
+    assert overflow.remaining == 0
+    assert overflow.available_in == 30
+}
+
+test "increment exceeds the limit without failing or blocking" {
+    let store = MemoryStore.new(cfg_block(1, 60_000, 120_000))
+    let first = store.increment("k", 1, 0)
+    assert first.consumed == 1
+    assert first.remaining == 0
+    assert first.available_in == 60
+    let second = store.increment("k", 1, 1_000)
+    assert second.consumed == 2
+    assert second.remaining == 0
+    assert second.available_in == 59
+    let third = store.increment("k", 1,2_000)
+    assert third.consumed == 3
+    match store.get("k", 2_000) {
+        .Some(got) => assert got == third
+        .None => assert false
+    }
+}
+
+test "increment defaults to one point and accepts custom amounts" {
+    let store = MemoryStore.new(cfg(5, 60_000))
+    let first = store.increment("k", 0, 0)
+    assert first.consumed == 1
+    assert first.remaining == 4
+    let second = store.increment("k", 3, 1_000)
+    assert second.consumed == 4
+    assert second.remaining == 1
+    assert second.available_in == 59
+}
+
+test "decrement reduces consumed points and clamps at zero" {
+    let store = MemoryStore.new(cfg(5, 60_000))
+    let _ = store.increment("k", 4, 0)
+    let less = store.decrement("k", 2, 1_000)
+    assert less.consumed == 2
+    assert less.remaining == 3
+    assert less.available_in == 59
+    let clamped = store.decrement("k", 10, 2_000)
+    assert clamped.consumed == 0
+    assert clamped.remaining == 5
+    assert clamped.available_in == 58
+    let again = store.decrement("k", 1, 3_000)
+    assert again.consumed == 0
+    assert again.remaining == 5
+    assert again.available_in == 57
+}
+
+test "decrement treats zero as one and creates a zero-consumed entry for missing keys" {
+    let store = MemoryStore.new(cfg(5, 60_000))
+    let _ = store.increment("k", 5, 0)
+    let reduced = store.decrement("k", 0, 1_000)
+    assert reduced.consumed == 4
+    assert reduced.remaining == 1
+    let missing = store.decrement("fresh", 1, 10_000)
+    assert missing.consumed == 0
+    assert missing.remaining == 5
+    assert missing.limit == 5
+    assert missing.available_in == 60
+    match store.get("fresh", 10_000) {
+        .Some(got) => assert got == missing
+        .None => assert false
+    }
+}
+
+test "get returns None for unknown and expired keys" {
+    let store = MemoryStore.new(cfg(2, 30_000))
+    assert store.get("missing", 0) is .None
+    let _ = expect_ok(store.consume("k", 1, 0))
+    assert store.get("k", 0) is .Some(_)
+    assert store.get("k", 29_999) is .Some(_)
+    assert store.get("k", 30_000) is .None
+}
+
+test "delete removes live keys and reports missing or expired ones as false" {
+    let store = MemoryStore.new(cfg(2, 30_000))
+    let _ = expect_ok(store.consume("k", 1, 0))
+    let _ = expect_ok(store.consume("other", 1, 0))
+    assert store.delete("k", 1_000)
+    assert store.get("k", 1_000) is .None
+    assert !store.delete("k", 1_000)
+    assert !store.delete("never", 1_000)
+    assert !store.delete("other", 30_000)
+    assert store.get("other", 30_000) is .None
+    let fresh = expect_ok(store.consume("k", 1, 2_000))
+    assert fresh.consumed == 1
+}
+
+test "reset and clear drop every key but keep the configuration" {
+    let store = MemoryStore.new(cfg(3, 60_000))
+    let _ = expect_ok(store.consume("a", 1, 0))
+    let _ = expect_ok(store.consume("b", 2, 0))
+    store.reset()
+    assert store.get("a", 0) is .None
+    assert store.get("b", 0) is .None
+    assert store.requests() == 3
+    assert store.duration_ms() == 60_000
+    let _ = expect_ok(store.consume("c", 1, 0))
+    store.clear()
+    assert store.get("c", 0) is .None
+    let after = expect_ok(store.consume("c", 1, 0))
+    assert after.remaining == 2
+}
+
+test "key_prefix namespaces storage keys and defaults to rlflx" {
+    let plain = MemoryStore.new(cfg(2, 60_000))
+    assert plain.key_prefix() == "rlflx"
+    assert plain.key_for("user:1") == "rlflx:user:1"
+    let custom = MemoryStore.new(Config { requests: 2, duration_ms: 60_000, key_prefix: "api" })
+    assert custom.key_for("user:1") == "api:user:1"
+    let bare = MemoryStore.new(Config { requests: 2, duration_ms: 60_000, key_prefix: "" })
+    assert bare.key_for("user:1") == "user:1"
+    assert plain.key_for("user:1") != custom.key_for("user:1")
+    assert custom.key_prefix() == "api"
+    let _ = expect_ok(plain.consume("user:1", 1, 0))
+    let _ = expect_ok(custom.consume("user:1", 1, 0))
+    let a = expect_ok(plain.consume("user:1", 1, 1_000))
+    let b = expect_ok(custom.consume("user:1", 1, 1_000))
+    assert a.consumed == 2
+    assert b.consumed == 2
+}
+
+test "store helpers report remaining, available_in and blocked state" {
+    let store = MemoryStore.new(cfg(2, 60_000))
+    assert store.remaining("k", 0) == 2
+    assert store.available_in("k", 0) == 0
+    assert !store.is_blocked("k", 0)
+    let _ = expect_ok(store.consume("k", 1, 0))
+    assert store.remaining("k", 5_000) == 1
+    assert store.available_in("k", 5_000) == 0
+    assert !store.is_blocked("k", 5_000)
+    let second = expect_ok(store.consume("k", 1, 5_000))
+    assert second.is_blocked()
+    assert store.remaining("k", 5_000) == 0
+    assert store.available_in("k", 5_000) == 55
+    assert store.is_blocked("k", 5_000)
+    let refused = expect_err(store.consume("k", 1, 6_000))
+    assert refused.consumed == 3
+    assert store.is_blocked("k", 6_000)
+    assert store.available_in("k", 6_000) == 54
+}
+
+test "to_json matches the TypeScript LimiterResponse shape" {
+    let response = LimiterResponse { limit: 5, remaining: 4, consumed: 1, available_in: 60 }
+    assert response.to_json() == "{\"limit\":5,\"remaining\":4,\"consumed\":1,\"availableIn\":60}"
+    assert !response.is_blocked()
+    let blocked = LimiterResponse { limit: 2, remaining: 0, consumed: 3, available_in: 1800 }
+    assert blocked.is_blocked()
+    assert blocked.to_json() == "{\"limit\":2,\"remaining\":0,\"consumed\":3,\"availableIn\":1800}"
+}
+
+test "available_in rounds milliseconds up to seconds" {
+    let store = MemoryStore.new(cfg(2, 1_500))
+    let at_zero = expect_ok(store.consume("k", 1, 0))
+    assert at_zero.available_in == 2
+    match store.get("k", 600) {
+        .Some(r) => assert r.available_in == 1
+        .None => assert false
+    }
+    match store.get("k", 1_000) {
+        .Some(r) => assert r.available_in == 1
+        .None => assert false
+    }
+    match store.get("k", 1_499) {
+        .Some(r) => assert r.available_in == 1
+        .None => assert false
+    }
+    let fresh = expect_ok(store.consume("k", 1, 1_500))
+    assert fresh.consumed == 1
+    assert fresh.available_in == 2
+}
+
+test "a zero duration window never expires" {
+    let store = MemoryStore.new(cfg(1, 0))
+    let first = expect_ok(store.consume("k", 1, 0))
+    assert first.available_in == 0
+    let refused = expect_err(store.consume("k", 1, 9_999_999))
+    assert refused.consumed == 2
+    assert refused.available_in == 0
+    assert store.get("k", 9_999_999) is .Some(_)
+}
+
+test "block manually blocks a key for the given duration" {
+    let store = MemoryStore.new(cfg(5, 60_000))
+    let response = store.block("k", 120_000, 0)
+    assert response.limit == 5
+    assert response.remaining == 0
+    assert response.consumed == 6
+    assert response.available_in == 120
+    assert store.get("k", 10_000) == .Some(LimiterResponse { limit: 5, remaining: 0, consumed: 6, available_in: 110 })
+    let refused = expect_err(store.consume("k", 1, 10_000))
+    assert refused.consumed == 7
+    assert refused.available_in == 110
+    assert store.delete("k", 10_000)
+    let ok = expect_ok(store.consume("k", 1, 10_000))
+    assert ok.consumed == 1
+    assert ok.remaining == 4
+    let _ = store.block("other", 60_000, 0)
+    let _ = expect_err(store.consume("other", 1, 59_999))
+    let fresh = expect_ok(store.consume("other", 1, 60_000))
+    assert fresh.consumed == 1
+}
+
+test "set overwrites consumed points and window duration" {
+    let store = MemoryStore.new(cfg(5, 60_000))
+    let _ = expect_ok(store.consume("k", 1, 0))
+    let response = store.set("k", 2, .Some(120_000), 1_000)
+    assert response.limit == 5
+    assert response.consumed == 2
+    assert response.remaining == 3
+    assert response.available_in == 120
+    assert store.get("k", 1_000) == .Some(response)
+    let default_duration = store.set("k", 6, .None, 2_000)
+    assert default_duration.consumed == 6
+    assert default_duration.remaining == 0
+    assert default_duration.available_in == 60
+}
+
+test "attempt runs the callback only while consume succeeds" {
+    let store = MemoryStore.new(cfg(2, 60_000))
+    let first: Option<u64> = store.attempt("k", 1, 0, { => 41 + 1 })
+    assert first == .Some(42)
+    let second: Option<u64> = store.attempt("k", 1, 1_000, { => 7 })
+    assert second == .Some(7)
+    let third: Option<u64> = store.attempt("k", 1, 2_000, { => 99 })
+    assert third == .None
+    let fourth: Option<u64> = store.attempt("k", 1, 3_000, { => 99 })
+    assert fourth == .None
+    match store.get("k", 3_000) {
+        .Some(r) => {
+            assert r.consumed == 3
+            assert r.remaining == 0
+        }
+        .None => assert false
+    }
+}
+
+test "attempt triggers blocking on the first overflow when block_duration is set" {
+    let store = MemoryStore.new(cfg_block(2, 60_000, 1_800_000))
+    let _: Option<u64> = store.attempt("k", 1, 0, { => 1 })
+    let _: Option<u64> = store.attempt("k", 1, 1_000, { => 2 })
+    let third: Option<u64> = store.attempt("k", 1, 2_000, { => 3 })
+    assert third == .None
+    let fourth: Option<u64> = store.attempt("k", 1, 3_000, { => 4 })
+    assert fourth == .None
+    assert store.available_in("k", 2_000) == 1800
+    assert store.available_in("k", 3_000) == 1799
+    assert store.remaining("k", 3_000) == 0
+}
+
+test "penalize consumes a point on failure and deletes the key on success" {
+    let store = MemoryStore.new(cfg(2, 60_000))
+    match store.penalize("login", 1, 0, { () -> Option<bool> => .None }) {
+        .Failed => {}
+        .Succeeded(_) => assert false
+        .Exhausted(_) => assert false
+    }
+    assert store.remaining("login", 1_000) == 1
+    match store.penalize("login", 1, 1_000, { () -> Option<bool> => .Some(true) }) {
+        .Succeeded(value) => assert value
+        .Failed => assert false
+        .Exhausted(_) => assert false
+    }
+    assert store.get("login", 2_000) is .None
+    assert store.remaining("login", 2_000) == 2
+}
+
+test "penalize returns Exhausted without running and blocks after reaching the limit" {
+    let store = MemoryStore.new(cfg_block(2, 60_000, 1_800_000))
+    match store.penalize("login", 1, 0, { () -> Option<bool> => .None }) {
+        .Failed => {}
+        .Succeeded(_) => assert false
+        .Exhausted(_) => assert false
+    }
+    match store.penalize("login", 1, 1_000, { () -> Option<bool> => .None }) {
+        .Failed => {}
+        .Succeeded(_) => assert false
+        .Exhausted(_) => assert false
+    }
+    assert store.is_blocked("login", 1_000)
+    assert store.available_in("login", 1_000) == 1800
+    assert store.remaining("login", 1_000) == 0
+    let exhausted = store.penalize("login", 1, 2_000, { () -> Option<bool> => .Some(true) })
+    match exhausted {
+        .Exhausted(response) => {
+            assert response.remaining == 0
+            assert response.consumed == 3
+            assert response.available_in == 1799
+        }
+        .Succeeded(_) => assert false
+        .Failed => assert false
+    }
+    assert store.get("login", 2_000) is .Some(_)
+}
+
+test "parse_duration_ms parses compact and long units" {
+    assert parse_duration_ms("500ms") == .Some(500)
+    assert parse_duration_ms("30s") == .Some(30_000)
+    assert parse_duration_ms("5m") == .Some(300_000)
+    assert parse_duration_ms("1h") == .Some(3_600_000)
+    assert parse_duration_ms("1d") == .Some(86_400_000)
+    assert parse_duration_ms("1 minute") == .Some(60_000)
+    assert parse_duration_ms("5 mins") == .Some(300_000)
+    assert parse_duration_ms("2 hours") == .Some(7_200_000)
+    assert parse_duration_ms("30 seconds") == .Some(30_000)
+    assert parse_duration_ms("10 milliseconds") == .Some(10)
+    assert parse_duration_ms("  5 m  ") == .Some(300_000)
+    assert parse_duration_ms("30") == .Some(30_000)
+    assert parse_duration_ms("0s") == .Some(0)
+    assert parse_duration_ms("") == .None
+    assert parse_duration_ms("   ") == .None
+    assert parse_duration_ms("abc") == .None
+    assert parse_duration_ms("5x") == .None
+    assert parse_duration_ms("-5s") == .None
+    assert parse_duration_ms("1.5s") == .None
+    assert parse_duration_ms("5 M") == .None
+    assert parse_duration_ms("99999999999999999999s") == .None
+    assert parse_duration_ms("18446744073709551615ms") == .Some(std.u64.MAX)
+    assert parse_duration_ms("18446744073709551615s") == .None
+}
+
+test "manager resolves default and named limiters" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("short", cfg(2, 60_000))
+    configs.insert("long", cfg_block(5, 60_000, 120_000))
+    let manager = LimiterManager.new("short", configs)?
+    assert manager.default_name() == "short"
+    assert manager.names().len() == 2
+    let default_store = manager.use(.None)?
+    assert default_store.requests() == 2
+    assert default_store.duration_ms() == 60_000
+    assert default_store.block_duration_ms() is .None
+    let long_store = manager.use(.Some("long"))?
+    assert long_store.requests() == 5
+    assert long_store.block_duration_ms() == .Some(120_000)
+    let unknown = try {
+        let _ = manager.use(.Some("nope"))?
+        "found"
+    } catch {
+        LimiterError.UnknownLimiter { .. } => "unknown"
+        LimiterError.RateLimited { .. } => "rate-limited"
+        LimiterError.EmptyMultiLimiter => "empty"
+    }
+    assert unknown == "unknown"
+}
+
+test "manager consume routes to the selected limiter and keeps state per name" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("short", cfg(2, 60_000))
+    configs.insert("long", cfg(5, 60_000))
+    let manager = LimiterManager.new("short", configs)?
+    let a = expect_mgr_ok(manager.consume(.None, "user:1", 1, 0))
+    assert a.limit == 2
+    assert a.remaining == 1
+    let b = expect_mgr_ok(manager.consume(.Some("short"), "user:1", 1, 1_000))
+    assert b.remaining == 0
+    let c = expect_mgr_ok(manager.consume(.Some("long"), "user:1", 1, 1_000))
+    assert c.limit == 5
+    assert c.remaining == 4
+    let refused = expect_mgr_err(manager.consume(.None, "user:1", 1, 2_000))
+    assert refused.remaining == 0
+    assert refused.consumed == 3
+    assert refused.available_in == 58
+    match manager.get(.None, "user:1", 2_000) {
+        .Ok(got) => assert got == .Some(refused)
+        .Err(_) => assert false
+    }
+    let incremented = expect_mgr_ok(manager.increment(.Some("long"), "user:1", 2, 3_000))
+    assert incremented.consumed == 3
+    assert incremented.remaining == 2
+    let decremented = expect_mgr_ok(manager.decrement(.Some("long"), "user:1", 1, 4_000))
+    assert decremented.consumed == 2
+    assert decremented.remaining == 3
+    let removed = match manager.delete(.Some("long"), "user:1", 4_000) {
+        .Ok(flag) => flag
+        .Err(_) => {
+            assert false
+            false
+        }
+    }
+    assert removed
+    match manager.get(.Some("long"), "user:1", 4_000) {
+        .Ok(gone) => assert gone is .None
+        .Err(_) => assert false
+    }
+    assert manager.remaining(.Some("long"), "user:1", 4_000) == .Ok(5)
+    assert manager.available_in(.None, "user:1", 4_000) == .Ok(56)
+    assert manager.is_blocked(.None, "user:1", 4_000) == .Ok(true)
+    assert manager.remaining(.None, "user:1", 4_000) == .Ok(0)
+    assert manager.available_in(.Some("long"), "user:1", 4_000) == .Ok(0)
+    assert manager.is_blocked(.Some("long"), "user:1", 4_000) == .Ok(false)
+}
+
+test "manager rejects unknown limiter names and a missing default" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("api", cfg(3, 60_000))
+    let manager = LimiterManager.new("api", configs)?
+    match manager.consume(.Some("missing"), "k", 1, 0) {
+        .Ok(_) => assert false
+        .Err(err) => assert err == LimiterError.UnknownLimiter { name: "missing" }
+    }
+    match manager.increment(.Some("missing"), "k", 1, 0) {
+        .Ok(_) => assert false
+        .Err(err) => assert err == LimiterError.UnknownLimiter { name: "missing" }
+    }
+    match manager.delete(.Some("missing"), "k", 0) {
+        .Ok(_) => assert false
+        .Err(err) => assert err == LimiterError.UnknownLimiter { name: "missing" }
+    }
+    match manager.get(.Some("missing"), "k", 0) {
+        .Ok(_) => assert false
+        .Err(err) => assert err == LimiterError.UnknownLimiter { name: "missing" }
+    }
+    let empty: Map<str, Config> = Map.new()
+    let failed = try {
+        let _ = LimiterManager.new("api", empty)?
+        "created"
+    } catch {
+        LimiterError.UnknownLimiter { .. } => "unknown"
+        LimiterError.RateLimited { .. } => "rate-limited"
+        LimiterError.EmptyMultiLimiter => "empty"
+    }
+    assert failed == "unknown"
+}
+
+test "manager reset clears one limiter or all without dropping configuration" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("a", cfg(2, 60_000))
+    configs.insert("b", cfg(4, 60_000))
+    let manager = LimiterManager.new("a", configs)?
+    let _ = expect_mgr_ok(manager.consume(.None, "k", 1, 0))
+    let _ = expect_mgr_ok(manager.consume(.Some("b"), "k", 1, 0))
+    let _ = expect_mgr_ok(manager.consume(.Some("b"), "k", 1, 1_000))
+    assert manager.remaining(.None, "k", 2_000) == .Ok(1)
+    assert manager.remaining(.Some("b"), "k", 2_000) == .Ok(2)
+    manager.reset(.Some("b"))?
+    assert manager.remaining(.None, "k", 2_000) == .Ok(1)
+    assert manager.remaining(.Some("b"), "k", 2_000) == .Ok(4)
+    manager.reset(.None)?
+    assert manager.remaining(.None, "k", 2_000) == .Ok(2)
+    assert manager.remaining(.Some("b"), "k", 2_000) == .Ok(4)
+    let _ = expect_mgr_ok(manager.consume(.Some("b"), "k", 1, 3_000))
+    manager.clear()
+    assert manager.remaining(.Some("b"), "k", 3_000) == .Ok(4)
+    assert manager.names().len() == 2
+    let again = expect_mgr_ok(manager.consume(.Some("b"), "k", 1, 4_000))
+    assert again.limit == 4
+    assert again.remaining == 3
+    let failed = try {
+        manager.reset(.Some("nope"))?
+        "reset"
+    } catch {
+        LimiterError.UnknownLimiter { .. } => "unknown"
+        LimiterError.RateLimited { .. } => "rate-limited"
+        LimiterError.EmptyMultiLimiter => "empty"
+    }
+    assert failed == "unknown"
+}
+
+test "manager exposes manual block and set" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("a", cfg(5, 60_000))
+    let manager = LimiterManager.new("a", configs)?
+    let blocked = expect_mgr_ok(manager.block(.None, "k", 120_000, 0))
+    assert blocked.consumed == 6
+    assert blocked.remaining == 0
+    assert blocked.available_in == 120
+    let refused = expect_mgr_err(manager.consume(.None, "k", 1, 1_000))
+    assert refused.consumed == 7
+    assert refused.available_in == 119
+    let reset_one = expect_mgr_ok(manager.set(.None, "k", 2, .Some(30_000), 2_000))
+    assert reset_one.consumed == 2
+    assert reset_one.remaining == 3
+    assert reset_one.available_in == 30
+    let ok = expect_mgr_ok(manager.consume(.None, "k", 1, 3_000))
+    assert ok.consumed == 3
+    assert ok.remaining == 2
+}
+
+test "keys are isolated within a store" {
+    let store = MemoryStore.new(cfg(2, 60_000))
+    let _ = expect_ok(store.consume("a", 1, 0))
+    let _ = expect_ok(store.consume("a", 1, 0))
+    let refused = expect_err(store.consume("a", 1, 0))
+    assert refused.consumed == 3
+    let b = expect_ok(store.consume("b", 1, 0))
+    assert b.consumed == 1
+    assert b.remaining == 1
+    assert store.remaining("a", 0) == 0
+    assert store.remaining("b", 0) == 1
+}
+
+test "multi limiter consumes every entry and returns the tightest response" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("ip", cfg(2, 60_000))
+    configs.insert("user", cfg(5, 60_000))
+    let manager = LimiterManager.new("ip", configs)?
+    let multi = MultiLimiter.new([
+        MultiSpec { key: "ip:1", name: .None },
+        MultiSpec { key: "user:1", name: .Some("user") },
+    ])?
+    assert multi.len() == 2
+    let tightest = expect_mgr_ok(multi.consume(mut manager, 0))
+    assert tightest.limit == 2
+    assert tightest.remaining == 1
+    assert tightest.consumed == 1
+    assert tightest.available_in == 60
+    let tightest2 = expect_mgr_ok(multi.consume(mut manager, 1_000))
+    assert tightest2.limit == 2
+    assert tightest2.remaining == 0
+    assert tightest2.consumed == 2
+    assert manager.remaining(.None, "ip:1", 1_000) == .Ok(0)
+    assert manager.remaining(.Some("user"), "user:1", 1_000) == .Ok(3)
+    let failed = multi.consume_all(mut manager, 2_000)
+    match failed {
+        .Ok(_) => assert false
+        .Err(err) => match err {
+            .RateLimited { response } => {
+                assert response.consumed == 3
+                assert response.available_in == 58
+            }
+            _ => assert false
+        }
+    }
+    assert manager.remaining(.None, "ip:1", 2_000) == .Ok(0)
+    assert manager.remaining(.Some("user"), "user:1", 2_000) == .Ok(3)
+    let states = expect_opt_list(multi.get(manager, 2_000))
+    assert states.len() == 2
+    assert states[0] is .Some(_)
+    assert states[1] is .Some(_)
+}
+
+test "multi limiter breaks remaining ties by the longest available_in" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("fast", cfg(10, 30_000))
+    configs.insert("slow", cfg(10, 600_000))
+    let manager = LimiterManager.new("fast", configs)?
+    let multi = MultiLimiter.new([
+        MultiSpec { key: "k" },
+        MultiSpec { key: "k", name: .Some("slow") },
+    ])?
+    let tightest = expect_mgr_ok(multi.consume(mut manager, 0))
+    assert tightest.limit == 10
+    assert tightest.remaining == 9
+    assert tightest.available_in == 600
+}
+
+test "multi limiter applies increment, decrement, set and delete to every entry" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("a", cfg(3, 60_000))
+    configs.insert("b", cfg(4, 60_000))
+    let manager = LimiterManager.new("a", configs)?
+    let multi = manager.multi([
+        MultiSpec { key: "x" },
+        MultiSpec { key: "y", name: .Some("b") },
+    ])?
+    let inc = expect_list(multi.increment(mut manager, 2, 0))
+    assert inc.len() == 2
+    assert inc[0].consumed == 2
+    assert inc[0].remaining == 1
+    assert inc[1].consumed == 2
+    assert inc[1].remaining == 2
+    let dec = expect_list(multi.decrement(mut manager, 1, 1_000))
+    assert dec[0].consumed == 1
+    assert dec[0].remaining == 2
+    assert dec[1].consumed == 1
+    assert dec[1].remaining == 3
+    let assigned = expect_list(multi.set(mut manager, 3, .None, 2_000))
+    assert assigned[0].remaining == 0
+    assert assigned[1].remaining == 1
+    assert assigned[0].available_in == 60
+    let removed = expect_flags(multi.delete(mut manager, 3_000))
+    assert removed.len() == 2
+    assert removed[0]
+    assert removed[1]
+    let after = expect_opt_list(multi.get(manager, 3_000))
+    assert after[0] is .None
+    assert after[1] is .None
+}
+
+test "multi limiter attempt skips the callback when any limiter refuses" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("a", cfg(1, 60_000))
+    configs.insert("b", cfg(5, 60_000))
+    let manager = LimiterManager.new("a", configs)?
+    let multi = MultiLimiter.new([
+        MultiSpec { key: "x" },
+        MultiSpec { key: "y", name: .Some("b") },
+    ])?
+    let first: Option<u64> = match multi.attempt<u64>(mut manager, 0, { => 7 }) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            .None
+        }
+    }
+    assert first == .Some(7)
+    let second: Option<u64> = match multi.attempt<u64>(mut manager, 1_000, { => 8 }) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            .Some(0)
+        }
+    }
+    assert second == .None
+    assert manager.remaining(.None, "x", 1_000) == .Ok(0)
+    assert manager.remaining(.Some("b"), "y", 1_000) == .Ok(4)
+}
+
+test "multi limiter validates names and rejects empty lists" {
+    let configs: Map<str, Config> = Map.new()
+    configs.insert("a", cfg(2, 60_000))
+    let manager = LimiterManager.new("a", configs)?
+    let failed = try {
+        let _ = manager.multi([MultiSpec { key: "k", name: .Some("missing") }])?
+        "created"
+    } catch {
+        LimiterError.UnknownLimiter { .. } => "unknown"
+        LimiterError.RateLimited { .. } => "rate-limited"
+        LimiterError.EmptyMultiLimiter => "empty"
+    }
+    assert failed == "unknown"
+    let empty_failed = try {
+        let none: Vec<MultiSpec> = []
+        let _ = MultiLimiter.new(none)?
+        "created"
+    } catch {
+        LimiterError.UnknownLimiter { .. } => "unknown"
+        LimiterError.RateLimited { .. } => "rate-limited"
+        LimiterError.EmptyMultiLimiter => "empty"
+    }
+    assert empty_failed == "empty"
+    let multi = manager.multi([MultiSpec { key: "k" }])?
+    assert multi.len() == 1
+    let specs = multi.specs()
+    assert specs.len() == 1
+    assert specs[0].key == "k"
+    assert specs[0].name is .None
+}

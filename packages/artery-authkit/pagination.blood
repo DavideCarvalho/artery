@@ -1,0 +1,257 @@
+namespace artery.authkit
+
+// Pure pagination and list-query helpers ported from `@adonis-agora/authkit`:
+//
+// - `authkit-server/src/pagination.ts` (page/size normalisation and clamps)
+// - `authkit-sdk/src/list_query.ts` (`offsetListQuery`, `auditListQuery`)
+//
+// The wire format matches `@adonis-agora/filter-client`:
+// `filterQuery()` percent-encodes keys and values with `encodeURIComponent`
+// (`std.enc.PercentSet.Component`), arrays serialise as `key[]=a&key[]=b`
+// (only the key is encoded), the offset `sort` is a single comma-separated
+// value with `-` for descending, and `offsetListQuery`/`auditListQuery` prefix
+// a non-empty result with `?`.
+
+/// First page: pagination is 1-based like `@adonis-agora/filter`.
+pub const LIST_FIRST_PAGE: u64 = 1
+
+/// Default page size for internal programmatic scans.
+pub const ADMIN_LIST_DEFAULT_SIZE: u64 = 100
+
+/// Default page size when an HTTP request has no `size` query param.
+pub const ADMIN_LIST_HTTP_DEFAULT_SIZE: u64 = 20
+
+/// Maximum page size accepted from an untrusted caller (HTTP query params).
+pub const ADMIN_LIST_MAX_SIZE: u64 = 200
+
+/// Normalise an arbitrary page to a valid 1-based integer:
+/// `None`, zero or negative values become `1` (`resolveListPage`).
+pub fn resolve_list_page(page: Option<i64>) -> u64 {
+    match page {
+        .Some(n) => if n >= 1 { n.to_u64() } else { LIST_FIRST_PAGE }
+        .None => LIST_FIRST_PAGE
+    }
+}
+
+/// Normalise a trusted caller's page size to an integer `>= 1`, falling back to
+/// `max(1, fallback)` when absent or `< 1`. No upper cap (`normalizeListSize`).
+pub fn normalize_list_size(size: Option<i64>, fallback: u64) -> u64 {
+    match size {
+        .Some(n) => if n >= 1 { n.to_u64() } else { max_u64(1, fallback) }
+        .None => max_u64(1, fallback)
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// `normalize_list_size` capped at `ADMIN_LIST_MAX_SIZE` (`clampListSize`).
+pub fn clamp_list_size(size: Option<i64>, fallback: u64) -> u64 {
+    let normalized = normalize_list_size(size, fallback)
+    if normalized > ADMIN_LIST_MAX_SIZE { ADMIN_LIST_MAX_SIZE } else { normalized }
+}
+
+/// HTTP boundary variant: `clamp_list_size(size, ADMIN_LIST_HTTP_DEFAULT_SIZE)`.
+pub fn clamp_http_list_size(size: Option<i64>) -> u64 {
+    clamp_list_size(size, ADMIN_LIST_HTTP_DEFAULT_SIZE)
+}
+
+// ---------------------------------------------------------------------------
+// Sort parsing (`sortItems` in `list_query.ts`)
+// ---------------------------------------------------------------------------
+
+/// One parsed sort key: `field` ascending, or descending when `desc` is true.
+@derive(Eq, Show)
+pub struct SortField {
+    pub field: str
+    pub desc: bool
+}
+
+/// Parse `sort` (`'-createdAt,name'`): split on commas, trim each item, drop
+/// empties, and treat a leading `-` as descending (`sortItems`).
+pub fn parse_sort(sort: str) -> Vec<SortField> {
+    let out: Vec<SortField> = []
+    for raw in sort.split(",") {
+        let item = raw.trim()
+        if item.is_empty() { continue }
+        if item.starts_with("-") {
+            out.push(SortField { field: item[1..item.len()].clone(), desc: true })
+        } else {
+            out.push(SortField { field: item, desc: false })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Query-string encoding (`@adonis-agora/filter-client` wire format)
+// ---------------------------------------------------------------------------
+
+priv fn is_unreserved_byte(b: u8) -> bool {
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    if b >= 48 && b <= 57 { return true }
+    b == 45 || b == 46 || b == 95 || b == 126
+}
+
+priv fn hex_upper_byte(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+/// `encodeURIComponent` equivalent (RFC 3986 unreserved `A-Za-z0-9-._~`
+/// kept, every other UTF-8 byte written as `%XX` with uppercase hex).
+/// Implemented directly over bytes so it stays free of runtime host effects.
+pub fn percent_encode(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if is_unreserved_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex_upper_byte(b >> 4))
+            out.push_byte(hex_upper_byte(b & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn u64_text(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn i64_text(n: i64) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, n)
+    s
+}
+
+priv fn prefixed_query(parts: Vec<str>) -> str {
+    if parts.len() == 0 { return "" }
+    "?${std.text.join(parts, "&")}"
+}
+
+/// Offset list params (`OffsetListParams`): `search`, `sort`, `page`, `size`.
+/// `None` means the parameter was not sent (as opposed to `0`).
+@derive(Eq, Show)
+pub struct OffsetListParams {
+    pub search: Option<str> = .None
+    pub sort: Option<str> = .None
+    pub page: Option<i64> = .None
+    pub size: Option<i64> = .None
+}
+
+/// Query string of an offset list in the filter wire format
+/// (`offsetListQuery`):
+///
+/// - `search` only when non-empty;
+/// - `sort` as one encoded comma-separated value (`-field` = desc);
+/// - `page`/`size` ONLY when at least one of them was supplied, defaulting the
+///   missing one to `1` / `20` respectively.
+///
+/// Returns `""` when no parameter is present, otherwise `?a=b&...`.
+pub fn offset_list_query(params: OffsetListParams) -> str {
+    let parts: Vec<str> = []
+    if params.search is .Some(value) {
+        if !value.is_empty() {
+            parts.push("search=${percent_encode(value)}")
+        }
+    }
+    if params.sort is .Some(value) {
+        let parsed = parse_sort(value)
+        if parsed.len() > 0 {
+            let tokens: Vec<str> = []
+            for item in parsed {
+                if item.desc {
+                    tokens.push("-${item.field}")
+                } else {
+                    tokens.push(item.field.clone())
+                }
+            }
+            let joined = std.text.join(tokens, ",")
+            parts.push("sort=${percent_encode(joined)}")
+        }
+    }
+    let has_page = match params.page {
+        .Some(_) => true
+        .None => false
+    }
+    let has_size = match params.size {
+        .Some(_) => true
+        .None => false
+    }
+    if has_page || has_size {
+        let page: i64 = match params.page {
+            .Some(v) => v
+            .None => 1
+        }
+        let size: i64 = match params.size {
+            .Some(v) => v
+            .None => 20
+        }
+        parts.push("page=${i64_text(page)}")
+        parts.push("size=${i64_text(size)}")
+    }
+    prefixed_query(parts)
+}
+
+/// Audit list params (`ListAuditParams`): `types` empty means no `filter[type]`.
+/// `after` wins over `before`; `first`/`last` are cursor page sizes.
+@derive(Eq, Show)
+pub struct AuditListParams {
+    pub types: Vec<str> = []
+    pub subject: Option<str> = .None
+    pub after: Option<str> = .None
+    pub before: Option<str> = .None
+    pub first: Option<u64> = .None
+    pub last: Option<u64> = .None
+}
+
+/// Query string of `audit.list` (`auditListQuery`):
+///
+/// - `filter[type]` with one type equals, with several `filter[type][]=...`;
+/// - non-empty `filter[subject]` equals;
+/// - cursor: non-empty `after` else non-empty `before`, then `first`, `last`.
+///
+/// Returns `""` when empty, otherwise `?a=b&...`.
+pub fn audit_list_query(params: AuditListParams) -> str {
+    let parts: Vec<str> = []
+    if params.types.len() == 1 {
+        let value = params.types[0].clone()
+        parts.push("filter%5Btype%5D=${percent_encode(value)}")
+    } else if params.types.len() > 1 {
+        for i in 0..params.types.len() {
+            let value = params.types[i].clone()
+            parts.push("filter%5Btype%5D[]=${percent_encode(value)}")
+        }
+    }
+    if params.subject is .Some(value) {
+        if !value.is_empty() {
+            parts.push("filter%5Bsubject%5D=${percent_encode(value)}")
+        }
+    }
+    let cursor_set = false
+    if params.after is .Some(value) {
+        if !value.is_empty() {
+            parts.push("after=${percent_encode(value)}")
+            cursor_set = true
+        }
+    }
+    if !cursor_set {
+        if params.before is .Some(value) {
+            if !value.is_empty() {
+                parts.push("before=${percent_encode(value)}")
+            }
+        }
+    }
+    if params.first is .Some(value) {
+        parts.push("first=${u64_text(value)}")
+    }
+    if params.last is .Some(value) {
+        parts.push("last=${u64_text(value)}")
+    }
+    prefixed_query(parts)
+}

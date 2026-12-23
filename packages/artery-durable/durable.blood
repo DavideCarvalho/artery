@@ -1,0 +1,1462 @@
+namespace artery.durable
+
+/// Absolute ceiling for backoff delays (Node's `setTimeout` maximum, 2^31 - 1 ms).
+pub const MAX_BACKOFF_MS: i64 = 2_147_483_647
+
+// ---------------------------------------------------------------------------
+// Errors and core enums
+// ---------------------------------------------------------------------------
+
+/// Typed errors raised by the durable engine and workflow primitives.
+///
+/// `Suspended` is the control-flow signal used by `sleep`, `sleep_until` and
+/// `wait_for_signal`: the workflow body propagates it with `?` and the engine
+/// converts it into a `waiting` run. Every other variant is a failure.
+@derive(Eq, Show)
+pub enum WorkflowError {
+    StepFailed { step: str, message: str }
+    Fatal { message: str }
+    Suspended { wake_at: Option<i64> }
+    NonDeterministic { seq: u64, expected: str, actual: str }
+    Cancelled
+    NotFound { what: str }
+    Conflict { run_id: str }
+    InvalidInput { message: str }
+    InvalidDuration { value: str }
+}
+
+pub fn WorkflowError.message(e: WorkflowError) -> str {
+    match e {
+        WorkflowError.StepFailed { step, message } => "step '$step' failed: $message"
+        WorkflowError.Fatal { message } => "fatal: $message"
+        WorkflowError.Suspended { wake_at } => {
+            let _ = wake_at
+            "suspended"
+        }
+        WorkflowError.NonDeterministic { seq, expected, actual } => "non-deterministic at seq $seq: expected '$expected', got '$actual'"
+        WorkflowError.Cancelled => "cancelled"
+        WorkflowError.NotFound { what } => "not found: $what"
+        WorkflowError.Conflict { run_id } => "version conflict for run '$run_id'"
+        WorkflowError.InvalidInput { message } => "invalid input: $message"
+        WorkflowError.InvalidDuration { value } => "invalid duration: '$value'"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RunStatus {
+    Pending
+    Running
+    Waiting
+    Completed
+    Failed
+    Cancelled
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StepKind {
+    Step
+    Sleep
+    WaitSignal
+    Now
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StepStatus {
+    Pending
+    Running
+    Completed
+    Failed
+    Waiting
+    Cancelled
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TickKind {
+    RunReady
+    SleepDue
+    RetryDue
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SignalOutcome {
+    Delivered
+    Buffered
+    Duplicate
+    Stale
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EventKind {
+    RunStarted
+    RunResumed
+    RunSuspended
+    RunCompleted
+    RunFailed
+    RunCancelled
+    StepStarted
+    StepCompleted
+    StepFailed
+    SignalDelivered
+    SignalBuffered
+}
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+/// Retry policy for a checkpointed step. Mirrors the relevant subset of the
+/// TypeScript `StepOptions` (`retries`, `backoff`, `backoffMs`, `backoffMaxMs`,
+/// `jitter`). Backoff is exponential (`backoffMs * 2^(attempt - 1)`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct StepPolicy {
+    pub max_attempts: u32
+    pub backoff_ms: i64
+    pub backoff_max_ms: i64
+    pub jitter: bool
+    pub retryable: bool
+}
+
+pub fn StepPolicy.default() -> StepPolicy {
+    StepPolicy {
+        max_attempts: 1u32,
+        backoff_ms: 0,
+        backoff_max_ms: 0,
+        jitter: false,
+        retryable: true,
+    }
+}
+
+/// `max_attempts` total attempts with exponential backoff starting at `backoff_ms`.
+pub fn StepPolicy.retrying(max_attempts: u32, backoff_ms: i64) -> StepPolicy {
+    StepPolicy {
+        max_attempts,
+        backoff_ms,
+        backoff_max_ms: 0,
+        jitter: false,
+        retryable: true,
+    }
+}
+
+/// Full exponential policy: `max_attempts`, base delay, optional cap (0 = none)
+/// and deterministic jitter.
+pub fn StepPolicy.exponential(
+    max_attempts: u32,
+    backoff_ms: i64,
+    backoff_max_ms: i64,
+    jitter: bool,
+) -> StepPolicy {
+    StepPolicy {
+        max_attempts,
+        backoff_ms,
+        backoff_max_ms,
+        jitter,
+        retryable: true,
+    }
+}
+
+/// Mark an existing policy as non-retryable (permanent failure).
+pub fn StepPolicy.permanent(p: StepPolicy) -> StepPolicy {
+    StepPolicy {
+        max_attempts: p.max_attempts,
+        backoff_ms: p.backoff_ms,
+        backoff_max_ms: p.backoff_max_ms,
+        jitter: p.jitter,
+        retryable: false,
+    }
+}
+
+/// One checkpointed primitive in a run, indexed by its positional `seq`.
+@derive(Eq, Show, std.Json)
+pub struct StepRecord {
+    pub seq: u64
+    pub name: str
+    pub kind: StepKind
+    pub status: StepStatus
+    pub attempt: u32
+    pub max_attempts: u32
+    pub retryable: bool
+    pub backoff_ms: i64
+    pub backoff_max_ms: i64
+    pub jitter: bool
+    pub input_json: str
+    pub output_json: str
+    pub error: str
+    pub started_at: i64
+    pub finished_at: i64
+    pub wake_at: Option<i64>
+}
+
+/// A durable workflow run.
+@derive(Eq, Show, std.Json)
+pub struct RunRecord {
+    pub id: str
+    pub workflow: str
+    pub status: RunStatus
+    pub input_json: str
+    pub output_json: str
+    pub error: str
+    pub current_step: str
+    pub steps: Vec<StepRecord>
+    pub created_at: i64
+    pub updated_at: i64
+    pub wake_at: Option<i64>
+    pub attempts: u32
+    pub version: u64
+    pub idempotency_key: str
+}
+
+/// A signal buffered because no run was waiting for it yet.
+@derive(Eq, Show, std.Json)
+pub struct SignalRecord {
+    pub id: u64
+    pub run_id: str
+    pub name: str
+    pub payload_json: str
+    pub created_at: i64
+}
+
+/// Filter for `MemoryRunStore.list` / `Engine.list_runs`.
+@derive(Eq, Show, std.Json)
+pub struct RunFilter {
+    pub status: Option<RunStatus>
+    pub workflow: Option<str>
+}
+
+pub fn RunFilter.all() -> RunFilter {
+    RunFilter { status: .None, workflow: .None }
+}
+
+pub fn RunFilter.with_status(status: RunStatus) -> RunFilter {
+    RunFilter { status: .Some(status), workflow: .None }
+}
+
+pub fn RunFilter.with_workflow(workflow: str) -> RunFilter {
+    RunFilter { status: .None, workflow: .Some(workflow.clone()) }
+}
+
+/// Result returned by `Engine.run`, `Engine.resume`, `Engine.cancel` and `Engine.signal`
+/// when a run snapshot is needed.
+@derive(Eq, Show, std.Json)
+pub struct RunResult {
+    pub run_id: str
+    pub status: RunStatus
+    pub output_json: str
+    pub error: str
+    pub wake_at: Option<i64>
+    pub current_step: str
+    pub attempts: u32
+    pub version: u64
+}
+
+/// One scheduler action returned by `Engine.tick`.
+@derive(Eq, Show, std.Json)
+pub struct TickAction {
+    pub run_id: str
+    pub workflow: str
+    pub kind: TickKind
+    pub wake_at: Option<i64>
+}
+
+/// Lifecycle event recorded in the run store.
+@derive(Eq, Show, std.Json)
+pub struct EngineEvent {
+    pub run_id: str
+    pub kind: EventKind
+    pub step: str
+    pub detail: str
+    pub at_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// JSON helper
+// ---------------------------------------------------------------------------
+
+/// Decode a typed JSON value, returning `None` instead of propagating `std.json.Bad`.
+pub fn decode_json<T: std.Json>(text: str) -> Option<T> {
+    let out: Option<T> = try {
+        Option<T>.Some(std.json.decode<T>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option<T>.None
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Duration and backoff
+// ---------------------------------------------------------------------------
+
+fn duration_factor(unit: str) -> Option<i64> {
+    let u = std.text.lower(unit)
+    if u == "ms" { return .Some(1) }
+    if u == "s" || u == "sec" || u == "second" || u == "seconds" { return .Some(1_000) }
+    if u == "m" || u == "min" || u == "minute" || u == "minutes" { return .Some(60_000) }
+    if u == "h" || u == "hr" || u == "hour" || u == "hours" { return .Some(3_600_000) }
+    if u == "d" || u == "day" || u == "days" { return .Some(86_400_000) }
+    if u == "w" || u == "week" || u == "weeks" { return .Some(604_800_000) }
+    .None
+}
+
+/// Parse a human duration (`"500ms"`, `"30s"`, `"15m"`, `"2h"`, `"7d"`, `"1.5s"`)
+/// into milliseconds. Port of the TypeScript `parseDuration`.
+pub fn parse_duration(value: str) -> i64 fails { WorkflowError } {
+    let s = value.trim().clone()
+    let n = s.len()
+    if n == 0u64 { fail WorkflowError.InvalidDuration { value: value.clone() } }
+    let int_part: i64 = 0
+    let frac_part: i64 = 0
+    let frac_digits: u32 = 0u32
+    let seen_dot: bool = false
+    let seen_digit: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            let d: i64 = (c - 48u8).to_i64()
+            seen_digit = true
+            if seen_dot {
+                if frac_digits < 9u32 {
+                    frac_part = frac_part * 10 + d
+                    frac_digits += 1u32
+                }
+            } else {
+                int_part = int_part * 10 + d
+            }
+            i += 1u64
+        } else if c == 46u8 && !seen_dot && seen_digit {
+            seen_dot = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if !seen_digit { fail WorkflowError.InvalidDuration { value: value.clone() } }
+    let unit = s[i..n].trim().clone()
+    if unit.len() == 0u64 { fail WorkflowError.InvalidDuration { value: value.clone() } }
+    let factor: i64 = match duration_factor(unit) {
+        .Some(f) => f
+        .None => fail WorkflowError.InvalidDuration { value: value.clone() }
+    }
+    let whole = int_part * factor
+    let pow10: i64 = 1
+    let k: u32 = 0u32
+    while k < frac_digits {
+        pow10 = pow10 * 10
+        k += 1u32
+    }
+    let frac = if frac_digits > 0u32 { (frac_part * factor) / pow10 } else { 0 }
+    whole + frac
+}
+
+/// Delay in ms before the next retry attempt, matching `backoff.ts`:
+/// exponential `base * 2^(attempt - 1)`, capped by `backoff_max_ms` and
+/// `MAX_BACKOFF_MS`. Jitter is deterministic here (portable replay): it maps
+/// into `[0.5, 1.0]` of the capped delay using `seed` and `attempt`.
+pub fn backoff_delay(attempt: u32, policy: StepPolicy, seed: u64) -> i64 {
+    let base = policy.backoff_ms
+    if base <= 0 { return 0 }
+    let exp: u32 = if attempt <= 1u32 { 0u32 } else {
+        let e = attempt - 1u32
+        if e > 31u32 { 31u32 } else { e }
+    }
+    let raw: i64 = base
+    let i: u32 = 0u32
+    while i < exp {
+        if raw > MAX_BACKOFF_MS / 2 { raw = MAX_BACKOFF_MS } else { raw = raw * 2 }
+        i += 1u32
+    }
+    let capped: i64 = if policy.backoff_max_ms > 0 && raw > policy.backoff_max_ms { policy.backoff_max_ms } else { raw }
+    let clamped: i64 = if capped > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { capped }
+    if policy.jitter {
+        let mix = (seed % 1_000_003u64 + attempt.to_u64() * 7919u64) % 501u64
+        let factor: i64 = 500i64 + mix.to_i64()
+        (clamped * factor) / 1000
+    } else {
+        clamped
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory run store (with optimistic concurrency / version fencing)
+// ---------------------------------------------------------------------------
+
+/// In-process run store. Mirrors the in-memory state store semantics of the
+/// TypeScript package: runs, signals, buffered signals and events are kept in
+/// vectors, and saves are compare-and-set on the run `version`.
+pub struct MemoryRunStore {
+    pub runs: Vec<RunRecord>
+    pub signals: Vec<SignalRecord>
+    pub events: Vec<EngineEvent>
+    pub next_run_id: u64
+    pub next_signal_id: u64
+}
+
+pub fn MemoryRunStore.new() -> MemoryRunStore {
+    MemoryRunStore {
+        runs: [],
+        signals: [],
+        events: [],
+        next_run_id: 1u64,
+        next_signal_id: 1u64,
+    }
+}
+
+priv fn find_run_index(runs: Vec<RunRecord>, id: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < runs.len() {
+        if found.is_none() && runs[i].id == id {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    found
+}
+
+/// Find a run by id.
+pub fn MemoryRunStore.find(s: MemoryRunStore, id: str) -> Option<RunRecord> {
+    match find_run_index(s.runs, id) {
+        .Some(i) => .Some(s.runs[i].clone())
+        .None => .None
+    }
+}
+
+/// Load a run, failing `WorkflowError.NotFound` when absent.
+pub fn MemoryRunStore.load(s: MemoryRunStore, id: str) -> RunRecord fails { WorkflowError } {
+    match s.find(id) {
+        .Some(run) => run
+        .None => fail WorkflowError.NotFound { what: "run '$id'" }
+    }
+}
+
+/// Create a run in `pending` status. A non-empty `idempotency_key` returns the
+/// existing run with the same key instead of creating a duplicate.
+pub fn MemoryRunStore.create(
+    mut s: MemoryRunStore,
+    workflow: str,
+    input_json: str,
+    now_ms: i64,
+    idempotency_key: str,
+) -> RunRecord {
+    if idempotency_key.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < s.runs.len() {
+            if s.runs[i].idempotency_key == idempotency_key {
+                return s.runs[i].clone()
+            }
+            i += 1u64
+        }
+    }
+    let id = "run-${s.next_run_id}"
+    let run = RunRecord {
+        id: id.clone(),
+        workflow: workflow.clone(),
+        status: RunStatus.Pending,
+        input_json: input_json.clone(),
+        output_json: "",
+        error: "",
+        current_step: "",
+        steps: [],
+        created_at: now_ms,
+        updated_at: now_ms,
+        wake_at: .None,
+        attempts: 0u32,
+        version: 1u64,
+        idempotency_key: idempotency_key.clone(),
+    }
+    s.next_run_id += 1u64
+    s.runs.push(run.clone())
+    run
+}
+
+/// Insert a pre-built run (fails if the id already exists).
+pub fn MemoryRunStore.insert(mut s: MemoryRunStore, run: RunRecord) -> RunRecord fails { WorkflowError } {
+    let rid = run.id.clone()
+    match find_run_index(s.runs, rid) {
+        .Some(_i) => fail WorkflowError.Conflict { run_id: rid.clone() }
+        .None => {
+            s.runs.push(run.clone())
+            run.clone()
+        }
+    }
+}
+
+/// Compare-and-set save: fails `WorkflowError.Conflict` when the stored version
+/// differs from `expected_version`; otherwise bumps the version and stores it.
+pub fn MemoryRunStore.save(
+    mut s: MemoryRunStore,
+    run: RunRecord,
+    expected_version: u64,
+) -> RunRecord fails { WorkflowError } {
+    let rid = run.id.clone()
+    let idx = match find_run_index(s.runs, rid) {
+        .Some(i) => i
+        .None => fail WorkflowError.NotFound { what: "run '$rid'" }
+    }
+    if s.runs[idx].version != expected_version {
+        fail WorkflowError.Conflict { run_id: rid.clone() }
+    }
+    let updated = run.clone()
+    updated.version = expected_version + 1u64
+    s.runs[idx] = updated.clone()
+    updated
+}
+
+/// List runs matching `filter` in insertion order.
+pub fn MemoryRunStore.list(s: MemoryRunStore, filter: RunFilter) -> Vec<RunRecord> {
+    let out: Vec<RunRecord> = []
+    let i: u64 = 0u64
+    while i < s.runs.len() {
+        let run = s.runs[i]
+        let status_ok = match filter.status {
+            .Some(st) => run.status == st
+            .None => true
+        }
+        let workflow_ok = match filter.workflow {
+            .Some(wf) => run.workflow == wf
+            .None => true
+        }
+        if status_ok && workflow_ok { out.push(run.clone()) }
+        i += 1u64
+    }
+    out
+}
+
+/// Delete a run (and its signals/events). Returns whether it existed.
+pub fn MemoryRunStore.delete(mut s: MemoryRunStore, id: str) -> bool {
+    let existed = find_run_index(s.runs, id).is_some()
+    if !existed { return false }
+    let kept_runs: Vec<RunRecord> = []
+    let i: u64 = 0u64
+    while i < s.runs.len() {
+        if s.runs[i].id != id { kept_runs.push(s.runs[i].clone()) }
+        i += 1u64
+    }
+    let kept_signals: Vec<SignalRecord> = []
+    let j: u64 = 0u64
+    while j < s.signals.len() {
+        if s.signals[j].run_id != id { kept_signals.push(s.signals[j].clone()) }
+        j += 1u64
+    }
+    let kept_events: Vec<EngineEvent> = []
+    let k: u64 = 0u64
+    while k < s.events.len() {
+        if s.events[k].run_id != id { kept_events.push(s.events[k].clone()) }
+        k += 1u64
+    }
+    s.runs = kept_runs
+    s.signals = kept_signals
+    s.events = kept_events
+    true
+}
+
+/// Delete terminal runs (`completed`/`failed`/`cancelled`) whose `updated_at`
+/// is at or before `before_ms`. Returns the number of runs removed.
+pub fn MemoryRunStore.prune(mut s: MemoryRunStore, before_ms: i64) -> u64 {
+    let kept_runs: Vec<RunRecord> = []
+    let removed_ids: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.runs.len() {
+        let run = s.runs[i]
+        let terminal = run.status == RunStatus.Completed || run.status == RunStatus.Failed || run.status == RunStatus.Cancelled
+        if terminal && run.updated_at <= before_ms {
+            removed_ids.push(run.id.clone())
+        } else {
+            kept_runs.push(run.clone())
+        }
+        i += 1u64
+    }
+    let kept_signals: Vec<SignalRecord> = []
+    let j: u64 = 0u64
+    while j < s.signals.len() {
+        let sig = s.signals[j]
+        let drop_sig = removed_ids.contains(sig.run_id)
+        if !drop_sig { kept_signals.push(sig.clone()) }
+        j += 1u64
+    }
+    let kept_events: Vec<EngineEvent> = []
+    let k: u64 = 0u64
+    while k < s.events.len() {
+        let ev = s.events[k]
+        let drop_ev = removed_ids.contains(ev.run_id)
+        if !drop_ev { kept_events.push(ev.clone()) }
+        k += 1u64
+    }
+    let count = removed_ids.len()
+    s.runs = kept_runs
+    s.signals = kept_signals
+    s.events = kept_events
+    count
+}
+
+/// Buffer a signal for a run. Returns `false` when an unconsumed signal with
+/// the same `(run_id, name)` is already buffered (duplicate protection).
+pub fn MemoryRunStore.buffer_signal(
+    mut s: MemoryRunStore,
+    run_id: str,
+    name: str,
+    payload_json: str,
+    now_ms: i64,
+) -> bool {
+    if s.has_buffered_signal(run_id, name) { return false }
+    let id = s.next_signal_id
+    s.next_signal_id += 1u64
+    s.signals.push(SignalRecord {
+        id,
+        run_id: run_id.clone(),
+        name: name.clone(),
+        payload_json: payload_json.clone(),
+        created_at: now_ms,
+    })
+    true
+}
+
+pub fn MemoryRunStore.has_buffered_signal(s: MemoryRunStore, run_id: str, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.signals.len() {
+        if s.signals[i].run_id == run_id && s.signals[i].name == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn MemoryRunStore.signals_for_run(s: MemoryRunStore, run_id: str) -> Vec<SignalRecord> {
+    let out: Vec<SignalRecord> = []
+    let i: u64 = 0u64
+    while i < s.signals.len() {
+        if s.signals[i].run_id == run_id { out.push(s.signals[i].clone()) }
+        i += 1u64
+    }
+    out
+}
+
+pub fn MemoryRunStore.consume_signal(mut s: MemoryRunStore, id: u64) -> bool {
+    match find_signal_index(s.signals, id) {
+        .Some(idx) => {
+            let _ = s.signals.try_remove(idx)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn find_signal_index(signals: Vec<SignalRecord>, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < signals.len() {
+        if signals[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn MemoryRunStore.push_event(mut s: MemoryRunStore, event: EngineEvent) {
+    s.events.push(event.clone())
+}
+
+/// Events recorded for one run.
+pub fn MemoryRunStore.events_for_run(s: MemoryRunStore, run_id: str) -> Vec<EngineEvent> {
+    let out: Vec<EngineEvent> = []
+    let i: u64 = 0u64
+    while i < s.events.len() {
+        if s.events[i].run_id == run_id { out.push(s.events[i].clone()) }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Workflow context and authoring API
+// ---------------------------------------------------------------------------
+
+/// Per-execution checkpointed workflow context handed to the workflow body.
+/// Every primitive consumes one positional `seq`; completed checkpoints are
+/// replayed without invoking the body closure again.
+pub struct WorkflowCtx {
+    pub run_id: str
+    pub workflow: str
+    pub clock_ms: i64
+    pub seq: u64
+    pub steps: Vec<StepRecord>
+    pub signals: Vec<SignalRecord>
+    pub consumed_signal_ids: Vec<u64>
+    pub suspended_kind: str
+    pub suspended_name: str
+    pub last_failed_seq: Option<u64>
+    pub last_failed_step: str
+    pub events: Vec<EngineEvent>
+}
+
+/// A workflow definition. Implement this trait on a struct and pass it to
+/// `Engine.run` / `Engine.resume`. The workflow body must be deterministic:
+/// use `ctx.step`, `ctx.sleep`, `ctx.sleep_until`, `ctx.wait_for_signal` and
+/// `ctx.now_ms` for all durable/clock work.
+pub trait Workflow<In, Out> {
+    fn run(mut wf: Self, mut ctx: WorkflowCtx, input: In) -> Out fails { WorkflowError };
+}
+
+priv fn find_step_index(steps: Vec<StepRecord>, seq: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if steps[i].seq == seq { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn new_step_record(
+    seq: u64,
+    name: str,
+    kind: StepKind,
+    status: StepStatus,
+    now_ms: i64,
+) -> StepRecord {
+    StepRecord {
+        seq,
+        name: name.clone(),
+        kind,
+        status,
+        attempt: 0u32,
+        max_attempts: 1u32,
+        retryable: true,
+        backoff_ms: 0,
+        backoff_max_ms: 0,
+        jitter: false,
+        input_json: "",
+        output_json: "",
+        error: "",
+        started_at: now_ms,
+        finished_at: 0,
+        wake_at: .None,
+    }
+}
+
+priv fn ctx_event(run_id: str, at_ms: i64, kind: EventKind, step: str, detail: str) -> EngineEvent {
+    EngineEvent {
+        run_id: run_id.clone(),
+        kind,
+        step: step.clone(),
+        detail: detail.clone(),
+        at_ms,
+    }
+}
+
+/// Execute a checkpointed step. On replay a completed checkpoint returns its
+/// recorded output without calling `f`. A failed/running checkpoint re-executes.
+pub fn WorkflowCtx.step<T: std.Json, E>(
+    mut ctx: WorkflowCtx,
+    name: str,
+    f: () -> T fails E,
+) -> T fails { WorkflowError, E } {
+    let policy = StepPolicy.default()
+    ctx.step_with<T, E>(name, policy, f)?
+}
+
+/// Execute a checkpointed step with an explicit retry policy.
+pub fn WorkflowCtx.step_with<T: std.Json, E>(
+    mut ctx: WorkflowCtx,
+    name: str,
+    policy: StepPolicy,
+    f: () -> T fails E,
+) -> T fails { WorkflowError, E } {
+    let seq = ctx.seq
+    ctx.seq += 1u64
+    let existing = find_step_index(ctx.steps, seq)
+    let idx: u64 = match existing {
+        .Some(i) => {
+            let kind = ctx.steps[i].kind
+            let existing_name = ctx.steps[i].name.clone()
+            if kind != StepKind.Step || existing_name != name {
+                fail WorkflowError.NonDeterministic { seq, expected: existing_name.clone(), actual: name.clone() }
+            }
+            let status = ctx.steps[i].status
+            if status == StepStatus.Completed {
+                let decoded = decode_json<T>(ctx.steps[i].output_json.clone())
+                let out: T = match decoded {
+                    .Some(v) => v
+                    .None => fail WorkflowError.InvalidInput { message: "invalid step output JSON at seq $seq" }
+                }
+                return out
+            }
+            ctx.steps[i].attempt += 1u32
+            ctx.steps[i].status = StepStatus.Running
+            ctx.steps[i].max_attempts = policy.max_attempts
+            ctx.steps[i].retryable = policy.retryable
+            ctx.steps[i].backoff_ms = policy.backoff_ms
+            ctx.steps[i].backoff_max_ms = policy.backoff_max_ms
+            ctx.steps[i].jitter = policy.jitter
+            ctx.steps[i].started_at = ctx.clock_ms
+            ctx.steps[i].finished_at = 0
+            ctx.steps[i].error = ""
+            i
+        }
+        .None => {
+            let step = new_step_record(seq, name, StepKind.Step, StepStatus.Running, ctx.clock_ms)
+            step.attempt = 1u32
+            step.max_attempts = policy.max_attempts
+            step.retryable = policy.retryable
+            step.backoff_ms = policy.backoff_ms
+            step.backoff_max_ms = policy.backoff_max_ms
+            step.jitter = policy.jitter
+            ctx.steps.push(step)
+            ctx.steps.len() - 1u64
+        }
+    }
+    ctx.last_failed_seq = .None
+    ctx.last_failed_step = ""
+    let rid_ev = ctx.run_id.clone()
+    let clk_ev = ctx.clock_ms
+    ctx.events.push(ctx_event(rid_ev, clk_ev, EventKind.StepStarted, name, "attempt"))
+    errdefer {
+        ctx.steps[idx].status = StepStatus.Failed
+        ctx.steps[idx].finished_at = ctx.clock_ms
+        ctx.steps[idx].error = "step failed"
+        ctx.last_failed_seq = .Some(seq)
+        ctx.last_failed_step = name.clone()
+        ctx.events.push(ctx_event(rid_ev, clk_ev, EventKind.StepFailed, name, "step failed"))
+    }
+    let out = f()?
+    ctx.steps[idx].status = StepStatus.Completed
+    ctx.steps[idx].output_json = std.json.encode(out)
+    ctx.steps[idx].finished_at = ctx.clock_ms
+    ctx.steps[idx].error = ""
+    ctx.events.push(ctx_event(rid_ev, clk_ev, EventKind.StepCompleted, name, "completed"))
+    out
+}
+
+/// Durably sleep for `duration_ms` from the current workflow clock (`clock_ms`).
+/// Suspends the run until `now_ms >= wake_at`.
+pub fn WorkflowCtx.sleep(mut ctx: WorkflowCtx, duration_ms: i64) -> () fails { WorkflowError } {
+    let delta = if duration_ms > 0 { duration_ms } else { 0 }
+    ctx.sleep_until(ctx.clock_ms + delta)?
+}
+
+/// Durably sleep until the absolute timestamp `timestamp_ms` (epoch ms).
+pub fn WorkflowCtx.sleep_until(mut ctx: WorkflowCtx, timestamp_ms: i64) -> () fails { WorkflowError } {
+    let seq = ctx.seq
+    ctx.seq += 1u64
+    let existing = find_step_index(ctx.steps, seq)
+    if existing is .Some(i) {
+        if ctx.steps[i].kind != StepKind.Sleep {
+            let expected = ctx.steps[i].name.clone()
+            fail WorkflowError.NonDeterministic { seq, expected: expected, actual: "sleep" }
+        }
+        let wake = match ctx.steps[i].wake_at {
+            .Some(t) => t
+            .None => timestamp_ms
+        }
+        if ctx.steps[i].status == StepStatus.Completed { return }
+        if ctx.steps[i].status == StepStatus.Cancelled { fail WorkflowError.Cancelled }
+        if ctx.clock_ms >= wake {
+            ctx.steps[i].status = StepStatus.Completed
+            ctx.steps[i].finished_at = ctx.clock_ms
+            return
+        }
+        ctx.suspended_kind = "sleep"
+        ctx.suspended_name = ctx.steps[i].name.clone()
+        fail WorkflowError.Suspended { wake_at: .Some(wake) }
+    }
+    if ctx.clock_ms >= timestamp_ms {
+        let step = new_step_record(seq, "sleep", StepKind.Sleep, StepStatus.Completed, ctx.clock_ms)
+        step.wake_at = .Some(timestamp_ms)
+        step.finished_at = ctx.clock_ms
+        ctx.steps.push(step)
+        return
+    }
+    let step = new_step_record(seq, "sleep", StepKind.Sleep, StepStatus.Waiting, ctx.clock_ms)
+    step.wake_at = .Some(timestamp_ms)
+    ctx.steps.push(step)
+    ctx.suspended_kind = "sleep"
+    ctx.suspended_name = "sleep"
+    fail WorkflowError.Suspended { wake_at: .Some(timestamp_ms) }
+}
+
+priv fn WorkflowCtx.take_buffered_signal(mut ctx: WorkflowCtx, name: str) -> Option<(u64, str)> {
+    let i: u64 = 0u64
+    while i < ctx.signals.len() {
+        if ctx.signals[i].name == name {
+            let id = ctx.signals[i].id
+            let payload = ctx.signals[i].payload_json.clone()
+            ctx.consumed_signal_ids.push(id)
+            return .Some((id, payload))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Suspend until a signal named `name` is delivered to this run, and return its
+/// decoded payload. A signal buffered before this wait is consumed immediately.
+pub fn WorkflowCtx.wait_for_signal<T: std.Json>(
+    mut ctx: WorkflowCtx,
+    name: str,
+) -> T fails { WorkflowError } {
+    let seq = ctx.seq
+    ctx.seq += 1u64
+    let existing = find_step_index(ctx.steps, seq)
+    if existing is .Some(i) {
+        if ctx.steps[i].kind != StepKind.WaitSignal || ctx.steps[i].name != name {
+            let expected = ctx.steps[i].name.clone()
+            fail WorkflowError.NonDeterministic { seq, expected: expected, actual: name.clone() }
+        }
+        if ctx.steps[i].status == StepStatus.Completed {
+            let decoded = decode_json<T>(ctx.steps[i].output_json.clone())
+            let out: T = match decoded {
+                .Some(v) => v
+                .None => fail WorkflowError.InvalidInput { message: "invalid signal payload JSON at seq $seq" }
+            }
+            return out
+        }
+        if ctx.steps[i].status == StepStatus.Cancelled { fail WorkflowError.Cancelled }
+        ctx.suspended_kind = "signal"
+        ctx.suspended_name = name.clone()
+        fail WorkflowError.Suspended { wake_at: .None }
+    }
+    let buffered = ctx.take_buffered_signal(name)
+    if buffered is .Some(hit) {
+        let payload_json = hit.1
+        let step = new_step_record(seq, name, StepKind.WaitSignal, StepStatus.Completed, ctx.clock_ms)
+        step.output_json = payload_json.clone()
+        step.finished_at = ctx.clock_ms
+        ctx.steps.push(step)
+        let decoded = decode_json<T>(payload_json)
+        let out: T = match decoded {
+            .Some(v) => v
+            .None => fail WorkflowError.InvalidInput { message: "invalid signal payload JSON at seq $seq" }
+        }
+        return out
+    }
+    let step = new_step_record(seq, name, StepKind.WaitSignal, StepStatus.Waiting, ctx.clock_ms)
+    ctx.steps.push(step)
+    ctx.suspended_kind = "signal"
+    ctx.suspended_name = name.clone()
+    fail WorkflowError.Suspended { wake_at: .None }
+}
+
+/// Deterministic workflow time, checkpointed at its positional `seq`. The first
+/// execution records `clock_ms`; replay returns the recorded timestamp.
+pub fn WorkflowCtx.now_ms(mut ctx: WorkflowCtx) -> i64 fails { WorkflowError } {
+    let seq = ctx.seq
+    ctx.seq += 1u64
+    let existing = find_step_index(ctx.steps, seq)
+    if existing is .Some(i) {
+        if ctx.steps[i].kind != StepKind.Now {
+            let expected = ctx.steps[i].name.clone()
+            fail WorkflowError.NonDeterministic { seq, expected: expected, actual: "now" }
+        }
+        if ctx.steps[i].status == StepStatus.Completed {
+            let decoded = decode_json<i64>(ctx.steps[i].output_json.clone())
+            let out: i64 = match decoded {
+                .Some(v) => v
+                .None => fail WorkflowError.InvalidInput { message: "invalid now checkpoint JSON at seq $seq" }
+            }
+            return out
+        }
+        let t = ctx.clock_ms
+        ctx.steps[i].status = StepStatus.Completed
+        ctx.steps[i].output_json = std.json.encode(t)
+        ctx.steps[i].finished_at = t
+        return t
+    }
+    let t = ctx.clock_ms
+    let step = new_step_record(seq, "now", StepKind.Now, StepStatus.Completed, t)
+    step.output_json = std.json.encode(t)
+    step.finished_at = ctx.clock_ms
+    ctx.steps.push(step)
+    ctx.clock_ms
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
+
+pub struct Engine {
+    pub store: MemoryRunStore,
+}
+
+pub fn Engine.new() -> Engine {
+    Engine { store: MemoryRunStore.new() }
+}
+
+pub fn Engine.with_store(store: MemoryRunStore) -> Engine {
+    Engine { store: store.clone() }
+}
+
+pub fn RunResult.from_run(run: RunRecord) -> RunResult {
+    RunResult {
+        run_id: run.id.clone(),
+        status: run.status,
+        output_json: run.output_json.clone(),
+        error: run.error.clone(),
+        wake_at: run.wake_at,
+        current_step: run.current_step.clone(),
+        attempts: run.attempts,
+        version: run.version,
+    }
+}
+
+priv fn event_for(run_id: str, kind: EventKind, step: str, detail: str, at_ms: i64) -> EngineEvent {
+    EngineEvent {
+        run_id: run_id.clone(),
+        kind,
+        step: step.clone(),
+        detail: detail.clone(),
+        at_ms,
+    }
+}
+
+priv fn retry_seed(run_id: str, seq: u64) -> u64 {
+    let h: u64 = seq % 1_000_003u64
+    let i: u64 = 0u64
+    while i < run_id.len() {
+        h = (h * 131u64 + run_id.byte(i).to_u64()) % 1_000_003u64
+        i += 1u64
+    }
+    h
+}
+
+/// Start a new workflow run in `pending` status; returns its generated run id.
+pub fn Engine.start<In: std.Json>(mut e: Engine, workflow: str, input: In, now_ms: i64) -> str {
+    e.start_with_key<In>(workflow, input, now_ms, "")
+}
+
+/// Start a new run with an idempotency key. Reusing the key returns the
+/// existing run id instead of creating another run.
+pub fn Engine.start_with_key<In: std.Json>(
+    mut e: Engine,
+    workflow: str,
+    input: In,
+    now_ms: i64,
+    idempotency_key: str,
+) -> str {
+    let input_json = std.json.encode(input)
+    let run = e.store.create(workflow, input_json, now_ms, idempotency_key)
+    run.id
+}
+
+pub fn Engine.get_run(e: Engine, run_id: str) -> Option<RunRecord> {
+    e.store.find(run_id)
+}
+
+pub fn Engine.load_run(e: Engine, run_id: str) -> RunRecord fails { WorkflowError } {
+    e.store.load(run_id)?
+}
+
+pub fn Engine.list_runs(e: Engine, filter: RunFilter) -> Vec<RunRecord> {
+    e.store.list(filter)
+}
+
+pub fn Engine.history(e: Engine, run_id: str) -> Vec<StepRecord> fails { WorkflowError } {
+    let run = e.store.load(run_id)?
+    run.steps
+}
+
+pub fn Engine.events(e: Engine, run_id: str) -> Vec<EngineEvent> {
+    e.store.events_for_run(run_id)
+}
+
+pub fn Engine.all_events(e: Engine) -> Vec<EngineEvent> {
+    e.store.events.clone()
+}
+
+/// Delete a run and associated signals/events.
+pub fn Engine.delete_run(mut e: Engine, run_id: str) -> bool {
+    e.store.delete(run_id)
+}
+
+/// Prune terminal runs updated at or before `before_ms`.
+pub fn Engine.prune(mut e: Engine, before_ms: i64) -> u64 {
+    e.store.prune(before_ms)
+}
+
+/// Execute a pending/ready workflow run. Terminal runs are returned unchanged;
+/// a waiting run whose wake time/signal is not ready is returned unchanged.
+pub fn Engine.run<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
+    mut e: Engine,
+    run_id: str,
+    now_ms: i64,
+    mut workflow: W,
+) -> RunResult fails { WorkflowError } {
+    e.execute<In, Out, W>(run_id, now_ms, mut workflow, false)?
+}
+
+/// Resume a waiting, failed (manual retry) or interrupted run.
+pub fn Engine.resume<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
+    mut e: Engine,
+    run_id: str,
+    now_ms: i64,
+    mut workflow: W,
+) -> RunResult fails { WorkflowError } {
+    e.execute<In, Out, W>(run_id, now_ms, mut workflow, true)?
+}
+
+priv fn Engine.execute<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
+    mut e: Engine,
+    run_id: str,
+    now_ms: i64,
+    mut workflow: W,
+    is_resume: bool,
+) -> RunResult fails { WorkflowError } {
+    let run = e.store.load(run_id)?
+    if run.status == RunStatus.Completed || run.status == RunStatus.Cancelled {
+        return RunResult.from_run(run)
+    }
+    if run.status == RunStatus.Waiting {
+        let due = match run.wake_at {
+            .Some(at) => at <= now_ms
+            .None => false
+        }
+        if !due { return RunResult.from_run(run) }
+    }
+    let decoded_input = decode_json<In>(run.input_json.clone())
+    if decoded_input is .None {
+        let failed = run.clone()
+        failed.status = RunStatus.Failed
+        failed.error = "invalid input JSON"
+        failed.updated_at = now_ms
+        failed.wake_at = .None
+        let saved = e.store.save(failed, run.version)?
+        e.store.push_event(event_for(saved.id, EventKind.RunFailed, "", saved.error, now_ms))
+        return RunResult.from_run(saved)
+    }
+    let input: In = match decoded_input {
+        .Some(v) => v
+        .None => fail WorkflowError.InvalidInput { message: "invalid input JSON" }
+    }
+    let running = run.clone()
+    running.status = RunStatus.Running
+    running.attempts += 1u32
+    running.updated_at = now_ms
+    running.wake_at = .None
+    running.error = ""
+    running.current_step = ""
+    running = e.store.save(running, run.version)?
+    let start_kind = if is_resume || run.attempts > 0u32 { EventKind.RunResumed } else { EventKind.RunStarted }
+    e.store.push_event(event_for(running.id, start_kind, "", "execution turn", now_ms))
+    let ctx = WorkflowCtx {
+        run_id: running.id.clone(),
+        workflow: running.workflow.clone(),
+        clock_ms: now_ms,
+        seq: 0u64,
+        steps: running.steps.clone(),
+        signals: e.store.signals_for_run(run_id),
+        consumed_signal_ids: [],
+        suspended_kind: "",
+        suspended_name: "",
+        last_failed_seq: .None,
+        last_failed_step: "",
+        events: [],
+    }
+    let outcome: Result<Out, WorkflowError> = try {
+        Result<Out, WorkflowError>.Ok(workflow.run(mut ctx, input)?)
+    } catch {
+        WorkflowError.StepFailed { step, message } => Result<Out, WorkflowError>.Err(WorkflowError.StepFailed { step, message })
+        WorkflowError.Fatal { message } => Result<Out, WorkflowError>.Err(WorkflowError.Fatal { message })
+        WorkflowError.Suspended { wake_at } => Result<Out, WorkflowError>.Err(WorkflowError.Suspended { wake_at })
+        WorkflowError.NonDeterministic { seq, expected, actual } => Result<Out, WorkflowError>.Err(WorkflowError.NonDeterministic { seq, expected, actual })
+        WorkflowError.Cancelled => Result<Out, WorkflowError>.Err(WorkflowError.Cancelled)
+        WorkflowError.NotFound { what } => Result<Out, WorkflowError>.Err(WorkflowError.NotFound { what })
+        WorkflowError.Conflict { run_id: cid } => Result<Out, WorkflowError>.Err(WorkflowError.Conflict { run_id: cid })
+        WorkflowError.InvalidInput { message } => Result<Out, WorkflowError>.Err(WorkflowError.InvalidInput { message })
+        WorkflowError.InvalidDuration { value } => Result<Out, WorkflowError>.Err(WorkflowError.InvalidDuration { value })
+    }
+    let consumed_count = ctx.consumed_signal_ids.len()
+    let ci: u64 = 0u64
+    while ci < consumed_count {
+        let _ = e.store.consume_signal(ctx.consumed_signal_ids[ci])
+        ci += 1u64
+    }
+    let ev_count = ctx.events.len()
+    let ei: u64 = 0u64
+    while ei < ev_count {
+        e.store.push_event(ctx.events[ei].clone())
+        ei += 1u64
+    }
+    running.steps = ctx.steps.clone()
+    running.updated_at = now_ms
+    match outcome {
+        .Ok(out) => {
+            running.status = RunStatus.Completed
+            running.output_json = std.json.encode(out)
+            running.error = ""
+            running.current_step = ""
+            running.wake_at = .None
+            let saved = e.store.save(running, running.version)?
+            e.store.push_event(event_for(saved.id, EventKind.RunCompleted, "", "completed", now_ms))
+            RunResult.from_run(saved)
+        }
+        .Err(err) => e.handle_failure<Out>(mut running, ctx, now_ms, err)?
+    }
+}
+
+priv fn Engine.handle_failure<Out: std.Json>(
+    mut e: Engine,
+    mut run: RunRecord,
+    ctx: WorkflowCtx,
+    now_ms: i64,
+    err: WorkflowError,
+) -> RunResult fails { WorkflowError } {
+    let err_message = WorkflowError.message(err)
+    match err {
+        WorkflowError.Suspended { wake_at } => {
+            run.status = RunStatus.Waiting
+            run.wake_at = wake_at
+            run.current_step = ctx.suspended_name.clone()
+            run.error = ""
+            run.updated_at = now_ms
+            let saved = e.store.save(run, run.version)?
+            let detail = if ctx.suspended_kind == "signal" { "waiting for signal '${ctx.suspended_name}'" } else { "sleeping" }
+            e.store.push_event(event_for(saved.id, EventKind.RunSuspended, ctx.suspended_name, detail, now_ms))
+            RunResult.from_run(saved)
+        }
+        WorkflowError.StepFailed { step, message } => {
+            let failure_seq = match ctx.last_failed_seq {
+                .Some(s) => s
+                .None => {
+                    run.status = RunStatus.Failed
+                    run.error = err_message.clone()
+                    run.current_step = step.clone()
+                    run.wake_at = .None
+                    run.updated_at = now_ms
+                    let saved = e.store.save(run, run.version)?
+                    e.store.push_event(event_for(saved.id, EventKind.RunFailed, step, message, now_ms))
+                    return RunResult.from_run(saved)
+                }
+            }
+            let idx = find_step_index(run.steps, failure_seq)
+            if idx is .Some(i) {
+                run.steps[i].status = StepStatus.Failed
+                run.steps[i].error = message.clone()
+                run.steps[i].finished_at = now_ms
+                let attempt = run.steps[i].attempt
+                let max_attempts = run.steps[i].max_attempts
+                let retryable = run.steps[i].retryable
+                let step_name = run.steps[i].name.clone()
+                if retryable && attempt < max_attempts {
+                    let policy = StepPolicy {
+                        max_attempts,
+                        backoff_ms: run.steps[i].backoff_ms,
+                        backoff_max_ms: run.steps[i].backoff_max_ms,
+                        jitter: run.steps[i].jitter,
+                        retryable,
+                    }
+                    let delay = backoff_delay(attempt, policy, retry_seed(run.id.clone(), failure_seq))
+                    run.status = RunStatus.Waiting
+                    run.wake_at = .Some(now_ms + delay)
+                    run.current_step = step_name.clone()
+                    run.error = err_message.clone()
+                    run.updated_at = now_ms
+                    let saved = e.store.save(run, run.version)?
+                    e.store.push_event(event_for(saved.id, EventKind.RunSuspended, step_name, "retry scheduled at ${now_ms + delay}", now_ms))
+                    return RunResult.from_run(saved)
+                }
+                run.status = RunStatus.Failed
+                run.error = err_message.clone()
+                run.current_step = step_name.clone()
+                run.wake_at = .None
+                run.updated_at = now_ms
+                let saved = e.store.save(run, run.version)?
+                e.store.push_event(event_for(saved.id, EventKind.RunFailed, step_name, message, now_ms))
+                return RunResult.from_run(saved)
+            }
+            run.status = RunStatus.Failed
+            run.error = err_message.clone()
+            run.current_step = step.clone()
+            run.wake_at = .None
+            run.updated_at = now_ms
+            let saved = e.store.save(run, run.version)?
+            e.store.push_event(event_for(saved.id, EventKind.RunFailed, step, message, now_ms))
+            RunResult.from_run(saved)
+        }
+        WorkflowError.Cancelled => {
+            run.status = RunStatus.Cancelled
+            run.error = "cancelled"
+            run.wake_at = .None
+            run.updated_at = now_ms
+            let saved = e.store.save(run, run.version)?
+            e.store.push_event(event_for(saved.id, EventKind.RunCancelled, "", "cancelled", now_ms))
+            RunResult.from_run(saved)
+        }
+        WorkflowError.Fatal { message } => {
+            let _ = message
+            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+        }
+        WorkflowError.NonDeterministic { seq, expected, actual } => {
+            let _ = seq
+            let _ = expected
+            let _ = actual
+            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+        }
+        WorkflowError.NotFound { what } => {
+            let _ = what
+            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+        }
+        WorkflowError.Conflict { run_id } => {
+            let _ = run_id
+            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+        }
+        WorkflowError.InvalidInput { message } => {
+            let _ = message
+            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+        }
+        WorkflowError.InvalidDuration { value } => {
+            let _ = value
+            e.finish_failure<Out>(mut run, ctx, now_ms, err_message.clone())?
+        }
+    }
+}
+
+priv fn Engine.finish_failure<Out: std.Json>(
+    mut e: Engine,
+    mut run: RunRecord,
+    ctx: WorkflowCtx,
+    now_ms: i64,
+    message: str,
+) -> RunResult fails { WorkflowError } {
+    if ctx.last_failed_seq is .Some(seq) {
+        match find_step_index(run.steps, seq) {
+            .Some(i) => {
+                run.steps[i].status = StepStatus.Failed
+                run.steps[i].error = message.clone()
+                run.steps[i].finished_at = now_ms
+            }
+            .None => ()
+        }
+    }
+    run.status = RunStatus.Failed
+    run.error = message.clone()
+    if ctx.last_failed_step.len() > 0u64 {
+        run.current_step = ctx.last_failed_step.clone()
+    }
+    run.wake_at = .None
+    run.updated_at = now_ms
+    let saved = e.store.save(run, run.version)?
+    e.store.push_event(event_for(saved.id, EventKind.RunFailed, saved.current_step, message, now_ms))
+    RunResult.from_run(saved)
+}
+
+/// Deliver a signal to a run. If the run is waiting for a signal of this name,
+/// the waiting checkpoint is completed and the run becomes `pending` (ready to
+/// resume) -> `SignalOutcome.Delivered`. Otherwise the payload is buffered for
+/// the next wait -> `Buffered`. A duplicate buffered signal -> `Duplicate`, a
+/// signal for a terminal run -> `Stale`.
+pub fn Engine.signal<P: std.Json>(
+    mut e: Engine,
+    run_id: str,
+    name: str,
+    payload: P,
+    now_ms: i64,
+) -> SignalOutcome fails { WorkflowError } {
+    let run = e.store.load(run_id)?
+    if run.status == RunStatus.Completed || run.status == RunStatus.Failed || run.status == RunStatus.Cancelled {
+        return SignalOutcome.Stale
+    }
+    let payload_json = std.json.encode(payload)
+    let idx_opt = find_waiting_signal_step(run.steps, name)
+    if run.status == RunStatus.Waiting && idx_opt is .Some(idx) {
+        let updated = run.clone()
+        updated.steps[idx].status = StepStatus.Completed
+        updated.steps[idx].output_json = payload_json.clone()
+        updated.steps[idx].finished_at = now_ms
+        updated.status = RunStatus.Pending
+        updated.wake_at = .None
+        updated.updated_at = now_ms
+        let saved = e.store.save(updated, run.version)?
+        e.store.push_event(event_for(saved.id, EventKind.SignalDelivered, name, "signal delivered", now_ms))
+        e.store.push_event(event_for(saved.id, EventKind.RunResumed, name, "signal delivered", now_ms))
+        return SignalOutcome.Delivered
+    }
+    if e.store.has_buffered_signal(run_id, name) {
+        return SignalOutcome.Duplicate
+    }
+    let buffered = e.store.buffer_signal(run_id, name, payload_json, now_ms)
+    if buffered {
+        e.store.push_event(event_for(run.id, EventKind.SignalBuffered, name, "signal buffered", now_ms))
+        SignalOutcome.Buffered
+    } else {
+        SignalOutcome.Duplicate
+    }
+}
+
+priv fn find_waiting_signal_step(steps: Vec<StepRecord>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if steps[i].kind == StepKind.WaitSignal && steps[i].status == StepStatus.Waiting && steps[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Cancel a non-terminal run (idempotent for already cancelled/completed runs).
+pub fn Engine.cancel(mut e: Engine, run_id: str, now_ms: i64) -> RunResult fails { WorkflowError } {
+    let run = e.store.load(run_id)?
+    if run.status == RunStatus.Completed || run.status == RunStatus.Cancelled {
+        return RunResult.from_run(run)
+    }
+    let cancelled = run.clone()
+    cancelled.status = RunStatus.Cancelled
+    cancelled.error = "cancelled"
+    cancelled.wake_at = .None
+    cancelled.updated_at = now_ms
+    cancelled.current_step = ""
+    let i: u64 = 0u64
+    while i < cancelled.steps.len() {
+        if cancelled.steps[i].status == StepStatus.Waiting || cancelled.steps[i].status == StepStatus.Running {
+            cancelled.steps[i].status = StepStatus.Cancelled
+            cancelled.steps[i].finished_at = now_ms
+        }
+        i += 1u64
+    }
+    let saved = e.store.save(cancelled, run.version)?
+    e.store.push_event(event_for(saved.id, EventKind.RunCancelled, "", "cancelled", now_ms))
+    RunResult.from_run(saved)
+}
+
+/// Scheduler tick: promote waiting runs whose `wake_at <= now_ms` to
+/// `pending`, and report every runnable run as an action. The caller then
+/// invokes `Engine.run` / `Engine.resume` for each returned action.
+pub fn Engine.tick(mut e: Engine, now_ms: i64) -> Vec<TickAction> {
+    let actions: Vec<TickAction> = []
+    let i: u64 = 0u64
+    while i < e.store.runs.len() {
+        let status = e.store.runs[i].status
+        if status == RunStatus.Pending {
+            actions.push(TickAction {
+                run_id: e.store.runs[i].id.clone(),
+                workflow: e.store.runs[i].workflow.clone(),
+                kind: TickKind.RunReady,
+                wake_at: e.store.runs[i].wake_at,
+            })
+        } else if status == RunStatus.Waiting {
+            let due = match e.store.runs[i].wake_at {
+                .Some(at) => at <= now_ms
+                .None => false
+            }
+            if due {
+                let kind = if has_failed_step(e.store.runs[i].steps) { TickKind.RetryDue } else { TickKind.SleepDue }
+                let wake = e.store.runs[i].wake_at
+                e.store.runs[i].status = RunStatus.Pending
+                e.store.runs[i].wake_at = .None
+                e.store.runs[i].updated_at = now_ms
+                e.store.runs[i].version += 1u64
+                actions.push(TickAction {
+                    run_id: e.store.runs[i].id.clone(),
+                    workflow: e.store.runs[i].workflow.clone(),
+                    kind,
+                    wake_at: wake,
+                })
+            }
+        }
+        i += 1u64
+    }
+    actions
+}
+
+priv fn has_failed_step(steps: Vec<StepRecord>) -> bool {
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if steps[i].status == StepStatus.Failed { return true }
+        i += 1u64
+    }
+    false
+}

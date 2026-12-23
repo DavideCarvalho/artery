@@ -1,0 +1,1208 @@
+namespace artery.flags
+
+/// OpenFeature resolution reasons this engine produces.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EvaluationReason {
+    @std.Json(rename: "STATIC") Static,
+    @std.Json(rename: "DEFAULT") Default,
+    @std.Json(rename: "TARGETING_MATCH") TargetingMatch,
+    @std.Json(rename: "SPLIT") Split,
+    @std.Json(rename: "DISABLED") Disabled,
+    @std.Json(rename: "ERROR") Error,
+}
+
+pub fn EvaluationReason.as_str(r: EvaluationReason) -> str {
+    match r {
+        .Static => "STATIC"
+        .Default => "DEFAULT"
+        .TargetingMatch => "TARGETING_MATCH"
+        .Split => "SPLIT"
+        .Disabled => "DISABLED"
+        .Error => "ERROR"
+    }
+}
+
+/// OpenFeature error codes this engine produces.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EvaluationErrorCode {
+    @std.Json(rename: "FLAG_NOT_FOUND") FlagNotFound,
+    @std.Json(rename: "PARSE_ERROR") ParseError,
+    @std.Json(rename: "TYPE_MISMATCH") TypeMismatch,
+    @std.Json(rename: "TARGETING_KEY_MISSING") TargetingKeyMissing,
+    @std.Json(rename: "GENERAL") General,
+}
+
+pub fn EvaluationErrorCode.as_str(c: EvaluationErrorCode) -> str {
+    match c {
+        .FlagNotFound => "FLAG_NOT_FOUND"
+        .ParseError => "PARSE_ERROR"
+        .TypeMismatch => "TYPE_MISMATCH"
+        .TargetingKeyMissing => "TARGETING_KEY_MISSING"
+        .General => "GENERAL"
+    }
+}
+
+/// Evaluation metadata: `ruleset_version` always; the rest only when they apply.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FlagMetadata {
+    pub ruleset_version: str = ""
+    @std.Json(omit_empty) pub rule_id: Option<str> = .None
+    @std.Json(omit_empty) pub r#override: Option<bool> = .None
+    @std.Json(omit_empty) pub prerequisite_failed: Option<str> = .None
+    @std.Json(omit_empty) pub experiment: Option<str> = .None
+    @std.Json(omit_empty) pub holdout: Option<bool> = .None
+    @std.Json(omit_empty) pub layer: Option<str> = .None
+    @std.Json(omit_empty) pub layer_excluded: Option<bool> = .None
+    @std.Json(omit_empty) pub sticky: Option<bool> = .None
+    @std.Json(omit_empty) pub configured: Option<bool> = .None
+}
+
+/// The result of an evaluation, shaped like OpenFeature's `EvaluationDetails`.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EvaluationDetails {
+    pub flag_key: str
+    pub value: Value
+    @std.Json(omit_empty) pub variant: Option<str> = .None
+    pub reason: EvaluationReason
+    @std.Json(omit_empty) pub error_code: Option<EvaluationErrorCode> = .None
+    @std.Json(omit_empty) pub error_message: Option<str> = .None
+    @std.Json(rename: "flagMetadata") pub metadata: FlagMetadata
+}
+
+/// What a flag is evaluated against. Wraps a flat attribute map (including `targetingKey`)
+/// and serializes as that flat JSON object, like the TypeScript `EvaluationContext`.
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct EvaluationContext {
+    pub entries: Map<str, Value>
+}
+
+pub fn EvaluationContext.new() -> EvaluationContext {
+    EvaluationContext { entries: Map.new() }
+}
+
+pub fn EvaluationContext.set(mut c: EvaluationContext, attribute: str, value: Value) -> () {
+    c.entries.insert(attribute.clone(), value.clone())
+}
+
+pub fn EvaluationContext.set_str(mut c: EvaluationContext, attribute: str, value: str) -> () {
+    c.set(attribute, Value.from_str(value))
+}
+
+pub fn EvaluationContext.set_targeting_key(mut c: EvaluationContext, key: str) -> () {
+    c.set("targetingKey", Value.from_str(key))
+}
+
+pub fn EvaluationContext.get(c: EvaluationContext, attribute: str) -> Option<Value> {
+    c.entries.get_cloned(attribute)
+}
+
+pub fn EvaluationContext.targeting_key(c: EvaluationContext) -> Option<str> {
+    match c.entries.get_view("targetingKey") {
+        .Some(v) => Value.as_str(v.clone())
+        .None => Option.None
+    }
+}
+
+/// Per-call evaluation options.
+@derive(Eq, std.Json)
+pub struct EvaluateOptions {
+    /// Sticky assignments: flag key -> the variant this subject was already exposed to.
+    pub sticky: Map<str, str> = Map.new()
+}
+
+pub fn EvaluateOptions.new() -> EvaluateOptions {
+    EvaluateOptions {}
+}
+
+@derive(Eq, Show)
+priv struct EvalError {
+    code: EvaluationErrorCode
+    message: str
+}
+
+priv struct Resolution {
+    variant: str
+    reason: EvaluationReason
+    metadata: FlagMetadata
+}
+
+priv struct Pick {
+    variant: str
+    split: bool
+    sticky: bool
+}
+
+priv struct SemverVersion {
+    major: u64
+    minor: u64
+    patch: u64
+    pre: Option<Vec<str>>
+}
+
+const MAX_PREREQUISITE_DEPTH: u64 = 16
+
+priv fn eval_fail_details(
+    flag_key: str,
+    default_value: Value,
+    base: FlagMetadata,
+    code: EvaluationErrorCode,
+    message: str,
+) -> EvaluationDetails {
+    EvaluationDetails {
+        flag_key: flag_key.clone()
+        value: default_value.clone()
+        variant: Option.None
+        reason: EvaluationReason.Error
+        error_code: Option.Some(code)
+        error_message: Option.Some(message.clone())
+        metadata: base.clone()
+    }
+}
+
+/// Evaluates `flag_key` for `context`. Never fails: every error returns `default_value` with
+/// reason ERROR and an error code.
+pub fn evaluate(
+    ruleset: Ruleset,
+    flag_key: str,
+    default_value: Value,
+    context: EvaluationContext,
+    options: EvaluateOptions,
+) -> EvaluationDetails {
+    let base = FlagMetadata { ruleset_version: ruleset.version.clone() }
+    if ruleset.schema_version > RULESET_SCHEMA_VERSION {
+        return eval_fail_details(
+            flag_key,
+            default_value,
+            base,
+            .ParseError,
+            "ruleset schemaVersion ${ruleset.schema_version} is newer than the supported ${RULESET_SCHEMA_VERSION}",
+        )
+    }
+    let flag_opt = ruleset.flags.lookup(flag_key)
+    if flag_opt.is_none() {
+        return eval_fail_details(
+            flag_key,
+            default_value,
+            base,
+            .FlagNotFound,
+            "flag \"${flag_key}\" is not in the ruleset",
+        )
+    }
+    let flag = flag_opt ?? FlagDefinition { fallthrough: Serve.fixed("") }
+    let chain: Vec<str> = []
+    chain.push(flag_key.clone())
+    let resolution: Resolution = try {
+        resolve_flag(ruleset, flag_key, flag, context, chain, options)?
+    } catch {
+        EvalError { code, message } => {
+            return eval_fail_details(flag_key, default_value, base, code, message)
+        }
+    }
+    let value_opt: Option<Value> = flag.variants.lookup(resolution.variant)
+    if value_opt.is_none() {
+        return eval_fail_details(
+            flag_key,
+            default_value,
+            base,
+            .ParseError,
+            "flag \"${flag_key}\" serves unknown variant \"${resolution.variant}\"",
+        )
+    }
+    let value = value_opt ?? Value.from_null()
+    if !same_type(value, default_value) {
+        return eval_fail_details(
+            flag_key,
+            default_value,
+            base,
+            .TypeMismatch,
+            "variant \"${resolution.variant}\" of \"${flag_key}\" is ${Value.type_name(value)}, the code default is ${Value.type_name(default_value)}",
+        )
+    }
+    EvaluationDetails {
+        flag_key: flag_key.clone()
+        value
+        variant: Option.Some(resolution.variant)
+        reason: resolution.reason
+        error_code: Option.None
+        error_message: Option.None
+        metadata: FlagMetadata { ruleset_version: base.ruleset_version, ..resolution.metadata }
+    }
+}
+
+/// Evaluates with no sticky overrides.
+pub fn evaluate_with(
+    ruleset: Ruleset,
+    flag_key: str,
+    default_value: Value,
+    context: EvaluationContext,
+) -> EvaluationDetails {
+    evaluate(ruleset, flag_key, default_value, context, EvaluateOptions.new())
+}
+
+priv fn resolution_served(
+    flag: FlagDefinition,
+    flag_key: str,
+    variant: str,
+    reason: EvaluationReason,
+    metadata: FlagMetadata,
+) -> Resolution fails { EvalError } {
+    if !flag.variants.contains(variant) {
+        fail EvalError {
+            code: EvaluationErrorCode.ParseError
+            message: "flag \"${flag_key}\" serves unknown variant \"${variant}\""
+        }
+    }
+    Resolution { variant: variant.clone(), reason, metadata: metadata.clone() }
+}
+
+priv fn metadata_merge(a: FlagMetadata, b: FlagMetadata) -> FlagMetadata {
+    let out = FlagMetadata {}
+    out.ruleset_version = if b.ruleset_version != "" { b.ruleset_version.clone() } else { a.ruleset_version.clone() }
+    out.rule_id = if b.rule_id is .Some(v) { Option.Some(v.clone()) } else { a.rule_id.clone() }
+    out.r#override = if b.r#override is .Some(v) { Option.Some(v) } else { a.r#override }
+    out.prerequisite_failed = if b.prerequisite_failed is .Some(v) { Option.Some(v.clone()) } else { a.prerequisite_failed.clone() }
+    out.experiment = if b.experiment is .Some(v) { Option.Some(v.clone()) } else { a.experiment.clone() }
+    out.holdout = if b.holdout is .Some(v) { Option.Some(v) } else { a.holdout }
+    out.layer = if b.layer is .Some(v) { Option.Some(v.clone()) } else { a.layer.clone() }
+    out.layer_excluded = if b.layer_excluded is .Some(v) { Option.Some(v) } else { a.layer_excluded }
+    out.sticky = if b.sticky is .Some(v) { Option.Some(v) } else { a.sticky }
+    out.configured = if b.configured is .Some(v) { Option.Some(v) } else { a.configured }
+    out
+}
+
+priv fn resolve_flag(
+    ruleset: Ruleset,
+    flag_key: str,
+    flag: FlagDefinition,
+    context: EvaluationContext,
+    chain: Vec<str>,
+    options: EvaluateOptions,
+) -> Resolution fails { EvalError } {
+    if !flag.enabled {
+        return resolution_served(flag, flag_key, flag.off_variant, .Disabled, FlagMetadata {})?
+    }
+
+    for prerequisite in flag.prerequisites {
+        if chain.contains(prerequisite.flag) {
+            let cycle: Vec<str> = []
+            for c in chain {
+                cycle.push(c.clone())
+            }
+            cycle.push(prerequisite.flag.clone())
+            fail EvalError {
+                code: EvaluationErrorCode.ParseError
+                message: "prerequisite cycle: ${std.text.join(cycle, " → ")}"
+            }
+        }
+        if chain.len() >= MAX_PREREQUISITE_DEPTH {
+            fail EvalError {
+                code: EvaluationErrorCode.ParseError
+                message: "prerequisite chain deeper than ${MAX_PREREQUISITE_DEPTH}"
+            }
+        }
+        let met = false
+        let parent_opt = ruleset.flags.get_view(prerequisite.flag)
+        if parent_opt is .Some(parent) {
+            let parent_chain: Vec<str> = []
+            for c in chain {
+                parent_chain.push(c.clone())
+            }
+            parent_chain.push(prerequisite.flag.clone())
+            let parent_res = resolve_flag(ruleset, prerequisite.flag, parent, context, parent_chain, options)?
+            if parent_res.variant == prerequisite.variant {
+                met = true
+            }
+        }
+        if !met {
+            let meta = FlagMetadata { prerequisite_failed: Option.Some(prerequisite.flag.clone()) }
+            return resolution_served(flag, flag_key, flag.off_variant, .Disabled, meta)?
+        }
+    }
+
+    let key_opt = EvaluationContext.targeting_key(context)
+    if key_opt is .Some(key) {
+        let override_opt = flag.overrides.lookup(key)
+        if override_opt is .Some(overridden) {
+            let meta = FlagMetadata { r#override: Option.Some(true) }
+            return resolution_served(flag, flag_key, overridden, .TargetingMatch, meta)?
+        }
+    }
+
+    let exp_meta = FlagMetadata {}
+    if flag.experiment is .Some(settings) {
+        let exp_key: str = match settings.key {
+            .Some(k) => k.clone()
+            .None => flag_key.clone()
+        }
+        exp_meta.experiment = Option.Some(exp_key)
+        let gate = experiment_gate(ruleset, flag_key, settings, context)?
+        if gate is .Some(gate_meta) {
+            let merged = metadata_merge(exp_meta, gate_meta)
+            return resolution_served(flag, flag_key, flag.off_variant, .Default, merged)?
+        }
+    }
+
+    for rule in flag.rules {
+        let matched = for condition in rule.conditions {
+            if !condition_matches(ruleset, condition, context)? { break false }
+        } else { true }
+        if matched {
+            let pick = serve_pick(flag_key, flag, rule.serve, context, options)?
+            let meta = FlagMetadata {}
+            meta.rule_id = Option.Some(rule.id.clone())
+            if pick.split {
+                if exp_meta.experiment is .Some(e) {
+                    meta.experiment = Option.Some(e.clone())
+                }
+            }
+            if pick.sticky {
+                meta.sticky = Option.Some(true)
+            }
+            let reason = if pick.split {
+                EvaluationReason.Split
+            } else {
+                EvaluationReason.TargetingMatch
+            }
+            return resolution_served(flag, flag_key, pick.variant, reason, meta)?
+        }
+    }
+
+    let pick = serve_pick(flag_key, flag, flag.fallthrough, context, options)?
+    if pick.split {
+        let meta = FlagMetadata {}
+        if exp_meta.experiment is .Some(e) {
+            meta.experiment = Option.Some(e.clone())
+        }
+        if pick.sticky {
+            meta.sticky = Option.Some(true)
+        }
+        return resolution_served(flag, flag_key, pick.variant, .Split, meta)?
+    }
+    let has_targeting = !flag.rules.is_empty() || !flag.overrides.is_empty()
+    let reason = if has_targeting {
+        EvaluationReason.Default
+    } else {
+        EvaluationReason.Static
+    }
+    resolution_served(flag, flag_key, pick.variant, reason, FlagMetadata {})?
+}
+
+/// Holdout and layer membership for an experiment flag. Returns metadata explaining why the
+/// subject is kept out (served offVariant), or None when the subject may be assigned.
+priv fn experiment_gate(
+    ruleset: Ruleset,
+    flag_key: str,
+    settings: ExperimentSettings,
+    context: EvaluationContext,
+) -> Option<FlagMetadata> fails { EvalError } {
+    let holdout_opt = ruleset.holdout
+    let holdout_active = match holdout_opt {
+        .Some(h) => h.percent > 0.0 && settings.holdout != Option.Some(false)
+        .None => false
+    }
+    let layer_opt = settings.layer
+    let needs_key = holdout_active || layer_opt.is_some()
+    if !needs_key {
+        return Option.None
+    }
+    let key = EvaluationContext.targeting_key(context) ?? ""
+    if key.is_empty() {
+        fail EvalError {
+            code: EvaluationErrorCode.TargetingKeyMissing
+            message: "experiment \"${flag_key}\" needs a targetingKey for its holdout or layer"
+        }
+    }
+    if holdout_active {
+        if holdout_opt is .Some(holdout) {
+            let salt: str = match holdout.salt {
+                .Some(s) => s.clone()
+                .None => "holdout"
+            }
+            let bucket = bucket_of(salt, key)
+            let threshold = (holdout.percent / 100.0) * BUCKET_COUNT.to_f64()
+            if bucket.to_f64() < threshold {
+                let meta = FlagMetadata { holdout: Option.Some(true) }
+                return Option.Some(meta)
+            }
+        }
+    }
+    if layer_opt is .Some(layer_name) {
+        if ruleset.layers.get_view(layer_name).is_none() {
+            fail EvalError {
+                code: EvaluationErrorCode.ParseError
+                message: "unknown layer \"${layer_name}\""
+            }
+        }
+        let layer = ruleset.layers.lookup(layer_name) ?? Layer {}
+        let salt: str = match layer.salt {
+            .Some(s) => s.clone()
+            .None => "layer:${layer_name}"
+        }
+        let bucket = bucket_of(salt, key)
+        let included = false
+        let range_opt = layer.allocations.get_view(flag_key)
+        if range_opt is .Some(range) {
+            if range.len() >= 2 {
+                if bucket >= range[0] && bucket < range[1] {
+                    included = true
+                }
+            }
+        }
+        if !included {
+            let meta = FlagMetadata {
+                layer: Option.Some(layer_name.clone())
+                layer_excluded: Option.Some(true)
+            }
+            return Option.Some(meta)
+        }
+    }
+    Option.None
+}
+
+priv fn serve_pick(
+    flag_key: str,
+    flag: FlagDefinition,
+    target: Serve,
+    context: EvaluationContext,
+    options: EvaluateOptions,
+) -> Pick fails { EvalError } {
+    if target.variant is .Some(variant) {
+        return Pick { variant: variant.clone(), split: false, sticky: false }
+    }
+
+    let sticky_opt = options.sticky.get_view(flag_key)
+    if sticky_opt is .Some(sticky) {
+        let valid = for arm in target.split {
+            if arm.variant == sticky && arm.weight > 0.0 { break true }
+        } else { false }
+        if valid {
+            return Pick { variant: sticky.to_owned(), split: true, sticky: true }
+        }
+    }
+
+    let attribute: str = match target.bucket_by {
+        .Some(a) => a.clone()
+        .None => "targetingKey"
+    }
+    let raw_opt = EvaluationContext.get(context, attribute)
+    if raw_opt.is_none() {
+        fail EvalError {
+            code: EvaluationErrorCode.TargetingKeyMissing
+            message: "flag \"${flag_key}\" splits by \"${attribute}\", which the context does not carry"
+        }
+    }
+    let raw = raw_opt ?? Value.from_null()
+    if raw.is_null() {
+        fail EvalError {
+            code: EvaluationErrorCode.TargetingKeyMissing
+            message: "flag \"${flag_key}\" splits by \"${attribute}\", which the context does not carry"
+        }
+    }
+    let raw_string = value_to_js_string(raw)
+    if raw_string.is_empty() {
+        fail EvalError {
+            code: EvaluationErrorCode.TargetingKeyMissing
+            message: "flag \"${flag_key}\" splits by \"${attribute}\", which the context does not carry"
+        }
+    }
+    let salt: str = match flag.salt {
+        .Some(s) => s.clone()
+        .None => flag_key.clone()
+    }
+    let bucket = bucket_of(salt, raw_string)
+    match pick_variant(target.split, bucket) {
+        .None => fail EvalError {
+            code: EvaluationErrorCode.ParseError
+            message: "flag \"${flag_key}\" has a split with no positive weight"
+        }
+        .Some(variant) => Pick { variant, split: true, sticky: false }
+    }
+}
+
+priv fn condition_matches(
+    ruleset: Ruleset,
+    condition: Condition,
+    context: EvaluationContext,
+) -> bool fails { EvalError } {
+    if condition.segment is .Some(segment_name) {
+        let result = in_segment(ruleset, segment_name, context)?
+        return if condition.negate { !result } else { result }
+    }
+    let result = matches_attribute(condition, context)?
+    if condition.negate { !result } else { result }
+}
+
+priv fn in_segment(
+    ruleset: Ruleset,
+    name: str,
+    context: EvaluationContext,
+) -> bool fails { EvalError } {
+    let segment_opt = ruleset.segments.get_view(name)
+    if segment_opt.is_none() {
+        fail EvalError {
+            code: EvaluationErrorCode.ParseError
+            message: "unknown segment \"${name}\""
+        }
+    }
+    let segment = segment_opt ?? Segment {}
+    let key_opt = EvaluationContext.targeting_key(context)
+    if key_opt is .Some(key) {
+        if segment.excluded.contains(key) {
+            return false
+        }
+        if segment.included.contains(key) {
+            return true
+        }
+    }
+    if segment.conditions.is_empty() {
+        return false
+    }
+    for condition in segment.conditions {
+        let result = matches_attribute(condition, context)?
+        let passes = if condition.negate { !result } else { result }
+        if !passes {
+            return false
+        }
+    }
+    true
+}
+
+priv fn matches_attribute(
+    condition: Condition,
+    context: EvaluationContext,
+) -> bool fails { EvalError } {
+    if !is_known_operator(condition.op) {
+        fail EvalError {
+            code: EvaluationErrorCode.ParseError
+            message: "unknown operator \"${condition.op}\""
+        }
+    }
+    let attr_name: str = match condition.attribute {
+        .Some(a) => a.clone()
+        .None => ""
+    }
+    let actual_opt = EvaluationContext.get(context, attr_name)
+    if condition.op == "exists" {
+        if actual_opt is .Some(v) {
+            return !v.is_null()
+        }
+        return false
+    }
+    if actual_opt.is_none() {
+        return false
+    }
+    let actual = actual_opt ?? Value.from_null()
+    if actual.is_null() {
+        return false
+    }
+    // Array attributes (e.g. roles) match when any element matches.
+    let candidates: Vec<Value> = []
+    if actual.raw is .List { .. } {
+        let list = actual.as_list() ?? []
+        for item in list {
+            candidates.push(Value { raw: item.raw.clone() })
+        }
+    } else {
+        candidates.push(actual)
+    }
+    for candidate in candidates {
+        for expected in condition.values {
+            if compare_values(condition.op, candidate, expected)? {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compare_values(op: str, actual: Value, expected: Value) -> bool fails { EvalError } {
+    if op == "in" {
+        if value_strict_equals(actual, expected) {
+            return true
+        }
+        if actual.is_null() || Value.type_name(actual) == "array" || Value.type_name(actual) == "object" {
+            return false
+        }
+        return value_to_js_string(actual) == value_to_js_string(expected)
+    }
+    if op == "contains" {
+        if actual.as_str() is .Some(s) {
+            return s.contains(value_to_js_string(expected))
+        }
+        return false
+    }
+    if op == "startsWith" {
+        if actual.as_str() is .Some(s) {
+            return s.starts_with(value_to_js_string(expected))
+        }
+        return false
+    }
+    if op == "endsWith" {
+        if actual.as_str() is .Some(s) {
+            return s.ends_with(value_to_js_string(expected))
+        }
+        return false
+    }
+    if op == "matches" {
+        if actual.as_str() is .Some(s) {
+            if s.len() > MAX_MATCH_INPUT_LENGTH {
+                return false
+            }
+            let pattern = value_to_js_string(expected)
+            let unsafe = unsafe_regex_reason(pattern)
+            if unsafe is .Some(reason) {
+                fail EvalError {
+                    code: EvaluationErrorCode.ParseError
+                    message: "pattern ${std.json.encode(pattern)}: $reason"
+                }
+            }
+            let re = try { compile_regex(pattern)? } catch {
+                RegexError { .. } => return fail EvalError {
+                    code: EvaluationErrorCode.ParseError
+                    message: "pattern ${std.json.encode(pattern)}: invalid regular expression"
+                }
+            }
+            return re.is_match(s)
+        }
+        return false
+    }
+    if op == "gt" || op == "gte" || op == "lt" || op == "lte" {
+        let a_opt = to_number(actual)
+        let b_opt = to_number(expected)
+        if a_opt.is_none() || b_opt.is_none() {
+            return false
+        }
+        let a = a_opt ?? 0.0
+        let b = b_opt ?? 0.0
+        return ordered(op, a - b)
+    }
+    if op == "before" || op == "after" {
+        let a_opt = to_time(actual)
+        let b_opt = to_time(expected)
+        if a_opt.is_none() || b_opt.is_none() {
+            return false
+        }
+        let a = a_opt ?? 0.0
+        let b = b_opt ?? 0.0
+        if op == "before" {
+            return a < b
+        }
+        return a > b
+    }
+    if op == "semverEq" || op == "semverGt" || op == "semverGte" || op == "semverLt" || op == "semverLte" {
+        let a_str = value_to_js_string(actual)
+        let b_str = value_to_js_string(expected)
+        let diff_opt = compare_semver(a_str, b_str)
+        if diff_opt.is_none() {
+            return false
+        }
+        let diff = diff_opt ?? 0
+        if op == "semverEq" {
+            return diff == 0
+        }
+        let short = if op == "semverGt" {
+            "gt"
+        } else if op == "semverGte" {
+            "gte"
+        } else if op == "semverLt" {
+            "lt"
+        } else {
+            "lte"
+        }
+        return ordered(short, diff.to_f64())
+    }
+    if op == "exists" {
+        return true
+    }
+    false
+}
+
+priv fn ordered(op: str, diff: f64) -> bool {
+    if op == "gt" { return diff > 0.0 }
+    if op == "gte" { return diff >= 0.0 }
+    if op == "lt" { return diff < 0.0 }
+    diff <= 0.0
+}
+
+priv fn value_strict_equals(a: Value, b: Value) -> bool {
+    let ta = Value.type_name(a)
+    let tb = Value.type_name(b)
+    if ta != tb {
+        return false
+    }
+    if ta == "number" {
+        let x = Value.as_f64(a)
+        let y = Value.as_f64(b)
+        if x is .Some(xv) && y is .Some(yv) {
+            return xv == yv
+        }
+        return false
+    }
+    if ta == "null" {
+        return true
+    }
+    if ta == "array" || ta == "object" {
+        return false
+    }
+    a.raw == b.raw
+}
+
+/// JavaScript `String(value)` for scalar/array/object values.
+pub fn value_to_js_string(v: Value) -> str {
+    match v.raw {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Str { value } => value.clone()
+        .Number { value } => js_number_to_string(value.text)
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let item = items[i]
+                if item is .Null {
+                    parts.push("")
+                } else {
+                    parts.push(value_to_js_string(Value { raw: item.clone() }))
+                }
+            }
+            std.text.join(parts, ",")
+        }
+        .Object { .. } => "[object Object]"
+    }
+}
+
+priv fn js_number_to_string(text: str) -> str {
+    let n = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => return text.clone(),
+    }
+    if !std.f64.is_finite(n) {
+        return text.clone()
+    }
+    if n == 0.0 {
+        return "0"
+    }
+    if n >= -9_007_199_254_740_991.0 && n <= 9_007_199_254_740_991.0 {
+        if n.to_i64().to_f64() == n {
+            let out = ""
+            out.push_i64(n.to_i64())
+            return out
+        }
+    }
+    std.json.encode(n)
+}
+
+priv fn to_number(v: Value) -> Option<f64> {
+    if Value.type_name(v) == "number" {
+        return Value.as_f64(v)
+    }
+    if Value.type_name(v) == "string" {
+        let s = v.as_str() ?? ""
+        return js_parse_number(s)
+    }
+    Option.None
+}
+
+priv fn js_parse_number(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return Option.Some(0.0)
+    }
+    let n = try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    if std.f64.is_finite(n) { Option.Some(n) } else { Option.None }
+}
+
+priv fn to_time(v: Value) -> Option<f64> {
+    if Value.type_name(v) == "number" {
+        return Value.as_f64(v)
+    }
+    if Value.type_name(v) == "string" {
+        let s = v.as_str() ?? ""
+        return parse_js_date(s)
+    }
+    Option.None
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        return if is_leap_year(y) { 29 } else { 28 }
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 {
+        return 30
+    }
+    31
+}
+
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400
+    let yoe = yy - era * 400
+    let mp = m + (if m > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn digits_at(bytes: [u8], at: u64, count: u64) -> Option<u64> {
+    if at + count > bytes.len() {
+        return Option.None
+    }
+    let value: u64 = 0
+    for i in 0..count {
+        let c = bytes[at + i]
+        if c < '0' || c > '9' {
+            return Option.None
+        }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    Option.Some(value)
+}
+
+/// Parses an ISO-8601 date/datetime (UTC when no offset is given) into epoch milliseconds.
+pub fn parse_js_date(source: str) -> Option<f64> {
+    let s = source.trim()
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if n < 10 {
+        return Option.None
+    }
+    let year_opt = digits_at(bytes, 0, 4)
+    if year_opt.is_none() {
+        return Option.None
+    }
+    let year = (year_opt ?? 0).to_i64()
+    if bytes[4] != '-' || bytes[7] != '-' {
+        return Option.None
+    }
+    let month_opt = digits_at(bytes, 5, 2)
+    let day_opt = digits_at(bytes, 8, 2)
+    if month_opt.is_none() || day_opt.is_none() {
+        return Option.None
+    }
+    let month = (month_opt ?? 0).to_i64()
+    let day = (day_opt ?? 0).to_i64()
+    if month < 1 || month > 12 {
+        return Option.None
+    }
+    if day < 1 || day > days_in_month(year, month) {
+        return Option.None
+    }
+    let days = days_from_civil(year, month, day)
+    let mut_pos: u64 = 10
+    if mut_pos == n {
+        let ms = days * 86_400_000
+        return Option.Some(ms.to_f64())
+    }
+    let sep = bytes[mut_pos]
+    if sep != 'T' && sep != 't' && sep != ' ' {
+        return Option.None
+    }
+    mut_pos += 1
+    if mut_pos + 5 > n {
+        return Option.None
+    }
+    let hour_opt = digits_at(bytes, mut_pos, 2)
+    if hour_opt.is_none() || bytes[mut_pos + 2] != ':' {
+        return Option.None
+    }
+    mut_pos += 3
+    let minute_opt = digits_at(bytes, mut_pos, 2)
+    if minute_opt.is_none() {
+        return Option.None
+    }
+    mut_pos += 2
+    let hour = hour_opt ?? 0
+    let minute = minute_opt ?? 0
+    if hour > 23 || minute > 59 {
+        return Option.None
+    }
+    let second: u64 = 0
+    let millis: u64 = 0
+    if mut_pos < n && bytes[mut_pos] == ':' {
+        mut_pos += 1
+        let second_opt = digits_at(bytes, mut_pos, 2)
+        if second_opt.is_none() {
+            return Option.None
+        }
+        second = second_opt ?? 0
+        if second > 59 {
+            return Option.None
+        }
+        mut_pos += 2
+        if mut_pos < n && (bytes[mut_pos] == '.' || bytes[mut_pos] == ',') {
+            mut_pos += 1
+            let frac_start = mut_pos
+            let frac_value: u64 = 0
+            let frac_digits: u64 = 0
+            while mut_pos < n && bytes[mut_pos] >= '0' && bytes[mut_pos] <= '9' {
+                if frac_digits < 3 {
+                    frac_value = frac_value * 10 + (bytes[mut_pos] - '0').to_u64()
+                }
+                frac_digits += 1
+                mut_pos += 1
+            }
+            if mut_pos == frac_start {
+                return Option.None
+            }
+            let millis_val = frac_value
+            let fd = frac_digits
+            while fd < 3 {
+                millis_val *= 10
+                fd += 1
+            }
+            millis = millis_val
+        }
+    }
+    let offset_minutes: i64 = 0
+    if mut_pos < n {
+        let tz = bytes[mut_pos]
+        if tz == 'Z' || tz == 'z' {
+            mut_pos += 1
+        } else if tz == '+' || tz == '-' {
+            mut_pos += 1
+            let off_h_opt = digits_at(bytes, mut_pos, 2)
+            if off_h_opt.is_none() {
+                return Option.None
+            }
+            let off_h = (off_h_opt ?? 0).to_i64()
+            mut_pos += 2
+            if mut_pos < n && bytes[mut_pos] == ':' {
+                mut_pos += 1
+            }
+            let off_m_opt = digits_at(bytes, mut_pos, 2)
+            if off_m_opt.is_none() {
+                return Option.None
+            }
+            let off_m = (off_m_opt ?? 0).to_i64()
+            mut_pos += 2
+            if off_h > 23 || off_m > 59 {
+                return Option.None
+            }
+            let total = off_h * 60 + off_m
+            offset_minutes = if tz == '+' { total } else { 0 - total }
+        } else {
+            return Option.None
+        }
+    }
+    if mut_pos != n {
+        return Option.None
+    }
+    let total_ms = days * 86_400_000
+        + hour.to_i64() * 3_600_000
+        + minute.to_i64() * 60_000
+        + second.to_i64() * 1000
+        + millis.to_i64()
+        - offset_minutes * 60_000
+    Option.Some(total_ms.to_f64())
+}
+
+/// Parses a semver version at `start`: returns (value, next position) or (None, start).
+priv fn parse_semver_uint(bytes: [u8], start: u64) -> (Option<u64>, u64) {
+    let pos = start
+    let value: u64 = 0
+    while pos < bytes.len() && bytes[pos] >= '0' && bytes[pos] <= '9' {
+        let digit = (bytes[pos] - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return (Option.None, start)
+        }
+        value = value * 10 + digit
+        pos += 1
+    }
+    if pos == start {
+        return (Option.None, start)
+    }
+    (Option.Some(value), pos)
+}
+
+priv fn parse_semver(text: str) -> Option<SemverVersion> {
+    let s = text.trim()
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let mut_pos: u64 = 0
+    if mut_pos < n && bytes[mut_pos] == 'v' {
+        mut_pos += 1
+    }
+    let major_res = parse_semver_uint(bytes, mut_pos)
+    let major_opt = major_res.0
+    if major_opt.is_none() {
+        return Option.None
+    }
+    mut_pos = major_res.1
+    if mut_pos >= n || bytes[mut_pos] != '.' {
+        return Option.None
+    }
+    mut_pos += 1
+    let minor_res = parse_semver_uint(bytes, mut_pos)
+    let minor_opt = minor_res.0
+    if minor_opt.is_none() {
+        return Option.None
+    }
+    mut_pos = minor_res.1
+    if mut_pos >= n || bytes[mut_pos] != '.' {
+        return Option.None
+    }
+    mut_pos += 1
+    let patch_res = parse_semver_uint(bytes, mut_pos)
+    let patch_opt = patch_res.0
+    if patch_opt.is_none() {
+        return Option.None
+    }
+    mut_pos = patch_res.1
+    let pre: Option<Vec<str>> = Option.None
+    if mut_pos < n && bytes[mut_pos] == '-' {
+        mut_pos += 1
+        let start = mut_pos
+        while mut_pos < n && bytes[mut_pos] != '+' {
+            let c = bytes[mut_pos]
+            if !regex_is_alnum(c) && c != '.' && c != '-' {
+                return Option.None
+            }
+            mut_pos += 1
+        }
+        if mut_pos == start {
+            return Option.None
+        }
+        let pre_str: str = std.text.from_utf8_slice(bytes[start..mut_pos]) ?? ""
+        pre = Option.Some(pre_str.split("."))
+    }
+    if mut_pos < n && bytes[mut_pos] == '+' {
+        mut_pos += 1
+        let start = mut_pos
+        while mut_pos < n {
+            let c = bytes[mut_pos]
+            if !regex_is_alnum(c) && c != '.' && c != '-' {
+                return Option.None
+            }
+            mut_pos += 1
+        }
+        if mut_pos == start {
+            return Option.None
+        }
+    }
+    if mut_pos != n {
+        return Option.None
+    }
+    Option.Some(SemverVersion {
+        major: major_opt ?? 0
+        minor: minor_opt ?? 0
+        patch: patch_opt ?? 0
+        pre
+    })
+}
+
+priv fn all_digits_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compare_numeric_strings(a: str, b: str) -> i32 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let ai: u64 = 0
+    while ai < ab.len() && ab[ai] == '0' {
+        ai += 1
+    }
+    let bi: u64 = 0
+    while bi < bb.len() && bb[bi] == '0' {
+        bi += 1
+    }
+    let alen = ab.len() - ai
+    let blen = bb.len() - bi
+    if alen < blen {
+        return -1
+    }
+    if alen > blen {
+        return 1
+    }
+    for i in 0..alen {
+        let ca = ab[ai + i]
+        let cb = bb[bi + i]
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+    }
+    0
+}
+
+/// Semver precedence (build metadata ignored). None when either side is not semver.
+pub fn compare_semver(a: str, b: str) -> Option<i32> {
+    let xa_opt = parse_semver(a)
+    let xb_opt = parse_semver(b)
+    if xa_opt.is_none() || xb_opt.is_none() {
+        return Option.None
+    }
+    let xa = xa_opt ?? SemverVersion { major: 0, minor: 0, patch: 0, pre: .None }
+    let xb = xb_opt ?? SemverVersion { major: 0, minor: 0, patch: 0, pre: .None }
+    if xa.major != xb.major {
+        return Option.Some(if xa.major < xb.major { -1 } else { 1 })
+    }
+    if xa.minor != xb.minor {
+        return Option.Some(if xa.minor < xb.minor { -1 } else { 1 })
+    }
+    if xa.patch != xb.patch {
+        return Option.Some(if xa.patch < xb.patch { -1 } else { 1 })
+    }
+    let pa = xa.pre
+    let pb = xb.pre
+    let a_has = pa.is_some()
+    let b_has = pb.is_some()
+    if !a_has && !b_has {
+        return Option.Some(0)
+    }
+    if !a_has {
+        return Option.Some(1)
+    }
+    if !b_has {
+        return Option.Some(-1)
+    }
+    let ia: Vec<str> = match move pa {
+        .Some(v) => v
+        .None => []
+    }
+    let ib: Vec<str> = match move pb {
+        .Some(v) => v
+        .None => []
+    }
+    let max_len = if ia.len() > ib.len() { ia.len() } else { ib.len() }
+    for i in 0..max_len {
+        if i >= ia.len() {
+            return Option.Some(-1)
+        }
+        if i >= ib.len() {
+            return Option.Some(1)
+        }
+        let sa = ia[i].clone()
+        let sb = ib[i].clone()
+        let na = all_digits_str(sa)
+        let nb = all_digits_str(sb)
+        if na && nb {
+            let c = compare_numeric_strings(sa, sb)
+            if c != 0 {
+                return Option.Some(c)
+            }
+        } else if na != nb {
+            return Option.Some(if na { -1 } else { 1 })
+        } else if sa != sb {
+            return Option.Some(if sa < sb { -1 } else { 1 })
+        }
+    }
+    Option.Some(0)
+}

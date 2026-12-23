@@ -1,0 +1,845 @@
+namespace artery.context
+
+/// Stable reference to a principal: `{ type, id }`, never the full user object.
+@derive(Eq, Show)
+pub struct UserRef {
+    pub type: str
+    pub id: str
+}
+
+/// The salient parts of an incoming W3C `traceparent`, captured so a re-emitted
+/// `traceparent` can faithfully continue the upstream trace.
+@derive(Eq, Show)
+pub struct ParsedTraceparent {
+    /// The 32-hex trace id.
+    pub trace_id: str
+    /// The 16-hex upstream span id, propagated as our re-emitted parent id.
+    pub parent_id: Option<str> = .None
+    /// The 2-hex W3C trace-flags byte (e.g. `01` sampled, `00` not sampled).
+    pub flags: Option<str> = .None
+}
+
+/// Per-request context store. Mirrors the TypeScript `ContextStore`: the
+/// parsed upstream `traceparent` is process-local and never part of the
+/// serialized carrier.
+@derive(Eq, Show)
+pub struct Context {
+    pub trace_id: str
+    pub request_id: Option<str> = .None
+    pub tenant_id: Option<str> = .None
+    pub user_ref: Option<UserRef> = .None
+    pub traceparent: Option<ParsedTraceparent> = .None
+}
+
+/// Plain, serializable snapshot safe to send across a process / queue
+/// boundary: trace id, optional tenant id and optional user ref.
+@derive(Eq, Show)
+pub struct ContextCarrier {
+    pub trace_id: str
+    pub tenant_id: Option<str> = .None
+    pub user_ref: Option<UserRef> = .None
+}
+
+/// Fields exposed to diagnostics / telemetry consumers: the active trace id
+/// plus the context snapshot's optional request, tenant and user fields.
+@derive(Eq, Show)
+pub struct DiagnosticsFields {
+    pub trace_id: str
+    pub request_id: Option<str> = .None
+    pub tenant_id: Option<str> = .None
+    pub user_ref: Option<UserRef> = .None
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic ids
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn splitmix64(state: u64) -> u64 {
+    let z: u64 = state + 0x9e3779b97f4a7c15
+    let z2: u64 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    let z3: u64 = (z2 ^ (z2 >> 27)) * 0x94d049bb133111eb
+    z3 ^ (z3 >> 31)
+}
+
+/// A deterministic 16-byte (32 lowercase hex char) W3C trace id derived from
+/// `seed`. The same seed always yields the same valid, non-zero trace id.
+pub fn random_trace_id(seed: u64) -> str {
+    let first: u64 = splitmix64(seed)
+    let second: u64 = splitmix64(first ^ 0xd1b54a32d192ed03)
+    let second_safe: u64 = if first == 0 && second == 0 { 1 } else { second }
+    let out: str = ""
+    std.text.push_hex_u64(mut out, first, 16u64)
+    std.text.push_hex_u64(mut out, second_safe, 16u64)
+    out
+}
+
+/// A deterministic 8-byte (16 lowercase hex char) W3C span id derived from
+/// `seed`. Never all-zero.
+pub fn random_span_id(seed: u64) -> str {
+    let mixed: u64 = splitmix64(seed ^ 0x94d049bb133111eb)
+    let safe: u64 = if mixed == 0 { 1 } else { mixed }
+    let out: str = ""
+    std.text.push_hex_u64(mut out, safe, 16u64)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// W3C traceparent
+// ---------------------------------------------------------------------------
+
+priv fn is_lower_hex(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parse a W3C `traceparent` header value into its trace id, parent span id and
+/// trace flags. Returns `None` when the value is missing, malformed, or carries
+/// an all-zero trace id or span id. Version handling matches the TypeScript
+/// source: any two lowercase hex digits are accepted, with exactly four
+/// dash-delimited segments.
+pub fn parse_traceparent(raw: str) -> Option<ParsedTraceparent> {
+    let trimmed: str = raw.trim()
+    let parts: Vec<str> = trimmed.split("-")
+    if parts.len() != 4 { return .None }
+    let version: str = parts[0].clone()
+    let trace_id: str = parts[1].clone()
+    let parent_id: str = parts[2].clone()
+    let flags: str = parts[3].clone()
+    if version.len() != 2 || !is_lower_hex(version) { return .None }
+    if trace_id.len() != 32 || !is_lower_hex(trace_id) { return .None }
+    if parent_id.len() != 16 || !is_lower_hex(parent_id) { return .None }
+    if flags.len() != 2 || !is_lower_hex(flags) { return .None }
+    if trace_id == "00000000000000000000000000000000" { return .None }
+    if parent_id == "0000000000000000" { return .None }
+    .Some(ParsedTraceparent {
+        trace_id,
+        parent_id: .Some(parent_id),
+        flags: .Some(flags),
+    })
+}
+
+/// Extract the 32-hex trace id from a `traceparent` header value. Returns
+/// `None` when the header is missing or invalid.
+pub fn extract_traceparent(raw: str) -> Option<str> {
+    match parse_traceparent(raw) {
+        .Some(parsed) => .Some(parsed.trace_id.clone()),
+        .None => .None,
+    }
+}
+
+/// Whether the W3C trace-flags byte marks the trace as sampled (least
+/// significant bit of the flags byte).
+pub fn ParsedTraceparent.sampled(tp: ParsedTraceparent) -> bool {
+    match tp.flags {
+        .Some(value) => {
+            if value.len() != 2 || !is_lower_hex(value) { return false }
+            let last: u8 = value.byte(1)
+            let nibble: u8 = if last >= '0' && last <= '9' {
+                last - '0'
+            } else {
+                last - 'a' + 10u8
+            }
+            nibble & 1u8 == 1u8
+        }
+        .None => false,
+    }
+}
+
+/// Format a W3C `traceparent` header value (`00-<trace-id>-<parent-id>-<flags>`).
+pub fn format_traceparent(trace_id: str, parent_id: str, flags: str) -> str {
+    "00-$trace_id-$parent_id-$flags"
+}
+
+/// Wrap a trace id back into a `traceparent` header value. With `upstream`,
+/// the upstream parent span id and flags are preserved verbatim; without it, a
+/// deterministic nonzero parent span id is minted from `seed` and flags default
+/// to `01` (sampled).
+pub fn to_traceparent(trace_id: str, upstream: Option<ParsedTraceparent>, seed: u64) -> str {
+    match upstream {
+        .Some(tp) => {
+            let parent_id: str = match tp.parent_id {
+                .Some(id) => id.clone(),
+                .None => random_span_id(seed),
+            }
+            let flags: str = match tp.flags {
+                .Some(value) => value.clone(),
+                .None => "01",
+            }
+            format_traceparent(trace_id, parent_id, flags)
+        }
+        .None => format_traceparent(trace_id, random_span_id(seed), "01"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W3C baggage codec and user-ref tokens
+// ---------------------------------------------------------------------------
+
+/// How a context field maps onto a baggage key.
+@derive(Eq, Show)
+pub enum BaggageKey {
+    /// Use the default key (`tenantId` / `userRef`).
+    Default
+    /// Use a custom key.
+    Custom(str)
+    /// Never propagate this field over baggage.
+    Disabled
+}
+
+/// Baggage key mapping configuration.
+@derive(Eq, Show)
+pub struct BaggageKeyMap {
+    pub tenant_id: BaggageKey = BaggageKey.Default
+    pub user_ref: BaggageKey = BaggageKey.Default
+}
+
+pub fn BaggageKeyMap.default() -> BaggageKeyMap {
+    BaggageKeyMap { tenant_id: .Default, user_ref: .Default }
+}
+
+pub fn BaggageKeyMap.with_tenant_id(move map: BaggageKeyMap, key: BaggageKey) -> BaggageKeyMap {
+    BaggageKeyMap { tenant_id: key.clone(), ..map }
+}
+
+pub fn BaggageKeyMap.with_user_ref(move map: BaggageKeyMap, key: BaggageKey) -> BaggageKeyMap {
+    BaggageKeyMap { user_ref: key.clone(), ..map }
+}
+
+/// The resolved baggage keys (`None` disables a field).
+@derive(Eq, Show)
+pub struct ResolvedBaggageKeys {
+    pub tenant_id: Option<str>
+    pub user_ref: Option<str>
+}
+
+priv fn resolve_key(key: BaggageKey, default: str) -> Option<str> {
+    match key {
+        .Default => .Some(default.clone()),
+        .Custom(chosen) => .Some(chosen.clone()),
+        .Disabled => .None,
+    }
+}
+
+/// Apply defaults to a baggage key map.
+pub fn resolve_baggage_keys(map: BaggageKeyMap) -> ResolvedBaggageKeys {
+    ResolvedBaggageKeys {
+        tenant_id: resolve_key(map.tenant_id, "tenantId"),
+        user_ref: resolve_key(map.user_ref, "userRef"),
+    }
+}
+
+priv fn is_uri_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '!'
+        || b == '~'
+        || b == '*'
+        || b == '\''
+        || b == '('
+        || b == ')'
+}
+
+/// Percent-encode a value like JavaScript's `encodeURIComponent`: UTF-8 bytes
+/// outside the unreserved set are written as uppercase `%XX`.
+pub fn percent_encode(value: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if is_uri_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            let high: u64 = (b >> 4).to_u64()
+            let low: u64 = (b & 15).to_u64()
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper(high))
+            out.push_byte(std.enc.hex_digit_upper(low))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Percent-decode a value like JavaScript's `decodeURIComponent`, except that
+/// it never fails: malformed percent-encoding or invalid UTF-8 returns the raw
+/// input unchanged.
+pub fn percent_decode(value: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if b == '%' {
+            if i + 2 >= value.len() {
+                return value.clone()
+            }
+            let high: Option<u8> = hex_value(value.byte(i + 1))
+            let low: Option<u8> = hex_value(value.byte(i + 2))
+            let .Some(h) = high else { return value.clone() }
+            let .Some(l) = low else { return value.clone() }
+            buf.push_byte((h << 4) | l)
+            i += 3
+        } else {
+            buf.push_byte(b)
+            i += 1
+        }
+    }
+    buf.to_str() ?? value.clone()
+}
+
+/// Encode a flat `key -> value` map into a W3C `baggage` header value. Keys
+/// pass through verbatim; values are percent-encoded. Returns `""` when empty.
+pub fn encode_baggage(entries: Map<str, str>) -> str {
+    let out: str = ""
+    let keys: [str] = entries.keys_view()
+    for i in 0..keys.len() {
+        let key: view str = keys[i]
+        match entries.get_view(key) {
+            .Some(value) => {
+                if out.len() > 0 { out.push(",") }
+                out.push(key)
+                out.push("=")
+                out.push(percent_encode(value))
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Decode a W3C `baggage` header value into a flat `key -> value` map.
+/// Tolerant by design: empty members, stray commas, surrounding whitespace,
+/// members without `=`, and empty keys are skipped; `;`-delimited properties
+/// are stripped; invalid percent-encoding is kept raw.
+pub fn decode_baggage(header: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if header.is_empty() { return out }
+    let members: Vec<str> = header.split(",")
+    for i in 0..members.len() {
+        let trimmed: str = members[i].trim()
+        if trimmed.is_empty() { continue }
+        let eq: u64 = trimmed.find("=") ?? 0
+        if eq == 0 { continue }
+        let key: str = trimmed[0..eq].trim()
+        if key.is_empty() { continue }
+        let rest: view str = trimmed[eq + 1..]
+        let semi: u64 = rest.find(";") ?? rest.len()
+        let raw_value: view str = rest[0..semi]
+        let value: str = raw_value.trim()
+        out.insert(key, percent_decode(value))
+    }
+    out
+}
+
+/// Optional-header variant of [[decode_baggage]].
+pub fn decode_baggage_opt(header: Option<str>) -> Map<str, str> {
+    match header {
+        .Some(raw) => decode_baggage(raw),
+        .None => Map.new(),
+    }
+}
+
+/// Encode a [[UserRef]] as a compact `type:id` token. The first colon
+/// separates type from id; ids may contain colons.
+pub fn encode_user_ref(user_ref: UserRef) -> str {
+    "${user_ref.type}:${user_ref.id}"
+}
+
+/// Parse a `type:id` token back into a [[UserRef]]. A colon-less token is
+/// treated as the id with default type `"user"`; an empty token returns `None`.
+pub fn decode_user_ref(token: str) -> Option<UserRef> {
+    if token.is_empty() { return .None }
+    if !token.contains(":") {
+        return .Some(UserRef { type: "user", id: token.clone() })
+    }
+    let colon: u64 = token.find(":") ?? 0
+    let raw_kind: view str = token[0..colon]
+    let raw_id: view str = token[colon + 1..]
+    let kind: str = raw_kind.to_owned()
+    let id: str = raw_id.to_owned()
+    .Some(UserRef { type: kind, id })
+}
+
+// ---------------------------------------------------------------------------
+// Context builders, setters, trace id invariant
+// ---------------------------------------------------------------------------
+
+/// Create a context with the given trace id.
+pub fn Context.new(trace_id: str) -> Context {
+    Context { trace_id: trace_id.clone() }
+}
+
+/// Ensure the context has a non-empty trace id, synthesizing a deterministic
+/// valid one from `seed` when it is missing or empty (`ensureTraceId`).
+pub fn ensure_trace_id(move cx: Context, seed: u64) -> Context {
+    if cx.trace_id.is_empty() {
+        let fresh: str = random_trace_id(seed)
+        Context { trace_id: fresh, ..cx }
+    } else {
+        cx
+    }
+}
+
+/// Pure request-start binding mirroring `ContextMiddleware`: parse the optional
+/// upstream W3C `traceparent` header, seed the trace id from it when valid or
+/// deterministically from `seed`, stamp the optional request id, and keep the
+/// parsed upstream so downstream `to_traceparent` can continue the trace.
+pub fn bind_request_context(traceparent: Option<str>, request_id: Option<str>, seed: u64) -> Context {
+    bind_request_context_with_initial(traceparent, request_id, Context { trace_id: "" }, seed)
+}
+
+/// Pure request-start binding with pre-populated `initial` fields (the
+/// counterpart of the middleware's `initialize()` hook). The resolved trace id
+/// and the dedicated `request_id` win over anything in `initial`; when
+/// `request_id` is absent the initial request id survives, matching the
+/// TypeScript middleware's merge order. A valid upstream `traceparent` always
+/// replaces the initial upstream because it also seeds the trace id.
+pub fn bind_request_context_with_initial(
+    traceparent: Option<str>,
+    request_id: Option<str>,
+    initial: Context,
+    seed: u64,
+) -> Context {
+    let upstream: Option<ParsedTraceparent> = match traceparent {
+        .Some(raw) => parse_traceparent(raw),
+        .None => .None,
+    }
+    let trace_id: str = match upstream.clone() {
+        .Some(parsed) => parsed.trace_id.clone(),
+        .None => random_trace_id(seed),
+    }
+    let baseline: Context = Context {
+        trace_id,
+        request_id: initial.request_id.clone(),
+        tenant_id: initial.tenant_id.clone(),
+        user_ref: initial.user_ref.clone(),
+        traceparent: initial.traceparent.clone(),
+    }
+    let stamped: Context = match request_id {
+        .Some(rid) => baseline.stamp_request_id(rid),
+        .None => baseline,
+    }
+    match upstream {
+        .Some(parsed) => stamped.stamp_traceparent(parsed),
+        .None => stamped,
+    }
+}
+
+/// Builder: return a copy with `request_id` stamped.
+pub fn Context.stamp_request_id(move cx: Context, request_id: str) -> Context {
+    Context { request_id: .Some(request_id.clone()), ..cx }
+}
+
+/// Builder: return a copy with `tenant_id` stamped.
+pub fn Context.stamp_tenant_id(move cx: Context, tenant_id: str) -> Context {
+    Context { tenant_id: .Some(tenant_id.clone()), ..cx }
+}
+
+/// Builder: return a copy with `user_ref` stamped.
+pub fn Context.stamp_user_ref(move cx: Context, user_ref: UserRef) -> Context {
+    Context { user_ref: .Some(user_ref.clone()), ..cx }
+}
+
+/// Builder: return a copy with the parsed upstream `traceparent` stamped.
+pub fn Context.stamp_traceparent(move cx: Context, traceparent: ParsedTraceparent) -> Context {
+    Context { traceparent: .Some(traceparent.clone()), ..cx }
+}
+
+/// Setter: mutate `request_id` in place.
+pub fn Context.set_request_id(mut cx: Context, request_id: str) {
+    cx.request_id = .Some(request_id.clone())
+}
+
+/// Setter: mutate `tenant_id` in place.
+pub fn Context.set_tenant_id(mut cx: Context, tenant_id: str) {
+    cx.tenant_id = .Some(tenant_id.clone())
+}
+
+/// Setter: mutate `user_ref` in place.
+pub fn Context.set_user_ref(mut cx: Context, user_ref: UserRef) {
+    cx.user_ref = .Some(user_ref.clone())
+}
+
+/// Setter: mutate the parsed upstream `traceparent` in place.
+pub fn Context.set_traceparent(mut cx: Context, traceparent: ParsedTraceparent) {
+    cx.traceparent = .Some(traceparent.clone())
+}
+
+pub fn Context.clear_request_id(mut cx: Context) {
+    cx.request_id = .None
+}
+
+pub fn Context.clear_tenant_id(mut cx: Context) {
+    cx.tenant_id = .None
+}
+
+pub fn Context.clear_user_ref(mut cx: Context) {
+    cx.user_ref = .None
+}
+
+pub fn Context.clear_traceparent(mut cx: Context) {
+    cx.traceparent = .None
+}
+
+/// Whether the context's upstream traceparent marks the trace sampled (true
+/// when there is no upstream traceparent, matching the default `01` flags).
+pub fn Context.sampled(cx: Context) -> bool {
+    match cx.traceparent {
+        .Some(tp) => tp.sampled(),
+        .None => true,
+    }
+}
+
+/// Wrap this context's trace id into a downstream `traceparent`, continuing the
+/// upstream parent span id / flags when one was captured.
+pub fn Context.to_traceparent_header(cx: Context, seed: u64) -> str {
+    to_traceparent(cx.trace_id, cx.traceparent, seed)
+}
+
+// ---------------------------------------------------------------------------
+// Carrier serialize / deserialize (plain JSON string)
+// ---------------------------------------------------------------------------
+
+/// Snapshot a context into the default cross-boundary carrier
+/// (`traceId`, `tenantId`, `userRef`). `request_id` and `traceparent` are
+/// process-local and intentionally excluded.
+pub fn Context.to_carrier(cx: Context) -> ContextCarrier {
+    ContextCarrier {
+        trace_id: cx.trace_id.clone(),
+        tenant_id: cx.tenant_id.clone(),
+        user_ref: cx.user_ref.clone(),
+    }
+}
+
+/// Re-hydrate a context from a carrier, enforcing the trace-id invariant.
+pub fn Context.from_carrier(carrier: ContextCarrier, seed: u64) -> Context {
+    let cx: Context = Context {
+        trace_id: carrier.trace_id.clone(),
+        tenant_id: carrier.tenant_id.clone(),
+        user_ref: carrier.user_ref.clone(),
+    }
+    ensure_trace_id(cx, seed)
+}
+
+/// Snapshot the fields diagnostics/telemetry consumers read from a context.
+pub fn Context.diagnostics_fields(cx: Context) -> DiagnosticsFields {
+    DiagnosticsFields {
+        trace_id: cx.trace_id.clone(),
+        request_id: cx.request_id.clone(),
+        tenant_id: cx.tenant_id.clone(),
+        user_ref: cx.user_ref.clone(),
+    }
+}
+
+/// Serialize a carrier to a plain JSON string.
+pub fn ContextCarrier.to_json(carrier: ContextCarrier) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("traceId", carrier.trace_id)
+    if carrier.tenant_id is .Some(tenant) {
+        w.field_str("tenantId", tenant)
+    }
+    if carrier.user_ref is .Some(user) {
+        w.key("userRef")
+        w.begin_object()
+        w.field_str("type", user.type)
+        w.field_str("id", user.id)
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn json_str_field(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    match c.get_field(key)? {
+        .Some(value) => {
+            if value.kind()? is .Str {
+                .Some(value.as_str()?)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn json_alias_str(c: std.json.Cursor, primary: str, fallback: str) -> Option<str> fails { std.json.Bad } {
+    match json_str_field(c, primary)? {
+        .Some(value) => .Some(value),
+        .None => json_str_field(c, fallback)?,
+    }
+}
+
+priv fn parse_user_ref_json(value: std.json.Cursor) -> Option<UserRef> fails { std.json.Bad } {
+    if !(value.kind()? is .Object) { return .None }
+    let kind: Option<str> = match json_str_field(value, "type")? {
+        .Some(v) => .Some(v),
+        .None => json_str_field(value, "kind")?,
+    }
+    let raw_id: Option<str> = json_str_field(value, "id")?
+    let .Some(kind_name) = kind else { return .None }
+    match raw_id {
+        .Some(id) => .Some(UserRef { type: kind_name, id }),
+        .None => .None,
+    }
+}
+
+/// Parse a JSON carrier from [[ContextCarrier.to_json]]. Tolerant of camelCase
+/// and snake_case keys; returns `None` for malformed JSON or a non-object root.
+pub fn ContextCarrier.from_json(text: str) -> Option<ContextCarrier> {
+    let parsed: Option<ContextCarrier> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(text)
+        if !(root.kind()? is .Object) { return .None }
+        let trace_id: str = match json_alias_str(root, "traceId", "trace_id")? {
+            .Some(value) => value,
+            .None => "",
+        }
+        let tenant_id: Option<str> = match json_alias_str(root, "tenantId", "tenant_id")? {
+            .Some(value) => .Some(value),
+            .None => .None,
+        }
+        let user_cursor: Option<std.json.Cursor> = match root.get_field("userRef")? {
+            .Some(v) => .Some(v),
+            .None => root.get_field("user_ref")?,
+        }
+        let user_ref: Option<UserRef> = match user_cursor {
+            .Some(c) => parse_user_ref_json(c)?,
+            .None => .None,
+        }
+        .Some(ContextCarrier {
+            trace_id,
+            tenant_id,
+            user_ref,
+        })
+    } catch { std.json.Bad { .. } => .None }
+    parsed
+}
+
+/// Serialize a [[Context]] into the default JSON carrier string (excluding
+/// `request_id` and `traceparent`).
+pub fn Context.serialize(cx: Context) -> str {
+    ContextCarrier.to_json(Context.to_carrier(cx))
+}
+
+/// Re-hydrate a [[Context]] from a JSON carrier string. A missing or empty
+/// `traceId` (or malformed JSON) synthesizes a valid deterministic trace id
+/// from `seed` instead of propagating an empty id.
+pub fn Context.deserialize(text: str, seed: u64) -> Context {
+    match ContextCarrier.from_json(text) {
+        .Some(carrier) => Context.from_carrier(carrier, seed),
+        .None => Context { trace_id: random_trace_id(seed) },
+    }
+}
+
+/// Optional-carrier variant: `None` mirrors the TypeScript behaviour of
+/// running with no carrier, while `Some(text)` re-hydrates as [[Context.deserialize]].
+pub fn Context.deserialize_opt(text: Option<str>, seed: u64) -> Option<Context> {
+    match text {
+        .Some(raw) => .Some(Context.deserialize(raw, seed)),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Baggage mapping on Context
+// ---------------------------------------------------------------------------
+
+/// Build a W3C `baggage` header value from a context using `keys`. Returns
+/// `None` when no mappable field is present. `userRef` travels as a compact
+/// `type:id` token, percent-encoded by the baggage codec.
+pub fn Context.to_baggage(cx: Context, keys: BaggageKeyMap) -> Option<str> {
+    let resolved: ResolvedBaggageKeys = resolve_baggage_keys(keys)
+    let entries: Map<str, str> = Map.new()
+    match resolved.tenant_id {
+        .Some(key) => {
+            if cx.tenant_id is .Some(tenant) {
+                entries.insert(key, tenant.clone())
+            }
+        }
+        .None => {}
+    }
+    match resolved.user_ref {
+        .Some(key) => {
+            if cx.user_ref is .Some(user) {
+                entries.insert(key, encode_user_ref(user))
+            }
+        }
+        .None => {}
+    }
+    let header: str = encode_baggage(entries)
+    if header.is_empty() { .None } else { .Some(header) }
+}
+
+/// [[Context.to_baggage]] with the default key mapping (`tenantId`, `userRef`).
+pub fn Context.to_baggage_default(cx: Context) -> Option<str> {
+    Context.to_baggage(cx, BaggageKeyMap.default())
+}
+
+/// Re-hydrate a context from a W3C `baggage` header value. Baggage carries no
+/// trace id: it is seeded from `traceparent` (when supplied and valid) else a
+/// deterministic fresh id from `seed`, mirroring the middleware.
+pub fn Context.from_baggage(
+    header: str,
+    keys: BaggageKeyMap,
+    traceparent: Option<str>,
+    seed: u64,
+) -> Context {
+    let resolved: ResolvedBaggageKeys = resolve_baggage_keys(keys)
+    let decoded: Map<str, str> = decode_baggage(header)
+    let parsed_upstream: Option<ParsedTraceparent> = match traceparent {
+        .Some(raw) => parse_traceparent(raw),
+        .None => .None,
+    }
+    let trace_id: str = match parsed_upstream {
+        .Some(parsed) => parsed.trace_id,
+        .None => random_trace_id(seed),
+    }
+    let cx: Context = Context { trace_id }
+    let next: Context = match resolved.tenant_id {
+        .Some(key) => match decoded.get_cloned(key) {
+            .Some(tenant) => cx.stamp_tenant_id(tenant),
+            .None => cx,
+        },
+        .None => cx,
+    }
+    let final_cx: Context = match resolved.user_ref {
+        .Some(key) => match decoded.get_cloned(key) {
+            .Some(token) => match decode_user_ref(token) {
+                .Some(user) => next.stamp_user_ref(user),
+                .None => next,
+            },
+            .None => next,
+        },
+        .None => next,
+    }
+    final_cx
+}
+
+/// [[Context.from_baggage]] with the default key mapping.
+pub fn Context.from_baggage_default(header: str, traceparent: Option<str>, seed: u64) -> Context {
+    Context.from_baggage(header, BaggageKeyMap.default(), traceparent, seed)
+}
+
+// ---------------------------------------------------------------------------
+// Scoped current context: lexical Scope service + callback run_with
+// ---------------------------------------------------------------------------
+
+/// Lexically-scoped current context service. Blood has no ambient
+/// AsyncLocalStorage; provide `Scope.With(context)` around the code that should
+/// see a context (or `Scope.Empty` where reading outside a context returns
+/// `None`). Layers are installed with `provide { Scope.With(cx) } { ... }`.
+pub service Scope {
+    fn get() -> Option<Context>;
+    fn trace_id() -> Option<str>;
+    fn request_id() -> Option<str>;
+    fn tenant_id() -> Option<str>;
+    fn user_ref() -> Option<UserRef>;
+    fn set_request_id(request_id: str) -> ();
+    fn set_tenant_id(tenant_id: str) -> ();
+    fn set_user_ref(user_ref: UserRef) -> ();
+    fn clear_request_id() -> ();
+    fn clear_user_ref() -> ();
+    fn serialize() -> Option<str>;
+    fn to_baggage(keys: BaggageKeyMap) -> Option<str>;
+    fn to_traceparent(seed: u64) -> Option<str>;
+    fn diagnostics_fields() -> Option<DiagnosticsFields>;
+}
+
+priv fn new_scope_state(move context: Context) -> std.sync.Mutex<Context> {
+    std.sync.Mutex.new<Context>(move context)
+}
+
+/// Scoped layer backed by one mutable context. Mutations through the `Scope`
+/// service write into this layer's store for the lifetime of the `provide`
+/// block; nested scopes shadow outer ones.
+pub layer Scope.With(move context: Context): Scope {
+    let state: std.sync.Mutex<Context> = new_scope_state(context)
+
+    fn get() -> Option<Context> {
+        state.with { cx => .Some(cx.clone()) }
+    }
+    fn trace_id() -> Option<str> {
+        state.with { cx => .Some(cx.trace_id.clone()) }
+    }
+    fn request_id() -> Option<str> {
+        state.with { cx => cx.request_id.clone() }
+    }
+    fn tenant_id() -> Option<str> {
+        state.with { cx => cx.tenant_id.clone() }
+    }
+    fn user_ref() -> Option<UserRef> {
+        state.with { cx => cx.user_ref.clone() }
+    }
+    fn set_request_id(request_id: str) -> () {
+        state.with { mut cx => cx.set_request_id(request_id) }
+    }
+    fn set_tenant_id(tenant_id: str) -> () {
+        state.with { mut cx => cx.set_tenant_id(tenant_id) }
+    }
+    fn set_user_ref(user_ref: UserRef) -> () {
+        state.with { mut cx => cx.set_user_ref(user_ref) }
+    }
+    fn clear_request_id() -> () {
+        state.with { mut cx => cx.clear_request_id() }
+    }
+    fn clear_user_ref() -> () {
+        state.with { mut cx => cx.clear_user_ref() }
+    }
+    fn serialize() -> Option<str> {
+        state.with { cx => .Some(Context.serialize(cx)) }
+    }
+    fn to_baggage(keys: BaggageKeyMap) -> Option<str> {
+        state.with { cx => Context.to_baggage(cx, keys.clone()) }
+    }
+    fn to_traceparent(seed: u64) -> Option<str> {
+        state.with { cx => .Some(Context.to_traceparent_header(cx, seed)) }
+    }
+    fn diagnostics_fields() -> Option<DiagnosticsFields> {
+        state.with { cx => .Some(Context.diagnostics_fields(cx)) }
+    }
+}
+
+/// Empty layer: reads return `None` and setters are no-ops, mirroring reading
+/// the TypeScript singleton outside any context.
+pub layer Scope.Empty: Scope {
+    fn get() -> Option<Context> { .None }
+    fn trace_id() -> Option<str> { .None }
+    fn request_id() -> Option<str> { .None }
+    fn tenant_id() -> Option<str> { .None }
+    fn user_ref() -> Option<UserRef> { .None }
+    fn set_request_id(request_id: str) -> () { let _ = request_id }
+    fn set_tenant_id(tenant_id: str) -> () { let _ = tenant_id }
+    fn set_user_ref(user_ref: UserRef) -> () { let _ = user_ref }
+    fn clear_request_id() -> () {}
+    fn clear_user_ref() -> () {}
+    fn serialize() -> Option<str> { .None }
+    fn to_baggage(keys: BaggageKeyMap) -> Option<str> { let _ = keys; .None }
+    fn to_traceparent(seed: u64) -> Option<str> { let _ = seed; .None }
+    fn diagnostics_fields() -> Option<DiagnosticsFields> { .None }
+}
+
+/// Run `f` with `context` passed explicitly (callback-scoped context, the
+/// Blood counterpart of `Context.run`). The callback receives the context by
+/// borrow; failures raised inside it are forwarded through `fails E`.
+pub fn run_with<T, E>(context: Context, f: Context -> T fails E) -> T fails E {
+    f(context)?
+}

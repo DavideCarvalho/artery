@@ -1,0 +1,306 @@
+namespace artery.authkit
+
+// Pure protocol primitives ported from `@adonis-agora/authkit`:
+//
+// - PKCE S256 / plain, state and nonce:
+//   `authkit-client/src/oidc_login.ts`, `authkit-client/src/authorization.ts`
+// - Device-flow user codes, device codes and the polling state machine:
+//   `authkit-server/src/agents/delegation_service.ts`
+//
+// Everything here is deterministic given caller-supplied entropy bytes and an
+// explicit `now_ms`. No HTTP endpoints, no JWT signing and no store I/O.
+
+// ---------------------------------------------------------------------------
+// PKCE (RFC 7636)
+// ---------------------------------------------------------------------------
+
+/// PKCE code challenge methods supported by the original client.
+@derive(Copy, Eq, Show)
+pub enum PkceMethod {
+    /// `BASE64URL(SHA256(verifier))` — the default.
+    S256
+    /// The verifier itself (RFC 7636 §4.2), kept for compatibility.
+    Plain
+}
+
+/// A PKCE verifier/challenge pair.
+@derive(Eq, Show)
+pub struct Pkce {
+    pub verifier: str
+    pub challenge: str
+    pub method: PkceMethod
+}
+
+/// Bytes of entropy used for a verifier, state or nonce (`randomBytes(32)`).
+pub const PKCE_ENTROPY_BYTES: u64 = 32
+
+/// SHA-256 digest of `verifier` as unpadded base64url (43 chars for 32 bytes).
+pub fn pkce_s256_challenge(verifier: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(verifier)
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+/// Code challenge for `verifier` under `method`: S256 hashes it, plain echoes it.
+pub fn pkce_challenge(verifier: str, method: PkceMethod) -> str {
+    match method {
+        .S256 => pkce_s256_challenge(verifier)
+        .Plain => verifier.clone()
+    }
+}
+
+/// RFC 7636 §4.1 code_verifier: 43 to 128 characters from
+/// `[A-Za-z0-9-._~]`. A 32-byte base64url verifier (43 chars) passes.
+pub fn is_valid_code_verifier(verifier: str) -> bool {
+    let n: u64 = verifier.len()
+    if n < 43 || n > 128 { return false }
+    for i in 0..n {
+        let b: u8 = verifier.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 46
+            || b == 95
+            || b == 126
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parse a `code_challenge_method` string: `"S256"` or `"plain"` (case-sensitive).
+pub fn parse_pkce_method(value: str) -> Option<PkceMethod> {
+    if value == "S256" { return Option.Some(.S256) }
+    if value == "plain" { return Option.Some(.Plain) }
+    Option.None
+}
+
+/// Deterministic `generatePkce()`: `verifier = base64url(entropy)` and
+/// `challenge = base64url(sha256(verifier))` with method `S256`.
+pub fn pkce_from_entropy(entropy: [u8]) -> Pkce {
+    let verifier = std.enc.base64_str(entropy, std.enc.Base64.UrlNoPad)
+    let challenge = pkce_s256_challenge(verifier)
+    Pkce { verifier: verifier.clone(), challenge, method: PkceMethod.S256 }
+}
+
+/// `generatePkce()` drawing 32 bytes from `std.sys.Random`.
+pub fn generate_pkce() -> Pkce needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(PKCE_ENTROPY_BYTES)?
+    pkce_from_entropy(entropy)
+}
+
+/// Deterministic `state`: unpadded base64url of the supplied entropy.
+pub fn state_from_entropy(entropy: [u8]) -> str {
+    std.enc.base64_str(entropy, std.enc.Base64.UrlNoPad)
+}
+
+/// Deterministic `nonce`: unpadded base64url of the supplied entropy.
+pub fn nonce_from_entropy(entropy: [u8]) -> str {
+    std.enc.base64_str(entropy, std.enc.Base64.UrlNoPad)
+}
+
+/// `authorization.ts` state: base64url(randomBytes(32)).
+pub fn generate_state() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(PKCE_ENTROPY_BYTES)?
+    state_from_entropy(entropy)
+}
+
+/// `authorization.ts` nonce: base64url(randomBytes(32)).
+pub fn generate_nonce() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(PKCE_ENTROPY_BYTES)?
+    nonce_from_entropy(entropy)
+}
+
+// ---------------------------------------------------------------------------
+// Device flow: user code (RFC 8628 §6.1)
+// ---------------------------------------------------------------------------
+
+/// Consonant-only alphabet (no vowels, so codes do not spell words).
+pub const USER_CODE_ALPHABET: str = "BCDFGHJKLMNPQRSTVWXZ"
+
+/// Number of letters in a user code.
+pub const USER_CODE_LENGTH: u64 = 8
+
+/// Bytes of entropy used for device codes (`dc_` + 32 random bytes).
+pub const DEVICE_CODE_ENTROPY_BYTES: u64 = 32
+
+/// OAuth grant type for the device flow (RFC 8628 §3.4).
+pub const DEVICE_CODE_GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:device_code"
+
+/// Map `indices` (8 values, each `< 20`) through `USER_CODE_ALPHABET` and format
+/// as `XXXX-XXXX`. Returns `None` for the wrong count or an out-of-range index.
+pub fn user_code_from_indices(indices: [u64]) -> Option<str> {
+    if indices.len() != USER_CODE_LENGTH { return Option.None }
+    let out = std.bytes.Bytes.new()
+    for i in 0..USER_CODE_LENGTH {
+        let idx: u64 = indices[i]
+        if idx >= 20 { return Option.None }
+        if i == 4 { out.push_byte(45) }
+        out.push_byte(USER_CODE_ALPHABET.byte(idx))
+    }
+    Option.Some(out.to_str() ?? "")
+}
+
+/// Deterministic `newUserCode()` from caller entropy using rejection sampling:
+/// bytes `< 240` (`20 * 12`) map to an index via `% 20`; bytes `>= 240` are
+/// discarded, mirroring `crypto.randomInt(20)` (unbiased). Returns `None` when
+/// the entropy does not yield 8 accepted indices.
+pub fn user_code_from_entropy(entropy: [u8]) -> Option<str> {
+    let indices: Vec<u64> = []
+    for i in 0..entropy.len() {
+        if indices.len() == USER_CODE_LENGTH { break }
+        let b: u64 = entropy[i].to_u64()
+        if b < 240 {
+            indices.push(b % 20)
+        }
+    }
+    if indices.len() != USER_CODE_LENGTH { return Option.None }
+    user_code_from_indices(indices)
+}
+
+/// Draw a user code from `std.sys.Random` (rejection sampling over 32 bytes).
+pub fn generate_user_code() -> Option<str> needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(32)?
+    user_code_from_entropy(entropy)
+}
+
+/// `normalizeUserCode`: accept what the user types (lowercase, spaces, missing
+/// hyphen); uppercase, keep only ASCII letters, require exactly 8 and format as
+/// `XXXX-XXXX`. Returns `None` otherwise.
+pub fn normalize_user_code(input: str) -> Option<str> {
+    let letters = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let b: u8 = input.byte(i)
+        let upper: u8 = if b >= 97 && b <= 122 { b - 32 } else { b }
+        if upper >= 65 && upper <= 90 { letters.push_byte(upper) }
+    }
+    if letters.len() != USER_CODE_LENGTH { return Option.None }
+    let text = letters.to_str() ?? ""
+    let head = text[0..4]
+    let tail = text[4..8]
+    Option.Some("${head}-${tail}")
+}
+
+/// Whether `code` is already in canonical `XXXX-XXXX` form using only letters
+/// from `USER_CODE_ALPHABET`.
+pub fn is_valid_user_code(code: str) -> bool {
+    if code.len() != 9 { return false }
+    for i in 0..9 {
+        let b: u8 = code.byte(i)
+        if i == 4 {
+            if b != 45 { return false }
+        } else {
+            let found: bool = for j in 0..20 {
+                if USER_CODE_ALPHABET.byte(j) == b { break true }
+            } else { false }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Device flow: device code
+// ---------------------------------------------------------------------------
+
+/// Prefix of every device code (`randomToken('dc_')`).
+pub const DEVICE_CODE_PREFIX: str = "dc_"
+
+/// `dc_` + base64url(entropy) — deterministic core of `randomToken('dc_')`.
+pub fn device_code_from_entropy(entropy: [u8]) -> str {
+    let encoded = std.enc.base64_str(entropy, std.enc.Base64.UrlNoPad)
+    "dc_${encoded}"
+}
+
+/// `dc_` + base64url(randomBytes(32)).
+pub fn generate_device_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(DEVICE_CODE_ENTROPY_BYTES)?
+    device_code_from_entropy(entropy)
+}
+
+/// Storage hash for a device code (`sha256` hex in `delegation_service.ts`).
+pub fn hash_device_code(device_code: str) -> str {
+    sha256_hex(device_code)
+}
+
+// ---------------------------------------------------------------------------
+// Device flow: polling state machine (`exchangeDeviceCode`)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle of a device authorization request.
+@derive(Copy, Eq, Show)
+pub enum DeviceStatus {
+    Pending
+    Approved
+    Denied
+    Consumed
+}
+
+/// The fields of a device row that decide a poll (the adapter supplies the rest).
+@derive(Copy, Eq, Show)
+pub struct DeviceRecord {
+    pub status: DeviceStatus
+    pub expires_at_ms: u64
+    pub interval_seconds: u64
+    pub last_polled_at_ms: Option<u64>
+    /// Whether a grant id is already attached (`row.grantId !== null`).
+    pub has_grant: bool
+}
+
+/// OAuth error / success outcome of a device token poll (RFC 8628 §3.5).
+@derive(Copy, Eq, Show)
+pub enum DevicePollOutcome {
+    /// Approved with a grant attached: the caller may issue tokens and consume.
+    Ready
+    /// Waiting for the user; the caller reports `authorization_pending`.
+    AuthorizationPending
+    /// Polled before `interval_seconds` elapsed; report `slow_down`.
+    SlowDown
+    /// The user denied the request.
+    AccessDenied
+    /// The device code expired (`expires_at_ms <= now_ms`).
+    ExpiredToken
+    /// The code was already used (or an approved row has no usable grant).
+    InvalidGrant
+}
+
+/// The pure decision for one poll: the outcome plus the two state writes the
+/// caller must perform (this module never mutates the row).
+@derive(Copy, Eq, Show)
+pub struct DevicePollDecision {
+    pub outcome: DevicePollOutcome
+    /// Persist `last_polled_at_ms = now_ms` (pending and slow_down polls).
+    pub mark_polled: bool
+    /// Consume the device code (`approved` -> `consumed`) before issuing tokens.
+    pub consume: bool
+}
+
+priv fn device_decision(outcome: DevicePollOutcome, mark_polled: bool, consume: bool) -> DevicePollDecision {
+    DevicePollDecision { outcome, mark_polled, consume }
+}
+
+/// Evaluate a device-code poll at `now_ms`, preserving the order of
+/// `exchangeDeviceCode`: denied -> consumed -> expired -> pending/!grant ->
+/// ready.
+pub fn evaluate_device_poll(record: DeviceRecord, now_ms: u64) -> DevicePollDecision {
+    match record.status {
+        .Denied => return device_decision(DevicePollOutcome.AccessDenied, false, false)
+        .Consumed => return device_decision(DevicePollOutcome.InvalidGrant, false, false)
+        _ => {}
+    }
+    if now_ms >= record.expires_at_ms {
+        return device_decision(DevicePollOutcome.ExpiredToken, false, false)
+    }
+    let waiting = record.status is .Pending || !record.has_grant
+    if waiting {
+        let interval_ms: u64 = record.interval_seconds * 1000
+        let too_soon = match record.last_polled_at_ms {
+            .Some(last) => now_ms < last || now_ms - last < interval_ms
+            .None => false
+        }
+        if too_soon {
+            return device_decision(DevicePollOutcome.SlowDown, true, false)
+        }
+        return device_decision(DevicePollOutcome.AuthorizationPending, true, false)
+    }
+    device_decision(DevicePollOutcome.Ready, false, true)
+}

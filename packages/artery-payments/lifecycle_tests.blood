@@ -1,0 +1,400 @@
+namespace artery.payments
+
+const LC_NOW: u64 = 1_700_000_000_000u64
+
+fn lc_request() -> SubscriptionRequest {
+    SubscriptionRequest.new("cus_1", "plan_pro", Money.new(2990i64, "brl"))
+}
+
+fn lc_trial_request() -> SubscriptionRequest {
+    SubscriptionRequest { trial_days: .Some(14u64), ..lc_request() }
+}
+
+test "managed subscription creation charges the first cycle immediately" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+    assert result.status == .Active
+    assert result.current_period_start_ms == LC_NOW
+    assert result.current_period_end_ms == advance_period(LC_NOW, "MONTHLY")
+    assert format_date_ms(result.current_period_end_ms) == "2023-12-14"
+    if result.charge is .Some(p) {
+        assert p.status == .Paid
+        assert p.amount == Money.new(2990i64, "brl")
+        assert p.subscription_id == .Some(result.id.clone())
+    } else {
+        assert false
+    }
+    let stored = store.find_subscription(result.id)
+    assert stored is .Some(_)
+    if stored is .Some(row) {
+        assert row.managed && row.gateway_id is .None
+        assert row.next_charge_at_ms == .Some(result.current_period_end_ms)
+        assert row.customer_id == "cus_1"
+    }
+    let payments = store.list_payments(ListQuery.new())
+    assert payments.len() == 1u64
+}
+
+test "managed subscription creation declined cancels the row and fails Declined" {
+    let driver = MemoryDriver.new("memory")
+    driver.fail_next_charge = true
+    let store = BillingStore.new()
+    let outcome: str = try {
+        let _ = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+        "ok"
+    } catch {
+        PaymentError.Declined => "declined"
+        _ => ?
+    }
+    assert outcome == "declined"
+    let subs = store.list_subscriptions(ListQuery.new())
+    assert subs.len() == 1u64
+    if subs.len() == 1u64 {
+        assert subs[0].status == .Canceled
+        assert subs[0].next_charge_at_ms is .None
+        assert subs[0].ends_at_ms == .Some(LC_NOW)
+    }
+}
+
+test "managed trial starts trialing with no charge and charges at trial end" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_trial_request(), LC_NOW)?
+    let trial_end: u64 = LC_NOW + 14u64 * DAY_MS
+    assert result.status == .Trialing
+    assert result.charge is .None
+    assert result.current_period_start_ms == LC_NOW
+    assert result.current_period_end_ms == trial_end
+    assert store.list_payments(ListQuery.new()).len() == 0u64
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.status == .Trialing
+        assert row.trial_end_ms == .Some(trial_end)
+        assert row.next_charge_at_ms == .Some(trial_end)
+    } else {
+        assert false
+    }
+    let early = renew_due_managed_subscriptions(mut driver, mut store, trial_end - 1u64, 100u64)
+    assert early.len() == 0u64
+    let outcomes = renew_due_managed_subscriptions(mut driver, mut store, trial_end, 100u64)
+    assert outcomes.len() == 1u64
+    if outcomes.len() == 1u64 {
+        assert outcomes[0].result == .Renewed
+        assert outcomes[0].payment_id is .Some(_)
+    }
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.status == .Active
+        assert row.trial_end_ms is .None
+        assert row.current_period_start_ms == .Some(trial_end)
+        assert row.current_period_end_ms == .Some(advance_period(trial_end, "MONTHLY"))
+    } else {
+        assert false
+    }
+    let payments = store.list_payments(ListQuery.new())
+    assert payments.len() == 1u64
+    if payments.len() == 1u64 {
+        assert payments[0].status == .Paid
+        assert payments[0].amount == Money.new(2990i64, "brl")
+    }
+}
+
+test "managed renewal advances the period and a second pass is a no-op" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let req = SubscriptionRequest { external_reference: .Some("order_77"), ..lc_request() }
+    let result = create_managed_subscription(mut driver, mut store, req, LC_NOW)?
+    let due: u64 = result.current_period_end_ms
+    let outcomes = renew_due_managed_subscriptions(mut driver, mut store, due, 100u64)
+    assert outcomes.len() == 1u64
+    if outcomes.len() == 1u64 {
+        assert outcomes[0].result == .Renewed
+        assert outcomes[0].subscription_id == result.id
+        assert outcomes[0].failure_count == 0u64
+        assert outcomes[0].external_reference == .Some("order_77")
+        assert outcomes[0].payment_id is .Some(_)
+    }
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.status == .Active
+        assert row.current_period_start_ms == .Some(due)
+        assert row.current_period_end_ms == .Some(advance_period(due, "MONTHLY"))
+        assert row.next_charge_at_ms == .Some(advance_period(due, "MONTHLY"))
+        assert row.renewal_failure_count == 0u64
+    } else {
+        assert false
+    }
+    assert store.list_payments(ListQuery.new()).len() == 2u64
+    let second = renew_due_managed_subscriptions(mut driver, mut store, due, 100u64)
+    assert second.len() == 0u64
+    assert store.list_payments(ListQuery.new()).len() == 2u64
+    assert cycle_idempotency_key(result.id, LC_NOW) == "sub:${result.id}:2023-11-14"
+}
+
+test "driver charge idempotency key returns the first successful charge" {
+    let driver = MemoryDriver.new("memory")
+    let base = ChargeRequest.new(Money.new(500i64, "brl"))
+    let req = ChargeRequest { customer_id: .Some("cus_1"), idempotency_key: .Some("idem-key"), ..base }
+    let first = driver.charge(req.clone(), LC_NOW)
+    let second = driver.charge(req.clone(), LC_NOW)
+    assert first.gateway_id == second.gateway_id
+    assert first.status == .Paid
+}
+
+test "failed managed renewal marks past_due and retries with backoff until success" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+    let due: u64 = result.current_period_end_ms
+    driver.fail_next_charge = true
+    let first = renew_due_managed_subscriptions(mut driver, mut store, due, 100u64)
+    assert first.len() == 1u64
+    if first.len() == 1u64 {
+        assert first[0].result == .PastDue
+        assert first[0].failure_count == 1u64
+        assert first[0].error is .Some(_)
+    }
+    let retry_one: u64 = due + 3_600_000u64
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.status == .PastDue
+        assert row.renewal_failure_count == 1u64
+        assert row.last_renewal_error is .Some(_)
+        assert row.last_renewal_attempt_at_ms == .Some(due)
+        assert row.next_charge_at_ms == .Some(retry_one)
+        assert row.current_period_end_ms == .Some(due)
+    } else {
+        assert false
+    }
+    driver.fail_charges = true
+    let second = renew_due_managed_subscriptions(mut driver, mut store, retry_one, 100u64)
+    assert second.len() == 1u64
+    if second.len() == 1u64 {
+        assert second[0].result == .PastDue
+        assert second[0].failure_count == 2u64
+    }
+    let retry_two: u64 = retry_one + 6u64 * 3_600_000u64
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.status == .PastDue
+        assert row.renewal_failure_count == 2u64
+        assert row.next_charge_at_ms == .Some(retry_two)
+    } else {
+        assert false
+    }
+    driver.fail_charges = false
+    let third = renew_due_managed_subscriptions(mut driver, mut store, retry_two, 100u64)
+    assert third.len() == 1u64
+    if third.len() == 1u64 {
+        assert third[0].result == .Renewed
+        assert third[0].failure_count == 0u64
+    }
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.status == .Active
+        assert row.renewal_failure_count == 0u64
+        assert row.last_renewal_error is .None
+        assert row.last_renewal_attempt_at_ms == .Some(retry_two)
+        assert row.current_period_start_ms == .Some(due)
+        assert row.current_period_end_ms == .Some(advance_period(due, "MONTHLY"))
+    } else {
+        assert false
+    }
+}
+
+test "cancel at period end keeps access, stops the renewal and resume restores it" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+    let due: u64 = result.current_period_end_ms
+    let canceled = cancel_managed_subscription(mut store, result.id, true, LC_NOW + 1000u64)?
+    assert canceled.status == .Active
+    assert canceled.cancel_at_period_end
+    let resumed = resume_managed_subscription(mut store, result.id)?
+    assert !resumed.cancel_at_period_end
+    let again = cancel_managed_subscription(mut store, result.id, true, LC_NOW + 2000u64)?
+    assert again.cancel_at_period_end
+    let outcomes = renew_due_managed_subscriptions(mut driver, mut store, due, 100u64)
+    assert outcomes.len() == 1u64
+    if outcomes.len() == 1u64 {
+        assert outcomes[0].result == .Canceled
+        assert outcomes[0].payment_id is .None
+    }
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.status == .Canceled
+        assert row.next_charge_at_ms is .None
+        assert row.ends_at_ms == .Some(due)
+    } else {
+        assert false
+    }
+    assert store.list_payments(ListQuery.new()).len() == 1u64
+    let not_active = try { resume_managed_subscription(mut store, result.id)?; false } catch { PaymentError.NotActive => true, _ => ? }
+    assert not_active
+    let kept = renew_due_managed_subscriptions(mut driver, mut store, due + 1u64, 100u64)
+    assert kept.len() == 0u64
+}
+
+test "resume before period end avoids cancellation on the due pass" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+    let due: u64 = result.current_period_end_ms
+    let _ = cancel_managed_subscription(mut store, result.id, true, LC_NOW + 1000u64)?
+    let resumed = resume_managed_subscription(mut store, result.id)?
+    assert resumed.status == .Active && !resumed.cancel_at_period_end
+    let outcomes = renew_due_managed_subscriptions(mut driver, mut store, due, 100u64)
+    assert outcomes.len() == 1u64
+    if outcomes.len() == 1u64 {
+        assert outcomes[0].result == .Renewed
+    }
+    assert store.list_payments(ListQuery.new()).len() == 2u64
+}
+
+test "immediate cancel clears next charge and ends now" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+    let when: u64 = LC_NOW + 5000u64
+    let canceled = cancel_managed_subscription(mut store, result.id, false, when)?
+    assert canceled.status == .Canceled
+    assert !canceled.cancel_at_period_end
+    assert canceled.next_charge_at_ms is .None
+    assert canceled.ends_at_ms == .Some(when)
+    let outcomes = renew_due_managed_subscriptions(mut driver, mut store, result.current_period_end_ms, 100u64)
+    assert outcomes.len() == 0u64
+}
+
+test "trial canceled at period end ends without charging" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_trial_request(), LC_NOW)?
+    let trial_end: u64 = LC_NOW + 14u64 * DAY_MS
+    let _ = cancel_managed_subscription(mut store, result.id, true, LC_NOW + 1000u64)?
+    let outcomes = renew_due_managed_subscriptions(mut driver, mut store, trial_end, 100u64)
+    assert outcomes.len() == 1u64
+    if outcomes.len() == 1u64 {
+        assert outcomes[0].result == .Canceled
+    }
+    assert store.list_payments(ListQuery.new()).len() == 0u64
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.status == .Canceled
+    } else {
+        assert false
+    }
+}
+
+test "managed update changes amount, description and cycle for the next renewal" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+    let due: u64 = result.current_period_end_ms
+    let update = SubscriptionUpdate {
+        amount: .Some(Money.new(4990i64, "brl"))
+        description: .Some("Pro quarterly")
+        cycle: .Some("quarterly")
+    }
+    let updated = update_managed_subscription(mut store, result.id, update)?
+    assert updated.amount == .Some(Money.new(4990i64, "brl"))
+    assert updated.cycle == "QUARTERLY"
+    assert updated.description == .Some("Pro quarterly")
+    let outcomes = renew_due_managed_subscriptions(mut driver, mut store, due, 100u64)
+    assert outcomes.len() == 1u64
+    if outcomes.len() == 1u64 && outcomes[0].payment_id is .Some(pid) {
+        let payment = store.payment_by_id(pid)
+        if payment is .Some(p) {
+            assert p.amount == Money.new(4990i64, "brl")
+            assert p.status == .Paid
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.current_period_end_ms == .Some(advance_period(due, "QUARTERLY"))
+        assert format_date_ms(row.current_period_end_ms ?? 0u64) == "2024-03-14"
+    } else {
+        assert false
+    }
+}
+
+test "managed extend only moves the period forward and only while active" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+    let initial_end: u64 = result.current_period_end_ms
+    let target: u64 = initial_end + 5u64 * DAY_MS
+    let extended = extend_managed_subscription(mut store, result.id, target)?
+    assert extended.current_period_end_ms == .Some(target)
+    assert extended.next_charge_at_ms == .Some(target)
+    let backward = try { extend_managed_subscription(mut store, result.id, initial_end)?; false } catch { PaymentError.InvalidPeriod => true, _ => ? }
+    assert backward
+    let _ = cancel_managed_subscription(mut store, result.id, false, LC_NOW + 1000u64)?
+    let inactive = try { extend_managed_subscription(mut store, result.id, target + DAY_MS)?; false } catch { PaymentError.NotActive => true, _ => ? }
+    assert inactive
+}
+
+test "updating the payment method after failure makes a past_due subscription due now" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+    let due: u64 = result.current_period_end_ms
+    driver.fail_next_charge = true
+    let _ = renew_due_managed_subscriptions(mut driver, mut store, due, 100u64)
+    let fix_at: u64 = due + 10_000u64
+    let fixed = update_managed_payment_method(mut store, result.id, "pm_new", fix_at)?
+    assert fixed.payment_method_id == .Some("pm_new")
+    assert fixed.next_charge_at_ms == .Some(fix_at)
+    let outcomes = renew_due_managed_subscriptions(mut driver, mut store, fix_at, 100u64)
+    assert outcomes.len() == 1u64
+    if outcomes.len() == 1u64 {
+        assert outcomes[0].result == .Renewed
+    }
+    if store.find_subscription(result.id) is .Some(row) {
+        assert row.status == .Active
+        assert row.payment_method_id == .Some("pm_new")
+    } else {
+        assert false
+    }
+}
+
+test "updating the payment method on a healthy subscription keeps its date" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let result = create_managed_subscription(mut driver, mut store, lc_request(), LC_NOW)?
+    let due: u64 = result.current_period_end_ms
+    let fixed = update_managed_payment_method(mut store, result.id, "pm_healthy", LC_NOW + 1000u64)?
+    assert fixed.payment_method_id == .Some("pm_healthy")
+    assert fixed.next_charge_at_ms == .Some(due)
+}
+
+test "managed helpers refuse gateway rows" {
+    let driver = MemoryDriver.new("memory")
+    let store = BillingStore.new()
+    let req = SubscriptionRequest { cycle: "MONTHLY", ..lc_request() }
+    let sub = driver.create_subscription(req, LC_NOW)?
+    let _ = store.save_gateway_subscription(sub)
+    let cancel_managed = try { cancel_managed_subscription(mut store, sub.id, true, LC_NOW)?; false } catch { PaymentError.NotManaged => true, _ => ? }
+    assert cancel_managed
+    let resume_managed = try { resume_managed_subscription(mut store, sub.id)?; false } catch { PaymentError.NotManaged => true, _ => ? }
+    assert resume_managed
+    let update = SubscriptionUpdate { amount: .Some(Money.new(1000i64, "brl")), description: .None, cycle: .None }
+    let update_managed = try { update_managed_subscription(mut store, sub.id, update)?; false } catch { PaymentError.NotManaged => true, _ => ? }
+    assert update_managed
+}
+
+test "period arithmetic clamps month ends and anchors multi-cycle shifts" {
+    let jan31: u64 = 1_706_702_400_000u64
+    let feb29: u64 = 1_709_208_000_000u64
+    let mar31: u64 = 1_711_886_400_000u64
+    assert format_date_ms(jan31) == "2024-01-31"
+    assert advance_period(jan31, "MONTHLY") == feb29
+    assert advance_period_by(jan31, "MONTHLY", 2u64) == mar31
+    assert advance_period(feb29, "MONTHLY") != mar31
+    assert format_date_ms(advance_period(feb29, "MONTHLY")) == "2024-03-29"
+    assert format_date_ms(advance_period(jan31, "WEEKLY")) == "2024-02-07"
+    assert format_date_ms(advance_period(jan31, "BIWEEKLY")) == "2024-02-14"
+    assert format_date_ms(advance_period(jan31, "QUARTERLY")) == "2024-04-30"
+    assert format_date_ms(advance_period(jan31, "SEMIANNUALLY")) == "2024-07-31"
+    assert format_date_ms(advance_period(jan31, "YEARLY")) == "2025-01-31"
+    let leap_start: u64 = 1_738_281_600_000u64
+    assert format_date_ms(advance_period(leap_start, "YEARLY")) == "2026-01-31"
+    assert next_retry_at(1000u64, 1u64, DEFAULT_RENEWAL_RETRY_DELAYS_HOURS) == 1000u64 + 3_600_000u64
+    assert next_retry_at(1000u64, 4u64, DEFAULT_RENEWAL_RETRY_DELAYS_HOURS) == 1000u64 + 72u64 * 3_600_000u64
+    assert next_retry_at(1000u64, 9u64, DEFAULT_RENEWAL_RETRY_DELAYS_HOURS) == 1000u64 + 72u64 * 3_600_000u64
+}

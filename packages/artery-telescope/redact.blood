@@ -1,0 +1,451 @@
+namespace artery.telescope
+
+/// Default replacement for a masked sensitive leaf.
+pub const DEFAULT_MASK: str = "[REDACTED]"
+
+/// Marker substituted for a subtree pruned because it exceeded `max_depth`.
+pub const DEPTH_MARKER: str = "[Truncated: depth]"
+
+/// Marker substituted for a subtree pruned because the node/byte budget ran out.
+pub const SIZE_MARKER: str = "[Truncated: size]"
+
+/// Suffix appended to a string clipped to `max_string_length`.
+pub const STRING_TRUNCATION_SUFFIX: str = "…[truncated]"
+
+/// The default set of sensitive key names masked by `redact_*`.
+pub const DEFAULT_REDACT_KEYS: [str; 15] = [
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "api-key",
+    "api_key",
+    "apikey",
+    "x-api-key",
+    "client_secret",
+    "private_key",
+]
+
+/// `<prefix>key` names that are identifiers, not secrets (`cacheKey`, `primaryKey`, …).
+const NON_SECRET_KEY_PREFIXES: [str; 54] = [
+    "",
+    "cache",
+    "primary",
+    "foreign",
+    "sort",
+    "partition",
+    "routing",
+    "idempotency",
+    "group",
+    "lookup",
+    "object",
+    "translation",
+    "i18n",
+    "message",
+    "event",
+    "job",
+    "queue",
+    "lock",
+    "store",
+    "storage",
+    "redis",
+    "public",
+    "map",
+    "row",
+    "table",
+    "index",
+    "dedupe",
+    "dedup",
+    "unique",
+    "composite",
+    "natural",
+    "surrogate",
+    "bucket",
+    "file",
+    "path",
+    "entity",
+    "model",
+    "relation",
+    "related",
+    "pivot",
+    "list",
+    "item",
+    "node",
+    "cursor",
+    "page",
+    "config",
+    "setting",
+    "hot",
+    "mon",
+    "tur",
+    "don",
+    "hoc",
+    "joc",
+    "whis",
+]
+
+const SENSITIVE_WORDS: [str; 9] = ["pass", "pwd", "otp", "totp", "pin", "cpf", "ssn", "cvv", "cvc"]
+
+const SENSITIVE_FRAGMENTS: [str; 16] = [
+    "passw",
+    "passphrase",
+    "passcode",
+    "secret",
+    "token",
+    "auth",
+    "cookie",
+    "session",
+    "apikey",
+    "privatekey",
+    "credential",
+    "csrf",
+    "xsrf",
+    "cardnumber",
+    "creditcard",
+    "iban",
+]
+
+/// Options for bounded redaction. Defaults mirror the TS `RedactOptions`.
+pub struct RedactOptions {
+    pub keys: Vec<str> = []
+    pub allow: Vec<str> = []
+    pub paths: Vec<str> = []
+    pub mask: str = "[REDACTED]"
+    pub max_depth: u64 = 8
+    pub max_string_length: u64 = 8192
+    pub max_array_length: u64 = 200
+    pub max_nodes: u64 = 5000
+    pub max_content_bytes: u64 = 16384
+}
+
+pub fn RedactOptions.new() -> RedactOptions {
+    RedactOptions {
+        keys: []
+        allow: []
+        paths: []
+        mask: DEFAULT_MASK
+        max_depth: 8
+        max_string_length: 8192
+        max_array_length: 200
+        max_nodes: 5000
+        max_content_bytes: 16384
+    }
+}
+
+/// A key name as matched: lowercased, with `-`, `_`, `.` and whitespace removed.
+pub fn normalize_key_name(key: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..key.len() {
+        let ch: u8 = key.byte(i)
+        if ch == '-' || ch == '_' || ch == '.' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            // stripped
+        } else if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn json_word_is_sensitive(w: str) -> bool {
+    for item in SENSITIVE_WORDS {
+        if w == item { return true }
+    }
+    false
+}
+
+/// Split a key into lowercase words on camelCase, snake_case, kebab-case and dots.
+priv fn key_words(key: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..key.len() {
+        let ch: u8 = key.byte(i)
+        let is_alnum: bool = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+        if !is_alnum {
+            if cur.len() > 0 {
+                words.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+            continue
+        }
+        let is_upper: bool = ch >= 'A' && ch <= 'Z'
+        if is_upper && cur.len() > 0 {
+            let prev: u8 = key.byte(i - 1)
+            let prev_lower_or_digit: bool = (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+            let next_lower: bool = i + 1 < key.len() && key.byte(i + 1) >= 'a' && key.byte(i + 1) <= 'z'
+            if prev_lower_or_digit || next_lower {
+                words.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        }
+        if is_upper { cur.push_byte(ch + 32) } else { cur.push_byte(ch) }
+    }
+    if cur.len() > 0 {
+        words.push(cur.to_str() ?? "")
+    }
+    words
+}
+
+/// Remove the author/tokens non-secret parts before fragment matching.
+priv fn strip_not_sensitive_parts(name: str) -> str {
+    let trimmed = name
+    let suffixes: [str; 6] = ["tokens", "tokencount", "tokenusage", "tokenlimit", "tokenizer", "tokentype"]
+    let matched = false
+    for suffix in suffixes {
+        if !matched && trimmed.ends_with(suffix) {
+            trimmed = trimmed[0..trimmed.len() - suffix.len()]
+            matched = true
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    let i = 0
+    while i < trimmed.len() {
+        let is_author: bool = i + 6 <= trimmed.len() && trimmed[i..i + 6] == "author"
+        if is_author {
+            let followed_by_iz: bool = i + 8 <= trimmed.len() && trimmed[i + 6..i + 8] == "iz"
+            if followed_by_iz {
+                b.push_bytes(trimmed[i..i + 6])
+                i += 6
+            } else {
+                i += 6
+            }
+        } else {
+            b.push_byte(trimmed.byte(i))
+            i += 1
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Whether a key name looks sensitive on its own (password, secret, token, auth
+/// header, cookie, session, API/private key, CSRF token, OTP or document number).
+pub fn is_sensitive_key_name(key: str) -> bool {
+    let name = normalize_key_name(key)
+    if name.is_empty() { return false }
+    for w in key_words(key) {
+        if json_word_is_sensitive(w) { return true }
+    }
+    let rest = strip_not_sensitive_parts(name)
+    for fragment in SENSITIVE_FRAGMENTS {
+        if rest.contains(fragment) { return true }
+    }
+    if name.ends_with("key") {
+        let prefix = name[0..name.len() - 3]
+        let known = for p in NON_SECRET_KEY_PREFIXES {
+            if prefix == p {
+                break true
+            }
+        } else { false }
+        return !known
+    }
+    false
+}
+
+/// The compiled masking decision derived from `RedactOptions`.
+pub struct RedactSpec {
+    pub key_set: Vec<str>
+    pub allow_set: Vec<str>
+    pub paths: Vec<str>
+}
+
+/// Precompile the key/path masking sets from `RedactOptions`.
+pub fn compile_redact_spec(options: RedactOptions) -> RedactSpec {
+    let keys: Vec<str> = []
+    for k in DEFAULT_REDACT_KEYS {
+        keys.push(normalize_key_name(k))
+    }
+    for k in options.keys {
+        keys.push(normalize_key_name(k))
+    }
+    let allow: Vec<str> = []
+    for k in options.allow {
+        allow.push(normalize_key_name(k))
+    }
+    RedactSpec { key_set: keys, allow_set: allow, paths: options.paths.clone() }
+}
+
+priv fn str_list_contains(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle { return true }
+    }
+    false
+}
+
+/// Whether a content key is masked by the compiled spec.
+pub fn key_is_masked(spec: RedactSpec, key: str) -> bool {
+    let name = normalize_key_name(key)
+    if str_list_contains(spec.key_set, name) { return true }
+    if str_list_contains(spec.allow_set, name) { return false }
+    is_sensitive_key_name(key)
+}
+
+@derive(Copy)
+struct RedactState {
+    nodes_remaining: u64
+    bytes_remaining: u64
+    truncated: bool = false
+}
+
+/// The detached, masked, bounded clone plus whether any bound clipped content.
+pub struct RedactResult {
+    pub value: Json
+    pub truncated: bool
+}
+
+priv fn charge_bytes(mut st: RedactState, n: u64) {
+    if st.bytes_remaining <= n {
+        st.bytes_remaining = 0
+    } else {
+        st.bytes_remaining -= n
+    }
+}
+
+priv fn redact_walk(
+    node: Json,
+    path: str,
+    depth: u64,
+    mut st: RedactState,
+    opts: RedactOptions,
+    spec: RedactSpec,
+) -> Json {
+    if st.nodes_remaining == 0 || st.bytes_remaining == 0 {
+        st.truncated = true
+        return Json.Str(SIZE_MARKER.clone())
+    }
+    st.nodes_remaining -= 1
+    charge_bytes(mut st, 8)
+    match node {
+        .Null => Json.Null,
+        .Bool(flag) => Json.Bool(flag),
+        .Num(raw) => Json.Num(raw.clone()),
+        .Str(s) => {
+            if s.len() > opts.max_string_length {
+                st.truncated = true
+                charge_bytes(mut st, opts.max_string_length)
+                let end: u64 = opts.max_string_length
+                Json.Str("${s[0..end]}${STRING_TRUNCATION_SUFFIX}")
+            } else {
+                charge_bytes(mut st, s.len())
+                Json.Str(s.clone())
+            }
+        },
+        .Arr(items) => {
+            if depth >= opts.max_depth {
+                st.truncated = true
+                return Json.Str(DEPTH_MARKER.clone())
+            }
+            let out: Vec<Json> = []
+            let limit: u64 = if items.len() < opts.max_array_length { items.len() } else { opts.max_array_length }
+            for i in 0..limit {
+                if st.nodes_remaining == 0 || st.bytes_remaining == 0 {
+                    st.truncated = true
+                    out.push(Json.Str(SIZE_MARKER.clone()))
+                    break
+                }
+                let child_path: str = if spec.paths.len() > 0 {
+                    if path.is_empty() { u64_str(i) } else { "${path}.${i}" }
+                } else {
+                    ""
+                }
+                let child = redact_walk(items[i].clone(), child_path, depth + 1, mut st, opts, spec)
+                out.push(child)
+            }
+            if items.len() > opts.max_array_length {
+                st.truncated = true
+                out.push(Json.Str("[Truncated: ${opts.max_array_length} of ${items.len()} items]"))
+            }
+            Json.Arr(out)
+        },
+        .Obj(fields) => {
+            if depth >= opts.max_depth {
+                st.truncated = true
+                return Json.Str(DEPTH_MARKER.clone())
+            }
+            let out: Vec<JsonField> = []
+            for f in fields {
+                if st.nodes_remaining == 0 || st.bytes_remaining == 0 {
+                    st.truncated = true
+                    out.push(JsonField { key: "…", value: Json.Str(SIZE_MARKER.clone()) })
+                    break
+                }
+                charge_bytes(mut st, f.key.len())
+                let child_path: str = if path.is_empty() { f.key.clone() } else { "${path}.${f.key}" }
+                let path_hit: bool = spec.paths.len() > 0 && str_list_contains(spec.paths, child_path)
+                if key_is_masked(spec, f.key) || path_hit {
+                    out.push(JsonField { key: f.key.clone(), value: Json.Str(opts.mask.clone()) })
+                } else {
+                    let val = redact_walk(f.value, child_path, depth + 1, mut st, opts, spec)
+                    out.push(JsonField { key: f.key.clone(), value: val })
+                }
+            }
+            Json.Obj(out)
+        },
+    }
+}
+
+/// Bounded redaction of a `Json` DOM with the given options.
+pub fn redact_bounded(value: Json, options: RedactOptions) -> RedactResult {
+    let spec = compile_redact_spec(options)
+    let st = RedactState {
+        nodes_remaining: options.max_nodes
+        bytes_remaining: options.max_content_bytes
+    }
+    let out = redact_walk(value, "", 0, mut st, options, spec)
+    RedactResult { value: out, truncated: st.truncated }
+}
+
+/// Bounded redaction of an already-parsed value with a compiled spec.
+pub fn redact_bounded_with(value: Json, options: RedactOptions, spec: RedactSpec) -> RedactResult {
+    let st = RedactState {
+        nodes_remaining: options.max_nodes
+        bytes_remaining: options.max_content_bytes
+    }
+    let out = redact_walk(value, "", 0, mut st, options, spec)
+    RedactResult { value: out, truncated: st.truncated }
+}
+
+/// Redact a JSON text payload with explicit options. Invalid JSON is returned
+/// unchanged (content is stored as text here, not as a live graph).
+pub fn redact_json_with(text: str, options: RedactOptions) -> str {
+    let parsed: Json = try {
+        parse_json(text)?
+    } catch {
+        std.json.Bad { .. } => return text.clone(),
+    }
+    let result = redact_bounded(parsed, options)
+    encode_json(result.value)
+}
+
+/// Redact a JSON text payload with default options.
+pub fn redact_json(text: str) -> str {
+    redact_json_with(text, RedactOptions.new())
+}
+
+/// Redact an entry's `tags` list: clip strings and enforce the array cap.
+pub fn redact_tags(tags: Vec<str>, options: RedactOptions) -> Vec<str> {
+    let out: Vec<str> = []
+    if options.max_nodes == 0 || options.max_content_bytes == 0 {
+        out.push(SIZE_MARKER.clone())
+        return out
+    }
+    let limit: u64 = if tags.len() < options.max_array_length { tags.len() } else { options.max_array_length }
+    for i in 0..limit {
+        let tag = tags[i].clone()
+        if tag.len() > options.max_string_length {
+            let end: u64 = options.max_string_length
+            out.push("${tag[0..end]}${STRING_TRUNCATION_SUFFIX}")
+        } else {
+            out.push(tag)
+        }
+    }
+    if tags.len() > options.max_array_length {
+        out.push("[Truncated: ${options.max_array_length} of ${tags.len()} items]")
+    }
+    out
+}

@@ -1,0 +1,465 @@
+# artery.media
+
+Self-contained, synchronous Blood 0.0.19 port of `@adonis-agora/media`
+(`artery-media`). Everything runs in memory behind explicit `MemoryDisk` /
+`MemoryStore` values; there is no network, async I/O, or native image
+processing dependency.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `package.blood` | Package manifest (`artery.media`, `0.1.0`). |
+| `media.blood` | Full implementation: errors, MIME/content tables, magic-byte verification, sanitizer, layouts, collections, disks, store, library, manager, attachments. |
+| `media_tests.blood` | 38 tests covering policies, storage, conversions and attachments. |
+| `README.md` | This document. |
+
+## Public API
+
+### Errors
+
+```blood
+@derive(Copy, Eq, Show)
+pub enum MediaError {
+    MimeNotAllowed
+    FileTooLarge
+    ContentTypeMismatch
+    ContentSignatureUnrecognized
+    MediaNotFound
+    MediaObjectMissing
+    ConversionNotDefined
+    ImageProcessorMissing
+    UnsafeFileName
+    VariantNotFound
+    TransformerConflict
+    DuplicateCollection
+}
+```
+
+### MIME, content types and magic bytes
+
+```blood
+pub fn mime_type_from_extension(ext: str) -> Option<str>
+pub fn mime_type_from_name(file_name: str) -> Option<str>
+pub fn extension_of(file_name: str) -> Option<str>
+pub fn content_type_for(file_name: str) -> str
+pub fn mime_matches(pattern: str, mime: str) -> bool
+pub fn mime_allowed(accepted: [str], mime: str) -> bool
+pub fn resolve_declared_mime(declared: str, file_name: str, accepted: [str]) -> Option<str>
+pub fn detect_mime_type(head: [u8]) -> Option<str>
+pub const SIGNATURE_HEAD_BYTES: u64 = 189
+pub fn is_detectable_mime_type(mime: str) -> bool
+pub fn is_closed_signature_whitelist(accepted: [str]) -> bool
+pub fn verify_content(head: [u8], accepted: [str], declared: Option<str>) -> ContentVerdict
+
+@derive(Eq, Show)
+pub enum ContentVerdict {
+    Accepted
+    Mismatch(detected: str)
+    NotAccepted(detected: str)
+    Unrecognized
+}
+```
+
+- MIME whitelist matching is case-insensitive and supports `type/*` and `*/*`
+  wildcards on top of the exact-match whitelist from the TS source.
+- `verify_content` ports `content_type.ts`: closed whitelists
+  (`is_closed_signature_whitelist`) require every accepted type to be
+  sig-detectable and reject unrecognized bytes; open whitelists accept
+  signature-less types such as `image/svg+xml`.
+- Magic-byte detection covers PNG, JPEG, GIF, WebP, PDF, MP4, MOV, WebM,
+  Matroska, AVI and MPEG-TS using the first 189 bytes.
+
+### File-name sanitizing and path layout
+
+```blood
+pub fn sanitize_file_name(file_name: str) -> str fails { MediaError }
+pub fn sanitize_conversion_name(raw: str) -> str
+
+@derive(Eq, Show)
+pub struct MediaOwner { pub owner_type: str, pub owner_id: str }
+
+pub fn layout_path(owner: MediaOwner, collection: str, id: str, file_name: str) -> str fails { MediaError }
+pub fn attachment_path(prefix: str, id: str, file_name: str) -> str fails { MediaError }
+```
+
+- `sanitize_file_name` rejects empty names, `.`/`..`, path separators, control
+  characters and NUL.
+- `layout_path` produces `ownerType/ownerId/collection/id/fileName`;
+  `attachment_path` produces `prefix/id/fileName`.
+- Conversion names normalize to lowercase ASCII, spaces/underscores to `-`,
+  other characters removed; an empty result becomes `conversion`.
+
+### Collections and conversions
+
+```blood
+pub struct ConversionPreset {
+    pub name: str
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub fit: str = "cover"
+    pub format: str = "webp"
+    pub quality: Option<u64> = .None
+    pub eager: bool = false
+    pub without_enlargement: bool = false
+    pub only_downscale: bool = false
+}
+
+pub struct MediaCollection {
+    pub name: str
+    pub single: bool = false
+    pub disk: Option<str> = .None
+    pub accepts_mime_types: Vec<str> = []
+    pub max_file_size: Option<u64> = .None
+    pub conversions: Vec<ConversionPreset> = []
+}
+
+pub struct MediaCollectionRegistry { ... }
+
+pub fn MediaCollectionRegistry.new(collections: Vec<MediaCollection>) -> MediaCollectionRegistry fails { MediaError }
+pub fn MediaCollectionRegistry.get(reg: MediaCollectionRegistry, name: str) -> MediaCollection
+pub fn preset_crops(preset: ConversionPreset) -> bool
+
+pub struct ConvertRequest {
+    pub name: str
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub fit: str = "cover"
+    pub format: str = "webp"
+    pub quality: Option<u64> = .None
+}
+
+pub fn ConvertRequest.from_preset(preset: ConversionPreset) -> ConvertRequest
+
+pub struct ConvertOutput {
+    pub data: Vec<u8>
+    pub format: str
+    pub content_type: str
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+}
+```
+
+- Duplicate collection names fail `MediaError.DuplicateCollection`; two
+  conversion presets that normalize to the same name fail
+  `MediaError.TransformerConflict`.
+- An undeclared collection resolves through `get` to a permissive default
+  (`accepts_mime_types: []`, `single: false`, no disk/size/conversions).
+
+### MemoryDisk (Disk contract)
+
+A concrete in-memory disk implementing the Disk operation set. No Blood trait
+is declared because closures/traits are not used for dispatch; callers use
+`MemoryDisk` directly.
+
+```blood
+pub struct MemoryDisk { ... }
+
+pub fn MemoryDisk.new(base_url: str) -> MemoryDisk
+pub fn MemoryDisk.default_new() -> MemoryDisk
+pub fn MemoryDisk.put(mut d: MemoryDisk, key: str, bytes: [u8], content_type: str)
+pub fn MemoryDisk.get(d: MemoryDisk, key: str) -> Vec<u8> fails { MediaError }
+pub fn MemoryDisk.find_bytes(d: MemoryDisk, key: str) -> Option<Vec<u8>>
+pub fn MemoryDisk.content_type(d: MemoryDisk, key: str) -> Option<str>
+pub fn MemoryDisk.exists(d: MemoryDisk, key: str) -> bool
+pub fn MemoryDisk.delete(mut d: MemoryDisk, key: str) -> bool
+pub fn MemoryDisk.delete_many(mut d: MemoryDisk, keys: [str]) -> u64
+pub fn MemoryDisk.delete_prefix(mut d: MemoryDisk, prefix: str) -> u64
+pub fn MemoryDisk.url(d: MemoryDisk, key: str) -> str
+pub fn MemoryDisk.keys(d: MemoryDisk) -> Vec<str>
+pub fn MemoryDisk.count(d: MemoryDisk) -> u64
+```
+
+`url` joins `base_url` and the key with `/` (`memory://default/<key>` for the
+auto-created default disk).
+
+### MemoryStore (MediaStore contract)
+
+```blood
+@derive(Eq, Show)
+pub struct Conversion {
+    pub name: str
+    pub path: str
+    pub disk: str
+    pub content_type: str
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct MediaRecord {
+    pub id: str
+    pub owner_type: str
+    pub owner_id: str
+    pub collection: str
+    pub name: str
+    pub file_name: str
+    pub mime_type: str
+    pub size: u64
+    pub disk: str
+    pub path: str
+    pub order: u64
+    pub width: Option<u64> = .None
+    pub height: Option<u64> = .None
+    pub custom_properties: str = ""
+    pub conversions: Vec<Conversion> = []
+    pub created_at: u64 = 0
+    pub updated_at: u64 = 0
+}
+
+pub struct MemoryStore { ... }
+
+pub fn MemoryStore.new() -> MemoryStore
+pub fn MemoryStore.save(mut s: MemoryStore, record: MediaRecord) -> MediaRecord
+pub fn MemoryStore.update(mut s: MemoryStore, record: MediaRecord) -> MediaRecord
+pub fn MemoryStore.find(s: MemoryStore, id: str) -> Option<MediaRecord>
+pub fn MemoryStore.list_by_owner(s: MemoryStore, owner_type: str, owner_id: str, collection: Option<str>) -> Vec<MediaRecord>
+pub fn MemoryStore.next_order(s: MemoryStore, owner_type: str, owner_id: str, collection: str) -> u64
+pub fn MemoryStore.delete(mut s: MemoryStore, id: str) -> bool
+pub fn MemoryStore.count(s: MemoryStore) -> u64
+pub fn MemoryStore.clear(mut s: MemoryStore)
+```
+
+Listing is sorted by `order` ascending, then `id`.
+
+### MediaLibrary and MediaManager
+
+```blood
+pub struct Upload {
+    pub file_name: str
+    pub mime_type: str
+    pub bytes: Vec<u8>
+    pub name: Option<str> = .None
+    pub disk: Option<str> = .None
+    pub id: Option<str> = .None
+    pub custom_properties: str = ""
+}
+
+pub struct MediaLibrary { ... }
+
+pub fn MediaLibrary.new(default_disk: str, collections: Vec<MediaCollection>) -> MediaLibrary fails { MediaError }
+pub fn MediaLibrary.register_disk(mut lib: MediaLibrary, name: str, disk: MemoryDisk)
+pub fn MediaLibrary.file_exists(lib: MediaLibrary, disk: str, key: str) -> bool
+pub fn MediaLibrary.file_bytes(lib: MediaLibrary, disk: str, key: str) -> Option<Vec<u8>>
+pub fn MediaLibrary.disk_url(lib: MediaLibrary, disk: str, key: str) -> str
+pub fn MediaLibrary.disk_count(lib: MediaLibrary, disk: str) -> u64
+
+pub fn MediaLibrary.attach(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64) -> MediaRecord fails { MediaError }
+pub fn MediaLibrary.attach_with_converter(
+    mut lib: MediaLibrary,
+    owner_type: str,
+    owner_id: str,
+    collection: str,
+    upload: Upload,
+    now_ms: u64,
+    converter: ConvertRequest -> ConvertOutput
+) -> MediaRecord fails { MediaError }
+
+pub fn MediaLibrary.get_conversion(
+    mut lib: MediaLibrary,
+    id: str,
+    name: str,
+    now_ms: u64,
+    converter: ConvertRequest -> ConvertOutput
+) -> (MediaRecord, bool) fails { MediaError }
+
+pub fn MediaLibrary.url_of_record(mut lib: MediaLibrary, record: MediaRecord, conversion: Option<str>) -> str fails { MediaError }
+pub fn MediaLibrary.url(mut lib: MediaLibrary, id: str, conversion: Option<str>) -> str fails { MediaError }
+pub fn MediaLibrary.find(lib: MediaLibrary, id: str) -> Option<MediaRecord>
+pub fn MediaLibrary.list(lib: MediaLibrary, owner_type: str, owner_id: str, collection: Option<str>) -> Vec<MediaRecord>
+pub fn MediaLibrary.delete(mut lib: MediaLibrary, id: str) -> bool
+pub fn MediaLibrary.delete_collection(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str) -> u64
+pub fn MediaLibrary.clear(mut lib: MediaLibrary, owner_type: str, owner_id: str) -> u64
+
+pub fn find_conversion(record: MediaRecord, name: str) -> Option<Conversion>
+pub fn has_conversion(record: MediaRecord, name: str) -> bool
+
+pub struct StoredSingleFile {
+    pub id: str
+    pub url: str
+    pub thumb_url: Option<str>
+}
+
+pub fn MediaLibrary.store_single_file(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64) -> StoredSingleFile fails { MediaError }
+pub fn MediaLibrary.remove_single_file(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str) -> u64
+
+pub struct MediaManager { pub library: MediaLibrary }
+
+pub fn MediaManager.new(default_disk: str, collections: Vec<MediaCollection>) -> MediaManager fails { MediaError }
+pub fn MediaManager.attach(mut m: MediaManager, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64) -> MediaRecord fails { MediaError }
+pub fn MediaManager.attach_with_converter(mut m: MediaManager, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64, converter: ConvertRequest -> ConvertOutput) -> MediaRecord fails { MediaError }
+pub fn MediaManager.get_conversion(mut m: MediaManager, id: str, name: str, now_ms: u64, converter: ConvertRequest -> ConvertOutput) -> (MediaRecord, bool) fails { MediaError }
+pub fn MediaManager.find(m: MediaManager, id: str) -> Option<MediaRecord>
+pub fn MediaManager.list(m: MediaManager, owner_type: str, owner_id: str, collection: Option<str>) -> Vec<MediaRecord>
+pub fn MediaManager.delete(mut m: MediaManager, id: str) -> bool
+pub fn MediaManager.delete_collection(mut m: MediaManager, owner_type: str, owner_id: str, collection: str) -> u64
+pub fn MediaManager.clear(mut m: MediaManager, owner_type: str, owner_id: str) -> u64
+pub fn MediaManager.url(mut m: MediaManager, id: str, conversion: Option<str>) -> str fails { MediaError }
+pub fn MediaManager.register_disk(mut m: MediaManager, name: str, disk: MemoryDisk)
+```
+
+Attach pipeline (validate-before-write):
+
+1. Resolve config for the collection.
+2. Resolve declared MIME, falling back to extension when the declared type is
+   not accepted and the extension type is accepted.
+3. Enforce `max_file_size` (`FileTooLarge`).
+4. Verify content signatures (`ContentTypeMismatch` / `ContentSignatureUnrecognized`).
+5. Sanitize `file_name` (`UnsafeFileName`).
+6. Compute layout path and store bytes.
+7. Save the record (`id-N` by default; caller-supplied `upload.id` allowed).
+8. Generate eager conversions. If eager presets exist and `attach` (no
+   converter) is used, fails `ImageProcessorMissing` before any write.
+9. For `single: true` collections, remove the previous record's originals and
+   conversion files after the new file is saved (safe when the old and new id
+   or path coincide).
+
+Conversions are stored in `MediaRecord.conversions` keyed by sanitized name;
+regenerating replaces the existing entry. `get_conversion` returns
+`(record, generated_now)` and is idempotent: if the conversion already exists it
+returns it without invoking the converter and without bumping `updated_at`.
+
+`store_single_file` attaches and returns `{ id, url, thumb_url }`;
+`remove_single_file` clears a collection and returns the count removed.
+
+### Attachments (model column value)
+
+```blood
+@derive(std.Json, Eq, Show)
+pub struct AttachmentVariant {
+    pub name: str
+    pub disk: str
+    pub path: str
+    pub size: u64
+    pub mime_type: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Attachment {
+    pub name: str
+    pub disk: str
+    pub path: str
+    pub size: u64
+    pub mime_type: str
+    pub variants: Vec<AttachmentVariant> = []
+    pub meta: str = ""
+}
+
+pub fn Attachment.to_json(att: Attachment) -> str
+pub fn Attachment.from_json(text: str) -> Option<Attachment>
+pub fn Attachment.variant(att: Attachment, name: str) -> Option<AttachmentVariant>
+pub fn Attachment.path_for(att: Attachment, variant: Option<str>) -> (str, str) fails { MediaError }
+
+pub struct AttachmentOptions {
+    pub disk: Option<str> = .None
+    pub key_prefix: Option<str> = .None
+    pub variants: Vec<ConversionPreset> = []
+    pub name: Option<str> = .None
+    pub meta: str = ""
+}
+
+pub struct Attachments { ... }
+
+pub fn Attachments.new(default_disk: str) -> Attachments
+pub fn Attachments.with_prefix(default_disk: str, key_prefix: str) -> Attachments
+pub fn Attachments.register_disk(mut a: Attachments, name: str, disk: MemoryDisk)
+pub fn Attachments.file_exists(a: Attachments, disk: str, key: str) -> bool
+pub fn Attachments.file_bytes(a: Attachments, disk: str, key: str) -> Option<Vec<u8>>
+pub fn Attachments.create(mut a: Attachments, upload: Upload, options: AttachmentOptions) -> Attachment fails { MediaError }
+pub fn Attachments.from_upload(
+    mut a: Attachments,
+    upload: Upload,
+    options: AttachmentOptions,
+    converter: ConvertRequest -> ConvertOutput
+) -> Attachment fails { MediaError }
+pub fn Attachments.url(a: Attachments, att: Attachment, variant: Option<str>) -> str fails { MediaError }
+pub fn Attachments.delete(mut a: Attachments, att: Attachment)
+```
+
+- Default `key_prefix` is `attachments`; ids are `att-1`, `att-2`, ...
+- Original path: `<prefix>/<id>/<sanitized file_name>`.
+- Variant path: `<prefix>/<id>/variants/<name>.<format>`.
+- `meta` is an opaque string (typically JSON produced by the caller) so the
+  column value round-trips through `std.Json`.
+- `Attachment.from_json` returns `None` for malformed JSON.
+- `Attachments.create` writes no variants; if `options.variants` is non-empty it
+  fails `ImageProcessorMissing` before writing. `from_upload` runs the converter
+  for every requested variant.
+
+## Design choices
+
+- **Synchronous and deterministic.** No clock or RNG access: callers pass
+  `now_ms: u64`, and generated ids are sequential (`id-1`, `id-2`, ...;
+  `att-1`, `att-2`, ...). Default memory disks use base URL
+  `memory://<disk-name>`; explicitly registered disks use their own base URL.
+- **No traits.** Disk and store contracts are documented operation sets on
+  concrete `MemoryDisk` and `MemoryStore` structs. This keeps the package
+  self-contained and avoids trait-object plumbing.
+- **Converter callbacks are passed per call.** Blood closures cannot be stored
+  in struct fields without generic parameters, so eager conversion generation
+  happens in `attach_with_converter` and lazy generation in `get_conversion`
+  (with the converter supplied at that call).
+- **`attach` vs `attach_with_converter`.** `attach` works for collection
+  policies without eager conversions and fails `ImageProcessorMissing` before
+  writing when eager presets exist. Lazy presets are generated later through
+  `get_conversion`.
+- **JSON fields are snake_case** (`mime_type`, `path`, etc.) matching the Blood
+  struct definitions rather than the camelCase TS JSON shape.
+- **Single-file replacement** removes the old record and its files, handling
+  the case where the replacement reuses the same id/path without deleting the
+  newly written bytes.
+- **Validation happens before any disk or store mutation**, so rejected uploads
+  leave no partial state.
+- **`only_downscale` / `without_enlargement` / actual dimensions**: presets keep
+  the flags and request/response metadata, but width/height detection is not
+  performed because there is no image processor.
+
+## Omitted surface
+
+The following parts of `@adonis-agora/media` are intentionally left out of this
+Blood port:
+
+- S3, Google Drive, Lucid, TUS, HLS and HTTP controller/upload endpoints.
+- Dashboard, federation, Telescope integration and the Adonis provider.
+- `sharp` / native image processing, transforms, metadata stripping, `prefix`
+  and multi-artifact (`files`) conversion outputs.
+- Access control, tenancy, resumable/direct uploads, and database-backed
+  stores or models.
+- Async/streaming variants of any operation.
+
+## Tests
+
+```sh
+# from the Artery workspace root
+blood test packages/artery-media
+blood test --engine vm packages/artery-media
+blood lint packages/artery-media
+```
+
+The test suite (`media_tests.blood`) has 38 tests covering:
+
+- Collection registry validation (duplicates, conversion name collisions,
+  sanitization, permissive defaults).
+- MIME lookup, wildcards, declared MIME resolution, magic-byte detection and
+  open/closed signature whitelist verification.
+- File-name sanitizer rejections and layout/attachment path generation.
+- `MemoryDisk` put/get/delete/delete_many/delete_prefix/url/keys/count.
+- `MemoryStore` save/find/list ordering/next_order/delete/clear.
+- `attach` validation errors leaving no state, max size, whitelist, signature
+  mismatch and unrecognized content.
+- Default and explicit id/name/disk/custom properties, ordering and URLs.
+- Single-file replacement (including same-id replacement and stale conversion
+  cleanup).
+- `delete`, `delete_collection`, `clear`, `store_single_file`,
+  `remove_single_file`.
+- Eager and lazy conversions, converter invocation count, sanitized names and
+  error paths.
+- `MediaManager` forwarding, `Attachment` creation/variants/URL/delete, JSON
+  round-trip and `AttachmentOptions` prefix/disk behavior.
+
+> Note: when run in a shared workspace, an unrelated sibling package with an
+> empty directory (`packages/artery-encryption/`) can cause workspace loading to
+> refuse before this package's tests start. The package can be verified
+> standalone by copying `package.blood`, `media.blood`, and `media_tests.blood`
+> into an isolated directory and running `blood test media_tests.blood` and
+> `blood test --engine vm media_tests.blood`.

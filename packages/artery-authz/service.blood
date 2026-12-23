@@ -1,0 +1,836 @@
+namespace artery.authz
+
+/// Options accepted by `AuthzService.with_options`. Mirrors the closure-free
+/// subset of the TS `AuthzServiceOptions`: global super-admin roles, the
+/// static role → permission/wildcard map, and whether the service keeps a
+/// built-in cache.
+pub struct AuthzOptions {
+    pub super_admin_roles: Vec<str> = []
+    pub role_grants: Vec<(str, Vec<str>)> = []
+    pub cache: bool = false
+    /// Entry TTL for the built-in cache; `0` means no expiry.
+    pub cache_ttl_ms: u64 = 0
+}
+
+/// Role-gate verdict mirroring the TS `authorizeByRoles` contract:
+/// unauthenticated vs authenticated-without-role vs allowed.
+@derive(Copy, Eq, Show)
+pub enum RoleGateReason {
+    Allowed
+    Unauthenticated
+    Forbidden
+}
+
+@derive(Copy, Eq, Show)
+pub enum RoleGate {
+    Allowed
+    Denied { reason: RoleGateReason }
+}
+
+/// Static facts about the service, returned by `AuthzService.inspect`.
+pub struct ServiceInfo {
+    pub super_admin_roles: Vec<str>
+    pub role_grants: Vec<RolePermissionGrant>
+    pub cache_enabled: bool
+    pub cache_ttl_ms: u64
+    pub cache: CacheStats
+    pub provider: str
+    pub roles: u64
+    pub permissions: u64
+    pub assignments: u64
+    pub direct_grants: u64
+}
+
+priv struct GrantMatch {
+    matched: str
+    source: DecisionSource
+}
+
+/// The authorization engine / gate. It resolves permissions through the
+/// wildcard matcher over the RBAC store, with the TS resolution order:
+///
+/// 1. super-admin (`superAdminRoles` claims) — short-circuit allow;
+/// 2. anonymous (no subject) — deny with reason `anonymous`;
+/// 3. RBAC: effective roles = claims ∪ store roles (tenant-visible), wildcard
+///    permission grants from the store ∪ `role_grants` — allow/deny.
+///
+/// The external `DecisionProvider` seam (Cerbos/OPA) and the `SuperAdminHook`
+/// closure are omitted in Blood; `superAdminRoles` and role grants are
+/// configured as data, and a super-admin deny policy can be enforced by the
+/// caller (or with an explicit role grant). Multi-tenant visibility is
+/// delegated to the store: global assignments/grants always apply, tenant
+/// assignments only inside that tenant, direct grants are tenant-independent.
+pub struct AuthzService<St: PermissionStore, P: DecisionProvider = NoDecisionProvider> {
+    pub store: St
+    provider: P
+    super_admin_roles: Vec<str>
+    role_grants: Map<str, Vec<str>>
+    cache: PermissionCache
+    cache_enabled: bool
+}
+
+pub fn AuthzService.new<St: PermissionStore>(move store: St) -> AuthzService<St> {
+    AuthzService {
+        store,
+        provider: NoDecisionProvider {},
+        super_admin_roles: [],
+        role_grants: Map.new(),
+        cache: PermissionCache.new(),
+        cache_enabled: false,
+    }
+}
+
+/// Build a service that memoizes store reads and invalidates its cache on
+/// every mutation made through the service.
+pub fn AuthzService.with_cache<St: PermissionStore>(move store: St) -> AuthzService<St> {
+    AuthzService {
+        store,
+        provider: NoDecisionProvider {},
+        super_admin_roles: [],
+        role_grants: Map.new(),
+        cache: PermissionCache.new(),
+        cache_enabled: true,
+    }
+}
+
+/// Cached service whose entries expire after `ttl_ms` (explicit `now_ms` per check).
+pub fn AuthzService.with_cache_ttl<St: PermissionStore>(move store: St, ttl_ms: u64) -> AuthzService<St> {
+    AuthzService {
+        store,
+        provider: NoDecisionProvider {},
+        super_admin_roles: [],
+        role_grants: Map.new(),
+        cache: PermissionCache.with_ttl(ttl_ms),
+        cache_enabled: true,
+    }
+}
+
+/// Uncached service with an external `DecisionProvider` (consulted on `check`).
+pub fn AuthzService.with_provider<St: PermissionStore, P: DecisionProvider>(
+    move store: St,
+    move provider: P,
+) -> AuthzService<St, P> {
+    AuthzService {
+        store,
+        provider,
+        super_admin_roles: [],
+        role_grants: Map.new(),
+        cache: PermissionCache.new(),
+        cache_enabled: false,
+    }
+}
+
+pub fn AuthzService.with_provider_options<St: PermissionStore, P: DecisionProvider>(
+    move store: St,
+    options: AuthzOptions,
+    move provider: P,
+) -> AuthzService<St, P> {
+    let cache_ttl = options.cache_ttl_ms
+    let svc = AuthzService {
+        store,
+        provider,
+        super_admin_roles: [],
+        role_grants: Map.new(),
+        cache: PermissionCache.with_ttl(cache_ttl),
+        cache_enabled: options.cache,
+    }
+    svc.set_super_admin_roles(options.super_admin_roles)
+    for pair in options.role_grants {
+        let (role, perms) = pair
+        svc.set_role_grant(role, perms)
+    }
+    svc
+}
+
+pub fn AuthzService.with_options<St: PermissionStore>(
+    move store: St,
+    options: AuthzOptions,
+) -> AuthzService<St> {
+    let cache_ttl = options.cache_ttl_ms
+    let svc = AuthzService {
+        store,
+        provider: NoDecisionProvider {},
+        super_admin_roles: [],
+        role_grants: Map.new(),
+        cache: PermissionCache.with_ttl(cache_ttl),
+        cache_enabled: options.cache,
+    }
+    svc.set_super_admin_roles(options.super_admin_roles)
+    for pair in options.role_grants {
+        let (role, perms) = pair
+        svc.set_role_grant(role, perms)
+    }
+    svc
+}
+
+/// Name of the active decision provider (`none` for the default).
+pub fn AuthzService.provider_name<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>) -> str {
+    s.provider.provider_id()
+}
+
+/// Replace the configured global super-admin role names.
+pub fn AuthzService.set_super_admin_roles<St: PermissionStore, P: DecisionProvider>(mut s: AuthzService<St, P>, roles: [str]) {
+    let out: Vec<str> = []
+    for role in roles {
+        push_unique(mut out, role)
+    }
+    s.super_admin_roles = out
+}
+
+/// Configure permissions/wildcards granted by an effective role without
+/// seeding the store (the TS `roleGrants` option).
+pub fn AuthzService.set_role_grant<St: PermissionStore, P: DecisionProvider>(mut s: AuthzService<St, P>, role: str, permissions: [str]) {
+    let perms: Vec<str> = []
+    for p in permissions {
+        push_unique(mut perms, p)
+    }
+    s.role_grants.insert(role.clone(), perms)
+}
+
+/// Drop every cached store read.
+pub fn AuthzService.clear_cache<St: PermissionStore, P: DecisionProvider>(mut s: AuthzService<St, P>) {
+    s.cache.clear()
+}
+
+pub fn AuthzService.cache_stats<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>) -> CacheStats {
+    s.cache.stats()
+}
+
+pub fn AuthzService.cache_enabled<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>) -> bool {
+    s.cache_enabled
+}
+
+pub fn AuthzService.activate_cache<St: PermissionStore, P: DecisionProvider>(mut s: AuthzService<St, P>) {
+    s.cache_enabled = true
+}
+
+pub fn AuthzService.ensure_schema<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>) {
+    s.store.ensure_schema()
+}
+
+/// The full deterministic snapshot of the backing store.
+pub fn AuthzService.snapshot<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>) -> StoreSnapshot {
+    s.store.snapshot()
+}
+
+/// Static configuration, cache state and row counts of the service.
+pub fn AuthzService.inspect<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>) -> ServiceInfo {
+    let snap = s.store.snapshot()
+    let config_grants: Vec<RolePermissionGrant> = []
+    for key in s.role_grants.keys_view() {
+        let perms = s.role_grants.get_cloned(key) ?? []
+        config_grants.push(RolePermissionGrant { role: key.clone(), permissions: perms })
+    }
+    ServiceInfo {
+        super_admin_roles: s.super_admin_roles.clone(),
+        role_grants: config_grants,
+        cache_enabled: s.cache_enabled,
+        cache_ttl_ms: s.cache.ttl_ms(),
+        cache: s.cache.stats(),
+        provider: s.provider.provider_id(),
+        roles: snap.roles.len(),
+        permissions: snap.permissions.len(),
+        assignments: snap.assignments.len(),
+        direct_grants: snap.direct_grants.len(),
+    }
+}
+
+priv fn AuthzService.after_write<St: PermissionStore, P: DecisionProvider>(mut s: AuthzService<St, P>) {
+    if s.cache_enabled {
+        s.cache.clear()
+    }
+}
+
+priv fn AuthzService.super_admin_match<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>, claims: [str]) -> Option<str> {
+    if s.super_admin_roles.len() == 0 {
+        return .None
+    }
+    for claim in claims {
+        if vec_contains_str(s.super_admin_roles, claim) {
+            return .Some(claim.clone())
+        }
+    }
+    .None
+}
+
+priv fn AuthzService.stored_roles<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    tenant: str,
+    now_ms: u64,
+) -> Vec<str> {
+    if s.cache_enabled {
+        s.cache.get_roles_at(s.store, user, tenant, now_ms)
+    } else {
+        s.store.get_roles_for_subject(user, tenant)
+    }
+}
+
+priv fn AuthzService.stored_permissions<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    tenant: str,
+    now_ms: u64,
+) -> Vec<str> {
+    if s.cache_enabled {
+        s.cache.get_permissions_at(s.store, user, tenant, now_ms)
+    } else {
+        s.store.get_permissions_for_subject(user, tenant)
+    }
+}
+
+priv fn AuthzService.stored_direct<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    tenant: str,
+    now_ms: u64,
+) -> Vec<str> {
+    if s.cache_enabled {
+        s.cache.get_direct_permissions_at(s.store, user, tenant, now_ms)
+    } else {
+        s.store.get_direct_permissions(user)
+    }
+}
+
+priv fn AuthzService.stored_role_permissions<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    role: str,
+    now_ms: u64,
+) -> Vec<str> {
+    if s.cache_enabled {
+        s.cache.get_role_permissions_at(s.store, role, now_ms)
+    } else {
+        s.store.get_role_permissions(role)
+    }
+}
+
+priv fn AuthzService.config_grants_for<St: PermissionStore, P: DecisionProvider>(
+    s: AuthzService<St, P>,
+    roles: [str],
+) -> Vec<RolePermissionGrant> {
+    let out: Vec<RolePermissionGrant> = []
+    for role in roles {
+        match s.role_grants.get_cloned(role) {
+            .Some(perms) => {
+                out.push(RolePermissionGrant { role: role.clone(), permissions: perms })
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Whether `subject` is a super-admin through the configured global roles
+/// (`claims` carry token/global roles, never store-assigned ones).
+pub fn AuthzService.is_super_admin<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>, claims: [str]) -> bool {
+    s.super_admin_match(claims).is_some()
+}
+
+/// Effective roles for a subject: token/global `claims` first, then store
+/// roles visible in `tenant`, deduped. Mirrors TS `effectiveRoles`.
+pub fn AuthzService.effective_roles<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    options: CheckOptions,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for claim in options.claims {
+        push_unique(mut out, claim)
+    }
+    let stored = s.stored_roles(user, options.tenant, options.now_ms)
+    for role in stored {
+        push_unique(mut out, role)
+    }
+    out
+}
+
+/// Effective permission names for a subject: stored permissions (role-derived
+/// in tenant ∪ direct) union `role_grants` over the effective roles.
+pub fn AuthzService.effective_permissions<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    options: CheckOptions,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let stored = s.stored_permissions(user, options.tenant, options.now_ms)
+    for perm in stored {
+        push_unique(mut out, perm)
+    }
+    let roles = s.effective_roles(user.clone(), CheckOptions {
+        claims: options.claims.clone(),
+        tenant: options.tenant.clone(),
+        resource: options.resource.clone(),
+        now_ms: options.now_ms,
+    })
+    let grants = s.config_grants_for(roles)
+    for grant in grants {
+        for perm in grant.permissions {
+            push_unique(mut out, perm)
+        }
+    }
+    out
+}
+
+/// The reasoned authorization check. Resolution order: super-admin bypass,
+/// anonymous deny, RBAC grant (wildcard-aware), otherwise deny.
+pub fn AuthzService.check<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: Option<SubjectRef>,
+    permission: str,
+    options: CheckOptions,
+) -> Decision {
+    let subject_ref: Option<SubjectRef> = match user {
+        .Some(u) => .Some(u.clone())
+        .None => .None
+    }
+
+    match s.super_admin_match(options.claims) {
+        .Some(role) => {
+            return Decision.allow(
+                permission,
+                DecisionReason.SuperAdmin,
+                DecisionSource.SuperAdmin,
+                .Some(role),
+                options.tenant,
+            )
+        }
+        .None => {}
+    }
+
+    // External decision point: authoritative allow OR deny, `Abstain` continues.
+    match s.provider.decide(subject_ref.clone(), permission, options.tenant, options.resource) {
+        .Allow { message } => {
+            let decision = Decision.allow(
+                permission,
+                DecisionReason.DecisionProvider,
+                DecisionSource.DecisionProvider,
+                .None,
+                options.tenant,
+            )
+            return decision.with_message(message)
+        }
+        .Deny { message } => {
+            let decision = Decision.deny(permission, DecisionReason.DecisionProvider, options.tenant)
+            decision.source = DecisionSource.DecisionProvider
+            return decision.with_message(message)
+        }
+        .Abstain => {}
+    }
+
+    let subject = match subject_ref {
+        .Some(u) => u.clone()
+        .None => return Decision.deny(permission, DecisionReason.Anonymous, options.tenant)
+    }
+
+    let effective = s.effective_roles(subject.clone(), CheckOptions {
+        claims: options.claims.clone(),
+        tenant: options.tenant.clone(),
+        resource: options.resource.clone(),
+        now_ms: options.now_ms,
+    })
+    let perms = s.effective_permissions(subject.clone(), CheckOptions {
+        claims: options.claims.clone(),
+        tenant: options.tenant.clone(),
+        resource: options.resource.clone(),
+        now_ms: options.now_ms,
+    })
+    let compiled = CompiledPermissions.new(perms)
+    if !compiled.satisfies(permission) {
+        return Decision.deny(permission, DecisionReason.NoGrant, options.tenant)
+    }
+
+    let direct = s.stored_direct(subject.clone(), options.tenant, options.now_ms)
+    let assigned_roles = s.stored_roles(subject.clone(), options.tenant, options.now_ms)
+    let store_grants: Vec<RolePermissionGrant> = []
+    for role in assigned_roles {
+        let role_perms = s.stored_role_permissions(role, options.now_ms)
+        store_grants.push(RolePermissionGrant { role: role.clone(), permissions: role_perms })
+    }
+    let config_grants = s.config_grants_for(effective)
+    match resolve_grant(direct, store_grants, config_grants, permission) {
+        .Some(m) => Decision.allow(
+            permission,
+            DecisionReason.Permission,
+            m.source,
+            .Some(m.matched),
+            options.tenant,
+        )
+        .None => Decision.allow(
+            permission,
+            DecisionReason.Permission,
+            DecisionSource.Role,
+            .None,
+            options.tenant,
+        )
+    }
+}
+
+/// Boolean form of `check`.
+pub fn AuthzService.can<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: Option<SubjectRef>,
+    permission: str,
+    options: CheckOptions,
+) -> bool {
+    s.check(user, permission, options).allowed
+}
+
+/// Negation of `can`.
+pub fn AuthzService.cannot<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: Option<SubjectRef>,
+    permission: str,
+    options: CheckOptions,
+) -> bool {
+    !s.can(user, permission, options)
+}
+
+/// `check` that fails with `Forbidden` instead of returning a denied Decision.
+pub fn AuthzService.authorize<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: Option<SubjectRef>,
+    permission: str,
+    options: CheckOptions,
+) -> Decision fails { Forbidden } {
+    let decision = s.check(user, permission, options)
+    if decision.allowed {
+        decision
+    } else {
+        fail Forbidden {
+            permission: decision.permission,
+            reason: decision.reason,
+            source: decision.source,
+            tenant: decision.tenant,
+            message: decision.message.clone(),
+        }
+    }
+}
+
+/// Exact role check against the EFFECTIVE roles (claims ∪ store roles), with
+/// the super-admin bypass applied. Mirrors TS `hasRole`.
+pub fn AuthzService.has_role<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: Option<SubjectRef>,
+    role: str,
+    options: CheckOptions,
+) -> bool {
+    let subject = match user {
+        .Some(u) => u.clone()
+        .None => return false
+    }
+    if s.super_admin_match(options.claims).is_some() {
+        return true
+    }
+    let roles = s.effective_roles(subject, options)
+    vec_contains_str(roles, role)
+}
+
+/// True when any of `roles` is held as an effective role (super-admin bypass applies).
+pub fn AuthzService.has_any_role<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: Option<SubjectRef>,
+    roles: [str],
+    options: CheckOptions,
+) -> bool {
+    let subject = match user {
+        .Some(u) => u.clone()
+        .None => return false
+    }
+    if s.super_admin_match(options.claims).is_some() {
+        return true
+    }
+    let effective = s.effective_roles(subject, options)
+    for role in roles {
+        if vec_contains_str(effective, role) {
+            return true
+        }
+    }
+    false
+}
+
+/// Role gate mirroring the TS `authorizeByRoles` dashboard helper:
+/// unauthenticated → `Unauthenticated`, super-admin/effective role match →
+/// `Allowed`, otherwise `Forbidden`.
+pub fn AuthzService.authorize_roles<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: Option<SubjectRef>,
+    roles: [str],
+    options: CheckOptions,
+) -> RoleGate {
+    let subject = match user {
+        .Some(u) => u.clone()
+        .None => return RoleGate.Denied { reason: RoleGateReason.Unauthenticated }
+    }
+    if s.super_admin_match(options.claims).is_some() {
+        return RoleGate.Allowed
+    }
+    let effective = s.effective_roles(subject, options)
+    for role in roles {
+        if vec_contains_str(effective, role) {
+            return RoleGate.Allowed
+        }
+    }
+    RoleGate.Denied { reason: RoleGateReason.Forbidden }
+}
+
+/// Reverse of `effective_roles`: every subject holding `role` in the store,
+/// tenant-filtered (global request sees global assignments only; tenant
+/// request sees global AND that tenant's).
+pub fn AuthzService.subjects_with_role<St: PermissionStore, P: DecisionProvider>(
+    s: AuthzService<St, P>,
+    role: str,
+    tenant: str,
+) -> Vec<SubjectRef> {
+    s.store.get_subjects_for_role(role, tenant)
+}
+
+/// `subjects_with_role` unioned with extra members from host-owned seams
+/// (the TS `resolveRoleMembers` / `resolveGlobalRoleMembers` callbacks),
+/// deduped by `(kind, id)` preserving store-then-extra order.
+pub fn AuthzService.subjects_with_role_from<St: PermissionStore, P: DecisionProvider>(
+    s: AuthzService<St, P>,
+    role: str,
+    tenant: str,
+    extra: [SubjectRef],
+) -> Vec<SubjectRef> {
+    let out = s.store.get_subjects_for_role(role, tenant)
+    for candidate in extra {
+        if !refs_contain(out, candidate) {
+            out.push(candidate.clone())
+        }
+    }
+    out
+}
+
+/// Count of distinct subjects holding `role`, tenant-filtered.
+pub fn AuthzService.count_subjects_for_role<St: PermissionStore, P: DecisionProvider>(
+    s: AuthzService<St, P>,
+    role: str,
+    tenant: str,
+) -> u64 {
+    s.store.count_subjects_for_role(role, tenant)
+}
+
+pub fn AuthzService.list_roles<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>) -> Vec<str> {
+    s.store.list_roles()
+}
+
+pub fn AuthzService.list_permissions<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>) -> Vec<str> {
+    s.store.list_permissions()
+}
+
+pub fn AuthzService.get_role_permissions<St: PermissionStore, P: DecisionProvider>(s: AuthzService<St, P>, role: str) -> Vec<str> {
+    s.store.get_role_permissions(role)
+}
+
+pub fn AuthzService.list_role_assignments<St: PermissionStore, P: DecisionProvider>(
+    s: AuthzService<St, P>,
+    filter: RoleAssignmentFilter,
+) -> Vec<SubjectRoleAssignment> {
+    s.store.list_role_assignments(filter)
+}
+
+// --- service mutations (delegate to the store, invalidate the built-in cache) ---
+
+pub fn AuthzService.create_role<St: PermissionStore, P: DecisionProvider>(mut s: AuthzService<St, P>, name: str) -> str {
+    let id = s.store.create_role(name)
+    s.after_write()
+    id
+}
+
+pub fn AuthzService.create_permission<St: PermissionStore, P: DecisionProvider>(mut s: AuthzService<St, P>, name: str) -> str {
+    let id = s.store.create_permission(name)
+    s.after_write()
+    id
+}
+
+pub fn AuthzService.give_permission_to_role<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    role: str,
+    permission: str,
+) {
+    s.store.give_permission_to_role(role, permission)
+    s.after_write()
+}
+
+pub fn AuthzService.grant_permission_to_role<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    role: str,
+    permission: str,
+) {
+    s.give_permission_to_role(role, permission)
+}
+
+pub fn AuthzService.revoke_permission_from_role<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    role: str,
+    permission: str,
+) {
+    s.store.revoke_permission_from_role(role, permission)
+    s.after_write()
+}
+
+pub fn AuthzService.assign_role<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    role: str,
+    scope: AssignmentScope,
+) -> () fails { AuthzError } {
+    s.store.assign_role(user, role, scope)?
+    s.after_write()
+}
+
+pub fn AuthzService.remove_role<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    role: str,
+    scope: AssignmentScope,
+) -> () fails { AuthzError } {
+    s.store.remove_role(user, role, scope)?
+    s.after_write()
+}
+
+pub fn AuthzService.revoke_role<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    role: str,
+    scope: AssignmentScope,
+) -> () fails { AuthzError } {
+    s.remove_role(user, role, scope)?
+}
+
+pub fn AuthzService.set_subject_roles<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    role_names: [str],
+    options: AssignmentScope,
+) -> () fails { AuthzError } {
+    s.store.set_subject_roles(user, role_names, options)?
+    s.after_write()
+}
+
+pub fn AuthzService.sync_role_permissions<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    role: str,
+    permission_names: [str],
+) {
+    s.store.sync_role_permissions(role, permission_names)
+    s.after_write()
+}
+
+pub fn AuthzService.delete_role<St: PermissionStore, P: DecisionProvider>(mut s: AuthzService<St, P>, name: str) -> bool {
+    let removed = s.store.delete_role(name)
+    s.after_write()
+    removed
+}
+
+pub fn AuthzService.remove_subject<St: PermissionStore, P: DecisionProvider>(mut s: AuthzService<St, P>, user: SubjectRef) {
+    s.store.remove_subject(user)
+    s.after_write()
+}
+
+pub fn AuthzService.give_subject_permission<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    permission: str,
+) {
+    s.store.give_subject_permission(user, permission)
+    s.after_write()
+}
+
+pub fn AuthzService.grant_permission_to_subject<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    permission: str,
+) {
+    s.give_subject_permission(user, permission)
+}
+
+pub fn AuthzService.revoke_subject_permission<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    permission: str,
+) {
+    s.store.revoke_subject_permission(user, permission)
+    s.after_write()
+}
+
+pub fn AuthzService.revoke_permission_from_subject<St: PermissionStore, P: DecisionProvider>(
+    mut s: AuthzService<St, P>,
+    user: SubjectRef,
+    permission: str,
+) {
+    s.revoke_subject_permission(user, permission)
+}
+
+priv fn refs_contain(refs: Vec<SubjectRef>, candidate: SubjectRef) -> bool {
+    for r in refs {
+        if r.kind == candidate.kind && r.id == candidate.id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_exact(grants: [str], permission: str) -> Option<str> {
+    for g in grants {
+        if g == permission {
+            return .Some(g.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_wildcard(grants: [str], permission: str) -> Option<str> {
+    for g in grants {
+        if g != permission && permission_matches(g, permission) {
+            return .Some(g.clone())
+        }
+    }
+    .None
+}
+
+/// Attribute an allow to a concrete rule. Exact grants are checked before
+/// wildcard patterns, and direct grants before role-derived ones, in the
+/// deterministic order: direct exact → store role exact → role_grant exact →
+/// direct wildcard → store role wildcard → role_grant wildcard.
+priv fn resolve_grant(
+    direct: [str],
+    store_grants: [RolePermissionGrant],
+    config_grants: [RolePermissionGrant],
+    permission: str,
+) -> Option<GrantMatch> {
+    match find_exact(direct, permission) {
+        .Some(m) => return .Some(GrantMatch { matched: m, source: DecisionSource.Direct })
+        .None => {}
+    }
+    for grant in store_grants {
+        match find_exact(grant.permissions, permission) {
+            .Some(m) => return .Some(GrantMatch { matched: m, source: DecisionSource.Role })
+            .None => {}
+        }
+    }
+    for grant in config_grants {
+        match find_exact(grant.permissions, permission) {
+            .Some(m) => return .Some(GrantMatch { matched: m, source: DecisionSource.Role })
+            .None => {}
+        }
+    }
+    match find_wildcard(direct, permission) {
+        .Some(m) => return .Some(GrantMatch { matched: m, source: DecisionSource.Wildcard })
+        .None => {}
+    }
+    for grant in store_grants {
+        match find_wildcard(grant.permissions, permission) {
+            .Some(m) => return .Some(GrantMatch { matched: m, source: DecisionSource.RoleWildcard })
+            .None => {}
+        }
+    }
+    for grant in config_grants {
+        match find_wildcard(grant.permissions, permission) {
+            .Some(m) => return .Some(GrantMatch { matched: m, source: DecisionSource.RoleWildcard })
+            .None => {}
+        }
+    }
+    .None
+}

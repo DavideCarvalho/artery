@@ -1,0 +1,339 @@
+namespace artery.authkit
+
+// Pure, adapter-free primitives ported from `@adonis-agora/authkit`.
+//
+// Sources:
+// - `authkit-server/src/pat/pat_tokens.ts`, `pat/lucid_pat_store.ts`
+// - `authkit-server/src/host/otp_lockout.ts` (unlock token)
+// - `authkit-server/src/host/email_identifier.ts`
+// - `authkit-server/src/host/oidc_bearer_guard.ts` (scope matching)
+// - `authkit-server/src/agents/config.ts` (parseScope / formatScope / scope-token)
+// - `authkit-server/src/agents/delegation_service.ts` (opaque `randomToken`)
+//
+// No I/O, no clock reads and no DB: randomness comes from caller-supplied
+// entropy bytes (or `std.sys.Random` in the explicit `generate_*` helpers) and
+// time is always an explicit `now_ms: u64`.
+
+/// Failures raised by the pure authkit primitives.
+@derive(Copy, Eq, Show)
+pub enum AuthkitError {
+    /// A base64url value could not be decoded.
+    InvalidBase64
+    /// A token did not match the expected prefix, charset or length.
+    InvalidTokenFormat
+    /// An Argon2id PHC string is malformed or uses another algorithm.
+    InvalidPhcFormat
+    /// Argon2id parameters were rejected by `std.crypto.argon2id`.
+    InvalidArgon2Params
+}
+
+/// ASCII-lowercase a string, leaving non-ASCII bytes untouched.
+pub fn ascii_lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// ASCII-uppercase a string, leaving non-ASCII bytes untouched.
+pub fn ascii_uppercase(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 97 && b <= 122 { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// SHA-256 hex digest (lowercase, 64 chars), matching Node's
+/// `createHash('sha256').update(value).digest('hex')`.
+pub fn sha256_hex(value: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(value))
+}
+
+/// Constant-time string equality (`std.crypto.ct_eq`): no early exit on byte
+/// content or length difference.
+pub fn ct_equals(a: str, b: str) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+/// HMAC-SHA256 hex digest (lowercase), matching Node's
+/// `createHmac('sha256', key).update(data).digest('hex')`.
+pub fn hmac_sha256_hex(key: str, data: str) -> str {
+    std.enc.hex_str(std.crypto.hmac_sha256(key, data))
+}
+
+// ---------------------------------------------------------------------------
+// Base64url (unpadded), matching `Buffer.toString('base64url')`
+// ---------------------------------------------------------------------------
+
+/// Encode bytes as unpadded base64url (`-`, `_`).
+pub fn base64url_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+/// Decode unpadded base64url; fails `InvalidBase64` on malformed input.
+pub fn base64url_decode(text: str) -> Vec<u8> fails { AuthkitError } {
+    let bytes = try {
+        std.enc.base64_decode_vec(text, std.enc.Base64.UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail AuthkitError.InvalidBase64,
+    }
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Opaque tokens (prefix + 32 random bytes as base64url)
+// ---------------------------------------------------------------------------
+
+/// Entropy size of every opaque token (`randomBytes(32)` in the TS source).
+pub const OPAQUE_TOKEN_ENTROPY_BYTES: u64 = 32
+
+/// `prefix + base64url(entropy)` — the deterministic core of `randomToken(prefix)`
+/// in `delegation_service.ts`.
+pub fn token_from_entropy(prefix: str, entropy: [u8]) -> str {
+    let encoded = std.enc.base64_str(entropy, std.enc.Base64.UrlNoPad)
+    "${prefix}${encoded}"
+}
+
+/// `prefix + base64url(randomBytes(32))`, drawing entropy from `std.sys.Random`.
+pub fn generate_opaque_token(prefix: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(OPAQUE_TOKEN_ENTROPY_BYTES)?
+    token_from_entropy(prefix, entropy)
+}
+
+/// SHA-256 hex of an opaque token — the storage value (`sha256` in the TS source).
+pub fn hash_opaque_token(token: str) -> str {
+    sha256_hex(token)
+}
+
+/// Constant-time check of a raw token against its stored SHA-256 hex digest.
+pub fn verify_opaque_token(token: str, stored_hash: str) -> bool {
+    let digest = sha256_hex(token)
+    ct_equals(digest, stored_hash)
+}
+
+// ---------------------------------------------------------------------------
+// Personal Access Tokens (`pat_` + base64url(32 bytes))
+// ---------------------------------------------------------------------------
+
+/// Prefix of every personal access token.
+pub const PAT_PREFIX: str = "pat_"
+
+/// Entropy size of a PAT (`randomBytes(32)` in `generatePatToken`).
+pub const PAT_ENTROPY_BYTES: u64 = 32
+
+/// Minimum body length accepted by the TS test regex `^pat_[A-Za-z0-9_-]{16,}$`.
+pub const PAT_MIN_BODY_LEN: u64 = 16
+
+/// Milliseconds in a day (for `expiresInDays`).
+pub const MS_PER_DAY: u64 = 86_400_000
+
+/// `lastUsedAt` resolution: a lookup within this window does not rewrite the row.
+pub const PAT_LAST_USED_RESOLUTION_MS: u64 = 60_000
+
+/// Whether `b` is a base64url alphabet byte (`A-Z a-z 0-9 - _`).
+pub fn is_base64url_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 45
+        || b == 95
+}
+
+/// `pat_<base64url(entropy)>` — deterministic core of `generatePatToken()`.
+pub fn pat_from_entropy(entropy: [u8]) -> str {
+    let encoded = std.enc.base64_str(entropy, std.enc.Base64.UrlNoPad)
+    "pat_${encoded}"
+}
+
+/// Generate a PAT from `std.sys.Random` (32 bytes, base64url, prefix `pat_`).
+pub fn generate_pat_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(PAT_ENTROPY_BYTES)?
+    pat_from_entropy(entropy)
+}
+
+/// Whether `token` matches `^pat_[A-Za-z0-9_-]{16,}$`.
+pub fn is_valid_pat_format(token: str) -> bool {
+    if !token.starts_with(PAT_PREFIX) { return false }
+    if token.len() < 4 + PAT_MIN_BODY_LEN { return false }
+    for i in 4..token.len() {
+        if !is_base64url_byte(token.byte(i)) { return false }
+    }
+    true
+}
+
+/// A successfully parsed PAT: the raw token and its base64url body.
+@derive(Eq, Show)
+pub struct PatToken {
+    pub raw: str
+    pub body: str
+}
+
+/// Parse a PAT, failing `InvalidTokenFormat` when the prefix, charset or
+/// minimum body length is wrong.
+pub fn parse_pat_token(token: str) -> PatToken fails { AuthkitError } {
+    if !is_valid_pat_format(token) { fail AuthkitError.InvalidTokenFormat }
+    PatToken { raw: token.clone(), body: token[4..token.len()].clone() }
+}
+
+/// Redacted display form for logs and UI: keeps the `pat_` prefix and the last
+/// four characters of a valid token body (`pat_...wxyz`). Anything that is not
+/// a valid PAT (or is too short to mask meaningfully) becomes `pat_...`.
+pub fn redact_pat_token(token: str) -> str {
+    if !is_valid_pat_format(token) { return "pat_..." }
+    let body = token[4..token.len()]
+    if body.len() <= 6 { return "pat_..." }
+    let tail = body[body.len() - 4..body.len()]
+    "pat_...${tail}"
+}
+
+/// SHA-256 hex (lowercase) of the raw PAT — what gets persisted. The raw token
+/// is never stored (`lucidPatStore` stores `tokenHash: hashPatToken(token)`).
+pub fn hash_pat_token(token: str) -> str {
+    sha256_hex(token)
+}
+
+/// Whether a PAT with `expires_at_ms` is expired at `now_ms`. Mirrors
+/// `lucidPatStore.findActiveByToken`: `expiresAt < now` is expired (strict);
+/// `None` never expires.
+pub fn pat_is_expired(expires_at_ms: Option<u64>, now_ms: u64) -> bool {
+    match expires_at_ms {
+        .Some(at) => at < now_ms
+        .None => false
+    }
+}
+
+/// Expiry timestamp for `issue({ expiresInDays })`: `None` or `0` means no
+/// expiry (the TS source uses `input.expiresInDays ? now.plus({ days }) : null`).
+pub fn pat_expiry_from_days(now_ms: u64, expires_in_days: Option<u64>) -> Option<u64> {
+    match expires_in_days {
+        .Some(days) => if days == 0 { Option.None } else { Option.Some(now_ms + days * MS_PER_DAY) }
+        .None => Option.None
+    }
+}
+
+/// Whether a successful lookup should rewrite `lastUsedAt` (the TS store
+/// throttles writes to once per minute).
+pub fn pat_should_touch_last_used(last_used_at_ms: Option<u64>, now_ms: u64) -> bool {
+    match last_used_at_ms {
+        .Some(last) => now_ms >= last && now_ms - last >= PAT_LAST_USED_RESOLUTION_MS
+        .None => true
+    }
+}
+
+/// Validate a presented PAT against its stored hash and expiry: the format
+/// must be valid, the token must not be expired at `now_ms`, and the SHA-256
+/// hex digest must match `stored_hash` in constant time.
+pub fn verify_pat_token(token: str, stored_hash: str, expires_at_ms: Option<u64>, now_ms: u64) -> bool {
+    if !is_valid_pat_format(token) { return false }
+    if pat_is_expired(expires_at_ms, now_ms) { return false }
+    let digest = hash_pat_token(token)
+    ct_equals(digest, stored_hash)
+}
+
+// ---------------------------------------------------------------------------
+// OTP unlock token (`ou:` prefix, raw hex + SHA-256 hex stored)
+// ---------------------------------------------------------------------------
+
+/// Prefix stored alongside the hash in the user's token column.
+pub const OTP_UNLOCK_PREFIX: str = "ou:"
+
+/// A generated OTP unlock token: `raw` goes to the user, `db_value`
+/// (`ou:` + sha256(raw) hex) is persisted.
+@derive(Eq, Show)
+pub struct OtpUnlockToken {
+    pub raw: str
+    pub db_value: str
+}
+
+/// Deterministic core of `generateOtpUnlockToken()`: `raw = hex(entropy)` and
+/// `dbValue = "ou:" + sha256(raw)`.
+pub fn otp_unlock_token_from_entropy(entropy: [u8]) -> OtpUnlockToken {
+    let raw = std.enc.hex_str(entropy)
+    let db_value = raw_to_db_otp_unlock_token(raw)
+    OtpUnlockToken { raw: raw.clone(), db_value }
+}
+
+/// Generate an OTP unlock token from `std.sys.Random` (32 bytes -> 64 hex chars).
+pub fn generate_otp_unlock_token() -> OtpUnlockToken needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(OPAQUE_TOKEN_ENTROPY_BYTES)?
+    otp_unlock_token_from_entropy(entropy)
+}
+
+/// Convert a raw unlock token received from the user into the stored DB value
+/// (`ou:` + SHA-256 hex).
+pub fn raw_to_db_otp_unlock_token(raw: str) -> str {
+    let digest = sha256_hex(raw)
+    "ou:${digest}"
+}
+
+/// Constant-time check of a raw unlock token against a stored `ou:<hash>` value.
+pub fn verify_otp_unlock_token(raw: str, stored_db_value: str) -> bool {
+    let expected = raw_to_db_otp_unlock_token(raw)
+    ct_equals(expected, stored_db_value)
+}
+
+// ---------------------------------------------------------------------------
+// Scope helpers (`agents/config.ts`, `oidc_bearer_guard.ts`)
+// ---------------------------------------------------------------------------
+
+/// Split a scope string on spaces, drop empties and de-duplicate while keeping
+/// first-seen order (`parseScope` in `agents/config.ts`).
+pub fn parse_scope(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in value.split(" ") {
+        if !part.is_empty() && !out.contains(part) {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+/// Join scopes with a single space (`formatScope`).
+pub fn format_scope(scopes: Vec<str>) -> str {
+    std.text.join(scopes, " ")
+}
+
+/// RFC 6749 §3.3 scope-token: `^[\x21\x23-\x5B\x5D-\x7E]+$` (printable ASCII
+/// except space, `"` and `\`; at least one byte).
+pub fn is_valid_scope_token(token: str) -> bool {
+    if token.is_empty() { return false }
+    for i in 0..token.len() {
+        let b: u8 = token.byte(i)
+        let ok = b == 0x21 || (b >= 0x23 && b <= 0x5B) || (b >= 0x5D && b <= 0x7E)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether `granted` contains `required` (exact string membership, as in
+/// `OidcBearerGuard.hasScopes`: a `Set` lookup, no wildcards).
+pub fn has_scope(granted: [str], required: str) -> bool {
+    for scope in granted {
+        if scope == required { return true }
+    }
+    false
+}
+
+/// Whether `granted` contains every scope in `required`.
+pub fn has_scopes(granted: [str], required: [str]) -> bool {
+    for scope in required {
+        if !has_scope(granted, scope) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Email identity normalization (`host/email_identifier.ts`)
+// ---------------------------------------------------------------------------
+
+/// Conservative canonical email identity: `trim()` + lowercase, nothing else
+/// (no dot stripping, no `+tag` removal). ASCII lowercase only — non-ASCII
+/// bytes are left untouched, unlike JS `toLowerCase`.
+pub fn normalize_email_identifier(raw: str) -> str {
+    let trimmed = raw.trim()
+    ascii_lowercase(trimmed)
+}

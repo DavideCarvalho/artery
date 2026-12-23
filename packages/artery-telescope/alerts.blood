@@ -1,0 +1,171 @@
+namespace artery.telescope
+
+/// Default cap on tracked error families.
+pub const DEFAULT_MAX_FAMILIES: u64 = 10000
+
+/// Bounded, in-memory "have we seen this error family recently?" tracker backing
+/// the `new-exception` alert rule. Ported from `NewExceptionTracker`.
+pub struct NewExceptionTracker {
+    seen: Map<str, u64>
+    max_families: u64
+}
+
+pub fn NewExceptionTracker.new() -> NewExceptionTracker {
+    NewExceptionTracker.with_cap(DEFAULT_MAX_FAMILIES)
+}
+
+pub fn NewExceptionTracker.with_cap(max_families: u64) -> NewExceptionTracker {
+    let cap: u64 = if max_families == 0 { DEFAULT_MAX_FAMILIES } else { max_families }
+    NewExceptionTracker { seen: Map.new(), max_families: cap }
+}
+
+/// Record an observation of `family_hash` at `now_ms` and report whether this is
+/// a NEW family for the `window_ms` window. Refreshes the stored last-seen time.
+pub fn NewExceptionTracker.observe(
+    mut t: NewExceptionTracker,
+    family_hash: str,
+    now_ms: u64,
+    window_ms: u64,
+) -> bool {
+    let is_new: bool = match t.seen.lookup(family_hash.clone()) {
+        .None => true,
+        .Some(last) => {
+            let elapsed: u64 = if now_ms >= last { now_ms - last } else { 0 }
+            elapsed >= window_ms
+        },
+    }
+    let _ = t.seen.remove(family_hash.clone())
+    t.seen.insert(family_hash.clone(), now_ms)
+    while t.seen.len() > t.max_families {
+        let keys = t.seen.keys_view()
+        if keys.len() == 0 { break }
+        let oldest = keys[0].clone()
+        let _ = t.seen.remove(oldest)
+    }
+    is_new
+}
+
+/// Forget one family so its next occurrence is new again.
+pub fn NewExceptionTracker.resolve(mut t: NewExceptionTracker, family_hash: str) {
+    let _ = t.seen.remove(family_hash.clone())
+}
+
+/// Forget every tracked family.
+pub fn NewExceptionTracker.clear(mut t: NewExceptionTracker) {
+    t.seen.clear()
+}
+
+/// Number of tracked families.
+pub fn NewExceptionTracker.size(t: NewExceptionTracker) -> u64 {
+    t.seen.len()
+}
+
+/// One new exception family detected by `scan_new_exception_families`.
+pub struct NewFamilyAlert {
+    pub family_hash: str
+    pub entry_id: str
+    pub created_at: u64
+}
+
+/// Scan exception entries (both `exception` and `client_exception`), oldest
+/// first, and observe their family hashes in `tracker` at their `created_at`.
+/// Returns one alert per family that is new within `window_ms`. Optional
+/// `since_ms` restricts the scan to entries newer than that instant.
+pub fn scan_new_exception_families(
+    t: Telescope,
+    mut tracker: NewExceptionTracker,
+    window_ms: u64,
+    since_ms: Option<u64>,
+) -> Vec<NewFamilyAlert> {
+    let out: Vec<NewFamilyAlert> = []
+    let all_newest_first = t.list(EntryFilter {})
+    let total: u64 = all_newest_first.len()
+    let i: u64 = total
+    while i > 0 {
+        i -= 1
+        let entry = all_newest_first[i]
+        if !is_exception_type(entry.entry_type) { continue }
+        if since_ms is .Some(since) && entry.created_at <= since { continue }
+        let family: str = match entry.family_hash {
+            .Some(f) => f.clone(),
+            .None => continue,
+        }
+        if tracker.observe(family, entry.created_at, window_ms) {
+            out.push(NewFamilyAlert { family_hash: family, entry_id: entry.id.clone(), created_at: entry.created_at })
+        }
+    }
+    out
+}
+
+/// A per-type (or all-types) count threshold over a trailing time window.
+pub struct ThresholdRule {
+    pub name: str
+    pub entry_type: Option<str> = .None
+    pub min_count: u64
+    pub window_ms: u64
+}
+
+/// Evaluated state of a threshold rule at `now_ms`.
+pub struct ThresholdAlert {
+    pub name: str
+    pub firing: bool
+    pub newly_firing: bool
+    pub count: u64
+    pub min_count: u64
+    pub since_ms: u64
+    pub now_ms: u64
+}
+
+/// Remembers which threshold rules are currently firing, so callers can tell a
+/// fresh trigger from a still-firing rule and a resolution over time.
+pub struct ThresholdTracker {
+    active: Map<str, u64>
+}
+
+pub fn ThresholdTracker.new() -> ThresholdTracker {
+    ThresholdTracker { active: Map.new() }
+}
+
+/// Evaluate `rule` against the entries in `(now_ms - window_ms, now_ms]` and
+/// update the tracker. `newly_firing` is true only on the transition from ok
+/// (or unseen) to firing; once the window count drops below `min_count`, the
+/// rule resolves (`firing == false`) and the next breach fires anew.
+pub fn ThresholdTracker.evaluate(
+    mut tracker: ThresholdTracker,
+    t: Telescope,
+    rule: ThresholdRule,
+    now_ms: u64,
+) -> ThresholdAlert {
+    let since_ms: u64 = if now_ms > rule.window_ms { now_ms - rule.window_ms } else { 0 }
+    let count: u64 = 0
+    for entry in t.list(EntryFilter {}) {
+        if entry.created_at > now_ms { continue }
+        if entry.created_at <= since_ms { continue }
+        if rule.entry_type is .Some(want) && entry.entry_type != want { continue }
+        count += 1
+    }
+    let was_active: bool = tracker.active.contains(rule.name.clone())
+    let firing: bool = count >= rule.min_count
+    let newly_firing: bool = firing && !was_active
+    if firing {
+        if !was_active {
+            let _ = tracker.active.insert(rule.name.clone(), now_ms)
+        }
+    } else {
+        let _ = tracker.active.remove(rule.name.clone())
+    }
+    ThresholdAlert {
+        name: rule.name.clone()
+        firing
+        newly_firing
+        count
+        min_count: rule.min_count
+        since_ms
+        now_ms
+    }
+}
+
+/// Whether a named rule is currently firing.
+pub fn ThresholdTracker.is_firing(tracker: ThresholdTracker, name: str) -> bool {
+    tracker.active.contains(name)
+}

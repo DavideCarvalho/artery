@@ -1,0 +1,521 @@
+namespace artery.payments
+
+const MG_NOW: u64 = 1_700_000_000_000u64
+
+priv fn mg_customer_input(key: str) -> CreateCustomerInput {
+    CreateCustomerInput {
+        idempotency_key: .Some(key.clone())
+        email: .Some("ana@example.com")
+        name: .Some("Ana")
+        owner_type: .Some("user")
+        owner_id: .Some("user_1")
+        ..CreateCustomerInput.new()
+    }
+}
+
+test "manager registers drivers, resolves names, providers and method routes" {
+    let m = PaymentsManager.new(MemoryDriver.new("alpha"))
+    m.register("second", MemoryDriver.new("beta"))
+    let names = m.names()
+    assert names.len() == 2u64
+    assert names[0] == "alpha" && names[1] == "second"
+    assert m.default_name() == .Some("alpha")
+    assert m.driver(.None)?.provider() == "alpha"
+    assert m.driver(.Some("second"))?.provider() == "beta"
+    assert m.driver(.Some("beta"))?.provider() == "beta"
+    m.route("pix", "second")
+    assert m.driver(.Some("pix"))?.provider() == "beta"
+    let used = m.use(.Some("pix"))?
+    assert used.provider() == "beta"
+    assert m.default_name() == .Some("second")
+    assert m.driver(.None)?.provider() == "beta"
+    assert m.use(.None)?.provider() == "beta"
+    m.set_default("alpha")?
+    assert m.default_name() == .Some("alpha")
+    let unknown = try { let _ = m.driver(.Some("missing"))?; false } catch { PaymentError.UnknownDriver => true, _ => ? }
+    assert unknown
+    let bad_default = try { m.set_default("missing")?; false } catch { PaymentError.UnknownDriver => true, _ => ? }
+    assert bad_default
+    let bad_use = try { let _ = m.use(.Some("missing"))?; false } catch { PaymentError.UnknownDriver => true, _ => ? }
+    assert bad_use
+}
+
+test "manager creates a customer once per idempotency key and stores it locally" {
+    let m = PaymentsManager.new(MemoryDriver.new("memory"))
+    let first = m.create_customer(mg_customer_input("cust-key"), MG_NOW)?
+    let retry = m.create_customer(mg_customer_input("cust-key"), MG_NOW + 5000u64)?
+    assert first.id == "bcus_1"
+    assert retry.id == first.id
+    assert first.gateway_id == "cus_1"
+    assert retry.gateway_id == "cus_1"
+    assert retry.created_at_ms == MG_NOW
+    assert first.email == .Some("ana@example.com")
+    assert first.owner_id == .Some("user_1")
+    let another = m.create_customer(CreateCustomerInput.new(), MG_NOW + 9000u64)?
+    assert another.gateway_id == "cus_2"
+    assert another.id == "bcus_2"
+    assert m.store.list_customers(ListQuery.new()).len() == 2u64
+    assert m.store.customer_by_id("cus_1") is .Some(_)
+    assert m.store.customer_by_gateway_id("bcus_1") is .None
+    assert m.store.customer_by_gateway_id("cus_1") is .Some(_)
+}
+
+test "manager charges a customer and stores the payment with method routing" {
+    let m = PaymentsManager.new(MemoryDriver.new("alpha"))
+    m.register("beta", MemoryDriver.new("beta"))
+    m.route("pix", "beta")
+    let c = m.create_customer(mg_customer_input("c1"), MG_NOW)?
+    let options = ChargeOptions {
+        idempotency_key: .Some("chg-1")
+        description: .Some("Plano")
+        method: .Some("pix")
+        external_reference: .Some("order_1")
+        ..ChargeOptions.new()
+    }
+    let pay = m.charge(c.id.clone(), Money.new(5000i64, "brl"), options.clone(), MG_NOW + 100u64)?
+    assert pay.id == "pay_1"
+    assert pay.provider == "beta"
+    assert pay.status == .Paid
+    assert pay.amount == Money.new(5000i64, "brl")
+    assert pay.customer_id == .Some(c.gateway_id.clone())
+    assert pay.method == .Some(PaymentMethod.Pix)
+    assert pay.description == .Some("Plano")
+    assert pay.external_reference == .Some("order_1")
+    assert pay.paid_at_ms == .Some(MG_NOW + 100u64)
+    let replay = m.charge(c.id.clone(), Money.new(5000i64, "brl"), options, MG_NOW + 200u64)?
+    assert replay.id == pay.id
+    assert replay.gateway_id == pay.gateway_id
+    assert m.store.count_payments(ListQuery.new()) == 1u64
+}
+
+test "manager records declined charges as Failed and rejects bad charge inputs" {
+    let d = MemoryDriver.new("memory")
+    d.fail_next_charge = true
+    let m = PaymentsManager.new(d)
+    let c = m.create_customer(mg_customer_input("c1"), MG_NOW)?
+    let declined = m.charge(c.id.clone(), Money.new(1000i64, "brl"), ChargeOptions.new(), MG_NOW)?
+    assert declined.status == .Failed
+    assert declined.paid_at_ms is .None
+    assert declined.id == "pay_1"
+    let stored = m.store.payment_by_id(declined.id)
+    assert stored is .Some(_)
+    if stored is .Some(p) {
+        assert p.status == .Failed
+    } else {
+        assert false
+    }
+    let retry = m.charge(c.id.clone(), Money.new(1000i64, "brl"), ChargeOptions.new(), MG_NOW + 1u64)?
+    assert retry.status == .Paid
+    let zero = try { m.charge(c.id.clone(), Money.new(0i64, "brl"), ChargeOptions.new(), MG_NOW)?; false } catch { PaymentError.InvalidAmount => true, _ => ? }
+    assert zero
+    let negative = try { m.charge(c.id.clone(), Money.new(-5i64, "brl"), ChargeOptions.new(), MG_NOW)?; false } catch { PaymentError.InvalidAmount => true, _ => ? }
+    assert negative
+    let missing = try { m.charge("bcus_999", Money.new(100i64, "brl"), ChargeOptions.new(), MG_NOW)?; false } catch { PaymentError.NotFound => true, _ => ? }
+    assert missing
+}
+
+test "manager rejects a charge method the selected driver does not support" {
+    let d = MemoryDriver.new("memory").with_methods(["pix"])
+    let m = PaymentsManager.new(d)
+    let c = m.create_customer(mg_customer_input("c1"), MG_NOW)?
+    let unsupported = try { m.charge(c.id.clone(), Money.new(100i64, "brl"), ChargeOptions { method: .Some("credit_card"), ..ChargeOptions.new() }, MG_NOW)?; false } catch { PaymentError.CapabilityUnsupported => true, _ => ? }
+    assert unsupported
+    let ok = m.charge(c.id.clone(), Money.new(100i64, "brl"), ChargeOptions { method: .Some("pix"), ..ChargeOptions.new() }, MG_NOW)?
+    assert ok.status == .Paid
+    assert ok.method == .Some(PaymentMethod.Pix)
+}
+
+test "manager supports partial and full refunds without double counting idempotent replays" {
+    let m = PaymentsManager.new(MemoryDriver.new("memory"))
+    let c = m.create_customer(mg_customer_input("c1"), MG_NOW)?
+    let pay = m.charge(c.id.clone(), Money.new(1000i64, "brl"), ChargeOptions.new(), MG_NOW)?
+    let over = try { m.refund(pay.id.clone(), .Some(Money.new(2000i64, "brl")), .None, MG_NOW + 1u64)?; false } catch { PaymentError.RefundExceedsPayment => true, _ => ? }
+    assert over
+    let mismatch = try { m.refund(pay.id.clone(), .Some(Money.new(100i64, "usd")), .None, MG_NOW + 1u64)?; false } catch { PaymentError.CurrencyMismatch => true, _ => ? }
+    assert mismatch
+    let bad_amount = try { m.refund(pay.id.clone(), .Some(Money.new(0i64, "brl")), .None, MG_NOW + 1u64)?; false } catch { PaymentError.InvalidAmount => true, _ => ? }
+    assert bad_amount
+    let partial = m.refund(pay.id.clone(), .Some(Money.new(300i64, "brl")), .Some("rf-1"), MG_NOW + 2u64)?
+    assert partial.id == "re_1"
+    assert partial.amount == Money.new(300i64, "brl")
+    assert partial.status == .Succeeded
+    assert partial.idempotency_key == .Some("rf-1")
+    let replay = m.refund(pay.id.clone(), .Some(Money.new(300i64, "brl")), .Some("rf-1"), MG_NOW + 3u64)?
+    assert replay.id == partial.id
+    let partial_payment = m.store.payment_by_id(pay.id)
+    assert partial_payment is .Some(_)
+    if partial_payment is .Some(p) {
+        assert p.refunded_amount == 300i64
+        assert p.status == .Paid
+    } else {
+        assert false
+    }
+    assert m.store.refunds().len() == 1u64
+    let rest = m.refund(pay.id.clone(), .None, .None, MG_NOW + 4u64)?
+    assert rest.amount == Money.new(700i64, "brl")
+    let fully = m.store.payment_by_id(pay.id)
+    assert fully is .Some(_)
+    if fully is .Some(p) {
+        assert p.refunded_amount == 1000i64
+        assert p.status == .Refunded
+    } else {
+        assert false
+    }
+    assert m.store.refunds().len() == 2u64
+    let after_full = try { m.refund(pay.id.clone(), .Some(Money.new(1i64, "brl")), .None, MG_NOW + 5u64)?; false } catch { PaymentError.RefundExceedsPayment => true, _ => ? }
+    assert after_full
+    let missing = try { m.refund("pay_999", .None, .None, MG_NOW)?; false } catch { PaymentError.NotFound => true, _ => ? }
+    assert missing
+}
+
+test "manager checks refund capability before delegating" {
+    let caps = DriverCapabilities { refunds: false, ..DriverCapabilities.new() }
+    let m = PaymentsManager.new(MemoryDriver.new("memory").with_capabilities(caps))
+    let c = m.create_customer(mg_customer_input("c1"), MG_NOW)?
+    let pay = m.charge(c.id.clone(), Money.new(500i64, "brl"), ChargeOptions.new(), MG_NOW)?
+    let refused = try { m.refund(pay.id.clone(), .None, .None, MG_NOW + 1u64)?; false } catch { PaymentError.CapabilityUnsupported => true, _ => ? }
+    assert refused
+    assert m.store.refunds().len() == 0u64
+}
+
+test "manager gateway-mode subscriptions delegate lifecycle to the driver" {
+    let m = PaymentsManager.new(MemoryDriver.new("memory"))
+    let req = SubscriptionRequest.new("cus_1", "plan_pro", Money.new(2990i64, "brl"))
+    let created = m.create_subscription(req, MG_NOW)?
+    assert created.mode == .Gateway
+    assert created.status == .Active
+    assert created.provider == "memory"
+    assert created.gateway_id == .Some("gsub_1")
+    assert created.id == "gsub_1"
+    assert created.charge is .None
+    assert created.current_period_start_ms == .Some(MG_NOW)
+    assert created.current_period_end_ms == .Some(advance_period(MG_NOW, "MONTHLY"))
+    let stored = m.store.find_subscription(created.id)
+    assert stored is .Some(_)
+    if stored is .Some(row) {
+        assert !row.managed
+        assert row.gateway_id == .Some("gsub_1")
+        assert row.amount == .Some(Money.new(2990i64, "brl"))
+    } else {
+        assert false
+    }
+    let due_pass = m.renew_due(MG_NOW + 40u64 * DAY_MS, 100u64)
+    assert due_pass.len() == 0u64
+    let at_end = m.cancel(created.id.clone(), true, MG_NOW + 1000u64)?
+    assert at_end.cancel_at_period_end
+    assert at_end.status == .Active
+    assert at_end.ends_at_ms == .Some(advance_period(MG_NOW, "MONTHLY"))
+    let resumed = m.resume(created.id.clone(), MG_NOW + 2000u64)?
+    assert !resumed.cancel_at_period_end
+    assert resumed.ends_at_ms is .None
+    let updated = m.update_subscription(created.id.clone(), SubscriptionUpdate { amount: .Some(Money.new(3990i64, "brl")), description: .Some("Novo"), cycle: .None }, MG_NOW + 3000u64)?
+    assert updated.amount == .Some(Money.new(3990i64, "brl"))
+    assert updated.description == .Some("Novo")
+    let gateway_stored = m.store.find_subscription(created.id)
+    assert gateway_stored is .Some(_)
+    if gateway_stored is .Some(row) {
+        assert row.amount == .Some(Money.new(3990i64, "brl"))
+    } else {
+        assert false
+    }
+    let cycle_change = try { m.update_subscription(created.id.clone(), SubscriptionUpdate { cycle: .Some("YEARLY"), ..SubscriptionUpdate.new() }, MG_NOW + 3500u64)?; false } catch { PaymentError.CapabilityUnsupported => true, _ => ? }
+    assert cycle_change
+    let immediate = m.cancel(created.id.clone(), false, MG_NOW + 4000u64)?
+    assert immediate.status == .Canceled
+    assert !immediate.cancel_at_period_end
+    assert immediate.next_charge_at_ms is .None
+    assert immediate.ends_at_ms == .Some(MG_NOW + 4000u64)
+    let missing_cancel = try { m.cancel("gsub_999", true, MG_NOW)?; false } catch { PaymentError.NotFound => true, _ => ? }
+    assert missing_cancel
+    let missing_resume = try { m.resume("gsub_999", MG_NOW)?; false } catch { PaymentError.NotFound => true, _ => ? }
+    assert missing_resume
+}
+
+test "manager honors subscription mode precedence and per-provider overrides" {
+    let gateway = SubscriptionsConfig.new()
+    assert resolve_subscription_mode(gateway, "memory", .None) is .Gateway
+    assert resolve_subscription_mode(gateway, "memory", .Some(true)) is .Managed
+    assert resolve_subscription_mode(gateway, "memory", .Some(false)) is .Gateway
+    let managed_by_default = SubscriptionsConfig { mode: .Some(.Managed), ..SubscriptionsConfig.new() }
+    managed_by_default.set_provider("memory", .Gateway)
+    assert resolve_subscription_mode(managed_by_default, "memory", .None) is .Gateway
+    assert resolve_subscription_mode(managed_by_default, "other", .None) is .Managed
+    assert resolve_subscription_mode(managed_by_default, "memory", .Some(true)) is .Managed
+    assert resolve_subscription_mode(managed_by_default, "other", .Some(false)) is .Gateway
+    let m = PaymentsManager.new(MemoryDriver.new("memory"))
+    m.set_subscriptions_config(gateway)
+    let c = m.create_customer(mg_customer_input("c1"), MG_NOW)?
+    let req = SubscriptionRequest { managed: .Some(true), ..SubscriptionRequest.new(c.id, "plan_pro", Money.new(1500i64, "brl")) }
+    let created = m.create_subscription(req, MG_NOW)?
+    assert created.mode == .Managed
+    assert created.gateway_id is .None
+    let gateway_m = PaymentsManager.new(MemoryDriver.new("memory"))
+    let cfg = SubscriptionsConfig { mode: .Some(.Managed), ..SubscriptionsConfig.new() }
+    cfg.set_provider("memory", .Gateway)
+    gateway_m.set_subscriptions_config(cfg)
+    let created_gateway = gateway_m.create_subscription(SubscriptionRequest.new("cus_1", "plan_pro", Money.new(1500i64, "brl")), MG_NOW)?
+    assert created_gateway.mode == .Gateway
+}
+
+test "manager gateway subscription checks create/update/cancel capabilities" {
+    let caps = DriverCapabilities { subscriptions: false, ..DriverCapabilities.new() }
+    let m = PaymentsManager.new(MemoryDriver.new("memory").with_capabilities(caps))
+    let req = SubscriptionRequest.new("cus_1", "plan_pro", Money.new(1000i64, "brl"))
+    let no_create = try { let _ = m.create_subscription(req.clone(), MG_NOW)?; false } catch { PaymentError.CapabilityUnsupported => true, _ => ? }
+    assert no_create
+    let override = SubscriptionLifecycleOverride { create: .Some(true), update: .Some(false), cancel: .Some(false), ..SubscriptionLifecycleOverride.new() }
+    let caps2 = DriverCapabilities { subscriptions: false, subscription_lifecycle: .Some(override), ..DriverCapabilities.new() }
+    assert gateway_performs(caps2, .Create)
+    assert !gateway_performs(caps2, .Update)
+    assert !gateway_performs(caps2, .Cancel)
+    let m2 = PaymentsManager.new(MemoryDriver.new("memory").with_capabilities(caps2))
+    let created = m2.create_subscription(req, MG_NOW)?
+    assert created.mode == .Gateway
+    let no_cancel = try { let _ = m2.cancel(created.id.clone(), true, MG_NOW + 10u64)?; false } catch { PaymentError.CapabilityUnsupported => true, _ => ? }
+    assert no_cancel
+    let no_update = try { let _ = m2.update_subscription(created.id.clone(), SubscriptionUpdate { amount: .Some(Money.new(2000i64, "brl")), ..SubscriptionUpdate.new() }, MG_NOW + 10u64)?; false } catch { PaymentError.CapabilityUnsupported => true, _ => ? }
+    assert no_update
+    let coarse = gateway_subscription_lifecycle(true, .None)
+    assert coarse.create && coarse.update && coarse.cancel
+    let mixed = gateway_subscription_lifecycle(true, .Some(SubscriptionLifecycleOverride { create: .Some(false), update: .None, cancel: .None, ..SubscriptionLifecycleOverride.new() }))
+    assert !mixed.create && mixed.update && mixed.cancel
+}
+
+test "manager managed subscription charges, renews, updates, cancels and resumes through the store" {
+    let m = PaymentsManager.new(MemoryDriver.new("memory"))
+    m.set_subscriptions_config(SubscriptionsConfig { mode: .Some(.Managed), ..SubscriptionsConfig.new() })
+    let c = m.create_customer(mg_customer_input("c1"), MG_NOW)?
+    let req = SubscriptionRequest { external_reference: .Some("order_9"), ..SubscriptionRequest.new(c.id, "plan_pro", Money.new(2990i64, "brl")) }
+    let created = m.create_subscription(req, MG_NOW)?
+    assert created.mode == .Managed
+    assert created.status == .Active
+    assert created.gateway_id is .None
+    assert created.provider == "memory"
+    assert created.charge is .Some(_)
+    if created.charge is .Some(p) {
+        assert p.status == .Paid
+        assert p.amount == Money.new(2990i64, "brl")
+        assert p.subscription_id == .Some(created.id.clone())
+    } else {
+        assert false
+    }
+    assert created.id == "msub_1"
+    assert m.store.find_subscription(created.id) is .Some(_)
+    assert m.store.list_payments(ListQuery.new()).len() == 1u64
+    let due: u64 = created.current_period_end_ms ?? 0u64
+    let outcomes = m.renew_due(due, 100u64)
+    assert outcomes.len() == 1u64
+    if outcomes.len() == 1u64 {
+        assert outcomes[0].result == .Renewed
+        assert outcomes[0].subscription_id == created.id
+        assert outcomes[0].external_reference == .Some("order_9")
+        assert outcomes[0].payment_id is .Some(_)
+    }
+    assert m.store.list_payments(ListQuery.new()).len() == 2u64
+    let scheduled = m.cancel(created.id.clone(), true, due + 1000u64)?
+    assert scheduled.status == .Active
+    assert scheduled.cancel_at_period_end
+    assert scheduled.next_charge_at_ms == .Some(advance_period(due, "MONTHLY"))
+    let resumed = m.resume(created.id.clone(), due + 2000u64)?
+    assert !resumed.cancel_at_period_end
+    let updated = m.update_subscription(created.id.clone(), SubscriptionUpdate { amount: .Some(Money.new(1990i64, "brl")), cycle: .Some("weekly"), ..SubscriptionUpdate.new() }, due + 3000u64)?
+    assert updated.amount == .Some(Money.new(1990i64, "brl"))
+    assert updated.cycle == "WEEKLY"
+    let managed_stored = m.store.find_subscription(created.id)
+    assert managed_stored is .Some(_)
+    if managed_stored is .Some(row) {
+        assert row.amount == .Some(Money.new(1990i64, "brl"))
+    } else {
+        assert false
+    }
+    let immediate = m.cancel(created.id.clone(), false, due + 4000u64)?
+    assert immediate.status == .Canceled
+    assert immediate.next_charge_at_ms is .None
+    assert immediate.ends_at_ms == .Some(due + 4000u64)
+    let extra = m.renew_due(due + 50u64 * DAY_MS, 100u64)
+    assert extra.len() == 0u64
+}
+
+test "manager managed renewal failure marks past_due and a later due pass recovers" {
+    let m = PaymentsManager.new(MemoryDriver.new("memory"))
+    m.set_subscriptions_config(SubscriptionsConfig { mode: .Some(.Managed), ..SubscriptionsConfig.new() })
+    let created = m.create_subscription(SubscriptionRequest.new("cus_1", "plan_pro", Money.new(1000i64, "brl")), MG_NOW)?
+    let due: u64 = created.current_period_end_ms ?? 0u64
+    let failing = MemoryDriver.new("memory")
+    failing.fail_charges = true
+    // Replace the first driver with a failing clone while keeping the store and managed row.
+    let bad = PaymentsManager.new(failing)
+    bad.store = m.store.clone()
+    let outcome = bad.renew_due(due, 100u64)
+    assert outcome.len() == 1u64
+    if outcome.len() == 1u64 {
+        assert outcome[0].result == .PastDue
+        assert outcome[0].failure_count == 1u64
+        assert outcome[0].error is .Some(_)
+    }
+    let failed_row = bad.store.find_subscription(created.id)
+    assert failed_row is .Some(_)
+    if failed_row is .Some(row) {
+        assert row.status == .PastDue
+        assert row.next_charge_at_ms == .Some(due + 3_600_000u64)
+    } else {
+        assert false
+    }
+    // A healthy manager over the same rows recovers on the retry date.
+    let good = PaymentsManager.new(MemoryDriver.new("memory"))
+    good.store = bad.store.clone()
+    let recovered = good.renew_due(due + 3_600_000u64, 100u64)
+    assert recovered.len() == 1u64
+    if recovered.len() == 1u64 {
+        assert recovered[0].result == .Renewed
+        assert recovered[0].failure_count == 0u64
+    }
+    let recovered_row = good.store.find_subscription(created.id)
+    assert recovered_row is .Some(_)
+    if recovered_row is .Some(row) {
+        assert row.status == .Active
+        assert row.renewal_failure_count == 0u64
+    } else {
+        assert false
+    }
+}
+
+test "manager renew_due respects its limit across due managed rows" {
+    let m = PaymentsManager.new(MemoryDriver.new("memory"))
+    m.set_subscriptions_config(SubscriptionsConfig { mode: .Some(.Managed), ..SubscriptionsConfig.new() })
+    let a = m.create_subscription(SubscriptionRequest.new("cus_1", "plan_a", Money.new(1000i64, "brl")), MG_NOW)?
+    let b = m.create_subscription(SubscriptionRequest.new("cus_2", "plan_b", Money.new(2000i64, "brl")), MG_NOW)?
+    let due: u64 = a.current_period_end_ms ?? 0u64
+    assert b.current_period_end_ms == .Some(due)
+    let first = m.renew_due(due, 1u64)
+    assert first.len() == 1u64
+    let second = m.renew_due(due, 10u64)
+    assert second.len() == 1u64
+    assert m.store.list_payments(ListQuery.new()).len() == 4u64
+    assert m.renew_due(due, 10u64).len() == 0u64
+}
+
+test "manager sync_payment fetches and stores a gateway payment" {
+    let m = PaymentsManager.new(MemoryDriver.new("memory"))
+    let c = m.create_customer(mg_customer_input("c1"), MG_NOW)?
+    let pay = m.charge(c.id.clone(), Money.new(750i64, "brl"), ChargeOptions.new(), MG_NOW)?
+    let synced = m.sync_payment(pay.gateway_id.clone(), .None)
+    assert synced is .Some(_)
+    if synced is .Some(p) {
+        assert p.id == pay.id
+        assert p.amount == Money.new(750i64, "brl")
+    } else {
+        assert false
+    }
+    assert m.sync_payment("pi_404", .None) is .None
+    assert m.sync_payment(pay.gateway_id.clone(), .Some("nope")) is .None
+    assert m.sync_payment(pay.gateway_id.clone(), .Some("memory")) is .Some(_)
+}
+
+test "metered bill sums flat per-unit rates across meters" {
+    let usage = [UsageQuantity.new("api_calls", 100u64), UsageQuantity.new("storage_gb", 50u64)]
+    let rates = [MeterRate.new("api_calls", 25i64), MeterRate.new("storage_gb", 10i64)]
+    let bill = metered_bill(usage, rates)
+    assert bill.lines.len() == 2u64
+    assert bill.lines[0].meter == "api_calls"
+    assert bill.lines[0].quantity == 100u64
+    assert bill.lines[0].billable == 100u64
+    assert bill.lines[0].amount == 2500i64
+    assert bill.lines[1].meter == "storage_gb"
+    assert bill.lines[1].amount == 500i64
+    assert bill.total == 3000i64
+}
+
+test "metered bill subtracts included units and ignores unmetered usage" {
+    let rate = MeterRate.new("api_calls", 100i64).with_included(10u64)
+    let under = metered_bill([UsageQuantity.new("api_calls", 4u64)], [rate.clone()])
+    assert under.lines.len() == 1u64
+    assert under.lines[0].billable == 0u64
+    assert under.lines[0].amount == 0i64
+    assert under.total == 0i64
+    let equal = metered_bill([UsageQuantity.new("api_calls", 10u64)], [rate.clone()])
+    assert equal.lines[0].billable == 0u64 && equal.total == 0i64
+    let over = metered_bill([UsageQuantity.new("api_calls", 25u64)], [rate.clone()])
+    assert over.lines[0].quantity == 25u64
+    assert over.lines[0].billable == 15u64
+    assert over.lines[0].amount == 1500i64
+    let mixed = metered_bill([UsageQuantity.new("api_calls", 25u64), UsageQuantity.new("unknown", 7u64)], [rate])
+    assert mixed.lines.len() == 1u64
+    assert mixed.total == 1500i64
+    let empty = metered_bill([], [MeterRate.new("api_calls", 100i64)])
+    assert empty.lines.len() == 0u64 && empty.total == 0i64
+}
+
+test "metered bill supports integer rate scales with half-up rounding" {
+    let half = MeterRate.new("widgets", 1i64).with_scale(2u64)
+    let one = metered_bill([UsageQuantity.new("widgets", 1u64)], [half.clone()])
+    assert one.lines[0].amount == 1i64
+    let two = metered_bill([UsageQuantity.new("widgets", 2u64)], [half.clone()])
+    assert two.lines[0].amount == 1i64
+    let three = metered_bill([UsageQuantity.new("widgets", 3u64)], [half.clone()])
+    assert three.lines[0].amount == 2i64
+    let cents = MeterRate.new("units", 15i64).with_scale(10u64)
+    let r = metered_bill([UsageQuantity.new("units", 3u64)], [cents])
+    assert r.lines[0].amount == 5i64
+    let zero_scale = metered_bill([UsageQuantity.new("widgets", 5u64)], [MeterRate.new("widgets", 7i64).with_scale(0u64)])
+    assert zero_scale.lines[0].amount == 35i64
+}
+
+test "metered bill prices progressive tiers and repeats the last rate past the final bound" {
+    let tiers: Vec<MeterTier> = [MeterTier.new(.Some(10u64), 100i64), MeterTier.new(.Some(20u64), 50i64), MeterTier.new(.None, 10i64)]
+    let rate = MeterRate.new("api_calls", 999i64).with_tiers(tiers)
+    let low = metered_bill([UsageQuantity.new("api_calls", 5u64)], [rate.clone()])
+    assert low.lines[0].amount == 500i64
+    let middle = metered_bill([UsageQuantity.new("api_calls", 20u64)], [rate.clone()])
+    assert middle.lines[0].amount == 1500i64
+    let high = metered_bill([UsageQuantity.new("api_calls", 25u64)], [rate.clone()])
+    assert high.lines[0].amount == 1550i64
+    assert high.total == 1550i64
+    let bounded: Vec<MeterTier> = [MeterTier.new(.Some(10u64), 100i64), MeterTier.new(.Some(20u64), 50i64)]
+    let capped = MeterRate.new("api_calls", 999i64).with_tiers(bounded)
+    let beyond = metered_bill([UsageQuantity.new("api_calls", 25u64)], [capped])
+    assert beyond.lines[0].amount == 1750i64
+    let scaled: Vec<MeterTier> = [MeterTier.new(.Some(2u64), 1i64).with_scale(2u64), MeterTier.new(.None, 3i64)]
+    let tiered_scaled = metered_bill([UsageQuantity.new("api_calls", 4u64)], [MeterRate.new("api_calls", 0i64).with_tiers(scaled)])
+    assert tiered_scaled.lines[0].amount == 7i64
+}
+
+test "list query clamps page and size and computes offsets" {
+    assert clamp_size(.None) == 50u64
+    assert clamp_size(.Some(0i64)) == 50u64
+    assert clamp_size(.Some(-3i64)) == 50u64
+    assert clamp_size(.Some(1i64)) == 1u64
+    assert clamp_size(.Some(200i64)) == 200u64
+    assert clamp_size(.Some(201i64)) == 200u64
+    assert clamp_size(.Some(1000000i64)) == 200u64
+    assert clamp_page(.None) == 1u64
+    assert clamp_page(.Some(0i64)) == 1u64
+    assert clamp_page(.Some(-4i64)) == 1u64
+    assert clamp_page(.Some(3i64)) == 3u64
+    assert list_offset(.None, .None) == 0u64
+    assert list_offset(.Some(3i64), .Some(10i64)) == 20u64
+    assert list_offset(.Some(2i64), .Some(999i64)) == 200u64
+    assert list_offset(.Some(1i64), .Some(-1i64)) == 0u64
+    assert list_offset(.Some(-2i64), .Some(5i64)) == 0u64
+}
+
+test "status enums round-trip through strings and parse unknown values plainly" {
+    assert BillingStatus.Pending.as_str() == "pending"
+    assert BillingStatus.Paid.as_str() == "paid"
+    assert BillingStatus.parse("paid") == .Some(.Paid)
+    assert BillingStatus.parse("bogus") is .None
+    assert SubscriptionStatus.parse("past_due") == .Some(.PastDue)
+    assert SubscriptionStatus.Canceled.as_str() == "canceled"
+    assert SubscriptionStatus.parse("ended") == .Some(.Ended)
+    assert SubscriptionStatus.parse("x") is .None
+    assert RefundStatus.Succeeded.as_str() == "succeeded"
+    assert InvoiceStatus.Uncollectible.as_str() == "uncollectible"
+    assert DisputeStatus.UnderReview.as_str() == "under_review"
+    assert SubscriptionMode.Managed.as_str() == "managed"
+    assert RenewalResult.PastDue.as_str() == "past_due"
+    assert PaymentMethod.Card.as_str() == "credit_card"
+    assert PaymentMethod.parse("credit_card") is .Card
+    assert PaymentMethod.parse("pix") is .Pix
+    assert PaymentMethod.parse("card") is .Card
+    assert PaymentMethod.parse("other") is .Unknown
+}

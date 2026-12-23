@@ -1,0 +1,1171 @@
+namespace artery.hash
+
+// Blood port of `@adonisjs/hash` (PHC string formatting, Argon2 and Scrypt
+// drivers) and the AdonisJS hash manager/configuration surface.
+//
+// WARNING: `std.crypto` in Blood is pre-alpha and unaudited. Do not use this
+// package for production password hashing.
+
+const MAX_UINT32: u64 = 4294967295
+const MAX_UINT24: u64 = 16777215
+const U64_MAX: u64 = 18446744073709551615
+
+/// Failures raised by PHC parsing, driver configuration and the manager.
+@derive(Copy, Eq, Show)
+pub enum HashError {
+    InvalidPhc
+    InvalidConfig
+    InvalidSalt
+    UnsupportedVersion
+    CryptoFailure
+    NoDefaultHasher
+    HasherNotFound
+}
+
+/// One PHC parameter (`name=value`), kept in serialization order.
+@derive(Eq, Show)
+pub struct PhcParam {
+    pub name: str
+    pub value: str
+}
+
+/// A parsed PHC string (`$id[$v=N][$name=value,...]$salt$hash`).
+@derive(Eq, Show)
+pub struct Phc {
+    pub id: str
+    pub params: Vec<PhcParam>
+    pub salt: Vec<u8>
+    pub hash: Vec<u8>
+    pub version: Option<u64>
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// `[a-z0-9-]{1,32}` (ids and parameter names).
+priv fn valid_id(s: str) -> bool {
+    if s.len() < 1 || s.len() > 32 { return false }
+    for i in 0..s.len() {
+        if !is_ident_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// `[a-zA-Z0-9/+.-]+` (parameter values).
+priv fn valid_param_value(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || is_digit(c)
+            || c == '/'
+            || c == '+'
+            || c == '.'
+            || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// `v=<digits>` -> `Some(version)`. Returns `None` when the field is not a
+/// version field (or the number overflows `u64`).
+priv fn parse_version_field(s: str) -> Option<u64> {
+    if !s.starts_with("v=") { return .None }
+    if s.len() < 3 { return .None }
+    let v: u64 = 0
+    for i in 2..s.len() {
+        let c: u8 = s.byte(i)
+        if !is_digit(c) { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if v > (U64_MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// Strict unsigned decimal parsing matching `@phc/format`'s `decimalRegex`
+/// (`0` or `[1-9][0-9]*`); negative values, leading zeros and overflow fail.
+pub fn parse_decimal_u64(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let first: u8 = s.byte(0)
+    if first == '0' {
+        if s.len() == 1 { return .Some(0) }
+        return .None
+    }
+    if first < '1' || first > '9' { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if !is_digit(c) { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if v > (U64_MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// Copy an ASCII byte range of `text` into a fresh owned `str`.
+priv fn own_range(text: str, start: u64, end: u64) -> str {
+    let out: str = std.text.with_capacity(end - start)
+    for i in start..end {
+        let c: u8 = text.byte(i)
+        if c < 128u8 {
+            out.push_byte(c)
+        }
+    }
+    out
+}
+
+/// Parse a PHC string. Requires an id, salt and hash (and accepts an optional
+/// `v=` field and an optional parameter list).
+pub fn Phc.parse(text: str) -> Phc fails { HashError } {
+    let n: u64 = text.len()
+    if n == 0 { fail HashError.InvalidPhc }
+    if text.byte(0) != '$' { fail HashError.InvalidPhc }
+
+    let pos: u64 = 1
+    let id_start: u64 = pos
+    while pos < n && text.byte(pos) != '$' { pos += 1 }
+    let id_end: u64 = pos
+    if id_end == id_start { fail HashError.InvalidPhc }
+    if !valid_id(text[id_start..id_end]) { fail HashError.InvalidPhc }
+    let id: str = own_range(text, id_start, id_end)
+    if pos >= n { fail HashError.InvalidPhc }
+    pos += 1
+
+    let version: Option<u64> = .None
+    if pos + 1 < n && text.byte(pos) == 'v' && text.byte(pos + 1) == '=' {
+        let v_start: u64 = pos + 2
+        let v_end: u64 = v_start
+        while v_end < n && text.byte(v_end) != '$' { v_end += 1 }
+        if v_end == v_start || v_end >= n { fail HashError.InvalidPhc }
+        let v: u64 = 0
+        for i in v_start..v_end {
+            let c: u8 = text.byte(i)
+            if !is_digit(c) { fail HashError.InvalidPhc }
+            let d: u64 = (c - '0').to_u64()
+            if v > (U64_MAX - d) / 10 { fail HashError.InvalidPhc }
+            v = v * 10 + d
+        }
+        version = .Some(v)
+        pos = v_end + 1
+    }
+
+    // Collect the remaining range-separated fields.
+    let starts: Vec<u64> = Vec.new()
+    let ends: Vec<u64> = Vec.new()
+    let field_start: u64 = pos
+    let i: u64 = pos
+    while i < n {
+        if text.byte(i) == '$' {
+            starts.push(field_start)
+            ends.push(i)
+            field_start = i + 1
+        }
+        i += 1
+    }
+    starts.push(field_start)
+    ends.push(n)
+    let remaining: u64 = starts.len()
+    if remaining != 2 && remaining != 3 { fail HashError.InvalidPhc }
+
+    let params: Vec<PhcParam> = Vec.new()
+    let salt_field: u64 = if remaining == 3 {
+        let p_start: u64 = starts[0]
+        let p_end: u64 = ends[0]
+        if p_end == p_start { fail HashError.InvalidPhc }
+        // Split the parameter field on commas using byte ranges.
+        let item_start: u64 = p_start
+        let k: u64 = p_start
+        while k <= p_end {
+            let at_end: bool = k == p_end
+            let is_comma: bool = !at_end && text.byte(k) == ','
+            if at_end || is_comma {
+                if k == item_start { fail HashError.InvalidPhc }
+                let eq: u64 = item_start
+                let found: bool = false
+                let q: u64 = item_start
+                while q < k {
+                    if text.byte(q) == '=' {
+                        eq = q
+                        found = true
+                        break
+                    }
+                    q += 1
+                }
+                if !found || eq == item_start { fail HashError.InvalidPhc }
+                if !valid_id(text[item_start..eq]) || !valid_param_value(text[eq + 1..k]) {
+                    fail HashError.InvalidPhc
+                }
+                let name: str = own_range(text, item_start, eq)
+                let value: str = own_range(text, eq + 1, k)
+                let existing: bool = for idx in 0..params.len() {
+                    if params[idx].name == name {
+                        params[idx].value = value.clone()
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !existing {
+                    params.push(PhcParam { name, value })
+                }
+                item_start = k + 1
+            }
+            k += 1
+        }
+        1
+    } else {
+        0
+    }
+
+    let salt_start: u64 = starts[salt_field]
+    let salt_end: u64 = ends[salt_field]
+    let hash_start: u64 = starts[salt_field + 1]
+    let hash_end: u64 = ends[salt_field + 1]
+    if salt_end == salt_start || hash_end == hash_start { fail HashError.InvalidPhc }
+    let salt: Vec<u8> = try {
+        std.enc.base64_decode_vec(text[salt_start..salt_end], .StandardNoPad)?
+    } catch {
+        std.Malformed { .. } => fail HashError.InvalidPhc,
+    }
+    let hash: Vec<u8> = try {
+        std.enc.base64_decode_vec(text[hash_start..hash_end], .StandardNoPad)?
+    } catch {
+        std.Malformed { .. } => fail HashError.InvalidPhc,
+    }
+    if salt.len() == 0 || hash.len() == 0 { fail HashError.InvalidPhc }
+    Phc { id, params, salt, hash, version }
+}
+
+/// Serialize a PHC object back to `$id[$v=N][$params]$salt$hash` using
+/// standard base64 without padding.
+pub fn Phc.format(phc: Phc) -> str fails { HashError } {
+    if !valid_id(phc.id) { fail HashError.InvalidPhc }
+    if phc.salt.len() == 0 || phc.hash.len() == 0 { fail HashError.InvalidPhc }
+    let out: str = "$"
+    out.push(phc.id)
+    match phc.version {
+        .Some(v) => {
+            out.push("$$v=")
+            std.text.push_u64(mut out, v)
+        }
+        .None => {}
+    }
+    if phc.params.len() > 0 {
+        out.push("$")
+        for i in 0..phc.params.len() {
+            if !valid_id(phc.params[i].name) || !valid_param_value(phc.params[i].value) {
+                fail HashError.InvalidPhc
+            }
+            if i > 0 { out.push(",") }
+            out.push(phc.params[i].name)
+            out.push("=")
+            out.push(phc.params[i].value)
+        }
+    }
+    out.push("$")
+    out.push(std.enc.base64_str(phc.salt, .StandardNoPad))
+    out.push("$")
+    out.push(std.enc.base64_str(phc.hash, .StandardNoPad))
+    out
+}
+
+/// Look up a parameter by name; the first matching entry wins.
+pub fn Phc.param(p: Phc, name: str) -> Option<str> {
+    for i in 0..p.params.len() {
+        if p.params[i].name == name {
+            return .Some(p.params[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Look up a parameter and parse it as an unsigned decimal integer.
+pub fn Phc.param_u64(p: Phc, name: str) -> Option<u64> {
+    match p.param(name) {
+        .Some(v) => parse_decimal_u64(v),
+        .None => .None,
+    }
+}
+
+/// Convert a hash error to `None` when probing an untrusted PHC string.
+priv fn parse_or_none(text: str) -> Option<Phc> {
+    try {
+        .Some(Phc.parse(text)?)
+    } catch {
+        HashError.InvalidPhc => .None,
+        HashError.InvalidConfig => .None,
+        HashError.InvalidSalt => .None,
+        HashError.UnsupportedVersion => .None,
+        HashError.CryptoFailure => .None,
+        HashError.NoDefaultHasher => .None,
+        HashError.HasherNotFound => .None,
+    }
+}
+
+priv fn dec_str(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Argon2 driver
+// ---------------------------------------------------------------------------
+
+/// Argon2 variant identifiers, matching the `argon2d`/`argon2i`/`argon2id` PHC ids.
+@derive(Copy, Eq, Show)
+pub enum ArgonVariant {
+    Argon2d
+    Argon2i
+    Argon2id
+}
+
+/// PHC id for the variant (`argon2d`, `argon2i`, `argon2id`).
+pub fn ArgonVariant.phc_id(v: ArgonVariant) -> str {
+    match v {
+        .Argon2d => "argon2d",
+        .Argon2i => "argon2i",
+        .Argon2id => "argon2id",
+    }
+}
+
+/// Parse a PHC id back into a variant.
+pub fn ArgonVariant.parse(id: str) -> Option<ArgonVariant> {
+    if id == "argon2d" { return .Some(.Argon2d) }
+    if id == "argon2i" { return .Some(.Argon2i) }
+    if id == "argon2id" { return .Some(.Argon2id) }
+    .None
+}
+
+priv fn variant_to_std(v: ArgonVariant) -> std.crypto.Argon2Variant {
+    match v {
+        .Argon2d => .Argon2d,
+        .Argon2i => .Argon2i,
+        .Argon2id => .Argon2id,
+    }
+}
+
+/// Argon2 configuration. Defaults match the TypeScript driver:
+/// `argon2id`, version 19, 3 iterations, 65536 KiB, parallelism 4,
+/// salt size 16, hash length 32.
+@derive(Copy, Eq, Show)
+pub struct ArgonConfig {
+    pub variant: ArgonVariant
+    pub version: u64
+    pub iterations: u32
+    pub memory: u32
+    pub parallelism: u32
+    pub salt_size: u64
+    pub hash_length: u64
+}
+
+/// Default Argon2 configuration.
+pub fn ArgonConfig.default() -> ArgonConfig {
+    ArgonConfig {
+        variant: .Argon2id,
+        version: 19,
+        iterations: 3,
+        memory: 65536,
+        parallelism: 4,
+        salt_size: 16,
+        hash_length: 32,
+    }
+}
+
+/// Argon2 PHC hasher. `make` is deterministic for a given salt; `make_random`
+/// draws the salt from `std.sys.Random`.
+@derive(Copy, Eq, Show)
+pub struct ArgonHasher {
+    pub config: ArgonConfig
+}
+
+/// Validate a configuration and build an Argon2 hasher.
+pub fn ArgonHasher.new(config: ArgonConfig) -> ArgonHasher fails { HashError } {
+    if config.iterations < 2 { fail HashError.InvalidConfig }
+    if config.parallelism < 1 || config.parallelism.to_u64() > MAX_UINT24 {
+        fail HashError.InvalidConfig
+    }
+    if config.memory.to_u64() < 8 * config.parallelism.to_u64() {
+        fail HashError.InvalidConfig
+    }
+    if config.salt_size < 8 || config.salt_size > 1024 { fail HashError.InvalidConfig }
+    if config.hash_length < 4 || config.hash_length > MAX_UINT32 {
+        fail HashError.InvalidConfig
+    }
+    if config.version != 16 && config.version != 19 { fail HashError.InvalidConfig }
+    ArgonHasher { config }
+}
+
+/// Build an Argon2 hasher with the TypeScript defaults.
+pub fn ArgonHasher.default() -> ArgonHasher {
+    ArgonHasher { config: ArgonConfig.default() }
+}
+
+priv struct ArgonParsed {
+    variant: ArgonVariant
+    version: u64
+    memory: u32
+    iterations: u32
+    parallelism: u32
+    salt: Vec<u8>
+    hash: Vec<u8>
+}
+
+/// `@adonisjs/hash` Argon PHC validation (version, id, params, salt and hash lengths).
+priv fn validate_argon_phc(text: str) -> Option<ArgonParsed> {
+    let .Some(phc) = parse_or_none(text) else {
+        return .None
+    }
+    let .Some(variant) = ArgonVariant.parse(phc.id) else {
+        return .None
+    }
+    let version: u64 = match phc.version {
+        .Some(v) => v,
+        .None => 16,
+    }
+    if version != 16 && version != 19 { return .None }
+    if phc.salt.len() < 8 || phc.salt.len() > 1024 { return .None }
+    if phc.hash.len() < 4 || phc.hash.len() > MAX_UINT32 { return .None }
+    let .Some(t) = phc.param_u64("t") else {
+        return .None
+    }
+    let .Some(p) = phc.param_u64("p") else {
+        return .None
+    }
+    let .Some(m) = phc.param_u64("m") else {
+        return .None
+    }
+    if t < 1 || t > MAX_UINT32 { return .None }
+    if p < 1 || p > MAX_UINT24 { return .None }
+    if m < 8 * p || m > MAX_UINT32 { return .None }
+    .Some(ArgonParsed {
+        variant,
+        version,
+        memory: m.to_u32(),
+        iterations: t.to_u32(),
+        parallelism: p.to_u32(),
+        salt: phc.salt,
+        hash: phc.hash,
+    })
+}
+
+/// Hash `password` with `salt`, returning an `$argon2...` PHC string.
+/// The salt must be 8..1024 bytes. Version 16 hashes cannot be produced by
+/// `std.crypto`; only version 19 is supported for `make`.
+pub fn ArgonHasher.make(h: ArgonHasher, password: str, salt: [u8]) -> str fails { HashError } {
+    let cfg: ArgonConfig = h.config
+    if cfg.version != 19 { fail HashError.UnsupportedVersion }
+    if salt.len() < 8 || salt.len() > 1024 { fail HashError.InvalidSalt }
+    let params: std.crypto.Argon2Params = std.crypto.Argon2Params {
+        mem_kib: cfg.memory,
+        iterations: cfg.iterations,
+        parallelism: cfg.parallelism,
+        variant: variant_to_std(cfg.variant),
+    }
+    let password_bytes: Vec<u8> = std.bytes.of_str(password)
+    let digest: Vec<u8> = try {
+        std.crypto.argon2(password_bytes, salt, b"", b"", params, cfg.hash_length)?
+    } catch {
+        _ => fail HashError.CryptoFailure,
+    }
+    let phc: Phc = Phc {
+        id: cfg.variant.phc_id(),
+        params: [
+            PhcParam { name: "m", value: dec_str(cfg.memory.to_u64()) },
+            PhcParam { name: "t", value: dec_str(cfg.iterations.to_u64()) },
+            PhcParam { name: "p", value: dec_str(cfg.parallelism.to_u64()) },
+        ],
+        salt: salt.to_vec(),
+        hash: digest,
+        version: .Some(cfg.version),
+    }
+    Phc.format(phc)?
+}
+
+/// Hash `password` with a fresh random salt from `std.sys.Random`.
+pub fn ArgonHasher.make_random(h: ArgonHasher, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno } {
+    let salt: Vec<u8> = std.sys.Random.bytes(h.config.salt_size)?
+    h.make(password, salt)?
+}
+
+/// Verify `password` against an Argon2 PHC string in constant time.
+/// Malformed, unsupported (version 16) or non-Argon PHC strings return `false`.
+pub fn ArgonHasher.verify(h: ArgonHasher, text: str, password: str) -> bool {
+    let .Some(parsed) = validate_argon_phc(text) else {
+        return false
+    }
+    if parsed.version != 19 { return false }
+    let params: std.crypto.Argon2Params = std.crypto.Argon2Params {
+        mem_kib: parsed.memory,
+        iterations: parsed.iterations,
+        parallelism: parsed.parallelism,
+        variant: variant_to_std(parsed.variant),
+    }
+    let password_bytes: Vec<u8> = std.bytes.of_str(password)
+    let computed: Vec<u8> = try {
+        std.crypto.argon2(password_bytes, parsed.salt, b"", b"", params, parsed.hash.len())?
+    } catch {
+        std.crypto.Argon2Error.InvalidParallelism => return false,
+        std.crypto.Argon2Error.InvalidIterations => return false,
+        std.crypto.Argon2Error.MemoryTooSmall => return false,
+        std.crypto.Argon2Error.PasswordTooLong => return false,
+        std.crypto.Argon2Error.SaltTooShort => return false,
+        std.crypto.Argon2Error.SaltTooLong => return false,
+        std.crypto.Argon2Error.SecretTooLong => return false,
+        std.crypto.Argon2Error.AssociatedDataTooLong => return false,
+        std.crypto.Argon2Error.TagTooShort => return false,
+        std.crypto.Argon2Error.TagTooLong => return false,
+    }
+    std.crypto.ct_eq(computed, parsed.hash)
+}
+
+/// Whether `text` was hashed with different parameters, a different variant or
+/// version, a non-Argon id, or is malformed. Mirrors `Argon.needsReHash`.
+pub fn ArgonHasher.needs_rehash(h: ArgonHasher, text: str) -> bool {
+    let .Some(phc) = parse_or_none(text) else {
+        return true
+    }
+    let .Some(variant) = ArgonVariant.parse(phc.id) else {
+        return true
+    }
+    let version: u64 = match phc.version {
+        .Some(v) => v,
+        .None => 16,
+    }
+    if version != h.config.version { return true }
+    if variant != h.config.variant { return true }
+    let .Some(m) = phc.param_u64("m") else {
+        return true
+    }
+    let .Some(t) = phc.param_u64("t") else {
+        return true
+    }
+    let .Some(p) = phc.param_u64("p") else {
+        return true
+    }
+    if m != h.config.memory.to_u64() { return true }
+    if t != h.config.iterations.to_u64() { return true }
+    if p != h.config.parallelism.to_u64() { return true }
+    false
+}
+
+/// Format/range validation for an Argon2 PHC string (`isValidHash`).
+pub fn ArgonHasher.is_valid(h: ArgonHasher, text: str) -> bool {
+    match validate_argon_phc(text) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Alias for `ArgonHasher.is_valid`.
+pub fn ArgonHasher.is_valid_hash(h: ArgonHasher, text: str) -> bool {
+    h.is_valid(text)
+}
+
+// ---------------------------------------------------------------------------
+// Scrypt driver (pure Blood scrypt over std.crypto.hmac_sha256)
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn salsa_qr(mut s: [u32; 16], ia: u64, ib: u64, ic: u64, id: u64) {
+    let a: u32 = s[ia]
+    let b: u32 = s[ib]
+    let c: u32 = s[ic]
+    let d: u32 = s[id]
+    let b1: u32 = b ^ (a + d).rotate_left(7u32)
+    let c1: u32 = c ^ (b1 + a).rotate_left(9u32)
+    let d1: u32 = d ^ (c1 + b1).rotate_left(13u32)
+    let a1: u32 = a ^ (d1 + c1).rotate_left(18u32)
+    s[ia] = a1
+    s[ib] = b1
+    s[ic] = c1
+    s[id] = d1
+}
+
+/// Salsa20/8 core (4 double rounds, feed-forward add), in place on 16 words.
+@overflow(wrap)
+priv fn salsa20_8(mut s: [u32; 16]) {
+    let orig: [u32; 16] = s
+    for _round in 0..4 {
+        salsa_qr(mut s, 0, 4, 8, 12)
+        salsa_qr(mut s, 5, 9, 13, 1)
+        salsa_qr(mut s, 10, 14, 2, 6)
+        salsa_qr(mut s, 15, 3, 7, 11)
+        salsa_qr(mut s, 0, 1, 2, 3)
+        salsa_qr(mut s, 5, 6, 7, 4)
+        salsa_qr(mut s, 10, 11, 8, 9)
+        salsa_qr(mut s, 15, 12, 13, 14)
+    }
+    for i in 0..16 {
+        s[i] = s[i] + orig[i]
+    }
+}
+
+/// scryptBlockMix (RFC 7914 §4): `b` holds 2r blocks of 16 words; `y` is a
+/// scratch buffer of the same length as `b`.
+priv fn scrypt_blockmix(mut b: [u32], r: u64, mut y: [u32]) {
+    let x: [u32; 16] = [0u32; 16]
+    let two_r: u64 = 2 * r
+    let last_off: u64 = (two_r - 1) * 16
+    for k in 0..16 {
+        x[k] = b[last_off + k]
+    }
+    for i in 0..two_r {
+        let off: u64 = i * 16
+        for k in 0..16 {
+            let v: u32 = x[k] ^ b[off + k]
+            x[k] = v
+        }
+        salsa20_8(mut x)
+        for k in 0..16 {
+            y[off + k] = x[k]
+        }
+    }
+    for j in 0..r {
+        let src_even: u64 = (2 * j) * 16
+        let dst_even: u64 = j * 16
+        for k in 0..16 {
+            b[dst_even + k] = y[src_even + k]
+        }
+        let src_odd: u64 = (2 * j + 1) * 16
+        let dst_odd: u64 = (r + j) * 16
+        for k in 0..16 {
+            b[dst_odd + k] = y[src_odd + k]
+        }
+    }
+}
+
+/// scryptROMix (RFC 7914 §5): `block` is 32*r words, `v` holds N blocks and
+/// `y` is a one-block scratch buffer.
+priv fn scrypt_romix(mut block: [u32], n: u64, r: u64, mut v: [u32], mut y: [u32]) {
+    let words: u64 = block.len()
+    let mask: u64 = n - 1
+    for k in 0..n {
+        let voff: u64 = k * words
+        for w in 0..words {
+            v[voff + w] = block[w]
+        }
+        scrypt_blockmix(mut block, r, mut y)
+    }
+    for _k in 0..n {
+        let base: u64 = (2 * r - 1) * 16
+        let lo: u64 = block[base].to_u64()
+        let hi: u64 = block[base + 1].to_u64()
+        let idx: u64 = (lo | (hi << 32)) & mask
+        let voff: u64 = idx * words
+        for w in 0..words {
+            let val: u32 = block[w] ^ v[voff + w]
+            block[w] = val
+        }
+        scrypt_blockmix(mut block, r, mut y)
+    }
+}
+
+/// PBKDF2-HMAC-SHA256 with one iteration (`c = 1`): each 32-byte block is
+/// `HMAC-SHA256(password, salt || INT_32_BE(i))`.
+priv fn pbkdf2_sha256_c1(password: [u8], salt: [u8], dk_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(dk_len)
+    let blocks: u64 = (dk_len + 31) / 32
+    let msg: Vec<u8> = Vec.with_capacity<u8>(salt.len() + 4)
+    for i in 1..(blocks + 1) {
+        msg.clear()
+        msg.push_bytes(salt)
+        msg.push_byte(((i >> 24) & 255).to_u8())
+        msg.push_byte(((i >> 16) & 255).to_u8())
+        msg.push_byte(((i >> 8) & 255).to_u8())
+        msg.push_byte((i & 255).to_u8())
+        let mac: [u8; 32] = std.crypto.hmac_sha256(password, msg)
+        out.push_bytes(mac)
+    }
+    out.truncate(dk_len)
+    out
+}
+
+priv fn bytes_to_words_le(bytes: [u8]) -> Vec<u32> {
+    let count: u64 = bytes.len() / 4
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        out.push(std.bytes.load_u32_le(bytes, i * 4))
+    }
+    out
+}
+
+priv fn words_to_bytes_le(words: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(words.len() * 4, 0u8)
+    for i in 0..words.len() {
+        std.bytes.store_u32_le_slice(mut out, i * 4, words[i])
+    }
+    out
+}
+
+/// Core scrypt derivation (RFC 7914). Validates the memory bound
+/// `128*N*r < max_memory` like Node's `scrypt(..., { maxmem })`.
+pub fn scrypt_derive(password: [u8], salt: [u8], n: u64, r: u64, p: u64, dk_len: u64, max_memory: u64) -> Vec<u8> fails { HashError } {
+    let bytes_per: u64 = 128 * r
+    if max_memory == 0 || bytes_per >= max_memory { fail HashError.CryptoFailure }
+    let limit: u64 = (max_memory - 1) / bytes_per
+    if n > limit { fail HashError.CryptoFailure }
+    let block_bytes: u64 = 128 * r
+    let block_words: u64 = 32 * r
+    let total: u64 = block_bytes * p
+    let b_bytes: Vec<u8> = pbkdf2_sha256_c1(password, salt, total)
+    let words: Vec<u32> = bytes_to_words_le(b_bytes)
+    let v_len: u64 = n * block_words
+    let v: Vec<u32> = Vec.filled<u32>(n * block_words, 0u32)
+    let y: Vec<u32> = Vec.filled<u32>(block_words, 0u32)
+    let v_view: [u32] = Vec.slice_mut<u32>(mut v, 0, v_len)
+    let y_view: [u32] = Vec.slice_mut<u32>(mut y, 0, block_words)
+    for i in 0..p {
+        let off: u64 = i * block_words
+        let blk: [u32] = Vec.slice_mut<u32>(mut words, off, off + block_words)
+        scrypt_romix(mut blk, n, r, mut v_view, mut y_view)
+    }
+    let mixed: Vec<u8> = words_to_bytes_le(words)
+    pbkdf2_sha256_c1(password, mixed, dk_len)
+}
+
+/// Scrypt configuration. Defaults match `@adonisjs/hash`: cost 16384, block
+/// size 8, parallelization 1, salt size 16, key length 64, max memory 32 MiB.
+@derive(Copy, Eq, Show)
+pub struct ScryptConfig {
+    pub cost: u64
+    pub block_size: u64
+    pub parallelization: u64
+    pub salt_size: u64
+    pub key_length: u64
+    pub max_memory: u64
+}
+
+/// Default Scrypt configuration.
+pub fn ScryptConfig.default() -> ScryptConfig {
+    ScryptConfig {
+        cost: 16384,
+        block_size: 8,
+        parallelization: 1,
+        salt_size: 16,
+        key_length: 64,
+        max_memory: 33554432,
+    }
+}
+
+priv fn is_power_of_two(n: u64) -> bool {
+    n != 0 && (n & (n - 1)) == 0
+}
+
+/// Scrypt PHC hasher.
+@derive(Copy, Eq, Show)
+pub struct ScryptHasher {
+    pub config: ScryptConfig
+}
+
+/// Validate a configuration and build a Scrypt hasher. `cost` must be a power
+/// of two in `[2, 2^32-1]` (required by RFC 7914's ROMix).
+pub fn ScryptHasher.new(config: ScryptConfig) -> ScryptHasher fails { HashError } {
+    if config.block_size < 1 || config.block_size > MAX_UINT32 { fail HashError.InvalidConfig }
+    if config.cost < 2 || config.cost > MAX_UINT32 { fail HashError.InvalidConfig }
+    if !is_power_of_two(config.cost) { fail HashError.InvalidConfig }
+    let units: u64 = 128 * config.block_size
+    let p_max: u64 = (MAX_UINT32 * 32) / units
+    if config.parallelization < 1 || config.parallelization > p_max {
+        fail HashError.InvalidConfig
+    }
+    if config.salt_size < 8 || config.salt_size > 1024 { fail HashError.InvalidConfig }
+    if config.key_length < 64 || config.key_length > 128 { fail HashError.InvalidConfig }
+    if config.max_memory > MAX_UINT32 { fail HashError.InvalidConfig }
+    if units > MAX_UINT32 { fail HashError.InvalidConfig }
+    if config.cost > MAX_UINT32 / units { fail HashError.InvalidConfig }
+    let min_memory: u64 = units * config.cost + 1
+    if config.max_memory < min_memory { fail HashError.InvalidConfig }
+    ScryptHasher { config }
+}
+
+/// Build a Scrypt hasher with the TypeScript defaults.
+pub fn ScryptHasher.default() -> ScryptHasher {
+    ScryptHasher { config: ScryptConfig.default() }
+}
+
+/// Hash `password` with `salt`, returning `$scrypt$n=...,r=...,p=...$salt$hash`.
+pub fn ScryptHasher.make(h: ScryptHasher, password: str, salt: [u8]) -> str fails { HashError } {
+    let cfg: ScryptConfig = h.config
+    if salt.len() < 8 || salt.len() > 1024 { fail HashError.InvalidSalt }
+    let password_bytes: Vec<u8> = std.bytes.of_str(password)
+    let digest: Vec<u8> = scrypt_derive(password_bytes, salt, cfg.cost, cfg.block_size, cfg.parallelization, cfg.key_length, cfg.max_memory)?
+    let phc: Phc = Phc {
+        id: "scrypt",
+        params: [
+            PhcParam { name: "n", value: dec_str(cfg.cost) },
+            PhcParam { name: "r", value: dec_str(cfg.block_size) },
+            PhcParam { name: "p", value: dec_str(cfg.parallelization) },
+        ],
+        salt: salt.to_vec(),
+        hash: digest,
+        version: .None,
+    }
+    Phc.format(phc)?
+}
+
+/// Hash `password` with a fresh random salt from `std.sys.Random`.
+pub fn ScryptHasher.make_random(h: ScryptHasher, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno } {
+    let salt: Vec<u8> = std.sys.Random.bytes(h.config.salt_size)?
+    h.make(password, salt)?
+}
+
+/// Validate the PHC fields understood by the Scrypt driver (`isValidHash`).
+priv fn validate_scrypt_format(text: str) -> Option<Phc> {
+    let .Some(phc) = parse_or_none(text) else {
+        return .None
+    }
+    if phc.id != "scrypt" { return .None }
+    if phc.salt.len() < 8 || phc.salt.len() > 1024 { return .None }
+    if phc.hash.len() < 64 || phc.hash.len() > 128 { return .None }
+    let .Some(r) = phc.param_u64("r") else {
+        return .None
+    }
+    let .Some(n) = phc.param_u64("n") else {
+        return .None
+    }
+    let .Some(p) = phc.param_u64("p") else {
+        return .None
+    }
+    if r < 1 || r > MAX_UINT32 { return .None }
+    if n < 1 || n > MAX_UINT32 { return .None }
+    let p_max: u64 = (MAX_UINT32 * 32) / (128 * r)
+    if p < 1 || p > p_max { return .None }
+    .Some(phc)
+}
+
+/// Verify `password` against a Scrypt PHC string in constant time.
+/// Non-power-of-two costs, malformed strings, or parameters exceeding this
+/// hasher's `max_memory` return `false`.
+pub fn ScryptHasher.verify(h: ScryptHasher, text: str, password: str) -> bool {
+    let .Some(phc) = validate_scrypt_format(text) else {
+        return false
+    }
+    let .Some(r) = phc.param_u64("r") else {
+        return false
+    }
+    let .Some(n) = phc.param_u64("n") else {
+        return false
+    }
+    let .Some(p) = phc.param_u64("p") else {
+        return false
+    }
+    if n < 2 || !is_power_of_two(n) { return false }
+    let password_bytes: Vec<u8> = std.bytes.of_str(password)
+    let computed: Vec<u8> = scrypt_derive(password_bytes, phc.salt, n, r, p, phc.hash.len(), h.config.max_memory) ?? Vec.new<u8>()
+    std.crypto.ct_eq(computed, phc.hash)
+}
+
+/// Whether `text` needs a rehash under this configuration. Malformed or
+/// non-Scrypt strings report `true`.
+pub fn ScryptHasher.needs_rehash(h: ScryptHasher, text: str) -> bool {
+    let .Some(phc) = parse_or_none(text) else {
+        return true
+    }
+    if phc.id != "scrypt" { return true }
+    let .Some(n) = phc.param_u64("n") else {
+        return true
+    }
+    let .Some(r) = phc.param_u64("r") else {
+        return true
+    }
+    let .Some(p) = phc.param_u64("p") else {
+        return true
+    }
+    if n != h.config.cost { return true }
+    if r != h.config.block_size { return true }
+    if p != h.config.parallelization { return true }
+    false
+}
+
+/// Format/range validation for a Scrypt PHC string (`isValidHash`).
+pub fn ScryptHasher.is_valid(h: ScryptHasher, text: str) -> bool {
+    match validate_scrypt_format(text) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Alias for `ScryptHasher.is_valid`.
+pub fn ScryptHasher.is_valid_hash(h: ScryptHasher, text: str) -> bool {
+    h.is_valid(text)
+}
+
+// ---------------------------------------------------------------------------
+// Fake driver, driver union, Hash adapter and HashManager
+// ---------------------------------------------------------------------------
+
+/// In-memory fake driver for tests: `make` returns the plain value unchanged,
+/// `verify` compares plain strings, `needs_rehash` is always false and
+/// `is_valid` is always true. Mirrors `@adonisjs/hash`'s `Fake` driver.
+@derive(Copy, Eq, Show)
+pub struct FakeHasher {}
+
+/// Build a fake hasher value.
+pub fn FakeHasher.new() -> FakeHasher {
+    FakeHasher {}
+}
+
+pub fn FakeHasher.make(h: FakeHasher, password: str, salt: [u8]) -> str {
+    let _ = h
+    let _ = salt
+    password.clone()
+}
+
+pub fn FakeHasher.make_random(h: FakeHasher, password: str) -> str {
+    let _ = h
+    password.clone()
+}
+
+pub fn FakeHasher.verify(h: FakeHasher, text: str, password: str) -> bool {
+    let _ = h
+    text == password
+}
+
+pub fn FakeHasher.needs_rehash(h: FakeHasher, text: str) -> bool {
+    let _ = h
+    let _ = text
+    false
+}
+
+pub fn FakeHasher.is_valid(h: FakeHasher, text: str) -> bool {
+    let _ = h
+    let _ = text
+    true
+}
+
+/// A configured password hashing driver.
+@derive(Copy, Eq, Show)
+pub enum Hasher {
+    Argon2(ArgonHasher)
+    Scrypt(ScryptHasher)
+    Fake(FakeHasher)
+}
+
+/// Build a fake driver value.
+pub fn Hasher.fake() -> Hasher {
+    .Fake(FakeHasher.new())
+}
+
+/// Build an Argon2 driver value.
+pub fn Hasher.argon2(config: ArgonConfig) -> Hasher fails { HashError } {
+    .Argon2(ArgonHasher.new(config)?)
+}
+
+/// Build a Scrypt driver value.
+pub fn Hasher.scrypt(config: ScryptConfig) -> Hasher fails { HashError } {
+    .Scrypt(ScryptHasher.new(config)?)
+}
+
+pub fn Hasher.make(h: Hasher, password: str, salt: [u8]) -> str fails { HashError } {
+    match h {
+        .Argon2(a) => ArgonHasher.make(a, password, salt)?,
+        .Scrypt(s) => ScryptHasher.make(s, password, salt)?,
+        .Fake(f) => FakeHasher.make(f, password, salt),
+    }
+}
+
+pub fn Hasher.make_random(h: Hasher, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno } {
+    match h {
+        .Argon2(a) => ArgonHasher.make_random(a, password)?,
+        .Scrypt(s) => ScryptHasher.make_random(s, password)?,
+        .Fake(f) => FakeHasher.make_random(f, password),
+    }
+}
+
+pub fn Hasher.verify(h: Hasher, text: str, password: str) -> bool {
+    match h {
+        .Argon2(a) => ArgonHasher.verify(a, text, password),
+        .Scrypt(s) => ScryptHasher.verify(s, text, password),
+        .Fake(f) => FakeHasher.verify(f, text, password),
+    }
+}
+
+pub fn Hasher.needs_rehash(h: Hasher, text: str) -> bool {
+    match h {
+        .Argon2(a) => ArgonHasher.needs_rehash(a, text),
+        .Scrypt(s) => ScryptHasher.needs_rehash(s, text),
+        .Fake(f) => FakeHasher.needs_rehash(f, text),
+    }
+}
+
+pub fn Hasher.is_valid(h: Hasher, text: str) -> bool {
+    match h {
+        .Argon2(a) => ArgonHasher.is_valid(a, text),
+        .Scrypt(s) => ScryptHasher.is_valid(s, text),
+        .Fake(f) => FakeHasher.is_valid(f, text),
+    }
+}
+
+pub fn Hasher.is_valid_hash(h: Hasher, text: str) -> bool {
+    Hasher.is_valid(h, text)
+}
+
+/// Result of `verify_and_rehash`. When the password is valid and the stored
+/// hash is outdated, `hash` holds the freshly computed PHC string.
+@derive(Eq, Show)
+pub struct VerifyResult {
+    pub valid: bool
+    pub needs_rehash: bool
+    pub hash: Option<str>
+}
+
+/// Adapter over one hashing driver (`Hash` in `@adonisjs/hash`).
+@derive(Copy, Eq, Show)
+pub struct Hash {
+    hasher: Hasher
+}
+
+pub fn Hash.new(hasher: Hasher) -> Hash {
+    Hash { hasher }
+}
+
+/// The wrapped driver.
+pub fn Hash.hasher(h: Hash) -> Hasher {
+    h.hasher
+}
+
+pub fn Hash.is_valid(h: Hash, text: str) -> bool {
+    Hasher.is_valid(h.hasher, text)
+}
+
+pub fn Hash.is_valid_hash(h: Hash, text: str) -> bool {
+    Hasher.is_valid(h.hasher, text)
+}
+
+pub fn Hash.make(h: Hash, password: str, salt: [u8]) -> str fails { HashError } {
+    Hasher.make(h.hasher, password, salt)?
+}
+
+pub fn Hash.make_random(h: Hash, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno } {
+    Hasher.make_random(h.hasher, password)?
+}
+
+pub fn Hash.verify(h: Hash, text: str, password: str) -> bool {
+    Hasher.verify(h.hasher, text, password)
+}
+
+pub fn Hash.needs_rehash(h: Hash, text: str) -> bool {
+    Hasher.needs_rehash(h.hasher, text)
+}
+
+/// Verify `password` and, when the stored hash is outdated, hash the password
+/// again with `salt` and return the replacement PHC string.
+pub fn Hash.verify_and_rehash(h: Hash, text: str, password: str, salt: [u8]) -> VerifyResult fails { HashError } {
+    if !Hash.verify(h, text, password) {
+        return VerifyResult { valid: false, needs_rehash: false, hash: .None }
+    }
+    if Hash.needs_rehash(h, text) {
+        let fresh: str = Hash.make(h, password, salt)?
+        return VerifyResult { valid: true, needs_rehash: true, hash: .Some(fresh) }
+    }
+    VerifyResult { valid: true, needs_rehash: false, hash: .None }
+}
+
+/// Named hasher registry with a default, mirroring `HashManager`.
+pub struct HashManager {
+    default_name: Option<str>
+    hashers: Map<str, Hasher>
+    fake_enabled: bool
+}
+
+/// An empty manager with no hashers and no default.
+pub fn HashManager.new() -> HashManager {
+    HashManager { default_name: .None, hashers: Map.new(), fake_enabled: false }
+}
+
+/// Enable the fake hasher for every `use` call until `restore` is called.
+pub fn HashManager.fake(mut m: HashManager) {
+    m.fake_enabled = true
+}
+
+/// Disable fake mode and go back to the registered drivers.
+pub fn HashManager.restore(mut m: HashManager) {
+    m.fake_enabled = false
+}
+
+/// Whether fake mode is enabled.
+pub fn HashManager.is_fake(m: HashManager) -> bool {
+    m.fake_enabled
+}
+
+/// Register a driver under `name`.
+pub fn HashManager.register(mut m: HashManager, name: str, hasher: Hasher) {
+    m.hashers.insert(name.clone(), hasher)
+}
+
+/// Set the default hasher name.
+pub fn HashManager.set_default(mut m: HashManager, name: str) {
+    m.default_name = .Some(name.clone())
+}
+
+/// The configured default hasher name, if any.
+pub fn HashManager.default_name(m: HashManager) -> Option<str> {
+    match m.default_name {
+        .Some(n) => .Some(n.clone()),
+        .None => .None,
+    }
+}
+
+/// Whether a hasher is registered under `name`.
+pub fn HashManager.has(m: HashManager, name: str) -> bool {
+    m.hashers.contains_str(name)
+}
+
+/// Resolve a named hasher, or the default when `name` is `None`.
+/// While fake mode is enabled every name resolves to the fake driver.
+pub fn HashManager.use(m: HashManager, name: Option<str>) -> Hash fails { HashError } {
+    if m.fake_enabled {
+        return Hash.new(Hasher.fake())
+    }
+    let selected: str = match name {
+        .Some(n) => n.clone(),
+        .None => match m.default_name {
+            .Some(d) => d.clone(),
+            .None => fail HashError.NoDefaultHasher,
+        },
+    }
+    match m.hashers.get_cloned(selected) {
+        .Some(hasher) => Hash.new(hasher),
+        .None => fail HashError.HasherNotFound,
+    }
+}
+
+pub fn HashManager.is_valid(m: HashManager, text: str) -> bool fails { HashError } {
+    let h: Hash = HashManager.use(m, .None)?
+    Hash.is_valid(h, text)
+}
+
+pub fn HashManager.make(m: HashManager, password: str, salt: [u8]) -> str fails { HashError } {
+    let h: Hash = HashManager.use(m, .None)?
+    Hash.make(h, password, salt)?
+}
+
+pub fn HashManager.make_random(m: HashManager, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno } {
+    let h: Hash = HashManager.use(m, .None)?
+    Hash.make_random(h, password)?
+}
+
+pub fn HashManager.verify(m: HashManager, text: str, password: str) -> bool fails { HashError } {
+    let h: Hash = HashManager.use(m, .None)?
+    Hash.verify(h, text, password)
+}
+
+pub fn HashManager.needs_rehash(m: HashManager, text: str) -> bool fails { HashError } {
+    let h: Hash = HashManager.use(m, .None)?
+    Hash.needs_rehash(h, text)
+}
+
+pub fn HashManager.verify_and_rehash(m: HashManager, text: str, password: str, salt: [u8]) -> VerifyResult fails { HashError } {
+    let h: Hash = HashManager.use(m, .None)?
+    Hash.verify_and_rehash(h, text, password, salt)?
+}
