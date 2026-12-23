@@ -53,6 +53,7 @@ the run was for. Otherwise it fails `Forbidden` and the proposal stays approved.
 ### Payments with resilience
 
 `charge(...)` and `refund(...)` go through the `payments` policy.
+They reach the gateway through `artery.payments.Gateway`, which you provide next to `App`.
 
 - Only `PaymentError.Unavailable`, a gateway that did not answer, is repeated and
   counted by the breaker. A declined charge is an answer, so it is not.

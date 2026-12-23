@@ -22,6 +22,7 @@ const modules = [
   { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Server & storage',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
   { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in SQL',    group: 'Server & storage',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
   { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in SQL',   group: 'Server & storage',      ns: 'artery.durable.sql',     blurb: 'Workflows that continue after a crash, shared by many workers.' },
+  { id: 'payments-sql', folder: 'artery-payments-sql', title: 'Payments in SQL',  group: 'Server & storage',      ns: 'artery.payments.sql',    blurb: 'Charges and refunds that a crash neither repeats nor forgets.' },
   { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Permissions in SQL', group: 'Server & storage',    ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
   { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in SQL',     group: 'Server & storage',      ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
   // Core

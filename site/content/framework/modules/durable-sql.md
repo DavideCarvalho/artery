@@ -8,15 +8,15 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -103,6 +103,10 @@ fn serve(store: artery.durable.sql.SqlStore, worker: str) -> ()
 `run_claimed`, `run` and `resume` take a value that implements `artery.durable.Workflow` instead.
 A trait's function cannot declare `needs` in Blood, so its steps cannot use a service: prefer the
 closure.
+
+**The API and the workers may be different processes.** `start`, `signal`, `cancel` and the reads
+only need the database, so your API never executes a step: give the same binary another entry, or
+an environment variable, that runs `serve` above, and start as many of those as you like.
 
 `claim_due` hands out runs of every workflow, so every worker must know every workflow of the
 database. Keep `limit` small: the lease of a claim starts when it is made, so the last of a

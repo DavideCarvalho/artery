@@ -1,8 +1,8 @@
 # Getting started
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
-batteries included. An ORM, an HTTP server, auth, sessions, payments, cache, locks, rate
-limits, feature flags, durable workflows, media, a CMS, agents and more: 40 modules
+batteries included. Controllers, an ORM, an HTTP server, auth, sessions, payments, cache, locks, rate
+limits, feature flags, durable workflows, media, a CMS, agents and more: 44 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -37,7 +37,7 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.7.0", path: "packages/artery" }
             caps: [.Clock, .Random]
         }
     ]
@@ -64,7 +64,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.6.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.7.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -85,10 +85,10 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.6.0 is.** The logic of each module, running in memory. The ORM, the
-> server, and config, flags, permissions and workflows in SQL go further and use a real
-> database or port. The other modules, payments among them, have no database store yet, and
-> there are no Redis, payment gateway or AI model drivers and no dashboards.
+> **What 0.7.0 is.** The logic of each module, running in memory. The ORM, the
+> server, and config, flags, permissions, workflows and payments in SQL go further and use a
+> real database or port. The other modules have no database store yet, and there are no
+> Redis, payment gateway or AI model drivers and no dashboards.
 > The server answers one request at a time and has no TLS. Each module page lists what is
 > left out. Expect breaking changes between versions.
 
@@ -149,12 +149,13 @@ Telescope, and they answer over REST, GraphQL and MCP with one set of permission
 transactions. It comes with the framework; add the database driver you want.
 `examples/blog` is a small API built with it.
 
-Four modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
+Five modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
 to add its tables to yours, and several processes may share the database:
 
 | Module | What stays |
 | --- | --- |
 | [Durable in SQL](/docs/modules/durable-sql/) | Workflows. Kill the process and another continues where it stopped |
+| [Payments in SQL](/docs/modules/payments-sql/) | Charges, refunds and subscriptions. A crash neither charges twice nor forgets |
 | [Permissions in SQL](/docs/modules/authz-sql/) | Roles and permissions, checked with one query |
 | [Flags in SQL](/docs/modules/flags-sql/) | Every version of your feature flags, and who changed what |
 | [Config in SQL](/docs/modules/config-sql/) | Every version of your configuration, secrets encrypted |
@@ -179,7 +180,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   40 modules in total
+  ...                   44 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies
