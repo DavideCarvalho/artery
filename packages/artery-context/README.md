@@ -3,7 +3,7 @@
 Blood 0.0.19 port of `@adonis-agora/context` (`packages/core/src/*.ts`) from
 `/home/dudousxd/personal/oss/adonis/adonis-context`.
 
-Package: `artery.context` · namespace: `artery.context` · version: `0.1.0`.
+Package: `artery.context` · namespace: `artery.context` · version: `0.2.0`.
 
 The port keeps the core synchronous semantics: the per-request context value,
 W3C `traceparent` parsing/formatting with upstream preservation, W3C `baggage`
@@ -221,8 +221,6 @@ callback-scoped counterpart of `Context.run`; failures from the callback are
 forwarded through `fails E`.
 
 ## Stamping events
-
-> **After 0.1.0.** On `main`, and in the next version.
 
 Every event published inside `provide { Scope.With(context) }`, by any module,
 carries the context of that moment on its envelope: `trace_id`, `request_id`,

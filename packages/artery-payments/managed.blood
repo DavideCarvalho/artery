@@ -6,6 +6,9 @@ pub enum RenewalResult {
     Renewed
     PastDue
     Canceled
+    /// The gateway did not answer. The subscription is unchanged and still due, and the
+    /// next pass repeats the charge with the same idempotency key.
+    Unavailable
 }
 
 pub fn RenewalResult.as_str(r: RenewalResult) -> str {
@@ -13,6 +16,7 @@ pub fn RenewalResult.as_str(r: RenewalResult) -> str {
         .Renewed => "renewed"
         .PastDue => "past_due"
         .Canceled => "canceled"
+        .Unavailable => "unavailable"
     }
 }
 
@@ -55,7 +59,7 @@ fn charge_cycle<D: PaymentsDriver>(
     period_start_ms: u64,
     foreground: bool,
     now_ms: u64,
-) -> Payment {
+) -> Payment fails { PaymentError } {
     let req = ChargeRequest {
         customer_id: .Some(customer_id.clone())
         money: amount.clone()
@@ -69,13 +73,25 @@ fn charge_cycle<D: PaymentsDriver>(
         off_session: if foreground { false } else { true }
         setup_future_usage: if foreground { .Some("off_session") } else { .None }
     }
-    driver.charge(req, now_ms)
+    driver.charge(req, now_ms)?
+}
+
+/// What a subscription becomes when its first charge did not go through.
+fn canceled_opening(now_ms: u64) -> SubscriptionPatch {
+    SubscriptionPatch {
+        status: .Some(.Canceled)
+        clear_next_charge_at: true
+        ends_at_ms: .Some(now_ms)
+        ..SubscriptionPatch.new()
+    }
 }
 
 /// Create a subscription this library owns. The gateway is asked only for a charge (unless the
 /// subscription starts with a trial), never for a subscription of its own. Without a trial the
 /// first cycle is charged immediately; a declined first charge cancels the row and fails with
-/// `Declined` (no `active` row is left behind). A trial starts `Trialing` with no charge and
+/// `Declined` (no `active` row is left behind). When the gateway does not answer, the row is
+/// removed the same way and the call fails `Unavailable`; `PaymentsManager.create_subscription`
+/// also forgets the row, so repeating the call the same day reuses the idempotency key. A trial starts `Trialing` with no charge and
 /// `next_charge_at = trial_end = start + trial_days`.
 pub fn create_managed_subscription<D: PaymentsDriver>(
     mut driver: D,
@@ -136,7 +152,7 @@ pub fn create_managed_subscription<D: PaymentsDriver>(
             charge: .None
         }
     }
-    let charge: Payment = charge_cycle(
+    let attempt: Result<Payment, PaymentError> = try charge_cycle(
         mut driver,
         stored.id.clone(),
         request.amount.clone(),
@@ -149,15 +165,16 @@ pub fn create_managed_subscription<D: PaymentsDriver>(
         true,
         now_ms,
     )
+    let charge: Payment = match attempt {
+        .Ok(payment) => payment
+        .Err(e) => {
+            let _ = store.update_subscription(stored.id, canceled_opening(now_ms))
+            fail e
+        }
+    }
     let _ = store.save_payment(charge)
     if charge.status is .Failed {
-        let patch = SubscriptionPatch {
-            status: .Some(.Canceled)
-            clear_next_charge_at: true
-            ends_at_ms: .Some(now_ms)
-            ..SubscriptionPatch.new()
-        }
-        let _ = store.update_subscription(stored.id, patch)
+        let _ = store.update_subscription(stored.id, canceled_opening(now_ms))
         fail PaymentError.Declined
     }
     ManagedSubscriptionResult {
@@ -213,7 +230,7 @@ pub fn renew_due_managed_subscriptions<D: PaymentsDriver>(
             .Some(m) => m.clone()
             .None => Money.new(0i64, "brl")
         }
-        let charge: Payment = charge_cycle(
+        let attempt: Result<Payment, PaymentError> = try charge_cycle(
             mut driver,
             row.id.clone(),
             amount,
@@ -226,6 +243,20 @@ pub fn renew_due_managed_subscriptions<D: PaymentsDriver>(
             false,
             now_ms,
         )
+        let charge: Payment = match attempt {
+            .Ok(payment) => payment
+            .Err(_) => {
+                outcomes.push(RenewalOutcome {
+                    subscription_id: row.id.clone()
+                    result: .Unavailable
+                    error: .Some("The gateway did not answer.")
+                    failure_count: row.renewal_failure_count
+                    external_reference: row.external_reference.clone()
+                    payment_id: .None
+                })
+                continue
+            }
+        }
         let _ = store.save_payment(charge)
         if charge.status is .Failed {
             let failure_count: u64 = row.renewal_failure_count + 1u64

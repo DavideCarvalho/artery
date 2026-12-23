@@ -276,6 +276,16 @@ fn publish_canceled(before: Subscription, after: Subscription, at_period_end: bo
 }
 
 /// Publish one renewal outcome: the charge it made (if any), then what became of the subscription.
+/// Publish that the gateway did not answer. Other errors publish nothing.
+fn publish_unavailable(e: PaymentError, operation: str, provider: str, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    if e is .Unavailable {
+        artery.diagnostics.emit("payments", "unavailable", .Some(now_ms)) { => [
+            artery.diagnostics.text("provider", provider),
+            artery.diagnostics.text("operation", operation),
+        ] }
+    }
+}
+
 fn publish_renewal(before: BillingStore, after: BillingStore, outcome: RenewalOutcome, provider: str, now_ms: u64) -> () needs { artery.diagnostics.Events } {
     if outcome.payment_id is .Some(payment_id) {
         if after.payment_by_gateway_id(payment_id) is .Some(payment) {
@@ -313,6 +323,9 @@ fn renewal_fields(after: BillingStore, outcome: RenewalOutcome, provider: str) -
     }
     if outcome.result is .PastDue {
         fields.push(artery.diagnostics.uint("failure_count", outcome.failure_count))
+    }
+    if outcome.result is .Unavailable {
+        fields.push(artery.diagnostics.text("operation", "renewal"))
     }
     fields
 }
@@ -361,9 +374,17 @@ pub fn PaymentsManager.charge<D: PaymentsDriver + Clone>(mut m: PaymentsManager<
         off_session: options.off_session
         setup_future_usage: options.setup_future_usage.clone()
     }
-    let payment: Payment = working.charge(req, now_ms)
-    publish_payment(m.store, payment, .Some(now_ms))
+    let attempt: Result<Payment, PaymentError> = try working.charge(req, now_ms)
+    // Kept even when the gateway did not answer: the driver may know more than the caller.
     m.drivers[idx].driver = working
+    let payment: Payment = match attempt {
+        .Ok(p) => p
+        .Err(e) => {
+            publish_unavailable(e, "charge", m.drivers[idx].name, now_ms)
+            fail e
+        }
+    }
+    publish_payment(m.store, payment, .Some(now_ms))
     let working_store: BillingStore = m.store.clone()
     let stored = working_store.save_payment(payment)
     m.store = working_store
@@ -408,8 +429,15 @@ pub fn PaymentsManager.refund<D: PaymentsDriver + Clone>(mut m: PaymentsManager<
     if !caps.refunds {
         fail PaymentError.CapabilityUnsupported
     }
-    let refund: Refund = working.refund(payment.gateway_id.clone(), driver_amount, idempotency_key, now_ms)?
+    let attempt: Result<Refund, PaymentError> = try working.refund(payment.gateway_id.clone(), driver_amount, idempotency_key, now_ms)
     m.drivers[idx].driver = working
+    let refund: Refund = match attempt {
+        .Ok(r) => r
+        .Err(e) => {
+            publish_unavailable(e, "refund", payment.provider, now_ms)
+            fail e
+        }
+    }
     let working_store: BillingStore = m.store.clone()
     if working_store.refund_by_id(refund.gateway_id) is .None {
         let _ = working_store.apply_refund(refund.clone())
@@ -486,6 +514,12 @@ pub fn PaymentsManager.create_subscription<D: PaymentsDriver + Clone>(mut m: Pay
                 // Keep the failed payment, the canceled row and the driver's own counters.
                 m.drivers[idx].driver = working.clone()
                 m.store = working_store.clone()
+            }
+            if e is .Unavailable {
+                // The store forgets the attempt, so a repeat gets the same subscription id
+                // and with it the same idempotency key.
+                publish_unavailable(e, "subscription", provider, now_ms)
+                m.drivers[idx].driver = working.clone()
             }
             fail e
         }

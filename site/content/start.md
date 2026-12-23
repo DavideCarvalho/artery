@@ -1,7 +1,7 @@
 # Getting started
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
-26 modules built in — cache, locks, rate limits, sessions, HTTP, feature flags,
+27 modules built in — cache, locks, rate limits, sessions, HTTP, feature flags,
 authorization, durable workflows, payments, media, CMS, collaboration, agents
 and more — all written in Blood and all sharing one event bus where every action
 emits an event anyone can read.
@@ -38,7 +38,7 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.1.0", path: "packages/artery" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.2.0", path: "packages/artery" }
             caps: [.Random]
         }
     ]
@@ -63,7 +63,7 @@ nothing else.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.1.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.2.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -84,10 +84,17 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.1.0 is.** The logic of each module, running in memory. It has no
+> **What 0.2.0 is.** The logic of each module, running in memory. It has no
 > database, Redis or payment gateway drivers, no network server and no
 > dashboards yet. Each module page lists what is left out. Expect breaking
 > changes between versions.
+
+## Make the modules work together
+
+Provide `artery.app.App.Standalone` around your program and every event is
+recorded in Telescope, agents respect the user's permissions, payments are
+repeated safely, and flags and config are cached. One configuration decides which.
+See [App](/docs/modules/app/).
 
 ## Work on Artery itself
 
@@ -106,7 +113,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   26 modules in total
+  ...                   27 modules in total
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies
 PORTING.md            Blood 0.0.19 rules and pitfalls used while building Artery

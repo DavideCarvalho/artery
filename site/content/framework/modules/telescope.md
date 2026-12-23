@@ -265,8 +265,6 @@ full store is evicted as it is recorded and publishes nothing.
 
 ## Recording what modules publish
 
-> **After 0.1.0.** On `main`, and in the next version.
-
 `Recorder.Memory` records every event published inside the block:
 
 ```blood

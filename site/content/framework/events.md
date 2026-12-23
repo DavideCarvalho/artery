@@ -50,9 +50,6 @@ you wrote them, so do not build them from secrets.
 
 ## Putting modules together
 
-> **After 0.1.0.** The two layers in this section are on `main` and will be in the
-> next version.
-
 Layers are how Artery modules compose. Each one adds something and hands the
 event on, and none of them knows about the others:
 
@@ -75,7 +72,8 @@ provide {
 ```
 
 `story` holds what every module did for that request, in order. Leave out a layer
-and the rest keeps working. Within one `provide`, layers that take arguments stack
+and the rest keeps working. [App](/docs/modules/app/) provides the recorder
+together with the other links between modules, from one configuration. Within one `provide`, layers that take arguments stack
 left to right, so put readers first and the context last.
 
 ## The shape of an event

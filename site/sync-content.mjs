@@ -18,6 +18,7 @@ mkdirSync(moduleDir, { recursive: true })
 // The order here is the order shown in the docs sidebar.
 const modules = [
   // Core
+  { id: 'app',       folder: 'artery-app',             title: 'App',              group: 'Core',                  ns: 'artery.app',             blurb: 'One configuration that makes the modules work together.' },
   { id: 'context',   folder: 'artery-context',         title: 'Context',          group: 'Core',                  ns: 'artery.context',         blurb: 'Request-scoped values, baggage and W3C trace parents.' },
   { id: 'config',    folder: 'artery-config',          title: 'Config',           group: 'Core',                  ns: 'artery.config',          blurb: 'Central configuration with masking, versioning and diffs.' },
   { id: 'flags',     folder: 'artery-flags',           title: 'Flags',            group: 'Core',                  ns: 'artery.flags',           blurb: 'Feature flags, targeting rules, rollouts and evaluations.' },

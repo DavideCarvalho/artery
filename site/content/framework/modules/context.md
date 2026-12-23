@@ -200,8 +200,6 @@ forwarded through `fails E`.
 
 ## Stamping events
 
-> **After 0.1.0.** On `main`, and in the next version.
-
 Every event published inside `provide { Scope.With(context) }`, by any module,
 carries the context of that moment on its envelope: `trace_id`, `request_id`,
 `tenant_id`, `user_type` and `user_id`. Nothing else is needed. After
