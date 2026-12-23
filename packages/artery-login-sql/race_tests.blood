@@ -1,0 +1,194 @@
+namespace artery.login.sql
+
+// The same request from many threads at once, each with a connection of its own.
+
+fn cheap() -> artery.login.Config {
+    let config = artery.login.Config.new("https://app.example")
+    config.memory_kib = 64
+    config.address_attempts = 100_000
+    config
+}
+
+/// What one thread tries. It answers 1 when it got through, 0 when it was refused, 100 when it
+/// was told to wait, and 1000 for anything else.
+fn attempt_once(what: str, key: str) -> u64 needs { artery.login.Login } {
+    let ended: Result<(), artery.login.LoginError> = try one(what, key)
+    match ended {
+        .Ok(_) => 1
+        .Err(.BadToken) | .Err(.WrongCredentials) | .Err(.Changed) => 0
+        .Err(.TooMany { .. }) => 100
+        .Err(.NotSignedIn) => 0
+        .Err(_) => 1000
+    }
+}
+
+fn one(what: str, key: str) -> () needs { artery.login.Login } fails { artery.login.LoginError } {
+    if what == "reset" {
+        let _ = artery.login.Login.reset(key, "a brand new one", "")?
+    } else if what == "confirm" {
+        let _ = artery.login.Login.confirm(key, "race password", "")?
+    } else if what == "guess" {
+        let _ = artery.login.Login.sign_in(key, "a wrong guess", "", "")?
+    } else if what == "change" {
+        let _ = artery.login.Login.change_password(key, "race password", "changed by one", "")?
+    } else if what == "signup" {
+        artery.login.Login.sign_up(key, "race password", "")?
+    } else {
+        artery.login.Login.forgot(key, "")?
+    }
+}
+
+fn worker(what: str, key: str, hashing: std.sync.Semaphore) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    provide { artery.diagnostics.Events.Silent, artery.mail.Mailer.Memory, SqlLogins } {
+        provide { artery.login.Login.With(cheap(), hashing) } { attempt_once(what, key) }
+    }
+}
+
+/// The answers of 12 threads added up. `path` is a SQLite file, or `""` for the `Db` there is.
+fn crowd(path: str, what: str, key: str, hashing: std.sync.Semaphore) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..12 {
+            tasks.push_linear(fork { if path.is_empty() { worker(what, key, hashing) } else { own_file(path, what, key, hashing) } })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+fn own_file(path: str, what: str, key: str, hashing: std.sync.Semaphore) -> u64
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs }
+{
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try opened(path, what, key, hashing)
+        match ended {
+            .Ok(n) => return n
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    1000
+}
+
+fn opened(path: str, what: str, key: str, hashing: std.sync.Semaphore) -> u64
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs } fails { sql.Error }
+{
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { worker(what, key, hashing) }
+}
+
+fn last_token() -> str needs { artery.mail.Outbox } {
+    let sent = artery.mail.Outbox.sent()
+    let text = sent[sent.len() - 1].text.clone()
+    let at: Option<u64> = try text.find("#token=")
+    let found = at ?? 0
+    let end = found + 7
+    while end < text.len() && text.byte(end) != 10 { end += 1 }
+    text[found + 7..end].clone()
+}
+
+fn count_users() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM artery_users".scalar<i64>()? }
+
+fn races(path: str, hashing: std.sync.Semaphore) -> ()
+    needs {
+        sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks,
+        artery.login.Login, artery.mail.Outbox
+    }
+    fails { sql.Error, artery.login.LoginError }
+{
+    for round in 0..4 {
+        let email = "race$round@example.com"
+        // Twelve sign ups of one address: one account, nobody told apart, and at most 3 e-mails.
+        assert crowd(path, "signup", email, hashing) == 12
+        assert count_users()? == round.to_i64() + 1
+        // The links of that crowd were mailed by the threads; take one of our own.
+        let _ = sql"DELETE FROM artery_login_limits".exec()?
+        artery.login.Login.sign_up(email, "race password", "")?
+        let _ = sql"DELETE FROM artery_login_limits".exec()?
+        artery.login.Login.forgot(email, "")?
+        let reset = last_token()
+        // One link from twelve threads at once: one gets in.
+        assert crowd(path, "reset", reset, hashing) == 1
+        let _ = sql"DELETE FROM artery_login_limits".exec()?
+
+        // Guesses at once are counted before they are made: five are tried, seven wait.
+        assert crowd(path, "guess", email, hashing) == 700
+        let _ = sql"DELETE FROM artery_login_limits".exec()?
+    }
+    artery.login.Login.sign_up("confirm@example.com", "race password", "")?
+    let confirm = last_token()
+    // Twelve tries at once: one spends the link. The rest find it gone or are told to wait.
+    let got = crowd(path, "confirm", confirm, hashing)
+    assert got % 100 == 1 && got < 1000
+    let _ = sql"DELETE FROM artery_login_limits".exec()?
+    let held = artery.login.Login.sign_in("confirm@example.com", "race password", "", "")?
+    // Twelve changes of one password from one session: one wins, and only its session is left.
+    let changed = crowd(path, "change", held.token, hashing)
+    assert changed % 100 == 1
+    let user = held.user.id.to_i64()
+    assert sql"SELECT count(*) FROM artery_sessions WHERE user_id = $user".scalar<i64>()? == 1
+    assert artery.login.Login.user(held.token)? is .None
+}
+
+fn run_races(path: str, hashing: std.sync.Semaphore) -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.LoginError }
+{
+    provide { artery.diagnostics.Events.Silent, artery.mail.Mailer.Memory, SqlLogins } {
+        provide { artery.login.Login.With(cheap(), hashing) } { races(path, hashing)? }
+    }
+}
+
+fn migrated(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(migrations(1, .Sqlite))?
+    }
+}
+
+fn on_file(path: str, hashing: std.sync.Semaphore) -> ()
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.LoginError }
+{
+    migrated(path)?
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { run_races(path, hashing)? }
+}
+
+test "SQLite: links are spent once and guesses are counted among threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-login-race")?
+        defer { dir.close() ?? () }
+        on_file("${dir.path()}/logins.db", std.sync.Semaphore.new(4))?
+    }
+}
+
+fn clean() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS artery_users; DROP TABLE IF EXISTS artery_sessions; DROP TABLE IF EXISTS artery_login_tokens; DROP TABLE IF EXISTS artery_login_limits; DROP TABLE IF EXISTS schema_migrations")?
+    assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1
+}
+
+fn on_postgres(hashing: std.sync.Semaphore) -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError, artery.login.LoginError }
+{
+    clean()?
+    provide { SqlLogins } { contract()? }
+    clean()?
+    run_races("", hashing)?
+}
+
+test "PostgreSQL: the store, and the same races" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks } {
+                provide { sql.pg.Pooled(pool) } { on_postgres(std.sync.Semaphore.new(4))? }
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL") is .None
+        }
+    }
+}

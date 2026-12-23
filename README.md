@@ -58,6 +58,8 @@ packages/
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits
+  artery-login/              artery.login               accounts: sign up, sign in, password reset
+  artery-login-sql/          artery.login.sql           accounts in SQLite or PostgreSQL
   artery-session/            artery.session             session store, flash, cookies
   artery-server/             artery.server              serves the router over HTTP
   artery-config-sql/         artery.config.sql          config versions in a database
@@ -197,6 +199,8 @@ which includes every test that records events.
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
 | Mail | `artery.mail` | 4 | 2, 2 refused | 0 | attachments, templates |
 | SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, attachments, pooling |
+| Login | `artery.login` | 15 | 2, 13 refused | 0 | e-mail change, second factor, pages |
+| Login in SQL | `artery.login.sql` | 4 | 0, 4 refused | 0 | MySQL |
 | **Total** | **50 modules** | **1,963** | **1,349, 614 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and

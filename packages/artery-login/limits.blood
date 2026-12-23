@@ -1,0 +1,69 @@
+namespace artery.login
+
+/// A counter as it is stored: `artery.authkit.LockoutState`, which has no `std.Json`.
+@derive(Copy, std.Json)
+struct Counter {
+    pub failures: u64 = 0
+    pub window_start_ms: u64 = 0
+    pub locked_until_ms: Option<u64> = .None
+    pub lock_count: u64 = 0
+}
+
+fn state_of(row: Option<LimitRow>) -> artery.authkit.LockoutState fails { StoreError } {
+    let .Some(found) = row else { return artery.authkit.LockoutState.new() }
+    let c: Counter = try { std.json.decode<Counter>(found.data)? } catch {
+        std.json.Bad { .. } => fail StoreError.Unavailable
+    }
+    artery.authkit.LockoutState {
+        failures: c.failures, window_start_ms: c.window_start_ms,
+        locked_until_ms: c.locked_until_ms, lock_count: c.lock_count
+    }
+}
+
+/// Count one attempt before it is made, in one step, so that a hundred sent at once are not all
+/// let through before the first has failed. The seconds to wait when it may not be made.
+fn attempt(subject: str, source: str, config: artery.authkit.LockoutConfig, now_ms: u64) -> Option<u64>
+    needs { LoginStore, artery.diagnostics.Events } fails { StoreError }
+{
+    for _ in 0..64 {
+        let row = LoginStore.limit(subject, source)?
+        let version: u64 = match row {
+            .Some(found) => found.version
+            .None => 0
+        }
+        let state = state_of(row)?
+        // A clock that went back would make a lock, or a window, last as long as it went back.
+        // It is cut once and written, or it would be cut again each time and never end.
+        let longest = now_ms + config.max_lockout_sec * 1000
+        let cut = false
+        if state.locked_until_ms is .Some(until) && until > longest {
+            state.locked_until_ms = .Some(longest)
+            cut = true
+        }
+        if state.window_start_ms > now_ms { state.window_start_ms = now_ms }
+        let check = state.is_locked(config, now_ms)
+        if check.locked && !cut { return .Some(check.retry_after_sec ?? 1) }
+        if !check.locked {
+            let _ = state.record_failure(config, now_ms)
+        }
+        let data = std.json.encode(Counter {
+            failures: state.failures, window_start_ms: state.window_start_ms,
+            locked_until_ms: state.locked_until_ms, lock_count: state.lock_count
+        })
+        // Kept past the longest lock, so that the next one is still longer than the last.
+        let expires = now_ms + (config.max_lockout_sec * 4 + config.window_sec) * 1000
+        if LoginStore.save_limit(subject, source, data, version, expires)? {
+            return if check.locked { .Some(check.retry_after_sec ?? 1) } else { .None }
+        }
+    }
+    // So many at once on one counter that none of 64 tries got through: refuse.
+    .Some(1)
+}
+
+/// `count` in each window, with no growing wait: for addresses and for mail.
+fn quota(count: u64, window_sec: u64) -> artery.authkit.LockoutConfig {
+    artery.authkit.LockoutConfig {
+        enabled: true, max_attempts: count, window_sec,
+        base_lockout_sec: window_sec, max_lockout_sec: window_sec
+    }
+}

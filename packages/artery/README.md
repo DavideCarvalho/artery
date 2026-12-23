@@ -1,7 +1,7 @@
 # artery
 
 Every Artery module in one package, except the one that opens a port, `artery.server`,
-and the five that bring their own tables: `artery.config.sql`, `artery.flags.sql`,
+and the ones that bring their own tables: `artery.config.sql`, `artery.flags.sql`, `artery.login.sql`,
 `artery.authz.sql`, `artery.durable.sql` and `artery.payments.sql`. It adds no API of its own besides
 `artery.VERSION`; use the modules by their own names, such as `artery.lock`.
 
@@ -20,6 +20,7 @@ Package {
     grants: [
         Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
         Grant { via: ["artery", "artery.chat"], caps: [.Random] }
+        Grant { via: ["artery", "artery.login"], caps: [.Random] }
         Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery", "artery.hash"], caps: [.Random] }
         Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
