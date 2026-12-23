@@ -1,0 +1,470 @@
+namespace artery.media
+
+/// How long a private file's address works, and a signed upload.
+pub struct MediaSettings {
+    /// Only these collections take files.
+    pub collections: Vec<MediaCollection>
+    pub link_seconds: u64 = 300
+    pub upload_seconds: u64 = 600
+}
+
+/// `Media` over a `Disk` and `MediaRecords`.
+///
+/// Every step is made so that a crash after it can be cleaned by `sweep`: see `MediaRecords`.
+pub layer MediaLive(settings: MediaSettings): Media needs { Disk, MediaRecords, artery.diagnostics.Events } {
+    fn attach(owner_type: str, owner_id: u64, collection: str, file: artery.http.Upload) -> Stored fails { artery.Failure } {
+        attach_file(settings, owner_type, owner_id, collection, file)?
+    }
+    fn find(id: str) -> Option<Stored> fails { artery.Failure } { find_ready(settings, id)? }
+    fn all(owner_type: str, owner_id: u64, collection: str) -> Vec<Stored> fails { artery.Failure } {
+        all_of(settings, owner_type, owner_id, collection)?
+    }
+    fn latest(owner_type: str, owner_id: u64, collection: str) -> Option<Stored> fails { artery.Failure } {
+        latest_of(settings, owner_type, owner_id, collection)?
+    }
+    fn read(id: str) -> Vec<u8> fails { artery.Failure } { read_file(id)? }
+    fn temporary_url(id: str, seconds: u64) -> str fails { artery.Failure } { address_for(id, seconds)? }
+    fn delete(id: str) -> bool fails { artery.Failure } { delete_file(id)? }
+    fn delete_owner(owner_type: str, owner_id: u64) -> u64 fails { artery.Failure } { delete_all(owner_type, owner_id)? }
+    fn sign_upload(owner_type: str, owner_id: u64, collection: str, file_name: str, content_type: str, size: u64) -> UploadTicket
+        fails { artery.Failure }
+    {
+        ticket(settings, owner_type, owner_id, collection, file_name, content_type, size)?
+    }
+    fn confirm(owner_type: str, owner_id: u64, id: str) -> Stored fails { artery.Failure } {
+        confirm_upload(settings, owner_type, owner_id, id)?
+    }
+    fn sweep(options: Sweep) -> Swept fails { artery.Failure } { sweep_all(options)? }
+}
+
+// ---- failures ----
+
+/// What went wrong goes to the events; the caller hears only that something did.
+priv fn broken(why: str) -> artery.Failure needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("media", "failed", .None) { => [artery.diagnostics.text("reason", why)] }
+    artery.Failure.Broken
+}
+
+priv fn missing() -> artery.Failure { artery.Failure.NotFound { message: "no such file" } }
+
+priv fn stored<T>(move result: Result<T, DiskError>) -> T needs { artery.diagnostics.Events } fails { artery.Failure } {
+    match move result {
+        .Ok(value) => value
+        .Err(error) => match error {
+            .Missing => fail missing()
+            .TooLarge => fail broken("an object is larger than its record")
+            .Unsupported => fail artery.Failure.Conflict { message: "this disk does not take direct uploads" }
+            .BadKey => fail broken("disk refused a key")
+            .Unavailable { why } => fail broken(why)
+        }
+    }
+}
+
+priv fn noted<T>(move result: Result<T, RecordError>) -> T needs { artery.diagnostics.Events } fails { artery.Failure } {
+    match move result {
+        .Ok(value) => value
+        .Err(_) => fail broken("the database is unavailable")
+    }
+}
+
+priv fn refused(why: Refused) -> artery.Failure {
+    artery.Failure.Unprocessable { message: why.message() }
+}
+
+priv fn reason_of(why: Refused) -> str {
+    match why {
+        .Empty => "empty"
+        .TooLarge => "file_too_large"
+        .Type => "mime_not_allowed"
+        .Content => "content_type_mismatch"
+    }
+}
+
+priv fn rejected(owner_type: str, collection: str, size: u64, why: Refused) needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("media", "rejected", .None) { => [
+        artery.diagnostics.text("owner_type", owner_type),
+        artery.diagnostics.text("collection", collection),
+        artery.diagnostics.uint("size", size),
+        artery.diagnostics.text("reason", reason_of(why)),
+    ] }
+}
+
+priv fn row_fields(row: MediaRow) -> Vec<artery.diagnostics.Field> {
+    [
+        artery.diagnostics.text("media_id", row.id),
+        artery.diagnostics.text("owner_type", row.owner_type),
+        artery.diagnostics.uint("owner_id", row.owner_id),
+        artery.diagnostics.text("collection", row.collection),
+        artery.diagnostics.text("mime_type", row.mime_type),
+        artery.diagnostics.uint("size", row.size),
+    ]
+}
+
+// ---- reading ----
+
+priv fn rule_of(settings: MediaSettings, collection: str) -> MediaCollection needs { artery.diagnostics.Events } fails { artery.Failure } {
+    for rule in settings.collections {
+        if rule.name == collection && is_name(collection) { return rule.clone() }
+    }
+    fail broken("a collection that is not declared: $collection")
+}
+
+priv fn check_owner(owner_type: str) -> () needs { artery.diagnostics.Events } fails { artery.Failure } {
+    // `incoming` is where direct uploads wait.
+    if !is_name(owner_type) || owner_type == "incoming" { fail broken("not an owner type: $owner_type") }
+}
+
+priv fn view(settings: MediaSettings, row: MediaRow) -> Stored
+    needs { Disk, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let link: str = if row.public {
+        stored(try Disk.url(row.key))?
+    } else {
+        stored(try Disk.temporary_url(row.key, settings.link_seconds))?
+    }
+    Stored {
+        id: row.id.clone(), owner_type: row.owner_type.clone(), owner_id: row.owner_id
+        collection: row.collection.clone(), name: row.name.clone(), mime_type: row.mime_type.clone()
+        size: row.size, public: row.public, link, created_ms: row.created_ms
+    }
+}
+
+priv fn ready_row(id: str) -> MediaRow needs { MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
+    let .Some(row) = noted(try MediaRecords.row(id))? else { fail missing() }
+    if row.state != .Ready { fail missing() }
+    row
+}
+
+priv fn find_ready(settings: MediaSettings, id: str) -> Option<Stored>
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let .Some(row) = noted(try MediaRecords.row(id))? else { return .None }
+    if row.state != .Ready { return .None }
+    .Some(view(settings, row)?)
+}
+
+priv fn all_of(settings: MediaSettings, owner_type: str, owner_id: u64, collection: str) -> Vec<Stored>
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let out: Vec<Stored> = []
+    for row in noted(try MediaRecords.ready(owner_type, owner_id, collection))? { out.push(view(settings, row)?) }
+    out
+}
+
+priv fn latest_of(settings: MediaSettings, owner_type: str, owner_id: u64, collection: str) -> Option<Stored>
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let rows = noted(try MediaRecords.ready(owner_type, owner_id, collection))?
+    if rows.is_empty() { return .None }
+    .Some(view(settings, rows[rows.len() - 1])?)
+}
+
+priv fn read_file(id: str) -> Vec<u8> needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
+    let row = ready_row(id)?
+    let data = stored(try Disk.get(row.key, row.size))?
+    if data.len() != row.size { fail broken("an object is shorter than its record") }
+    data
+}
+
+priv fn address_for(id: str, seconds: u64) -> str needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
+    let row = ready_row(id)?
+    stored(try Disk.temporary_url(row.key, seconds))?
+}
+
+// ---- writing ----
+
+priv fn attach_file(settings: MediaSettings, owner_type: str, owner_id: u64, collection: str, file: artery.http.Upload) -> Stored
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    check_owner(owner_type)?
+    let rule = rule_of(settings, collection)?
+    let size = file.data.len()
+    let checked: Result<str, Refused> = try check_file(rule, file.name, file.claimed_type, size, file.data.view_of())
+    let mime: str = match checked {
+        .Ok(found) => found.clone()
+        .Err(why) => {
+            rejected(owner_type, collection, size, why)
+            fail refused(why)
+        }
+    }
+    let id = noted(try MediaRecords.new_id())?
+    let row = MediaRow {
+        id: id.clone(), owner_type: owner_type.clone(), owner_id, collection: collection.clone()
+        name: artery.http.safe_file_name(file.name), mime_type: mime.clone(), size, public: rule.public
+        single: rule.single, key: object_key(rule.public, owner_type, owner_id, collection, id, mime)
+        staging: "", state: .Pending, created_ms: MediaRecords.now_ms(), hold_ms: 0
+    }
+    noted(try MediaRecords.add(row.copy_of()))?
+    let written: Result<(), DiskError> = try Disk.put(row.key, file.data, content_type_of_key(row.key))
+    if written is .Err(_) {
+        // Nobody knows whether it was written, or still will be: the row stays, so that
+        // `sweep` looks again later.
+        let released: Result<Option<MediaRow>, RecordError> = try MediaRecords.release(row.id)
+        let _ = released.is_ok()
+        let _ = erase(row)
+        stored(move written)?
+    }
+    finish(settings, row)?
+}
+
+/// Makes a written row the file, and removes what it replaces.
+priv fn finish(settings: MediaSettings, row: MediaRow) -> Stored
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    for _ in 0..100 {
+        match noted(try MediaRecords.activate(row.id))? {
+            .Done { replaced } => {
+                artery.diagnostics.emit("media", "attached", .None) { => row_fields(row) }
+                for old in replaced { drop_row(old) }
+                return view(settings, MediaRow { state: .Ready, ..row.copy_of() })?
+            }
+            .Gone => {
+                // Its owner was deleted while it was being written.
+                discard(row)
+                fail artery.Failure.Conflict { message: "the file was removed while it was being saved" }
+            }
+            .Busy => {}
+        }
+    }
+    discard(row)
+    fail artery.Failure.Conflict { message: "too many files at once for this place; try again" }
+}
+
+/// Delete both objects of a row. False when the disk would not.
+priv fn erase(row: MediaRow) -> bool needs { Disk } {
+    let main: Result<(), DiskError> = try Disk.delete(row.key)
+    let other: Result<(), DiskError> = if row.staging.is_empty() { .Ok(()) } else { try Disk.delete(row.staging) }
+    main.is_ok() && other.is_ok()
+}
+
+/// For a row that only the caller was writing: its objects, then the row, unless a signed
+/// address can still write to it.
+priv fn discard(row: MediaRow) needs { Disk, MediaRecords } {
+    let released: Result<Option<MediaRow>, RecordError> = try MediaRecords.release(row.id)
+    let _ = released.is_ok()
+    if !erase(row) { return }
+    if row.hold_ms > MediaRecords.now_ms() { return }
+    let removed: Result<(), RecordError> = try MediaRecords.remove(row.id)
+    let _ = removed.is_ok()
+}
+
+/// For a row that was `release`d. A `Cancelled` one stays: whoever is writing it, or `sweep`,
+/// removes it. Failures are left to `sweep` too.
+priv fn drop_row(row: MediaRow) needs { Disk, MediaRecords, artery.diagnostics.Events } {
+    if !erase(row) { return }
+    if row.state != .Deleting || row.hold_ms > MediaRecords.now_ms() { return }
+    let removed: Result<(), RecordError> = try MediaRecords.remove(row.id)
+    if removed.is_ok() {
+        artery.diagnostics.emit("media", "deleted", .None) { => row_fields(row) }
+    }
+}
+
+priv fn delete_file(id: str) -> bool needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
+    let .Some(row) = noted(try MediaRecords.release(id))? else { return false }
+    drop_row(row)
+    true
+}
+
+priv fn delete_all(owner_type: str, owner_id: u64) -> u64 needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
+    let rows = noted(try MediaRecords.release_owner(owner_type, owner_id))?
+    for row in rows { drop_row(row) }
+    rows.len()
+}
+
+// ---- uploads straight from the browser ----
+
+priv fn ticket(settings: MediaSettings, owner_type: str, owner_id: u64, collection: str, file_name: str, content_type: str, size: u64) -> UploadTicket
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    check_owner(owner_type)?
+    let rule = rule_of(settings, collection)?
+    let why: Option<Refused> = if size == 0 { .Some(.Empty) } else if size > size_limit(rule) { .Some(.TooLarge) } else { .None }
+    if why is .Some(found) {
+        rejected(owner_type, collection, size, found)
+        fail refused(found)
+    }
+    let claimed: str = if content_type.is_empty() { "application/octet-stream" } else { content_type.clone() }
+    for i in 0..claimed.len() {
+        if claimed.byte(i) < 32 || claimed.byte(i) > 126 { fail refused(.Type) }
+    }
+    let declared: str = match resolve_declared_mime(claimed, file_name, rule.accepts_mime_types) {
+        .Some(m) => ascii_type(m)
+        .None => fail refused(.Type)
+    }
+    if !rule.accepts_mime_types.is_empty() && !mime_allowed(rule.accepts_mime_types, declared) { fail refused(.Type) }
+    let id = noted(try MediaRecords.new_id())?
+    let key = object_key(rule.public, owner_type, owner_id, collection, id, declared)
+    // Never where it will be served from: what the browser can write is looked at, copied,
+    // and the copy looked at.
+    let staging = "private/incoming/$id"
+    let upload = stored(try Disk.sign_upload(staging, claimed, size, settings.upload_seconds))?
+    let now = MediaRecords.now_ms()
+    let row = MediaRow {
+        id: id.clone(), owner_type: owner_type.clone(), owner_id, collection: collection.clone()
+        name: artery.http.safe_file_name(file_name), mime_type: declared, size, public: rule.public
+        single: rule.single, key, staging, state: .Pending, created_ms: now
+        hold_ms: now + settings.upload_seconds * 1000
+    }
+    noted(try MediaRecords.add(row))?
+    UploadTicket { id, upload }
+}
+
+priv fn confirm_upload(settings: MediaSettings, owner_type: str, owner_id: u64, id: str) -> Stored
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let .Some(row) = noted(try MediaRecords.row(id))? else { fail missing() }
+    // Another owner's upload is as if it did not exist.
+    if row.owner_type != owner_type || row.owner_id != owner_id || row.staging.is_empty() { fail missing() }
+    if row.state == .Ready { return view(settings, row)? }
+    if row.state == .Checking { fail artery.Failure.Conflict { message: "this upload is being looked at" } }
+    if row.state != .Pending { fail missing() }
+    let rule = rule_of(settings, row.collection)?
+    let .Some(sent) = stored(try Disk.head(row.staging))? else {
+        fail artery.Failure.Conflict { message: "the file has not arrived" }
+    }
+    if !noted(try MediaRecords.move_state(id, .Pending, .Checking))? {
+        fail artery.Failure.Conflict { message: "this upload is being looked at" }
+    }
+    let looked: Result<Option<Refused>, artery.Failure> = try inspect(rule, row, sent.size)
+    match looked {
+        .Ok(found) => {
+            if found is .Some(why) {
+                discard(row)
+                rejected(owner_type, row.collection, sent.size, why)
+                fail refused(why)
+            }
+        }
+        .Err(failure) => {
+            // Let the browser ask again.
+            let back: Result<bool, RecordError> = try MediaRecords.move_state(id, .Checking, .Pending)
+            let _ = back.is_ok()
+            fail failure
+        }
+    }
+    let out = finish(settings, row.copy_of())?
+    let gone: Result<(), DiskError> = try Disk.delete(row.staging)
+    let _ = gone.is_ok()
+    out
+}
+
+/// Copies what arrived to its place, where the browser cannot write, and looks at the copy.
+priv fn inspect(rule: MediaCollection, row: MediaRow, sent: u64) -> Option<Refused>
+    needs { Disk, artery.diagnostics.Events } fails { artery.Failure }
+{
+    if sent != row.size { return .Some(.Content) }
+    stored(try Disk.copy(row.staging, row.key))?
+    let .Some(found) = stored(try Disk.head(row.key))? else { fail broken("a copy did not appear") }
+    if found.size != row.size { return .Some(.Content) }
+    let head = stored(try Disk.read_start(row.key, SIGNATURE_HEAD_BYTES))?
+    let checked: Result<str, Refused> = try check_file(rule, row.name, row.mime_type, found.size, head.view_of())
+    match checked {
+        .Ok(mime) => if mime == row.mime_type { .None } else { .Some(.Content) }
+        .Err(why) => .Some(why)
+    }
+}
+
+// ---- sweeping ----
+
+priv fn sweep_all(options: Sweep) -> Swept needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
+    let out = Swept { unfinished: 0, finished: 0, unrecorded: [], missing: [], failed: 0 }
+    let now = MediaRecords.now_ms()
+    let age = options.older_than_seconds * 1000
+    let cutoff = if now > age { now - age } else { 0 }
+    let after = ""
+    loop {
+        let rows = noted(try MediaRecords.page(after, 200))?
+        let count = rows.len()
+        for row in rows {
+            after = row.id.clone()
+            sweep_row(row, cutoff, mut out)?
+        }
+        if count < 200 { break }
+    }
+    sweep_disk(options, mut out)?
+    out
+}
+
+priv fn sweep_row(row: MediaRow, cutoff: u64, mut out: Swept)
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    // Nothing can still be writing it.
+    let quiet = row.hold_ms <= cutoff
+    match row.state {
+        .Ready => {
+            if !row.staging.is_empty() && quiet {
+                let gone: Result<(), DiskError> = try Disk.delete(row.staging)
+                if gone.is_ok() { noted(try MediaRecords.clear_staging(row.id))? } else { out.failed += 1 }
+            }
+        }
+        .Pending | .Checking => {
+            if row.created_ms > cutoff || !quiet { return }
+            // Only if it is still unfinished: the writer may have just made it ready.
+            if !noted(try MediaRecords.move_state(row.id, row.state, .Cancelled))? { return }
+            if remove_swept(row)? { out.unfinished += 1 } else { out.failed += 1 }
+        }
+        .Cancelled => {
+            if row.created_ms > cutoff || !quiet { return }
+            if remove_swept(row)? { out.finished += 1 } else { out.failed += 1 }
+        }
+        .Deleting => {
+            // A deletion the server started needs no waiting.
+            if row.hold_ms != 0 && !quiet { return }
+            if remove_swept(row)? { out.finished += 1 } else { out.failed += 1 }
+        }
+    }
+}
+
+priv fn remove_swept(row: MediaRow) -> bool needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
+    if !erase(row) { return false }
+    noted(try MediaRecords.remove(row.id))?
+    true
+}
+
+/// Objects without a row, and rows without an object.
+priv fn sweep_disk(options: Sweep, mut out: Swept)
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    if options.look_at == 0 { return }
+    let after = ""
+    let seen: u64 = 0
+    let present: Set<str> = Set.new()
+    let all = false
+    while seen < options.look_at {
+        let keys = stored(try Disk.list(after, 500))?
+        let count = keys.len()
+        if count == 0 { all = true; break }
+        after = keys[count - 1].clone()
+        seen += count
+        let ours: Vec<str> = []
+        for key in keys {
+            if is_key(key) { ours.push(key.clone()); let _ = present.insert(key.clone()) }
+        }
+        // Asked after listing: a row is always there before its object.
+        let known = noted(try MediaRecords.known_keys(ours))?
+        let recorded: Set<str> = Set.new()
+        for key in known { let _ = recorded.insert(key.clone()) }
+        for key in ours {
+            if recorded.contains(key) { continue }
+            out.unrecorded.push(key.clone())
+            if options.delete_unrecorded {
+                let gone: Result<(), DiskError> = try Disk.delete(key)
+                if gone.is_err() { out.failed += 1 }
+            }
+        }
+        if count < 500 { all = true; break }
+    }
+    let next = ""
+    loop {
+        let rows = noted(try MediaRecords.page(next, 200))?
+        let count = rows.len()
+        for row in rows {
+            next = row.id.clone()
+            if row.state != .Ready || (all && present.contains(row.key)) { continue }
+            // Asked again, one by one: it may have been written after the list was made.
+            if stored(try Disk.head(row.key))?.is_some() { continue }
+            let .Some(still) = noted(try MediaRecords.row(row.id))? else { continue }
+            if still.state == .Ready { out.missing.push(row.id.clone()) }
+        }
+        if count < 200 { break }
+    }
+}

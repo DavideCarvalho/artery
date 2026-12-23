@@ -100,6 +100,10 @@ Every module publishes what it does through the `Events` service of
 
 ## Blood 0.0.19 cheat sheet (verified)
 
+Traps: `region` is a keyword. `std.sync.Mutex` is linear, so a struct that holds one is too: keep
+it as state of a layer. An `assert` inside a `provide` whose layer holds a linear resource (a
+database, `sql.InTx`) is refused: return the value and assert outside.
+
 ```blood
 namespace pkg.name
 

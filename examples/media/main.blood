@@ -1,0 +1,200 @@
+namespace artery.examples.media
+
+/// Where the files and their records are, from the environment.
+struct Env {
+    port: u16
+    database: str
+    database_url: str
+    /// Empty: a folder. Otherwise the S3 endpoint.
+    s3: str
+    bucket: str
+    access_key: str
+    secret_key: str
+    files: str
+    secret: str
+}
+
+fn var(name: str, or: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? or.clone() }
+
+fn env() -> Env needs { std.sys.Env } {
+    Env {
+        port: (std.num.parse_u64(var("PORT", "8080")) ?? 8080).to_u16()
+        database: var("DATABASE", "media.db"), database_url: var("DATABASE_URL", "")
+        s3: var("S3_ENDPOINT", ""), bucket: var("S3_BUCKET", ""), access_key: var("S3_ACCESS_KEY", "")
+        secret_key: var("S3_SECRET_KEY", ""), files: var("FILES", "storage"), secret: var("MEDIA_SECRET", "")
+    }
+}
+
+fn folder(e: Env) -> artery.media.folder.Config {
+    artery.media.folder.Config { root: e.files.clone(), secret: e.secret.clone() }
+}
+
+fn bucket(e: Env) -> artery.media.s3.Config {
+    let keys = artery.media.s3.Credentials { access_key: e.access_key.clone(), secret_key: e.secret_key.clone() }
+    artery.media.s3.Config.minio(e.s3, e.bucket, keys)
+}
+
+/// `media` serves; `media sweep [seconds]` finds and removes what crashes left, leaving alone
+/// what is younger than that (an hour).
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError, artery.server.CrewError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let e = env()
+        if e.s3.is_empty() {
+            let checked: Result<(), artery.media.folder.ConfigError> = try folder(e).check()
+            if checked is .Err(why) {
+                std.sys.Stdio.eprintln("media: the folder cannot be used: ${why} (MEDIA_SECRET needs 32 bytes)")
+                return 1
+            }
+        } else {
+            let checked: Result<(), artery.media.s3.ConfigError> = try bucket(e).check()
+            if checked is .Err(why) {
+                std.sys.Stdio.eprintln("media: ${why}")
+                return 1
+            }
+        }
+        if !ready(e)? { return 1 }
+        if std.sys.Env.arg(0) == .Some("sweep") { return sweep(e)? }
+        let options = artery.server.Options { max_body: 6_000_000 }
+        artery.server.serve_many(e.port, options, artery.server.Crew { threads: 4 }, { port => std.sys.Stdio.eprintln("media on $port") }, { seat => work(seat, e) })?
+        0
+    }
+}
+
+/// Create the table. Another process may be busy with a SQLite file, so wait for it.
+fn ready(e: Env) -> bool needs { std.sys.Host } fails { sql.Error } {
+    for _ in 0..500 {
+        let ended: Result<(), sql.Error> = try migrate(e)
+        match ended {
+            .Ok(_) => return true
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(why) => fail why
+        }
+    }
+    std.sys.Stdio.eprintln("media: ${e.database} stays busy")
+    false
+}
+
+fn migrate(e: Env) needs { std.sys.Host } fails { sql.Error } {
+    if e.database_url.is_empty() {
+        provide { sql.sqlite.Open(e.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            let _ = sql.migrate(artery.media.sql.migrations(1, .Sqlite))?
+        }
+    } else {
+        let pool = sql.pg.Pool.open_url(e.database_url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { let _ = sql.migrate(artery.media.sql.migrations(1, .Postgres))? }
+    }
+}
+
+/// A thread of the server, with a database connection of its own.
+fn work(seat: artery.server.Seat, e: Env)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    // Opening a SQLite file fails `Busy` while another thread is opening it.
+    for _ in 0..100 {
+        let ended: Result<(), sql.Error> = try serving(seat, e)
+        match ended {
+            .Ok(_) => return
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(why) => {
+                std.sys.Stdio.eprintln("media: a thread has no database: ${why}")
+                return
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("media: a thread could not open ${e.database}")
+}
+
+fn serving(seat: artery.server.Seat, e: Env)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } fails { sql.Error } {
+    if e.database_url.is_empty() {
+        let options = sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }
+        provide { sql.sqlite.Open(e.database, options) } { serve(seat, e) }
+    } else {
+        let pool = sql.pg.Pool.open_url(e.database_url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { serve(seat, e) }
+    }
+}
+
+/// The only place that knows which disk it is.
+fn serve(seat: artery.server.Seat, e: Env)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    if e.s3.is_empty() {
+        let files = folder(e)
+        provide { artery.media.folder.FolderDisk(folder(e)) } { answer_with(seat, .Some(files)) }
+    } else {
+        let config = bucket(e)
+        provide { http.DnsLookup, http.ClientFetch(config.client()), artery.media.s3.S3Disk(bucket(e)) } {
+            answer_with(seat, .None)
+        }
+    }
+}
+
+fn answer_with(seat: artery.server.Seat, files: Option<artery.media.folder.Config>)
+    needs { artery.media.Disk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { artery.diagnostics.Events.Silent, artery.media.sql.SqlRecords } {
+        provide { artery.media.MediaLive(settings()) } {
+            provide { PhotosController } {
+                provide { Site(files) } { seat.attend() }
+            }
+        }
+    }
+}
+
+fn sweep(e: Env) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Env } fails { sql.Error } {
+    if e.database_url.is_empty() {
+        provide { sql.sqlite.Open(e.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { sweep_disk(e) }
+    } else {
+        let pool = sql.pg.Pool.open_url(e.database_url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { sweep_disk(e) }
+    }
+}
+
+fn sweep_disk(e: Env) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    if e.s3.is_empty() {
+        provide { artery.media.folder.FolderDisk(folder(e)) } { report() }
+    } else {
+        let config = bucket(e)
+        provide { http.DnsLookup, http.ClientFetch(config.client()), artery.media.s3.S3Disk(bucket(e)) } { report() }
+    }
+}
+
+fn report() -> u8 needs { artery.media.Disk, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } {
+    provide { artery.diagnostics.Events.Silent, artery.media.sql.SqlRecords } {
+        provide { artery.media.MediaLive(settings()) } { swept() }
+    }
+}
+
+fn swept() -> u8 needs { artery.media.Media, std.sys.Stdio, std.sys.Env } {
+    let age = std.num.parse_u64(std.sys.Env.arg(1) ?? "") ?? 3600
+    let done: Result<artery.media.Swept, artery.Failure> = try artery.media.Media.sweep(artery.media.Sweep { older_than_seconds: age })
+    match move done {
+        .Ok(found) => {
+            std.sys.Stdio.eprintln(std.json.encode(found))
+            if found.failed == 0 { 0 } else { 1 }
+        }
+        .Err(_) => 1
+    }
+}
+
+layer Site(files: Option<artery.media.folder.Config>): artery.server.Site
+    needs { Photos, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs } {
+    let table: artery.http.RouteTable = routes()
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        // A folder serves its own files; a bucket is asked by the browser itself.
+        if files is .Some(config) {
+            if artery.media.folder.answer(config, request) is .Some(found) { return found }
+        }
+        if request.pathname() == "/" { return artery.http.HttpResponse.new().html(PAGE) }
+        table.dispatch_with(request) { ctx => Photos.handle(ctx) ?? artery.not_found() }.into_response()
+    }
+}
+
+fn routes() -> artery.http.RouteTable {
+    let made: Option<artery.http.RouteTable> = try artery.table([Photos.endpoints()])
+    // Two actions with one route: a mistake in the program.
+    assert made.is_some()
+    made ?? artery.http.RouteTable.new()
+}

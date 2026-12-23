@@ -1,0 +1,113 @@
+namespace artery.media.folder
+
+/// What the folder says to `request`, or `None` when the path is not below `Config.url`.
+/// Ask it from your `Site`, before the router:
+///
+/// ```
+/// if artery.media.folder.answer(files, request) is .Some(found) { return found }
+/// ```
+///
+/// Public files are open. A private one needs the signature of a temporary address; anything
+/// else answers 404, so that nobody learns what exists.
+pub fn answer(config: Config, request: artery.http.HttpRequest) -> Option<artery.http.HttpResponse>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let prefix = path_of(config.url)
+    let path: str = request.pathname()
+    if !path.starts_with("$prefix/") { return .None }
+    let method: str = request.intended()
+    if method != "GET" && method != "HEAD" { return .Some(not_found()) }
+    let key: str = path[prefix.len() + 1..path.len()].clone()
+    // Keys are plain: anything encoded or odd is not one.
+    if !artery.media.is_key(key) { return .Some(not_found()) }
+    let public = artery.media.is_public_key(key)
+    if !public && !signed(config, key, request.query_string()) { return .Some(not_found()) }
+    let sent: Result<artery.http.HttpResponse, artery.media.DiskError> = try reply(config, key, public, request)
+    match move sent {
+        .Ok(response) => .Some(response)
+        .Err(_) => .Some(not_found())
+    }
+}
+
+priv fn not_found() -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(404).header("x-content-type-options", "nosniff").text("not found")
+}
+
+/// `/files` of `https://app.example/files`.
+priv fn path_of(url: str) -> str {
+    let from: u64 = 0
+    let scheme: Option<u64> = try url.find("://")
+    if scheme is .Some(at) {
+        from = at + 3
+        while from < url.len() && url.byte(from) != 47 { from += 1 }
+    }
+    let end = url.len()
+    while end > from && url.byte(end - 1) == 47 { end -= 1 }
+    url[from..end].clone()
+}
+
+priv fn signed(config: Config, key: str, query: str) -> bool needs { std.sys.Clock } {
+    if config.secret.len() < MIN_SECRET_BYTES { return false }
+    let expires = ""
+    let given = ""
+    for pair in query.split("&") {
+        if pair.starts_with("e=") { expires = pair[2..pair.len()].clone() }
+        if pair.starts_with("s=") { given = pair[2..pair.len()].clone() }
+    }
+    if expires.len() > 12 { return false }
+    let at = std.num.parse_u64(expires) ?? 0
+    if at <= now_seconds() { return false }
+    std.crypto.ct_eq(given, signature(config.secret, key, at))
+}
+
+priv fn reply(config: Config, key: str, public: bool, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { std.sys.Fs } fails { artery.media.DiskError }
+{
+    let .Some((path, found)) = open_file(config, key)? else { return not_found() }
+    let out = artery.http.HttpResponse.new()
+        .header("content-type", artery.media.content_type_of_key(key))
+        .header("content-disposition", artery.media.disposition_of_key(key))
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
+        .header("accept-ranges", "bytes")
+        // A key is never written twice, so a public file never changes.
+        .header("cache-control", if public { "public, max-age=31536000, immutable" } else { "private, no-store" })
+    let (from, length, status): (u64, u64, u16) = match request.header("range") {
+        .Some(sent) => match range_of(sent, found.len) {
+            .Whole => (0, found.len, 200)
+            .Part { from, to } => (from, to - from + 1, 206)
+            .Beyond => return out.status(416).header("content-range", "bytes */${found.len}").text("range not satisfiable")
+        }
+        .None => (0, found.len, 200)
+    }
+    let out = if status == 206 { out.header("content-range", "bytes $from-${from + length - 1}/${found.len}") } else { out }
+    out.status(status).bytes(part_of(path, from, length)?)
+}
+
+@derive(Copy)
+priv enum Wanted {
+    Whole
+    Part { from: u64, to: u64 }
+    Beyond
+}
+
+/// One range; anything else is answered whole.
+priv fn range_of(header: str, size: u64) -> Wanted {
+    if !header.starts_with("bytes=") || header.contains(",") { return .Whole }
+    let spec: str = header[6..header.len()].clone()
+    let dash: u64 = spec.find("-") ?? spec.len()
+    if dash == spec.len() { return .Whole }
+    let first: str = spec[0..dash].clone()
+    let last: str = spec[dash + 1..spec.len()].clone()
+    if first.is_empty() {
+        let tail = std.num.parse_u64(last) ?? 0
+        if tail == 0 || size == 0 { return .Whole }
+        return .Part { from: size - std.num.min<u64>(tail, size), to: size - 1 }
+    }
+    let from = std.num.parse_u64(first) ?? std.u64.MAX
+    if from == std.u64.MAX { return .Whole }
+    if from >= size { return .Beyond }
+    let to = if last.is_empty() { size - 1 } else { std.num.parse_u64(last) ?? size - 1 }
+    if to < from { return .Whole }
+    .Part { from, to: std.num.min<u64>(to, size - 1) }
+}

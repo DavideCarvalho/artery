@@ -1,0 +1,301 @@
+namespace artery.media
+
+// `MediaLive` on a memory disk that can be told to fail.
+
+/// What fails.
+service Faults {
+    fn set(put: bool, lost: bool, delete: bool)
+}
+
+fn down() -> DiskError { .Unavailable { why: "told to fail" } }
+
+/// A disk that fails as told, over another. `lost`: the object is written and the answer lost.
+layer Faulty: Disk, Faults needs { Disk } {
+    let put_fails: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let answer_lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let delete_fails: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn set(put: bool, lost: bool, delete: bool) {
+        put_fails.store(put, .Relaxed)
+        answer_lost.store(lost, .Relaxed)
+        delete_fails.store(delete, .Relaxed)
+    }
+    fn put(key: str, data: Vec<u8>, content_type: str) -> () fails { DiskError } {
+        if put_fails.load(.Relaxed) { fail down() }
+        Disk.put(key, data, content_type)?
+        if answer_lost.load(.Relaxed) { fail down() }
+    }
+    fn get(key: str, most: u64) -> Vec<u8> fails { DiskError } { Disk.get(key, most)? }
+    fn head(key: str) -> Option<ObjectInfo> fails { DiskError } { Disk.head(key)? }
+    fn read_start(key: str, bytes: u64) -> Vec<u8> fails { DiskError } { Disk.read_start(key, bytes)? }
+    fn delete(key: str) -> () fails { DiskError } {
+        if delete_fails.load(.Relaxed) { fail down() }
+        Disk.delete(key)?
+    }
+    fn copy(from: str, to: str) -> () fails { DiskError } { Disk.copy(from, to)? }
+    fn url(key: str) -> str fails { DiskError } { Disk.url(key)? }
+    fn temporary_url(key: str, seconds: u64) -> str fails { DiskError } { Disk.temporary_url(key, seconds)? }
+    fn list(after: str, limit: u64) -> Vec<str> fails { DiskError } { Disk.list(after, limit)? }
+    fn sign_upload(key: str, content_type: str, size: u64, seconds: u64) -> SignedUpload fails { DiskError } {
+        Disk.sign_upload(key, content_type, size, seconds)?
+    }
+}
+
+fn bytes(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn png(extra: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    out.push_str(extra)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn upload(name: str, kind: str, data: Vec<u8>) -> artery.http.Upload {
+    artery.http.Upload { field: "photo", name: name.clone(), claimed_type: kind.clone(), data: data.clone() }
+}
+
+fn a_photo(extra: str) -> artery.http.Upload { upload("me.png", "image/png", png(extra)) }
+
+fn settings() -> MediaSettings {
+    MediaSettings {
+        collections: [
+            MediaCollection { name: "avatar", single: true, accepts_mime_types: ["image/png"], public: true, max_file_size: .Some(100) },
+            MediaCollection { name: "papers" },
+        ]
+    }
+}
+
+fn count() -> u64 needs { Disk } fails { DiskError } { Disk.list("", 1000)?.len() }
+fn rows_left() -> u64 needs { MediaRecords } fails { RecordError } { MediaRecords.page("", 1000)?.len() }
+fn later(ms: u64) needs { MemoryClock } { MemoryClock.advance(ms) }
+
+fn status_of<T>(move result: Result<T, artery.Failure>) -> u64 {
+    match move result {
+        .Ok(_) => 200
+        .Err(e) => match e {
+            .NotFound { .. } => 404
+            .Conflict { .. } => 409
+            .Unprocessable { .. } => 422
+            .Broken => 500
+            _ => 0
+        }
+    }
+}
+
+fn replaces() needs { Media, Disk, MediaRecords } fails { artery.Failure, DiskError, RecordError } {
+    let first = Media.attach("users", 7, "avatar", a_photo("one"))?
+    assert first.mime_type == "image/png" && first.size == 11 && first.public
+    assert first.url().starts_with("memory:public/users/7/avatar/")
+    assert Media.read(first.id)? == png("one")
+    let second = Media.attach("users", 7, "avatar", a_photo("two"))?
+    assert Media.find(first.id)?.is_none()
+    assert Media.latest("users", 7, "avatar")?.map { move s => s.id.clone() } == .Some(second.id.clone())
+    assert Media.all("users", 7, "avatar")?.len() == 1
+    assert count()? == 1 && rows_left()? == 1
+    // Another owner's avatar is another place.
+    let _ = Media.attach("users", 8, "avatar", a_photo("eight"))?
+    let a = Media.attach("users", 7, "papers", upload("a.txt", "text/plain", bytes("a")))?
+    let _ = Media.attach("users", 7, "papers", upload("a.txt", "text/plain", bytes("a")))?
+    assert Media.all("users", 7, "papers")?.len() == 2
+    assert a.url().contains("?for=300") && !a.public
+    assert Media.delete(a.id)?
+    assert !Media.delete(a.id)?
+    assert Media.delete_owner("users", 7)? == 2
+    assert count()? == 1 && rows_left()? == 1
+}
+
+test "a single collection replaces, and deleting an owner deletes its files" {
+    provide { artery.diagnostics.Events.Silent, MemoryFiles, MemoryRecords } {
+        provide { MediaLive(settings()) } { replaces()? }
+    }
+}
+
+fn takes(name: str, kind: str, data: Vec<u8>) -> u64 needs { Media } {
+    let result: Result<Stored, artery.Failure> = try Media.attach("users", 1, "avatar", upload(name, kind, data))
+    status_of(move result)
+}
+
+fn refusals() needs { Media, Disk, MediaRecords } fails { artery.Failure, DiskError, RecordError } {
+    assert takes("a.png", "image/png", bytes("<script>alert(1)</script>")) == 422
+    assert takes("a.png", "image/png", []) == 422
+    assert takes("a.html", "text/html", bytes("<p>")) == 422
+    assert takes("a.png", "image/png", png("x".repeat(100))) == 422
+    let unknown: Result<Stored, artery.Failure> = try Media.attach("users", 1, "nothing", a_photo(""))
+    assert status_of(move unknown) == 500
+    let strange: Result<Stored, artery.Failure> = try Media.attach("../etc", 1, "avatar", a_photo(""))
+    assert status_of(move strange) == 500
+    // A page that says it is a picture is not one, and nothing is left of any of these.
+    assert count()? == 0 && rows_left()? == 0
+    // In a collection that takes anything, HTML is kept but never served as a page.
+    let kept = Media.attach("users", 1, "papers", upload("a.html", "text/html", bytes("<p>")))?
+    assert kept.url().contains(".bin")
+    assert content_type_of_key("private/a.bin") == "application/octet-stream"
+    assert disposition_of_key("private/a.bin") == "attachment"
+    let guessed = Media.attach("users", 1, "papers", upload("a", "application/octet-stream", png("x")))?
+    assert guessed.mime_type == "image/png"
+}
+
+test "what a file is not is not taken, and leaves nothing" {
+    provide { artery.diagnostics.Events.Silent, MemoryFiles, MemoryRecords } {
+        provide { MediaLive(settings()) } { refusals()? }
+    }
+}
+
+fn attaching(extra: str) -> u64 needs { Media } {
+    let result: Result<Stored, artery.Failure> = try Media.attach("users", 1, "avatar", a_photo(extra))
+    status_of(move result)
+}
+
+fn quietly() -> Sweep { Sweep { older_than_seconds: 0, look_at: 1000 } }
+
+fn failing() needs { Media, Disk, MediaRecords, MemoryClock, Faults } fails { artery.Failure, DiskError, RecordError } {
+    let old = Media.attach("users", 1, "avatar", a_photo("old"))?
+    // The write fails, or happens and its answer is lost: the old file stays, nothing new does.
+    Faults.set(true, false, false)
+    assert attaching("new") == 500
+    Faults.set(false, true, false)
+    assert attaching("new") == 500
+    Faults.set(false, false, false)
+    // The rows stay until nothing can still be writing.
+    assert count()? == 1 && rows_left()? == 3
+    assert Media.read(old.id)? == png("old")
+    assert Media.sweep(Sweep {})?.finished == 0
+    assert Media.sweep(quietly())?.finished == 2
+    assert rows_left()? == 1
+
+    // The disk cannot delete: the new file is there, the old one is noted for the sweep.
+    Faults.set(false, false, true)
+    let new = Media.attach("users", 1, "avatar", a_photo("new"))?
+    assert Media.find(old.id)?.is_none()
+    assert count()? == 2 && rows_left()? == 2
+    let stuck = Media.sweep(quietly())?
+    assert stuck.failed == 1 && stuck.finished == 0
+    Faults.set(false, false, false)
+    let done = Media.sweep(quietly())?
+    assert done.finished == 1 && done.unrecorded.is_empty() && done.missing.is_empty()
+    assert count()? == 1 && rows_left()? == 1
+    assert Media.read(new.id)? == png("new")
+
+    // Lost writes while the disk cannot delete either: a row is left that says what to clean.
+    Faults.set(false, true, true)
+    assert attaching("lost") == 500
+    Faults.set(false, false, false)
+    assert count()? == 2 && rows_left()? == 2
+    // Too young to be sure nobody is writing it.
+    assert Media.sweep(Sweep {})?.finished == 0
+    later(4_000_000)
+    assert Media.sweep(Sweep {})?.finished == 1
+    assert count()? == 1 && rows_left()? == 1
+}
+
+test "a disk that fails at any step leaves a whole file or a row for the sweep" {
+    provide { artery.diagnostics.Events.Silent, MemoryFiles, Faulty, MemoryRecords } {
+        provide { MediaLive(settings()) } { failing()? }
+    }
+}
+
+/// What a browser does with the ticket.
+fn browser_sends(ticket: UploadTicket, data: Vec<u8>) needs { Disk } fails { DiskError } {
+    let key: str = ticket.upload.url[7..ticket.upload.url.len()].clone()
+    Disk.put(key, data, "image/png")?
+}
+
+fn confirming(id: str, owner: u64) -> u64 needs { Media } {
+    let result: Result<Stored, artery.Failure> = try Media.confirm("users", owner, id)
+    status_of(move result)
+}
+
+fn direct() needs { Media, Disk, MediaRecords, MemoryClock } fails { artery.Failure, DiskError, RecordError } {
+    let data = png("direct")
+    let ticket = Media.sign_upload("users", 3, "avatar", "me.png", "image/png", data.len())?
+    assert ticket.upload.url.starts_with("memory:private/incoming/")
+    assert Media.find(ticket.id)?.is_none()
+    // Not sent yet; asked again later.
+    assert confirming(ticket.id, 3) == 409
+    browser_sends(ticket, data)?
+    // Somebody else cannot take it.
+    assert confirming(ticket.id, 4) == 404
+    let kept = Media.confirm("users", 3, ticket.id)?
+    assert kept.size == data.len() && kept.url().starts_with("memory:public/users/3/avatar/")
+    assert Media.confirm("users", 3, ticket.id)?.id == kept.id
+    assert count()? == 1
+    // The address still works for a while: what is written there now changes nothing.
+    browser_sends(ticket, png("sneaky"))?
+    assert Media.read(kept.id)? == data
+    let swept = Media.sweep(quietly())?
+    assert swept.unrecorded.is_empty()
+    // Not before the address has expired.
+    assert count()? == 2
+    later(700_000)
+    let _ = Media.sweep(quietly())?
+    assert count()? == 1
+
+    // Another size, and other contents than announced.
+    let short = Media.sign_upload("users", 3, "avatar", "me.png", "image/png", 50)?
+    browser_sends(short, png("x"))?
+    assert confirming(short.id, 3) == 422
+    let page = bytes("<html><script>x</script></html>")
+    let lie = Media.sign_upload("users", 3, "avatar", "me.png", "image/png", page.len())?
+    browser_sends(lie, page)?
+    assert confirming(lie.id, 3) == 422
+    assert Media.find(lie.id)?.is_none()
+    // The file that was there is still the avatar.
+    assert Media.latest("users", 3, "avatar")?.map { move s => s.id.clone() } == .Some(kept.id.clone())
+
+    // Announced and never sent.
+    let _ = Media.sign_upload("users", 3, "avatar", "me.png", "image/png", 20)?
+    later(4_300_000)
+    let after = Media.sweep(Sweep {})?
+    assert after.unfinished == 1
+    assert count()? == 1 && rows_left()? == 1
+
+    // Asking for too much, or for a type the collection does not take.
+    let big: Result<UploadTicket, artery.Failure> = try Media.sign_upload("users", 3, "avatar", "me.png", "image/png", 101)
+    assert status_of(move big) == 422
+    let odd: Result<UploadTicket, artery.Failure> = try Media.sign_upload("users", 3, "avatar", "me.svg", "image/svg+xml", 10)
+    assert status_of(move odd) == 422
+    assert Media.delete_owner("users", 3)? == 1
+    assert count()? == 0 && rows_left()? == 0
+}
+
+test "an upload from the browser is kept only as announced" {
+    provide { artery.diagnostics.Events.Silent, MemoryFiles, MemoryRecords } {
+        provide { MediaLive(settings()) } { direct()? }
+    }
+}
+
+fn strays() needs { Media, Disk, MediaRecords } fails { artery.Failure, DiskError, RecordError } {
+    let kept = Media.attach("users", 1, "avatar", a_photo("kept"))?
+    Disk.put("public/users/9/avatar/stray.png", png("stray"), "image/png")?
+    let lost = Media.attach("users", 2, "avatar", a_photo("lost"))?
+    let row = MediaRecords.row(lost.id)?
+    let .Some(found) = move row else { return }
+    Disk.delete(found.key)?
+    let report = Media.sweep(Sweep {})?
+    assert report.unrecorded == ["public/users/9/avatar/stray.png"]
+    assert report.missing == [lost.id.clone()]
+    // Only reported: nothing was touched.
+    assert count()? == 2 && rows_left()? == 2
+    let _ = Media.sweep(Sweep { delete_unrecorded: true })?
+    assert count()? == 1
+    assert Media.read(kept.id)? == png("kept")
+}
+
+test "objects with no record are reported, and deleted only when asked" {
+    provide { artery.diagnostics.Events.Silent, MemoryFiles, MemoryRecords } {
+        provide { MediaLive(settings()) } { strays()? }
+    }
+}
+
+test "keys are only what a disk may safely name" {
+    assert is_key("public/users/1/avatar/abc.png")
+    for bad in ["", "users/1", "public/../x", "public//x", "public/.x", "public/a b", "public/a\\b", "/public/x", "public/a%2e", "public/x/"] {
+        assert !is_key(bad)
+    }
+    assert object_key(true, "users", 4, "avatar", "ff", "image/png") == "public/users/4/avatar/ff.png"
+    assert object_key(false, "users", 4, "p", "ff", "text/html") == "private/users/4/p/ff.bin"
+}

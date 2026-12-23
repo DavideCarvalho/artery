@@ -1,0 +1,52 @@
+# artery.media.sql
+
+The records of [`artery.media`](../artery-media) in SQLite or PostgreSQL.
+
+```blood
+let _ = sql.migrate(artery.media.sql.migrations(1, sql.Db.dialect()))?     // an app with no other tables
+provide { artery.media.sql.SqlRecords } { .. }
+```
+
+In an app made by `artery new`, add it in `migrations.blood` to the library migrations of
+`with_library`, **with a number after the last one you have** (`MIGRATION_COUNT` is 1):
+
+```blood
+for files in artery.media.sql.migrations(4, dialect) { library.push(files.clone()) }
+```
+
+The starter does not have the table: add that line and the two `Dep`s yourself.
+
+```
+Dep { name: "artery.media" }
+Dep { name: "artery.media.sql", caps: [.Clock, .Random] }
+```
+
+`SqlRecords` needs `sql.Db`, `std.sys.Clock` and `std.sys.Random`. **Do not provide it inside a
+transaction of your own**: a row has to be there before its object is written.
+
+## Deleting an owner in your transaction
+
+```blood
+sql.tx_write { mut tx => forget(tx.id(), user_id)? }?
+
+fn forget(tx: u64, user_id: u64) -> () needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx) } {
+        // .. delete the user ..
+        let _ = artery.media.sql.release_owner("users", user_id)?
+    }
+}
+```
+
+The files disappear from the app with the commit, or not at all. Their objects are removed by
+the next `sweep`.
+
+## Guarantees
+
+Any number of threads and processes may share the table, each with its own connection. A
+`single` collection holds one file, whoever writes at the same time (a partial unique index).
+On SQLite, open with a `busy_ms` of seconds.
+
+## Tests
+
+`blood test packages/artery-media-sql`; with `PG_URL` also on PostgreSQL (it drops
+`artery_media` and `schema_migrations` there).

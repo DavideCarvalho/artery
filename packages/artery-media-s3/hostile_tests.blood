@@ -1,0 +1,182 @@
+namespace artery.media.s3
+
+// Against `testing/fake_s3.py`, which fails, cuts and lies. Without `ARTERY_S3_FAKE` these
+// do nothing.
+
+fn fake_config(endpoint: str) -> Config {
+    let c = Config.minio(endpoint, "bucket", Credentials { access_key: "key", secret_key: "secret" })
+    c.timeout_ms = 1_000
+    c.multipart_over = 5_242_880
+    c.part_bytes = 5_242_880
+    c
+}
+
+fn said<T>(move result: Result<T, artery.media.DiskError>) -> str {
+    match move result {
+        .Ok(_) => "ok"
+        .Err(e) => match e {
+            .Missing => "missing"
+            .BadKey => "bad key"
+            .TooLarge => "too large"
+            .Unsupported => "unsupported"
+            .Unavailable { why } => why.clone()
+        }
+    }
+}
+
+fn put(key: str) -> str needs { artery.media.Disk } {
+    let done: Result<(), artery.media.DiskError> = try artery.media.Disk.put(key, bytes("0123456789"), "text/plain")
+    said(move done)
+}
+
+fn get(key: str) -> str needs { artery.media.Disk } {
+    let done: Result<Vec<u8>, artery.media.DiskError> = try artery.media.Disk.get(key, 100)
+    said(move done)
+}
+
+fn head(key: str) -> str needs { artery.media.Disk } {
+    let done: Result<Option<artery.media.ObjectInfo>, artery.media.DiskError> = try artery.media.Disk.head(key)
+    said(move done)
+}
+
+fn copy(from: str, to: str) -> str needs { artery.media.Disk } {
+    let done: Result<(), artery.media.DiskError> = try artery.media.Disk.copy(from, to)
+    said(move done)
+}
+
+fn large(key: str) -> str needs { artery.media.Disk } {
+    let done: Result<(), artery.media.DiskError> = try artery.media.Disk.put(key, big(6_000_000), "text/plain")
+    said(move done)
+}
+
+/// How many requests of one kind the fake saw.
+fn times(endpoint: str, what: str) -> str needs { http.Client } {
+    let (_, body) = fetch(http.Method.Get, "$endpoint/bucket/__seen?of=$what&X-Amz-Signature=x", "", [])
+    std.text.from_utf8_lossy(body.view_of())
+}
+
+fn failures(endpoint: str) needs { artery.media.Disk, http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    // Passing trouble is tried again, each time signed anew.
+    assert put("private/flaky/a") == "ok"
+    assert times(endpoint, "PUT:private/flaky/a") == "3"
+    assert put("private/drop/a") == "ok"
+    assert times(endpoint, "PUT:private/drop/a") == "2"
+    assert put("private/timeout400/a") == "ok"
+    assert put("private/cut/a") == "ok"
+    assert artery.media.Disk.get("private/cut/a", 100)? == bytes("0123456789")
+    assert times(endpoint, "GET:private/cut/a") == "2"
+
+    // And given up on.
+    assert put("private/down/a") == "status 500 InternalError"
+    assert times(endpoint, "PUT:private/down/a") == "4"
+    assert get("private/alwayscut/a") != "ok"
+    assert times(endpoint, "GET:private/alwayscut/a") == "4"
+    // A refusal is not tried again.
+    assert put("private/denied/a") == "status 403 AccessDenied"
+    assert times(endpoint, "PUT:private/denied/a") == "1"
+    assert head("private/denied/a") == "status 403 "
+
+    let started = std.sys.Clock.now()
+    assert get("private/stall/a") != "ok"
+    assert std.sys.Clock.now() - started < 8_000_000_000
+    assert get("private/garbage/a") != "ok"
+    // Not followed: the signature would go along.
+    assert put("private/redirect/a") == "status 307 "
+    assert times(endpoint, "PUT:private/redirect/a") == "1"
+    assert get("private/huge/a") == "too large"
+    assert put("private/nolength/a") == "ok"
+    assert head("private/nolength/a") == "no length for an object"
+
+    // A 200 that says no.
+    assert put("private/plain/a") == "ok"
+    assert copy("private/plain/a", "private/saysno/a") == "status 200 InternalError"
+    assert large("private/saysno/big") == "the parts were not put together"
+    assert times(endpoint, "complete:private/saysno/big") == "3"
+    assert times(endpoint, "abort:private/saysno/big") == "1"
+    // A part refused: the upload is given up.
+    assert large("private/badpart/big") == "status 403 AccessDenied"
+    assert times(endpoint, "abort:private/badpart/big") == "1"
+    // Put together, and the answer lost: the object has the last word.
+    assert large("private/lostcomplete/big") == "ok"
+    assert times(endpoint, "complete:private/lostcomplete/big") == "2"
+}
+
+fn listing(endpoint: str, prefix: str) -> str needs { http.Client, std.sys.Clock } {
+    let c = fake_config(endpoint)
+    c.prefix = prefix.clone()
+    provide { S3Disk(c) } {
+        let done: Result<Vec<str>, artery.media.DiskError> = try artery.media.Disk.list("", 10)
+        match move done {
+            .Ok(keys) => std.text.join(keys, " ")
+            .Err(e) => match e {
+                .Unavailable { why } => why.clone()
+                _ => "other"
+            }
+        }
+    }
+}
+
+test "hostile: a server that fails, cuts, stalls and lies" {
+    provide { std.sys.Host } {
+        let endpoint = var("ARTERY_S3_FAKE")
+        if !endpoint.is_empty() {
+            let c = fake_config(endpoint)
+            provide { http.DnsLookup, http.ClientFetch(c.client()) } {
+                provide { S3Disk(c) } { failures(endpoint)? }
+                assert listing(endpoint, "empty/") == "a list that does not move"
+                assert listing(endpoint, "loop/") == "a list out of order"
+                assert listing(endpoint, "other/") == "a list out of order"
+                assert listing(endpoint, "html/") == "not a list of objects"
+                assert listing(endpoint, "paged/") == "public/a public/b public/c"
+            }
+        } else {
+            assert var("ARTERY_S3_ENDPOINT") == endpoint || endpoint.is_empty()
+        }
+    }
+}
+
+test "what cannot be right is refused before anything is sent" {
+    assert check(Config.minio("http://files.example:9000", "bucket", Credentials { access_key: "a", secret_key: "b" })) != "ok"
+    assert check(Config.minio("https://files.example/path", "bucket", Credentials { access_key: "a", secret_key: "b" })) != "ok"
+    assert check(Config.minio("https://user@files.example", "bucket", Credentials { access_key: "a", secret_key: "b" })) != "ok"
+    assert check(Config.minio("https://files.example", "Bad Bucket", Credentials { access_key: "a", secret_key: "b" })) != "ok"
+    assert check(Config.minio("https://files.example", "bucket", Credentials { access_key: "", secret_key: "b" })) != "ok"
+    assert check(Config.minio("http://127.0.0.1:9000", "bucket", Credentials { access_key: "a", secret_key: "b" })) == "ok"
+    assert check(Config.minio("http://127.0.0.1.evil.example", "bucket", Credentials { access_key: "a", secret_key: "b" })) != "ok"
+    assert check(Config.r2("acc", "bucket", Credentials { access_key: "a", secret_key: "b" })) == "ok"
+    assert check(Config.aws("eu-west-1", "bucket", Credentials { access_key: "a", secret_key: "b" })) == "ok"
+    let near = Config.minio("http://127.0.0.1:9000", "bucket", Credentials { access_key: "a", secret_key: "b" }).client()
+    let far = Config.aws("eu-west-1", "bucket", Credentials { access_key: "a", secret_key: "b" }).client()
+    assert near.allow_http && near.allow_private_ips && !far.allow_http && !far.allow_private_ips
+}
+
+fn check(c: Config) -> str {
+    let done: Result<(), ConfigError> = try c.check()
+    match move done {
+        .Ok(_) => "ok"
+        .Err(.Invalid { why }) => why.clone()
+    }
+}
+
+test "addresses: path and host style, R2's region, a public domain and a prefix" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let aws = Config.aws("eu-west-1", "pics", Credentials { access_key: "AKIA", secret_key: "secret" })
+        provide { http.ClientFetch(aws.client()), S3Disk(aws) } { addresses("https://pics.s3.eu-west-1.amazonaws.com/private/a/b", "eu-west-1")? }
+        let r2 = Config.r2("acc", "pics", Credentials { access_key: "AKIA", secret_key: "secret" })
+        r2.public_url = "https://cdn.example/"
+        r2.prefix = "shop/"
+        provide { http.ClientFetch(r2.client()), S3Disk(r2) } {
+                assert artery.media.Disk.url("public/a/b")? == "https://cdn.example/shop/public/a/b"
+                addresses("https://acc.r2.cloudflarestorage.com/pics/shop/private/a/b", "auto")?
+        }
+    }
+}
+
+fn addresses(private_url: str, area: str) needs { artery.media.Disk } fails { artery.media.DiskError } {
+    assert artery.media.Disk.url("private/a/b")? == private_url
+    let signed = artery.media.Disk.temporary_url("private/a/b", 9_999_999)?
+    assert signed.starts_with("$private_url?X-Amz-Algorithm=AWS4-HMAC-SHA256&")
+    // A week is the most S3 takes.
+    assert signed.contains("X-Amz-Expires=604800&") && signed.contains("%2F$area%2Fs3%2Faws4_request")
+    assert !signed.contains("secret")
+}

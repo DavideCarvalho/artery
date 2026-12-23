@@ -1,0 +1,235 @@
+namespace artery.media.sql
+
+// The records on SQLite and, with `PG_URL`, on PostgreSQL; the files in a temporary folder.
+
+const SECRET: str = "a-test-secret-of-more-than-32-bytes!"
+
+fn settings() -> artery.media.MediaSettings {
+    artery.media.MediaSettings {
+        collections: [
+            artery.media.MediaCollection { name: "avatar", single: true, accepts_mime_types: ["image/png"], public: true },
+            artery.media.MediaCollection { name: "papers" },
+        ]
+    }
+}
+
+fn folder(root: str) -> artery.media.folder.Config {
+    artery.media.folder.Config { root: root.clone(), secret: SECRET, served: [] }
+}
+
+fn a_photo(extra: str) -> artery.http.Upload {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    out.push_str(extra)
+    artery.http.Upload { field: "photo", name: "me.png", claimed_type: "image/png", data: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// What holds for any records: run on an empty table.
+fn contract() needs { artery.media.MediaRecords } fails { artery.media.RecordError } {
+    let first = sample("a", true)
+    artery.media.MediaRecords.add(first.copy_of())?
+    assert artery.media.MediaRecords.ready("users", 1, "avatar")?.is_empty()
+    assert artery.media.MediaRecords.known_keys(["private/incoming/a", "public/no", "public/users/1/avatar/a.png"])?
+        == ["private/incoming/a", "public/users/1/avatar/a.png"]
+    assert artery.media.MediaRecords.known_keys([])?.is_empty()
+    assert replaced_by("a")? == 0
+    assert replaced_by("a")? == 99
+    artery.media.MediaRecords.add(sample("b", true))?
+    assert replaced_by("b")? == 1
+    let gone = artery.media.MediaRecords.row("a")?
+    let .Some(old) = move gone else { return }
+    assert old.state == .Deleting && old.hold_ms == 5 && old.size == 7 && old.staging == "private/incoming/a"
+    assert artery.media.MediaRecords.ready("users", 1, "avatar")?.len() == 1
+    assert !artery.media.MediaRecords.move_state("b", .Pending, .Checking)?
+    artery.media.MediaRecords.add(sample("c", false))?
+    assert artery.media.MediaRecords.move_state("c", .Pending, .Checking)?
+    assert replaced_by("c")? == 0
+    assert artery.media.MediaRecords.ready("users", 1, "avatar")?.len() == 2
+    // A ready row is never removed.
+    artery.media.MediaRecords.remove("b")?
+    assert artery.media.MediaRecords.row("b")?.is_some()
+    artery.media.MediaRecords.add(sample("d", true))?
+    let released = artery.media.MediaRecords.release_owner("users", 1)?
+    assert released.len() == 4
+    assert state_name("b")? == "deleting"
+    assert state_name("d")? == "cancelled"
+    // Released again they stay as they are, and nothing comes back to life.
+    let _ = artery.media.MediaRecords.release_owner("users", 1)?
+    assert state_name("d")? == "cancelled"
+    assert replaced_by("d")? == 99
+    artery.media.MediaRecords.clear_staging("a")?
+    assert artery.media.MediaRecords.known_keys(["private/incoming/a"])?.is_empty()
+    assert artery.media.MediaRecords.page("", 2)?.len() == 2
+    assert artery.media.MediaRecords.page("b", 10)?.len() == 2
+    for id in ["a", "b", "c", "d"] { artery.media.MediaRecords.remove(id)? }
+    assert artery.media.MediaRecords.page("", 10)?.is_empty()
+}
+
+fn sample(id: str, single: bool) -> artery.media.MediaRow {
+    artery.media.MediaRow {
+        id: id.clone(), owner_type: "users", owner_id: 1, collection: "avatar", name: "me.png", mime_type: "image/png"
+        size: 7, public: true, single, key: "public/users/1/avatar/$id.png", staging: "private/incoming/$id"
+        state: .Pending, created_ms: 10, hold_ms: 5
+    }
+}
+
+fn replaced_by(id: str) -> u64 needs { artery.media.MediaRecords } fails { artery.media.RecordError } {
+    match artery.media.MediaRecords.activate(id)? {
+        .Done { replaced } => replaced.len()
+        .Gone => 99
+        .Busy => 100
+    }
+}
+
+fn state_name(id: str) -> str needs { artery.media.MediaRecords } fails { artery.media.RecordError } {
+    let found = artery.media.MediaRecords.row(id)?
+    let .Some(row) = move found else { return "none" }
+    match row.state {
+        .Pending => "pending"
+        .Checking => "checking"
+        .Ready => "ready"
+        .Cancelled => "cancelled"
+        .Deleting => "deleting"
+    }
+}
+
+/// One thread: a few new avatars of one owner, and some papers deleted while others write.
+fn busy_writer(n: u64) -> u64 needs { artery.media.Media } {
+    let bad: u64 = 0
+    for i in 0..5 {
+        let done: Result<artery.media.Stored, artery.Failure> = try artery.media.Media.attach("users", 1, "avatar", a_photo("$n-$i"))
+        if done.is_err() { bad += 1 }
+    }
+    bad
+}
+
+fn worker(n: u64, root: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    provide { artery.diagnostics.Events.Silent, artery.media.folder.FolderDisk(folder(root)), SqlRecords } {
+        provide { artery.media.MediaLive(settings()) } { busy_writer(n) }
+    }
+}
+
+fn crowd(database: str, root: str) -> u64
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+{
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for n in 0..8 {
+            tasks.push_linear(fork { if database.is_empty() { worker(n, root) } else { own_file(n, database, root) } })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+fn own_file(n: u64, database: str, root: str) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try opened(n, database, root)
+        match ended {
+            .Ok(bad) => return bad
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    1000
+}
+
+fn opened(n: u64, database: str, root: str) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { worker(n, root) }
+}
+
+fn whole_life(root: str) needs { sql.Db, artery.media.Media, artery.media.Disk }
+    fails { sql.Error, artery.Failure, artery.media.DiskError }
+{
+    // 40 new avatars from 8 threads left one, its file, and nothing else.
+    let left = artery.media.Media.all("users", 1, "avatar")?
+    assert left.len() == 1
+    assert artery.media.Disk.list("", 100)?.len() == 1
+    assert sql"SELECT count(*) FROM artery_media".scalar<i64>()? == 1
+    assert artery.media.Media.read(left[0].id)?.len() == left[0].size
+
+    // The app deletes the owner in its transaction: undone with it, done with it.
+    let _ = artery.media.Media.attach("users", 1, "papers", a_photo("paper"))?
+    let failed: Result<(), sql.Error> = try sql.tx_write { mut tx => undone(tx.id())? }
+    assert failed.is_err()
+    assert artery.media.Media.all("users", 1, "papers")?.len() == 1
+    sql.tx_write { mut tx => released(tx.id())? }?
+    assert artery.media.Media.all("users", 1, "papers")?.is_empty()
+    assert artery.media.Disk.list("", 100)?.len() == 2
+    let swept = artery.media.Media.sweep(artery.media.Sweep { older_than_seconds: 0 })?
+    assert swept.finished == 2 && swept.failed == 0 && swept.unrecorded.is_empty() && swept.missing.is_empty()
+    assert artery.media.Disk.list("", 100)?.is_empty()
+    assert sql"SELECT count(*) FROM artery_media".scalar<i64>()? == 0
+}
+
+fn released(tx: u64) -> () needs { sql.Db } fails { sql.Error } {
+    let count: u64 = provide { sql.InTx(tx) } { release_owner("users", 1)? }
+    assert count == 2
+}
+
+fn undone(tx: u64) -> () needs { sql.Db } fails { sql.Error } {
+    released(tx)?
+    fail sql.Error.Usage
+}
+
+fn everything(database: str, root: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.Failure, artery.media.DiskError, artery.media.RecordError }
+{
+    provide { SqlRecords } { contract()? }
+    let bad = crowd(database, root)
+    assert bad == 0
+    provide { artery.diagnostics.Events.Silent, artery.media.folder.FolderDisk(folder(root)), SqlRecords } {
+        provide { artery.media.MediaLive(settings()) } { whole_life(root)? }
+    }
+}
+
+fn migrated(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(migrations(1, .Sqlite))?
+    }
+}
+
+fn on_file(path: str, root: str) -> ()
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.Failure, artery.media.DiskError, artery.media.RecordError }
+{
+    migrated(path)?
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { everything(path, root)? }
+}
+
+test "SQLite: the records, many writers of one place, and an owner deleted in a transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-media-sql")?
+        defer { dir.close() ?? () }
+        on_file("${dir.path()}/media.db", "${dir.path()}/files")?
+    }
+}
+
+fn on_postgres(root: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.Failure, artery.media.DiskError, artery.media.RecordError }
+{
+    sql.exec_script("DROP TABLE IF EXISTS artery_media; DROP TABLE IF EXISTS schema_migrations")?
+    assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1
+    everything("", root)?
+}
+
+fn made(root: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(root)? }
+
+test "PostgreSQL: the same" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let dir = std.r#test.TempDir.with_prefix("artery-media-pg")?
+            defer { dir.close() ?? () }
+            made("${dir.path()}/files")?
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks } {
+                provide { sql.pg.Pooled(pool) } { on_postgres("${dir.path()}/files")? }
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL") is .None
+        }
+    }
+}
