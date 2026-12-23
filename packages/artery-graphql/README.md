@@ -29,19 +29,14 @@ service Blog {
 Implement the service with a layer, as any other, and put it next to your controllers:
 
 ```blood
-let router = artery.controller.router([Users.endpoints(), artery.graphql.endpoints()])?
+let router = artery.controller.router([Users.endpoints(), Blog.endpoints()])?
 
-router.dispatch_with(request) { ctx =>
-    Users.handle(ctx)
-        ?? artery.graphql.handle(ctx, Blog.graphql()) { op, input => try Blog.resolve(op, input) }
-        ?? artery.controller.not_found()
-}
+router.dispatch_with(request) { ctx => Users.handle(ctx) ?? Blog.handle(ctx) ?? artery.controller.not_found() }
 ```
 
-It answers `POST /graphql`. `handle_as` takes the `Viewer` your app signed in. Only a body that
+It answers `POST /graphql`. `Blog.handle_as(ctx, viewer)` takes the `Viewer` your app signed in. Only a body that
 says it is `application/json` is answered, so a form on another site cannot act for a person.
-A larger API is worth making once: keep `Blog.graphql()` in the state of your layer. Without HTTP,
-or for other limits, use `Api.execute`.
+Without HTTP, or for other limits, use `Blog.graphql()`, `Blog.resolve` and `Api.execute`.
 
 `examples/blog` serves one over HTTP with the ORM behind it.
 

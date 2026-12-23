@@ -1,0 +1,77 @@
+namespace starter
+
+struct Settings { port: u16, database: str, public: bool }
+
+fn settings() -> Settings needs { std.sys.Env } {
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "3333") ?? 3333
+    Settings {
+        port: if port > 65_535 { 3333 } else { port.to_u16() }
+        database: std.sys.Env.var("DATABASE") ?? "starter.db"
+        public: std.sys.Env.var("PUBLIC") == .Some("yes")
+    }
+}
+
+layer Site: artery.server.Site needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let docs: artery.controller.Docs = documentation()
+    let table: artery.http.RouteTable = routes(documentation())
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let context = artery.server.context_of(request, std.sys.Clock.now())
+        provide { artery.context.Scope.With(context) } {
+            table.dispatch_with(request) { ctx => answer(docs, ctx) }.response.clone()
+        }
+    }
+}
+
+/// One thread of the server, with a database connection of its own.
+fn work(seat: artery.server.Seat, app: artery.app.AppState, database: str) -> ()
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    // Opening fails `Busy` while another thread is opening the same file.
+    for _ in 0..100 {
+        let ended: Result<(), sql.Error> = try attend(seat, app, database)
+        match ended {
+            .Ok(_) => return
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(_) => break
+        }
+    }
+    std.sys.Stdio.eprintln("a thread could not open $database")
+}
+
+fn attend(seat: artery.server.Seat, app: artery.app.AppState, database: str) -> ()
+    needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    // `trusted`: `prepare` already had the whole file checked. Otherwise each write by another
+    // thread makes this connection check it all again.
+    provide { artery.diagnostics.Events.Silent, sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true }) } {
+        provide { artery.app.App.Over(app) } {
+            provide { Site } { seat.attend() }
+        }
+    }
+}
+
+/// Create the tables that are missing.
+fn prepare(database: str) -> () needs { std.sys.Host } fails { sql.Error } {
+    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(migrations()?)?
+    }
+}
+
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError } {
+    let app = artery.app.AppState.new(artery.app.AppConfig {})
+    defer app.release()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let config = settings()
+        prepare(config.database)?
+        try {
+            artery.server.serve_many(config.port, artery.server.Options { public: config.public }, artery.server.Crew {}, { port =>
+                std.sys.Stdio.eprintln("http://127.0.0.1:$port, documentation at http://127.0.0.1:$port/docs")
+            }, { seat => work(seat, app, config.database) })?
+            0
+        } catch {
+            artery.server.CrewError.Threads { limit, .. } => { std.sys.Stdio.eprintln("this machine runs $limit threads at most"); 1 }
+            artery.server.CrewError.Deserted => 1
+            // The runtime prints any other failure and exits with 1.
+            _ => ?
+        }
+    }
+}
