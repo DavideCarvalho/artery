@@ -63,7 +63,7 @@ const modules = [
   { id: 'collaboration', folder: 'artery-collaboration', title: 'Collaboration',  group: 'Realtime',              ns: 'artery.collaboration',   blurb: 'Documents, access rules, versions, comments and presence.' },
   // Agent
   { id: 'mcp',       folder: 'artery-mcp',             title: 'MCP',              group: 'AI',                    ns: 'artery.mcp',             blurb: 'Tools for agents, and a server that speaks the Model Context Protocol.' },
-  { id: 'ai',        folder: 'artery-ai',              title: 'AI',               group: 'AI',                    ns: 'artery.ai',              blurb: 'Messages, model providers, structured output and history.' },
+  { id: 'ai',        folder: 'artery-ai',              title: 'AI',               group: 'AI',                    ns: 'artery.ai',              blurb: 'Messages, the model as a service, structured output and history.' },
   { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'AI',                    ns: 'artery.agent',           blurb: 'The agent loop, with budgets, approvals and guardrails.' },
   // Ops
   { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },

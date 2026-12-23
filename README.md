@@ -85,7 +85,7 @@ packages/
   artery-cms/                artery.cms                 collections, drafts, versions
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
   artery-mcp/                artery.mcp                 tools, schemas, MCP server
-  artery-ai/                 artery.ai                  messages, model providers, history
+  artery-ai/                 artery.ai                  messages, the model service, history
   artery-agent/              artery.agent               agent loop, governance, guardrails
   artery-sail/               artery.sail                local envs, ports, compose
 examples/blog/               a blog API: ORM, tokens, cache, rate limit and traces
