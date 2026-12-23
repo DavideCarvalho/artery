@@ -1,0 +1,219 @@
+namespace artery.ai.anthropic
+
+/// The most content blocks of one turn.
+priv const MOST_BLOCKS: u64 = 4096
+
+/// A content block that is being written.
+priv struct Part {
+    kind: str
+    /// The block as `content_block_start` gave it.
+    start: str
+    text: str = ""
+    thinking: str = ""
+    signature: str = ""
+    input: str = ""
+    done: bool = false
+}
+
+/// The reader of one stream: bytes in, pieces of the turn out.
+priv struct Reader {
+    sse: http.SseParser = http.SseParser.new()
+    parts: Vec<Part> = []
+    names: Vec<Renamed> = []
+    after: str = ""
+    structured: bool = false
+    stop_reason: str = ""
+    counts: Counts = Counts {}
+    iterations: Option<Counts> = .None
+    /// `Finished` has been written out.
+    finished: bool = false
+}
+
+/// Read some bytes of the stream, which may end anywhere, and add the pieces they complete.
+fn Reader.feed(mut r: Reader, bytes: [u8], mut out: Vec<artery.ai.ModelDelta>) fails { artery.ai.AiError } {
+    let at: u64 = 0
+    while !r.finished {
+        let event: Option<http.SseEvent> = try {
+            r.sse.step(bytes, mut at)?
+        } catch {
+            http.BadReply { .. } => fail artery.ai.AiError.BadAnswer,
+        }
+        let .Some(event) = event else { break }
+        let data: str = event.data.clone()
+        try {
+            r.event(data, mut out)?
+        } catch {
+            std.json.Bad { .. } => fail artery.ai.AiError.BadAnswer,
+            artery.ai.AiError.Model => fail artery.ai.AiError.Model,
+            artery.ai.AiError.Unreachable => fail artery.ai.AiError.Unreachable,
+            artery.ai.AiError.Timeout => fail artery.ai.AiError.Timeout,
+            artery.ai.AiError.Busy { retry_after_s } => fail artery.ai.AiError.Busy { retry_after_s },
+            artery.ai.AiError.Status { status } => fail artery.ai.AiError.Status { status },
+            artery.ai.AiError.BadAnswer => fail artery.ai.AiError.BadAnswer,
+        }
+    }
+}
+
+/// The failure an `error` event of a stream stands for.
+priv fn stream_error(kind: str) -> artery.ai.AiError {
+    if kind == "overloaded_error" || kind == "rate_limit_error" {
+        artery.ai.AiError.Busy { retry_after_s: 0 }
+    } else if kind == "timeout_error" {
+        artery.ai.AiError.Timeout
+    } else if kind == "api_error" {
+        artery.ai.AiError.Status { status: 500 }
+    } else if kind == "invalid_request_error" {
+        artery.ai.AiError.Status { status: 400 }
+    } else {
+        artery.ai.AiError.Model
+    }
+}
+
+/// One event. Events and deltas of a kind not named here are skipped.
+fn Reader.event(mut r: Reader, data: str, mut out: Vec<artery.ai.ModelDelta>)
+    fails { std.json.Bad, artery.ai.AiError } {
+    let bytes = std.bytes.of_str(data)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind = root.field("type")?.as_str()?
+    if kind == "error" {
+        fail stream_error(root.field("error")?.str_or("type", "")?)
+    } else if kind == "message_start" {
+        let message = root.field("message")?
+        if message.opt_field("usage")? is .Some(usage) {
+            r.counts = counts_of(usage, r.counts)?
+        }
+    } else if kind == "content_block_start" {
+        let index = root.field("index")?.as_u64()?
+        if index != r.parts.len() || index >= MOST_BLOCKS {
+            fail artery.ai.AiError.BadAnswer
+        }
+        let block = root.field("content_block")?
+        let block_kind = block.field("type")?.as_str()?
+        let part = Part {
+            kind: block_kind.clone(),
+            start: raw_text(block)?,
+            text: block.str_or("text", "")?,
+            thinking: block.str_or("thinking", "")?,
+            signature: block.str_or("signature", "")?,
+        }
+        if block_kind == "tool_use" {
+            out.push(artery.ai.ModelDelta.ToolCall {
+                id: block.str_or("id", "")?,
+                name: original_name(r.names, block.str_or("name", "")?),
+            })
+        } else if block_kind == "text" && !part.text.is_empty() {
+            out.push(artery.ai.ModelDelta.Text { text: part.text.clone() })
+        }
+        r.parts.push(part)
+    } else if kind == "content_block_delta" {
+        let index = root.field("index")?.as_u64()?
+        if index >= r.parts.len() || r.parts[index].done {
+            fail artery.ai.AiError.BadAnswer
+        }
+        let delta = root.field("delta")?
+        let delta_kind = delta.field("type")?.as_str()?
+        if delta_kind == "text_delta" {
+            let piece = delta.field("text")?.as_str()?
+            r.parts[index].text.push(piece)
+            if !piece.is_empty() { out.push(artery.ai.ModelDelta.Text { text: piece }) }
+        } else if delta_kind == "thinking_delta" {
+            let piece = delta.field("thinking")?.as_str()?
+            r.parts[index].thinking.push(piece)
+            if !piece.is_empty() { out.push(artery.ai.ModelDelta.Thinking { text: piece }) }
+        } else if delta_kind == "signature_delta" {
+            r.parts[index].signature.push(delta.field("signature")?.as_str()?)
+        } else if delta_kind == "input_json_delta" {
+            r.parts[index].input.push(delta.field("partial_json")?.as_str()?)
+        }
+    } else if kind == "content_block_stop" {
+        let index = root.field("index")?.as_u64()?
+        if index >= r.parts.len() {
+            fail artery.ai.AiError.BadAnswer
+        }
+        r.parts[index].done = true
+    } else if kind == "message_delta" {
+        if root.opt_field("delta")? is .Some(delta) {
+            if delta.opt_field("stop_reason")? is .Some(reason) {
+                r.stop_reason = reason.as_str() ?? r.stop_reason.clone()
+            }
+        }
+        if root.opt_field("usage")? is .Some(usage) {
+            r.counts = counts_of(usage, r.counts)?
+            if iterations_of(usage)? is .Some(total) {
+                r.iterations = .Some(total)
+            }
+        }
+    } else if kind == "message_stop" {
+        r.finished = true
+        out.push(artery.ai.ModelDelta.Finished { turn: r.turn()? })
+    }
+}
+
+/// The turn the stream wrote.
+fn Reader.turn(r: Reader) -> artery.ai.ModelTurn fails { std.json.Bad } {
+    let blocks: Vec<Block> = []
+    for part in r.parts {
+        blocks.push(block_of(part)?)
+    }
+    let counts: Counts = r.iterations ?? r.counts
+    let answer = Answer { blocks, stop_reason: r.stop_reason.clone(), usage: usage_of(counts) }
+    turn_of(answer, r.names, r.after, r.structured)
+}
+
+/// The block as the API would have written it in one answer: what the start gave, with what the
+/// deltas added.
+priv fn block_of(part: Part) -> Block fails { std.json.Bad } {
+    let whole = part.done
+    let bytes = std.bytes.of_str(part.start)
+    let fields = std.json.Cursor.new(bytes.view_of())
+    let w = std.json.Writer.new()
+    let wrote_signature = false
+    w.begin_object()
+    while fields.next_field()? is .Some(field) {
+        let key = key_of(field.key_raw)?
+        if key == "text" && part.kind == "text" {
+            w.field_str(key, part.text)
+        } else if key == "thinking" && part.kind == "thinking" {
+            w.field_str(key, part.thinking)
+        } else if key == "signature" && part.kind == "thinking" {
+            w.field_str(key, part.signature)
+            wrote_signature = true
+        } else if key == "input" && !part.input.is_empty() {
+            if is_object(part.input) {
+                w.field_raw(key, part.input)?
+            } else {
+                whole = false
+                w.field_raw(key, "{}")?
+            }
+        } else {
+            w.field_raw(key, raw_text(field.value)?)?
+        }
+    }
+    if part.kind == "thinking" && !wrote_signature && !part.signature.is_empty() {
+        w.field_str("signature", part.signature)
+    }
+    w.end_object()
+    Block { kind: part.kind.clone(), json: w.finish(), whole }
+}
+
+priv fn is_object(text: str) -> bool {
+    try {
+        let value = std.json.Value.parse(text)?
+        value.is_object()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// The name of a field, which a cursor gives as it was written, quotes or not.
+priv fn key_of(raw: [u8]) -> str fails { std.json.Bad } {
+    let text: str = std.text.from_utf8_slice(raw) ?? ""
+    if text.len() >= 2 && text.starts_with("\"") {
+        std.json.Cursor.new(raw).as_str()?
+    } else if text.contains("\\") {
+        let quoted = std.bytes.of_str("\"$text\"")
+        std.json.Cursor.new(quoted.view_of()).as_str()?
+    } else {
+        text
+    }
+}

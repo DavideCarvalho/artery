@@ -33,12 +33,18 @@ pub layer OpenAI(config: Config): artery.ai.Model needs { http.Client, std.sys.C
     }
     fn next(turn: u64) -> artery.ai.ModelDelta fails { artery.ai.AiError } {
         // Taken out while it reads, so that the lock is not held while the network is waited for.
-        let taken = turns.with({ mut t => t.take(turn) })
+        let taken = turns.with({ mut t => t.read(turn) })
         match move taken {
             .Some(open) => {
                 let (piece, rest) = read_piece(move open)
+                // Canceled by another task while it was read: it is closed here.
+                let stopped = turns.with({ mut t => t.read_done(turn) })
                 if move rest is .Some(open) {
-                    turns.with({ mut t => t.open.push_linear(move open) })
+                    if stopped {
+                        close_turn(move open)
+                    } else {
+                        turns.with({ mut t => t.open.push_linear(move open) })
+                    }
                 }
                 match piece {
                     .Ok(delta) => delta.clone()
@@ -49,7 +55,7 @@ pub layer OpenAI(config: Config): artery.ai.Model needs { http.Client, std.sys.C
         }
     }
     fn cancel(turn: u64) {
-        let taken = turns.with({ mut t => t.take(turn) })
+        let taken = turns.with({ mut t => t.stop(turn) })
         if move taken is .Some(open) {
             close_turn(move open)
         }
@@ -66,6 +72,9 @@ linear struct OpenTurn {
 struct Turns {
     open: Vec<OpenTurn>
     started: u64
+    /// Turns that `next` holds while it reads, and those of them canceled meanwhile.
+    reading: Set<u64> = Set.new()
+    canceled: Set<u64> = Set.new()
 }
 
 fn turns_new() -> std.sync.Mutex<Turns> {
@@ -77,6 +86,29 @@ fn turns_shutdown(move turns: std.sync.Mutex<Turns>) needs { http.Client } {
     let inner = turns.into_inner()
     let Turns { open, .. } = move inner
     open.drain_with({ move turn => close_turn(move turn) })
+}
+
+/// Take a turn out to read it, without holding the lock.
+fn Turns.read(mut t: Turns, id: u64) -> Option<OpenTurn> {
+    let found = t.take(id)
+    if found.is_some() {
+        t.reading.insert(id)
+    }
+    move found
+}
+
+/// The reading is over. Answers whether the turn was canceled meanwhile.
+fn Turns.read_done(mut t: Turns, id: u64) -> bool {
+    t.reading.remove(id)
+    t.canceled.remove(id)
+}
+
+/// Take a turn to close it, or mark it for the task that reads it.
+fn Turns.stop(mut t: Turns, id: u64) -> Option<OpenTurn> {
+    if t.reading.contains(id) {
+        t.canceled.insert(id)
+    }
+    t.take(id)
 }
 
 fn Turns.take(mut t: Turns, id: u64) -> Option<OpenTurn> {
@@ -129,6 +161,8 @@ fn read_piece(move turn: OpenTurn) -> (Result<artery.ai.ModelDelta, artery.ai.Ai
                 turn.reader.end()
             }
         } catch {
+            http.ClientError.Response { kind, .. } =>
+                turn.reader.failed = .Some(if kind is http.ResponseError.BodyTooLarge { artery.ai.AiError.BadAnswer } else { .Unreachable })
             e => turn.reader.failed = .Some(transport_failure(e).error)
         }
     }
@@ -162,6 +196,23 @@ fn transport_failure(error: http.ClientError) -> Failure {
             _ => Failure { error: .Model }
         },
         http.ClientError.Response { .. } => Failure { error: .BadAnswer },
+    }
+}
+
+/// The same for a request that was answered: a body that was cut short may be asked for again,
+/// one that is too large or cannot be decoded may not.
+fn answer_failure(error: http.ClientError, now: std.time.Timestamp) -> Failure {
+    match error {
+        http.ClientError.Response { status, headers, kind, .. } => {
+            if status == 0 || kind is http.ResponseError.BodyTooLarge | http.ResponseError.Decode {
+                Failure { error: .BadAnswer }
+            } else if status >= 200 && status < 300 {
+                Failure { error: .Unreachable, again: true }
+            } else {
+                status_failure(status, headers, "", now)
+            }
+        }
+        http.ClientError.Request { .. } => transport_failure(error)
     }
 }
 
@@ -296,7 +347,7 @@ fn ask(config: Config, request: artery.ai.ModelRequest) -> artery.ai.ModelTurn
                 let text = std.text.from_utf8(response.body.clone()) ?? ""
                 status_failure(response.status, response.headers, text, std.sys.Clock.wall())
             }
-            .Err(error) => transport_failure(error)
+            .Err(error) => answer_failure(error, std.sys.Clock.wall())
         }
         again_or_fail(config, mut attempts, failure)?
     }

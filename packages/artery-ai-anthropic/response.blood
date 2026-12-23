@@ -1,0 +1,210 @@
+namespace artery.ai.anthropic
+
+/// No count of tokens is taken to be larger than this, so that adding them cannot overflow.
+priv const MOST_TOKENS: u64 = 1_000_000_000_000
+
+/// The token counts as the API reports them: what was cached is not in `input`.
+@derive(Copy)
+priv struct Counts {
+    input: u64 = 0
+    cache_read: u64 = 0
+    cache_write: u64 = 0
+    output: u64 = 0
+}
+
+/// A turn as it arrived, from one body or from the events of a stream.
+priv struct Answer {
+    blocks: Vec<Block> = []
+    stop_reason: str = ""
+    usage: artery.ai.MessageUsage = artery.ai.MessageUsage { input_tokens: 0, output_tokens: 0 }
+}
+
+priv fn count_of(usage: std.json.Cursor, key: str, otherwise: u64) -> u64 fails { std.json.Bad } {
+    let .Some(found) = usage.opt_field(key)? else { return otherwise }
+    let n = found.as_u64() ?? otherwise
+    if n > MOST_TOKENS { MOST_TOKENS } else { n }
+}
+
+/// The counts of a `usage` object, over the ones already known.
+priv fn counts_of(usage: std.json.Cursor, known: Counts) -> Counts fails { std.json.Bad } {
+    Counts {
+        input: count_of(usage, "input_tokens", known.input)?,
+        cache_read: count_of(usage, "cache_read_input_tokens", known.cache_read)?,
+        cache_write: count_of(usage, "cache_creation_input_tokens", known.cache_write)?,
+        output: count_of(usage, "output_tokens", known.output)?,
+    }
+}
+
+priv fn usage_of(c: Counts) -> artery.ai.MessageUsage {
+    artery.ai.MessageUsage {
+        input_tokens: c.input + c.cache_read + c.cache_write,
+        output_tokens: c.output,
+        cache_read_tokens: c.cache_read,
+        cache_write_tokens: c.cache_write,
+    }
+}
+
+/// What all the attempts of a request cost. After a refusal fallback the counts at the top are
+/// those of the last model only, and `iterations` has each one, all billed.
+priv fn iterations_of(usage: std.json.Cursor) -> Option<Counts> fails { std.json.Bad } {
+    let .Some(list) = usage.opt_field("iterations")? else { return .None }
+    if !(list.kind()? is .Array) { return .None }
+    let rest = list
+    let total = Counts {}
+    let seen: u64 = 0
+    while rest.next_elem()? is .Some(one) {
+        let c = counts_of(one, Counts {})?
+        total.input = capped(total.input + c.input)
+        total.cache_read = capped(total.cache_read + c.cache_read)
+        total.cache_write = capped(total.cache_write + c.cache_write)
+        total.output = capped(total.output + c.output)
+        seen += 1
+    }
+    if seen == 0 { .None } else { .Some(total) }
+}
+
+priv fn capped(n: u64) -> u64 {
+    if n > MOST_TOKENS { MOST_TOKENS } else { n }
+}
+
+/// Read the body of a successful answer that was not streamed.
+priv fn read_message(body: [u8]) -> Answer fails { artery.ai.AiError } {
+    try {
+        // The blocks are kept as text, so all of it has to be text.
+        std.bytes.validate_utf8(body)?
+        let root = std.json.Cursor.new(body)
+        if root.field("type")?.as_str()? != "message" {
+            fail artery.ai.AiError.BadAnswer
+        }
+        let blocks = blocks_of(root.field("content")?)?
+        let stop_reason = root.str_or("stop_reason", "")?
+        let usage = root.field("usage")?
+        let counts = match iterations_of(usage)? {
+            .Some(total) => total
+            .None => counts_of(usage, Counts {})?
+        }
+        Answer { blocks, stop_reason, usage: usage_of(counts) }
+    } catch {
+        std.json.Bad { .. } => fail artery.ai.AiError.BadAnswer,
+        _ => fail artery.ai.AiError.BadAnswer,
+    }
+}
+
+priv fn stop_of(reason: str) -> artery.ai.StopReason {
+    if reason == "end_turn" || reason == "stop_sequence" {
+        .Done
+    } else if reason == "tool_use" {
+        .ToolUse
+    } else if reason == "max_tokens" || reason == "model_context_window_exceeded" {
+        .MaxTokens
+    } else if reason == "refusal" {
+        .Refused
+    } else if reason == "schema_enforcement_failed" {
+        .SchemaFailed
+    } else {
+        .Other
+    }
+}
+
+priv fn original_name(names: Vec<Renamed>, wire: str) -> str {
+    for renamed in names {
+        if renamed.wire == wire { return renamed.name.clone() }
+    }
+    wire.clone()
+}
+
+/// The blocks to keep. After a fallback in mid answer, what the first model did not finish must
+/// not be sent back or run.
+priv fn after_fallback(blocks: Vec<Block>) -> Vec<Block> {
+    let last: u64 = 0
+    for i in 0..blocks.len() {
+        if blocks[i].kind == "fallback" { last = i }
+    }
+    let kept: Vec<Block> = []
+    for i in 0..blocks.len() {
+        let block = blocks[i].clone()
+        if i < last {
+            if is_thinking(block.kind) || block.kind == "tool_use" || block.kind == "connector_text" {
+                continue
+            }
+            if block.kind == "server_tool_use" && !has_result(blocks, string_of(block, "id")) {
+                continue
+            }
+        }
+        kept.push(block)
+    }
+    kept
+}
+
+priv fn has_result(blocks: Vec<Block>, id: str) -> bool {
+    for block in blocks {
+        if block.kind.ends_with("tool_result") && string_of(block, "tool_use_id") == id {
+            return true
+        }
+    }
+    false
+}
+
+/// The arguments of a call as raw JSON. A call that did not arrive whole gets none.
+priv fn arguments_of(block: Block) -> str {
+    if !block.whole { return "{}" }
+    try {
+        let bytes = std.bytes.of_str(block.json)
+        match std.json.Cursor.new(bytes.view_of()).opt_field("input")? {
+            .Some(input) => raw_text(input)?
+            .None => "{}"
+        }
+    } catch {
+        std.json.Bad { .. } => "{}",
+    }
+}
+
+/// The neutral turn of an answer. `after` is the digest of what it was made after.
+priv fn turn_of(answer: Answer, names: Vec<Renamed>, after: str, structured: bool) -> artery.ai.ModelTurn {
+    let stop = stop_of(answer.stop_reason)
+    if stop == .Refused {
+        // What came before a refusal is to be thrown away.
+        return artery.ai.ModelTurn { usage: answer.usage, stop }
+    }
+    let blocks = after_fallback(answer.blocks)
+    let text = ""
+    let calls: Vec<artery.ai.ToolCall> = []
+    let kept: Vec<str> = []
+    for block in blocks {
+        if block.kind == "text" {
+            text.push(string_of(block, "text"))
+        }
+        if block.kind == "tool_use" {
+            calls.push(artery.ai.ToolCall {
+                id: string_of(block, "id"),
+                name: original_name(names, string_of(block, "name")),
+                arguments: arguments_of(block),
+            })
+        }
+        if block.whole {
+            kept.push(block.json.clone())
+        }
+    }
+    // Calls are to be run only when the model says it waits for them. The others are passed on so
+    // that the loop can say the turn was cut.
+    if stop == .Done || stop == .Other {
+        calls = []
+    }
+    if stop == .ToolUse && calls.is_empty() {
+        stop = .Other
+    }
+    let replay: Option<artery.ai.Replay> = if stop == .SchemaFailed || kept.is_empty() {
+        .None
+    } else {
+        .Some(artery.ai.Replay {
+            provider: PROVIDER.clone(),
+            content: "{\"after\":\"$after\",\"blocks\":[${std.text.join(kept, ",")}]}",
+        })
+    }
+    let value: Option<std.json.Value> = if structured && stop == .Done {
+        artery.ai.extract_json(text)
+    } else {
+        .None
+    }
+    artery.ai.ModelTurn { text, tool_calls: calls, usage: answer.usage, structured: value, stop, replay }
+}

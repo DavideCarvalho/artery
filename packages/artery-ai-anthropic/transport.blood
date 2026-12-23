@@ -1,0 +1,234 @@
+namespace artery.ai.anthropic
+
+priv const API_VERSION: str = "2026-10-21"
+priv const FALLBACK_BETA: str = "server-side-fallback-2026-07-01"
+/// What the 400 says when a thinking block no longer follows what it was made after.
+priv const BOUND_ELSEWHERE: str = "bound to a different conversation"
+/// The most of an error body that is read.
+priv const ERROR_BODY_BYTES: u64 = 65_536
+/// A successful answer: all of it, or the stream of it.
+priv linear enum Reply {
+    Whole { body: Vec<u8> }
+    Streaming { body: http.BodyHandle }
+}
+
+/// One failed try.
+@derive(Copy)
+priv struct Failure {
+    error: artery.ai.AiError
+    retry: bool = false
+    /// How long the provider asked to wait.
+    wait_ms: Option<u64> = .None
+    /// The API refused thinking blocks of an earlier turn.
+    mismatch: bool = false
+}
+
+/// Post `built`, retrying what may pass, within `config.timeout_ms`. When the API refuses the
+/// thinking of earlier turns, it is sent once more without any.
+priv fn call(config: Config, request: artery.ai.ModelRequest, stream: bool) -> (Reply, Built)
+    needs { http.Client, std.sys.Clock }
+    fails { artery.ai.AiError } {
+    if !config.usable() { fail artery.ai.AiError.Model }
+    let .Some(endpoint) = config.endpoint() else { fail artery.ai.AiError.Model }
+    let built = build(config, request, stream, false)?
+    let started = std.sys.Clock.now()
+    let tries: u64 = 0
+    let dropped = false
+    let allowed: u64 = if config.max_retries > 2 { 2 } else { config.max_retries }
+    loop {
+        let spent = (std.sys.Clock.now() - started) / 1_000_000
+        if spent >= config.timeout_ms { fail artery.ai.AiError.Timeout }
+        let failure: Failure = match attempt(config, endpoint, built, stream, config.timeout_ms - spent) {
+            .Ok(reply) => return (reply, built)
+            .Err(failure) => failure
+        }
+        if failure.mismatch && !dropped && built.thinking_sent {
+            dropped = true
+            built = build(config, request, stream, true)?
+            continue
+        }
+        if !failure.retry || tries >= allowed { fail failure.error }
+        // 500 ms, then 1 s, each with up to 250 ms more, so that many callers do not come back at once.
+        let backoff: u64 = if tries == 0 { 500 } else { 1000 }
+        let wait_ms: u64 = failure.wait_ms ?? backoff + std.sys.Clock.now() % 250
+        let so_far = (std.sys.Clock.now() - started) / 1_000_000
+        if wait_ms > config.retry_deadline_ms || so_far > config.retry_deadline_ms - wait_ms {
+            fail failure.error
+        }
+        if wait_ms >= config.timeout_ms || so_far >= config.timeout_ms - wait_ms { fail failure.error }
+        std.sys.Clock.sleep(std.time.nanos(wait_ms * 1_000_000))
+        tries += 1
+    }
+}
+
+priv fn attempt(config: Config, endpoint: Endpoint, built: Built, stream: bool, left_ms: u64)
+    -> Result<Reply, Failure>
+    needs { http.Client, std.sys.Clock } {
+    let beta = config.refusal_fallback || built.fallback_block
+    let post: Option<http.ClientRequest> = try {
+        let base = http.ClientRequest.post(endpoint.url)
+            .with_json_body(built.body)
+            .with_header("x-api-key", config.key.value)?
+            .with_header("anthropic-version", API_VERSION)?
+        let ready = if beta { base.with_header("anthropic-beta", FALLBACK_BETA)? } else { base }
+        Option.Some(ready)
+    } catch {
+        // A key with a byte no header may hold. The error would quote it.
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => Option.None,
+    }
+    let .Some(post) = post else { return .Err(Failure { error: artery.ai.AiError.Model }) }
+    let quiet = if config.idle_timeout_ms < left_ms { config.idle_timeout_ms } else { left_ms }
+    let connect = if config.connect_timeout_ms < left_ms { config.connect_timeout_ms } else { left_ms }
+    let timeout = http.ClientTimeout {
+        connect_ms: connect,
+        headers_ms: if stream { quiet } else { left_ms },
+        total_ms: left_ms,
+        idle_ms: if stream { quiet } else { left_ms },
+    }
+    let sent = post.with_timeout(timeout).with_max_response_bytes(config.max_response_bytes)
+    // A `ClientError` can hold the URL, the headers and the body, so it goes no further than here.
+    if !stream {
+        return match (try http.Client.execute(sent)) {
+            .Ok(response) => {
+                if response.body.len() > config.max_response_bytes {
+                    .Err(Failure { error: artery.ai.AiError.BadAnswer })
+                } else if response.status >= 200 && response.status < 300 {
+                    .Ok(Reply.Whole { body: response.body.clone() })
+                } else {
+                    let text: str = if response.status == 400 { response.body.view_of().to_str() ?? "" } else { "" }
+                    .Err(refused_status(response.status, response.headers, text, std.sys.Clock.wall()))
+                }
+            }
+            .Err(error) => .Err(request_failure(error, std.sys.Clock.wall()))
+        }
+    }
+    match move (try http.Client.open(sent)) {
+        .Ok(opened) => {
+            let (status, headers, handle) = opened.into_parts()
+            if status >= 200 && status < 300 {
+                return .Ok(Reply.Streaming { body: move handle })
+            }
+            let text = if status == 400 { error_body(mut handle) } else { "" }
+            http.Client.close_body_quiet(move handle)
+            .Err(refused_status(status, headers, text, std.sys.Clock.wall()))
+        }
+        .Err(error) => .Err(request_failure(error, std.sys.Clock.wall()))
+    }
+}
+
+/// A call that got no answer to read. A client can report a body that broke off as an error that
+/// carries the status; a head it could not read carries none.
+priv fn request_failure(error: http.ClientError, now: std.time.Timestamp) -> Failure {
+    match error {
+        http.ClientError.Response { status, headers, kind, .. } => {
+            if status == 0 || kind is http.ResponseError.BodyTooLarge | http.ResponseError.Decode {
+                Failure { error: artery.ai.AiError.BadAnswer }
+            } else if status >= 200 && status < 300 {
+                Failure { error: artery.ai.AiError.Unreachable, retry: true }
+            } else {
+                refused_status(status, headers, "", now)
+            }
+        }
+        http.ClientError.Request { .. } => transport_failure(error)
+    }
+}
+
+priv fn transport_failure(error: http.ClientError) -> Failure {
+    match error {
+        http.ClientError.Request { kind, .. } => match kind {
+            // Only a connection that was never made is repeated: after that the model may be
+            // working, and a second request would be paid for too.
+            http.RequestError.Timeout { phase } => Failure {
+                error: artery.ai.AiError.Timeout,
+                retry: phase == http.TimeoutPhase.Connect,
+            }
+            http.RequestError.Connect { .. } | http.RequestError.Dns { .. }
+                | http.RequestError.Transport { .. } | http.RequestError.BodyRead { .. } =>
+                Failure { error: artery.ai.AiError.Unreachable, retry: true }
+            http.RequestError.Tls { .. } => Failure { error: artery.ai.AiError.Unreachable }
+            _ => Failure { error: artery.ai.AiError.Model }
+        }
+        http.ClientError.Response { .. } => Failure { error: artery.ai.AiError.BadAnswer }
+    }
+}
+
+/// A failure while a body is read. One that was cut may be asked for again; one past the limit
+/// may not.
+priv fn read_failure(error: http.ClientError) -> Failure {
+    match error {
+        http.ClientError.Request { .. } => transport_failure(error)
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => Failure { error: artery.ai.AiError.BadAnswer }
+            _ => Failure { error: artery.ai.AiError.Unreachable, retry: true }
+        }
+    }
+}
+
+/// The start of an error answer, or what could be read of it.
+priv fn error_body(mut handle: http.BodyHandle) -> str needs { http.Client } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < ERROR_BODY_BYTES {
+        match (try http.Client.read_body(mut handle, 8192)) {
+            .Ok(chunk) => {
+                out.push_bytes(chunk.data.view_of())
+                if chunk.done || chunk.data.is_empty() { break }
+            }
+            .Err(_) => break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// What a status that is not a success means. The body is read only to know one error apart.
+priv fn refused_status(status: u16, headers: http.ClientHeaders, body: str, now: std.time.Timestamp) -> Failure {
+    let wait_ms = retry_after_ms(headers, now)
+    let should: str = headers.get("x-should-retry") ?? ""
+    let retry = if should == "false" {
+        false
+    } else {
+        should == "true" || status == 408 || status == 409 || status == 429 || status >= 500
+    }
+    let error = if status == 429 || status == 529 {
+        artery.ai.AiError.Busy { retry_after_s: ((wait_ms ?? 0) + 999) / 1000 }
+    } else {
+        artery.ai.AiError.Status { status }
+    }
+    let mismatch = status == 400 && body.contains(BOUND_ELSEWHERE)
+    Failure { error, retry, wait_ms, mismatch }
+}
+
+/// `retry-after-ms`, or `retry-after` in seconds or as a date.
+priv fn retry_after_ms(headers: http.ClientHeaders, now: std.time.Timestamp) -> Option<u64> {
+    if headers.get("retry-after-ms") is .Some(text) {
+        if digits(text) is .Some(ms) {
+            return .Some(ms)
+        }
+    }
+    let text = headers.get("retry-after") ?? return .None
+    if digits(text) is .Some(seconds) {
+        return .Some(seconds * 1000)
+    }
+    let at = http.parse_date(text) ?? return .None
+    // Compared first: a date centuries back would overflow the difference.
+    .Some(if at.ns > now.ns { (at.ns - now.ns).to_u64() / 1_000_000 } else { 0 })
+}
+
+/// A count of at most nine digits, or `None`.
+priv fn digits(text: str) -> Option<u64> {
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() || trimmed.len() > 9 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}

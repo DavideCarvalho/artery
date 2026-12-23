@@ -220,5 +220,5 @@ blood test --engine vm packages/artery-ai-openai
 blood lint packages/artery-ai-openai
 ```
 
-34 tests run natively. The VM runs 31: the two that cut a stream at every byte and the one that
+35 tests run natively. The VM runs 31: the two that cut a stream at every byte and the one that
 fills a 16 MiB line pass its memory budget.
