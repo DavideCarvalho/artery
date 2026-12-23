@@ -17,9 +17,12 @@ function dedent(text) {
   return lines.map((l) => l.slice(indent)).join('\n')
 }
 
-// Code between `// tour:begin <name>` and `// tour:end`.
+// Code between `// tour:begin <name>` and `// tour:end`. A block can have several names,
+// separated by commas, and a name several blocks.
 const blocks = new Map()
-for (const m of source.matchAll(/^ *\/\/ tour:begin (.+)\n([\s\S]*?)^ *\/\/ tour:end/gm)) blocks.set(m[1].trim(), dedent(m[2]))
+for (const m of source.matchAll(/^ *\/\/ tour:begin (.+)\n([\s\S]*?)^ *\/\/ tour:end/gm)) {
+  for (const name of m[1].split(',').map((n) => n.trim())) blocks.set(name, [blocks.get(name), dedent(m[2])].filter(Boolean).join('\n\n'))
+}
 
 const output = execFileSync('blood', ['run', 'artery.examples.tour.main'], { cwd: repo, encoding: 'utf8' })
 
