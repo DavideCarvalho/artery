@@ -69,13 +69,13 @@ service Chats {
 
     /// The messages of a chat, for a page that opens it again.
     @artery.get(path: "/api/chat/:id")
-    fn show(params: ChatId, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    fn get_chat(params: ChatId, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
 }
 
 @derive(artery.Input)
 struct ChatId { id: str }
 
-layer ChatsLive: Chats
+layer ChatsController: Chats
     needs { Weather, artery.chat.ChatStore, artery.ai.Model, artery.http.Outlet, artery.diagnostics.Events, std.sys.Random, std.sys.Clock } {
     fn say(ctx: artery.http.HttpContext) -> artery.http.HttpResponse {
         let chat = artery.chat.Chat.new(signed_in(ctx.request), now_ms())
@@ -83,7 +83,7 @@ layer ChatsLive: Chats
         artery.chat.handle(ctx.request, chat, Weather.tools(), { call => Weather.call(call) })
     }
 
-    fn show(params: ChatId, ctx: artery.http.HttpContext) -> artery.http.HttpResponse {
+    fn get_chat(params: ChatId, ctx: artery.http.HttpContext) -> artery.http.HttpResponse {
         artery.chat.history(artery.chat.Chat.new(signed_in(ctx.request), now_ms()), params.id)
     }
 }
@@ -114,7 +114,7 @@ fn work(seat: artery.server.Seat, chats: artery.chat.MemoryChats, key: str)
         artery.ai.anthropic.Claude(artery.ai.anthropic.Config.new(key)), artery.diagnostics.Events.Silent,
         artery.chat.ChatStore.Over(chats), artery.http.Outlet = artery.server.Outlet.At(seat), Weather.Fixed,
     } {
-        provide { ChatsLive } { provide { Site } { seat.attend() } }
+        provide { ChatsController } { provide { Site } { seat.attend() } }
     }
 }
 

@@ -25,9 +25,9 @@ struct Page { @artery.Input(min: 1) page: u64 = 1 }
 @derive(artery.Controller)
 service Posts {
     /// The latest posts.
-    @artery.get(path: "/posts") fn index(query: Page) -> Vec<Post>
-    @artery.get(path: "/posts/:slug") fn show(params: PostSlug) -> Post fails { artery.Failure }
-    @artery.post(path: "/posts", status: 201) fn store(body: NewPost) -> Post fails { artery.Failure }
+    @artery.get(path: "/posts") fn list_posts(query: Page) -> Vec<Post>
+    @artery.get(path: "/posts/:slug") fn get_post(params: PostSlug) -> Post fails { artery.Failure }
+    @artery.post(path: "/posts", status: 201) fn create_post(body: NewPost) -> Post fails { artery.Failure }
 }
 ```
 
@@ -44,13 +44,13 @@ layer PostStoreMemory: PostStore {
     }
 }
 
-layer PostsLive: Posts needs { PostStore } {
-    fn index(query: Page) -> Vec<Post> { [Post { id: query.page, title: "Hello" }] }
-    fn show(params: PostSlug) -> Post fails { artery.Failure } {
+layer PostsController: Posts needs { PostStore } {
+    fn list_posts(query: Page) -> Vec<Post> { [Post { id: query.page, title: "Hello" }] }
+    fn get_post(params: PostSlug) -> Post fails { artery.Failure } {
         if params.slug == "gone" { fail artery.Failure.NotFound { message: "no such post" } }
         artery.or_broken { => PostStore.find(params.slug) }?
     }
-    fn store(body: NewPost) -> Post fails { artery.Failure } { Post { id: 2, title: body.title.clone() } }
+    fn create_post(body: NewPost) -> Post fails { artery.Failure } { Post { id: 2, title: body.title.clone() } }
 }
 ```
 
@@ -78,7 +78,7 @@ trace:
 
 ```blood
 provide { artery.context.Scope.With(context) } {
-    provide { PostsLive } { router.dispatch_with(request) { ctx => handle(ctx) } }
+    provide { PostsController } { router.dispatch_with(request) { ctx => handle(ctx) } }
 }
 ```
 
@@ -88,7 +88,7 @@ an argument or as another service. `examples/blog` does both.
 With more services, chain them:
 `Posts.handle(ctx) ?? Users.handle(ctx) ?? artery.not_found()`.
 `handle` gives `None` when the matched route is not one of its own. Route names are
-`posts.index`: the service's name in lower snake case, then the operation's.
+`posts.list_posts`: the service's name in lower snake case, then the operation's.
 
 ## Actions
 
@@ -136,7 +136,7 @@ struct PhotoFiles { photo: artery.http.Upload, others: Vec<artery.http.Upload> }
 @derive(artery.Controller)
 service Photos {
     @artery.post(path: "/photos", status: 201, max_file: 5000000, max_files: 4)
-    fn store(form: NewPhoto, files: PhotoFiles) -> str
+    fn add_photo(form: NewPhoto, files: PhotoFiles) -> str
 }
 ```
 

@@ -1,8 +1,8 @@
 # Getting started
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
-batteries included. Controllers, an ORM, an HTTP server, auth, sessions, payments, cache, locks, rate
-limits, feature flags, durable workflows, media, a CMS, agents and more: 49 modules
+batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
+cache, feature flags, durable workflows, media, a CMS, agents and more: 57 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -27,6 +27,28 @@ export PATH="$HOME/.blood/bin:$PATH"
 | Linux arm64 | glibc 2.27+, Clang 16+, an AWS Graviton2 or Raspberry Pi 5 CPU or newer |
 | Windows 10/11 x86-64 | Experimental — see the Windows bootstrap guide in the Blood repository |
 
+## Start an app
+
+```sh
+curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh
+artery new shop
+cd shop && blood run
+```
+
+The first line downloads Artery and builds its command, so it needs `git` and takes a minute.
+Open http://localhost:3333. The app has a controller with its model, sign up and sign in,
+API docs at `/docs`, a [dashboard](/docs/modules/telescope-ui/) at `/telescope`, and a folder
+for your pages. E-mails are printed in the terminal until you give it a mail server.
+
+Then grow it:
+
+```sh
+artery make:crud Post title:str body:str published:bool
+```
+
+That writes the model, its table, a controller with five routes and a test. The new routes are
+in `/docs` when you run it again. See [Command line](/docs/modules/cli/).
+
 ## Add Artery to a project
 
 For the whole framework, put this in your `package.blood`:
@@ -42,12 +64,16 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery", "artery.chat"], caps: [.Random] }
-        Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
-        Grant { via: ["artery", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
-        Grant { via: ["artery", "artery.orm", "sql"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.web"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.orm"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.orm", "sql"], caps: [.Clock] }
     ]
 }
 ```
@@ -58,7 +84,7 @@ Then download it:
 blood pkg lock
 ```
 
-Blood asks you to approve what a package may use. `Random` is for the three modules
+Blood asks you to approve what a package may use. `Random` is for the modules
 that generate keys, salts and tokens, and `Clock` is for the timestamps of the ORM.
 Artery asks for nothing else: no disk and no network.
 
@@ -88,9 +114,9 @@ blood test
 
 > **What 0.10.0 is.** The logic of each module, running in memory. The ORM, the
 > server, and config, flags, permissions, workflows and payments in SQL go further and use a
-> real database or port. The other modules have no database store yet, and there are no
-> Redis drivers and no dashboards. The drivers for Claude, OpenAI and Stripe have not talked to
-> the real services yet.
+> real database or port. Login and jobs keep theirs there too. The other modules have no database store yet, and there
+> are no Redis drivers. The drivers for Claude, OpenAI and Stripe, and the one that sends mail, have
+> not talked to the real services yet.
 > The server has no TLS. Each module page lists what is
 > left out. Expect breaking changes between versions.
 
@@ -115,14 +141,42 @@ struct NewPost { @artery.Input(trim: true, min: 3, max: 120) title: str }
 service Posts {
     /// Write a post.
     @artery.post(path: "/posts", status: 201)
-    fn store(body: NewPost) -> Post fails { artery.Failure }
+    fn create_post(body: NewPost) -> Post fails { artery.Failure }
+}
+
+layer PostsController: Posts needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    fn create_post(body: NewPost) -> Post fails { artery.Failure } {
+        Post.create(Post { title: body.title.clone() })?
+    }
 }
 ```
+
+The service lists the routes and the layer says what they do. `Post` is a model of the
+[ORM](/docs/modules/orm/): `Post.find_or_fail(id)?` answers 404 when there is none.
 
 The name of a parameter says where it comes from: `params`, `query`, `body`, `headers` or
 `cookies`. A request that is wrong answers 422 with everything wrong with it. From the same
 services, `artery.Docs` serves [OpenAPI](/docs/modules/openapi/) documentation at
 `/docs`. `examples/blog` is a whole API written this way.
+
+## Let people sign in
+
+[Login](/docs/modules/login/) has sign up, e-mail confirmation, sign in and forgotten passwords,
+as routes under `/auth`. In a controller, `artery.login.require(ctx)?` is who is signed in, or 401.
+[Login in SQL](/docs/modules/login-sql/) keeps the accounts, and
+[Mail over SMTP](/docs/modules/mail-smtp/) sends the e-mails.
+
+## Receive files and answer other sites
+
+A `files` parameter takes uploads, checked for size before your code runs. `artery.server.Folder`
+serves a folder. [CORS and CSRF](/docs/modules/web/) says which other sites may read your
+answers, and stops them from acting as your visitors.
+
+## Work after the answer
+
+[Jobs](/docs/modules/queue/) are saved in your database, in the same transaction as your data, and
+run by workers. One that fails is tried again; `kill -9` loses none.
+[Jobs in SQL](/docs/modules/queue-sql/) has the workers.
 
 ## Run a server
 
@@ -167,7 +221,7 @@ Telescope, and they answer over REST, GraphQL and MCP with one set of permission
 transactions. It comes with the framework; add the database driver you want.
 `examples/blog` is a small API built with it.
 
-Six modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
+Eight modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
 to add its tables to yours, and several processes may share the database:
 
 | Module | What stays |
@@ -177,6 +231,8 @@ to add its tables to yours, and several processes may share the database:
 | [Permissions in SQL](/docs/modules/authz-sql/) | Roles and permissions, checked with one query |
 | [Flags in SQL](/docs/modules/flags-sql/) | Every version of your feature flags, and who changed what |
 | [Config in SQL](/docs/modules/config-sql/) | Every version of your configuration, secrets encrypted |
+| [Login in SQL](/docs/modules/login-sql/) | Accounts and sessions |
+| [Jobs in SQL](/docs/modules/queue-sql/) | Work to do, and what failed |
 | [Chat in SQL](/docs/modules/chat-sql/) | Conversations with a model, and the actions they wait for |
 
 `examples/orders` puts three of them in one file, and its script kills a worker in the middle
@@ -213,11 +269,12 @@ blood test
 ```text
 workspace.blood       Workspace { members: ["packages/*"] }
 packages/             one Blood package per module
-  artery/               artery (every module in one package)
+  artery/               artery (controllers and inputs)
+  artery-all/           artery.all (every module in one package)
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   49 modules in total
+  ...                   57 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

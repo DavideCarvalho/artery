@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-51 modules, written in Blood, released together and made to work together.
+57 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)

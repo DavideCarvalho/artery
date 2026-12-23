@@ -175,11 +175,11 @@ struct Hello { message: str }
 service Home {
     /// For who is signed in.
     @artery.get(path: "/")
-    fn index(ctx: artery.http.HttpContext) -> Hello fails { artery.Failure }
+    fn greet(ctx: artery.http.HttpContext) -> Hello fails { artery.Failure }
 }
 
-layer HomeLive: Home needs { artery.login.Login } {
-    fn index(ctx: artery.http.HttpContext) -> Hello fails { artery.Failure } {
+layer HomeController: Home needs { artery.login.Login } {
+    fn greet(ctx: artery.http.HttpContext) -> Hello fails { artery.Failure } {
         let user = artery.login.require(ctx)?
         Hello { message: "hello ${user.email}" }
     }
@@ -233,7 +233,7 @@ fn attend(seat: artery.server.Seat, database: str, origin: str, hashing: std.syn
     provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true }), artery.diagnostics.Events.Silent } {
         provide { artery.login.sql.SqlLogins, Printed } {
             provide { artery.login.Login.With(artery.login.Config.new(origin), hashing) } {
-                provide { artery.login.Accounts.Live, HomeLive } {
+                provide { artery.login.Accounts.Live, HomeController } {
                     provide { App } { seat.attend() }
                 }
             }

@@ -19,14 +19,16 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery", "artery.chat"], caps: [.Random] }
-        Grant { via: ["artery", "artery.login"], caps: [.Random] }
-        Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
-        Grant { via: ["artery", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery", "artery.web"], caps: [.Random] }
-        Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
-        Grant { via: ["artery", "artery.orm", "sql"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.web"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.orm"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.orm", "sql"], caps: [.Clock] }
     ]
 }
 ```

@@ -14,28 +14,23 @@ struct NewPost { title: str }
 @derive(artery.graphql.Service)
 service Blog {
     /// The newest posts.
-    @artery.graphql.query fn posts(first: Option<i32>) -> Vec<Post>
-    @artery.graphql.mutation(roles: "editor") fn create_post(input: NewPost) -> Post fails { artery.graphql.Failure }
-    @artery.graphql.field fn post_author(posts: Vec<Post>) -> Vec<Person>
+    @artery.graphql.query fn posts() -> Vec<Post> fails { artery.Failure }
+    @artery.graphql.mutation(roles: "editor") fn create_post(input: NewPost) -> Post fails { artery.Failure }
+    @artery.graphql.field fn post_author(posts: Vec<Post>) -> Vec<Person> fails { artery.Failure }
 }
 ```
 
 Implement the service with a layer, as any other, and put it next to your controllers:
 
 ```blood
-let router = artery.router([Users.endpoints(), artery.graphql.endpoints()])?
+let router = artery.router([Users.endpoints(), Blog.endpoints()])?
 
-router.dispatch_with(request) { ctx =>
-    Users.handle(ctx)
-        ?? artery.graphql.handle(ctx, Blog.graphql()) { op, input => try Blog.resolve(op, input) }
-        ?? artery.not_found()
-}
+router.dispatch_with(request) { ctx => Users.handle(ctx) ?? Blog.handle(ctx) ?? artery.not_found() }
 ```
 
-It answers `POST /graphql`. `handle_as` takes the `Viewer` your app signed in. Only a body that
+It answers `POST /graphql`. `Blog.handle_as(ctx, viewer)` takes the `Viewer` your app signed in. Only a body that
 says it is `application/json` is answered, so a form on another site cannot act for a person.
-A larger API is worth making once: keep `Blog.graphql()` in the state of your layer. Without HTTP,
-or for other limits, use `Api.execute`.
+Without HTTP, or for other limits, use `Blog.graphql()`, `Blog.resolve` and `Api.execute`.
 
 `examples/blog` serves one over HTTP with the ORM behind it.
 
@@ -87,8 +82,9 @@ one that lives longer: it knows nothing of permissions or of changes made elsewh
 
 ## Failures and permissions
 
-An operation may fail only with `Failure { message, code }`. Its text goes to the client, and
-the derive refuses every other failure, so an internal error cannot leak by accident: decide
+An operation fails with `artery.Failure`, as in a controller, so `Post.find_or_fail(id)?` works
+here too: `NotFound` becomes the code `NOT_FOUND`. For a code of your own, fail with
+`artery.graphql.Failure { message, code }` instead. The text goes to the client, and the derive refuses every other failure, so an internal error cannot leak by accident: decide
 what the client may hear where you know it.
 
 `authorized: true` needs a `Viewer` with an `id`, and `roles: "editor, admin"` one of the roles.
@@ -198,4 +194,4 @@ blood lint packages/artery-graphql
 
 ## Module layout
 
-Package `artery-graphql` (implementation in `api.blood`, `ast.blood`, `coerce.blood`, `derive.blood`, `errors.blood`, `execute.blood`, `handle.blood`, `introspection.blood`, `lexer.blood`, `loader.blood`, `meta.blood`, `overlap.blood`, `parser.blood`, `playground.blood`, `schema.blood`, `schema_validate.blood`, `sdl.blood`, `types.blood`, `validate.blood`; tests in `attack_tests.blood`, `coerce_tests.blood`, `derive_tests.blood`, `errors_tests.blood`, `execute_tests.blood`, `fixtures_tests.blood`, `fuzz_tests.blood`, `handle_tests.blood`, `introspection_tests.blood`, `loader_tests.blood`, `parser_tests.blood`, `playground_tests.blood`, `readme_tests.blood`, `schema_tests.blood`, `sdl_tests.blood`, `validate_tests.blood`).
+Package `artery-graphql` (implementation in `.blood`, `api.blood`, `ast.blood`, `coerce.blood`, `derive.blood`, `errors.blood`, `execute.blood`, `handle.blood`, `introspection.blood`, `lexer.blood`, `loader.blood`, `meta.blood`, `overlap.blood`, `parser.blood`, `playground.blood`, `schema.blood`, `schema_validate.blood`, `sdl.blood`, `types.blood`, `validate.blood`; tests in `attack_tests.blood`, `coerce_tests.blood`, `derive_tests.blood`, `errors_tests.blood`, `execute_tests.blood`, `fixtures_tests.blood`, `fuzz_tests.blood`, `handle_tests.blood`, `introspection_tests.blood`, `loader_tests.blood`, `parser_tests.blood`, `playground_tests.blood`, `readme_tests.blood`, `schema_tests.blood`, `sdl_tests.blood`, `validate_tests.blood`).

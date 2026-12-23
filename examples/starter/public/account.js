@@ -1,0 +1,19 @@
+// Sends each form as JSON. A link from an e-mail brings its token after the `#`.
+const token = new URLSearchParams(location.hash.slice(1)).get("token");
+const status = document.querySelector("[role=status]");
+
+for (const form of document.querySelectorAll("form[data-post]")) {
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = Object.fromEntries(new FormData(form));
+    if (token) body.token = token;
+    const answer = await fetch(form.dataset.post, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const said = await answer.json();
+    if (answer.ok && form.dataset.then) location.assign(form.dataset.then);
+    else status.textContent = said.message ?? said.errors.map((e) => `${e.field ?? ""} ${e.message}`).join(". ");
+  });
+}

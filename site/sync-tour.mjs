@@ -18,10 +18,15 @@ function dedent(text) {
 }
 
 // Code between `// tour:begin <name>` and `// tour:end`. A block can have several names,
-// separated by commas, and a name several blocks.
+// separated by commas, and a name several blocks. `<name>/<tab>` puts a block in a tab:
+// the code of such a name is a list of `{ tab, code }`.
 const blocks = new Map()
 for (const m of source.matchAll(/^ *\/\/ tour:begin (.+)\n([\s\S]*?)^ *\/\/ tour:end/gm)) {
-  for (const name of m[1].split(',').map((n) => n.trim())) blocks.set(name, [blocks.get(name), dedent(m[2])].filter(Boolean).join('\n\n'))
+  for (const name of m[1].split(',').map((n) => n.trim())) {
+    const [key, tab] = name.split('/')
+    if (tab) blocks.set(key, [...(blocks.get(key) ?? []), { tab, code: dedent(m[2]) }])
+    else blocks.set(key, [blocks.get(key), dedent(m[2])].filter(Boolean).join('\n\n'))
+  }
 }
 
 const output = execFileSync('blood', ['run', 'artery.examples.tour.main'], { cwd: repo, encoding: 'utf8' })

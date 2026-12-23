@@ -45,7 +45,7 @@ service Photos {
     @artery.post(path: "/photos", max_file: 5000000) fn upload(form: NewPhoto, files: PhotoFiles) -> str
 }
 
-layer PhotosLive: Photos needs { std.sys.Random } {
+layer PhotosController: Photos needs { std.sys.Random } {
     fn page(request: artery.http.HttpContext) -> artery.http.HttpResponse {
         let token = artery.web.form_token(request.request)
         let html = "<form method=post action=/photos enctype=multipart/form-data>${token.input()}<input name=title><input type=file name=photo><button>Send</button></form>"
@@ -80,7 +80,7 @@ layer Site: artery.server.Site needs { Photos, std.sys.Fs, artery.http.Outlet, a
 
 pub fn main() needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     provide { artery.http.Outlet.Whole, artery.diagnostics.Events.Silent } {
-        provide { PhotosLive, Site } {
+        provide { PhotosController, Site } {
             artery.server.serve(3000, artery.server.Options { max_body: 6_000_000 }) { _ => () }?
         }
     }

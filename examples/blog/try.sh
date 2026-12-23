@@ -120,7 +120,7 @@ expect "its author does" 200 "$(status "${ada[@]}" "$url/posts/not-yet")"
 # Documentation
 has "the docs page opens" 'api-reference' "$(req "$url/docs")"
 document=$(req "$url/openapi.json")
-has "every route is described" '"operationId":"posts.comment"' "$document"
+has "every route is described" '"operationId":"posts.add_comment"' "$document"
 has "with its rules" '"maxLength":120' "$document"
 has "and what it needs" '"security":[{"token":[]}]' "$document"
 

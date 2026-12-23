@@ -18,11 +18,12 @@ Package {
     ]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery", "artery.chat"], caps: [.Random] }
-        Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
-        Grant { via: ["artery", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.web"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.orm"], caps: [.Clock] }
     ]
 }
 ```
@@ -237,4 +238,4 @@ They use a database, so they need the native engine.
 
 ## Module layout
 
-Package `artery-orm` (implementation in `aggregates.blood`, `belongs_to.blood`, `bulk.blood`, `changes.blood`, `factory.blood`, `fake.blood`, `has_one.blood`, `many.blood`, `many_to_many.blood`, `model.blood`, `paginate.blood`, `persist.blood`, `preload.blood`, `query.blood`, `related.blood`, `relations.blood`, `schema.blood`, `seeder.blood`, `through.blood`, `transaction.blood`, `trash.blood`, `upsert.blood`; tests in `aggregates_tests.blood`, `bulk_tests.blood`, `changes_tests.blood`, `core_tests.blood`, `factory_tests.blood`, `fake_tests.blood`, `integration_tests.blood`, `many_tests.blood`, `models_tests.blood`, `paginate_tests.blood`, `preload_tests.blood`, `relations_belongs_to_tests.blood`, `relations_has_one_tests.blood`, `relations_many_to_many_tests.blood`, `relations_related_tests.blood`, `relations_through_tests.blood`, `schema_tests.blood`, `seeder_tests.blood`, `transaction_tests.blood`, `trash_tests.blood`, `upsert_tests.blood`).
+Package `artery-orm` (implementation in `aggregates.blood`, `belongs_to.blood`, `bulk.blood`, `changes.blood`, `derive.blood`, `factory.blood`, `fake.blood`, `has_one.blood`, `many.blood`, `many_to_many.blood`, `model.blood`, `paginate.blood`, `persist.blood`, `preload.blood`, `query.blood`, `records.blood`, `related.blood`, `relations.blood`, `schema.blood`, `seeder.blood`, `through.blood`, `transaction.blood`, `trash.blood`, `upsert.blood`; tests in `aggregates_tests.blood`, `bulk_tests.blood`, `changes_tests.blood`, `core_tests.blood`, `factory_tests.blood`, `fake_tests.blood`, `integration_tests.blood`, `many_tests.blood`, `models_tests.blood`, `paginate_tests.blood`, `preload_tests.blood`, `relations_belongs_to_tests.blood`, `relations_has_one_tests.blood`, `relations_many_to_many_tests.blood`, `relations_related_tests.blood`, `relations_through_tests.blood`, `schema_tests.blood`, `seeder_tests.blood`, `transaction_tests.blood`, `trash_tests.blood`, `upsert_tests.blood`).

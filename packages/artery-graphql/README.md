@@ -20,9 +20,9 @@ struct NewPost { title: str }
 @derive(artery.graphql.Service)
 service Blog {
     /// The newest posts.
-    @artery.graphql.query fn posts(first: Option<i32>) -> Vec<Post>
-    @artery.graphql.mutation(roles: "editor") fn create_post(input: NewPost) -> Post fails { artery.graphql.Failure }
-    @artery.graphql.field fn post_author(posts: Vec<Post>) -> Vec<Person>
+    @artery.graphql.query fn posts() -> Vec<Post> fails { artery.Failure }
+    @artery.graphql.mutation(roles: "editor") fn create_post(input: NewPost) -> Post fails { artery.Failure }
+    @artery.graphql.field fn post_author(posts: Vec<Post>) -> Vec<Person> fails { artery.Failure }
 }
 ```
 
@@ -88,8 +88,9 @@ one that lives longer: it knows nothing of permissions or of changes made elsewh
 
 ## Failures and permissions
 
-An operation may fail only with `Failure { message, code }`. Its text goes to the client, and
-the derive refuses every other failure, so an internal error cannot leak by accident: decide
+An operation fails with `artery.Failure`, as in a controller, so `Post.find_or_fail(id)?` works
+here too: `NotFound` becomes the code `NOT_FOUND`. For a code of your own, fail with
+`artery.graphql.Failure { message, code }` instead. The text goes to the client, and the derive refuses every other failure, so an internal error cannot leak by accident: decide
 what the client may hear where you know it.
 
 `authorized: true` needs a `Viewer` with an `id`, and `roles: "editor, admin"` one of the roles.
