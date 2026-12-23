@@ -1,7 +1,7 @@
 # Artery
 
 **Artery is the framework for [Blood](https://blood-lang.org).** Built in, not
-bolted on: 26 modules — cache, locks, rate limits, sessions, HTTP, Inertia, feature
+bolted on: 27 modules — cache, locks, rate limits, sessions, HTTP, Inertia, feature
 flags, authorization, configuration, resilience, durable workflows, payments,
 media, CMS, collaboration, agents, Sail and the Telescope observability stack —
 all written natively in Blood and all sharing one event bus.
@@ -31,7 +31,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.1.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.2.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see
@@ -44,6 +44,7 @@ workspace.blood              Workspace { members: ["packages/*"] }
 PORTING.md                   Playbook + Blood 0.0.19 rules and pitfalls
 packages/
   artery/                    artery                     every module in one package
+  artery-app/                artery.app                 one configuration that links the modules
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits
@@ -104,6 +105,7 @@ which includes every test that records events.
 
 | Module | Package | Tests (native) | VM | Lint | Deliberately left out (see README) |
 | --- | --- | --- | --- | --- | --- |
+| App | `artery.app` | 14 | 0, 14 refused | 0 | tenant and control-plane layers (need a network) |
 | Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
@@ -125,12 +127,12 @@ which includes every test that records events.
 | Crypto | `artery.crypto` | 55 | 51, 4 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 42 | 38, 4 refused | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
-| Payments | `artery.payments` | 71 | 63, 8 refused | 0 | vendor drivers (HTTP), persistence, IoC |
+| Payments | `artery.payments` | 75 | 66, 9 refused | 0 | vendor drivers (HTTP), persistence, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Agent | `artery.agent` | 77 | 73, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| **Total** | **26 modules** | **1,191** | **996, 195 refused** | **0** | |
+| **Total** | **27 modules** | **1,209** | **999, 210 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
@@ -139,7 +141,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 26 built-in modules.
+is, the event bus, and a reference page for each of the 27 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md

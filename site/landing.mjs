@@ -1,6 +1,6 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.1.0 --name artery.lock --path packages/artery-lock'
+const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.2.0 --name artery.lock --path packages/artery-lock'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {

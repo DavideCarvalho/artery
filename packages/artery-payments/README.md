@@ -5,14 +5,14 @@ money arithmetic, billing domain records, an in-memory billing store, a provider
 contract with a deterministic fake gateway, managed subscription lifecycles, metered billing and
 Standard Webhooks signature verification.
 
-Package: `artery.payments` (`0.1.0`). Namespace: `artery.payments`. No external Blood dependencies
+Package: `artery.payments` (`0.2.0`). Namespace: `artery.payments`. No external Blood dependencies
 beyond `std` (time formatting, crypto HMAC-SHA256, hex/base64 encoding).
 
 ## Files
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | Package manifest (`name: "artery.payments"`, `version: "0.1.0"`). |
+| `package.blood` | Package manifest (`name: "artery.payments"`, `version: "0.2.0"`). |
 | `money.blood` | `Money`, `MoneyError`, ISO 4217 exponent table, decimal format/parse, arithmetic, comparisons, allocation. |
 | `domain.blood` | Errors, statuses, payment methods, domain records, inputs, `SubscriptionsConfig`, `BillingStore`. |
 | `period.blood` | `DAY_MS`, retry backoff table, UTC date formatting, cycle period arithmetic, cycle idempotency key. |
@@ -105,7 +105,7 @@ fn supported_methods(d: Self) -> Vec<str>
 fn capabilities(d: Self) -> DriverCapabilities
 fn create_customer(mut d: Self, input: CreateCustomerInput, now_ms: u64) -> Customer fails { PaymentError }
 fn find_customer(d: Self, customer_id: str) -> Option<Customer>
-fn charge(mut d: Self, req: ChargeRequest, now_ms: u64) -> Payment
+fn charge(mut d: Self, req: ChargeRequest, now_ms: u64) -> Payment fails { PaymentError }
 fn find_payment(d: Self, gateway_id: str) -> Option<Payment>
 fn refund(mut d: Self, payment_gateway_id: str, amount: Option<i64>, idempotency_key: Option<str>, now_ms: u64) -> Refund fails { PaymentError }
 fn create_subscription(mut d: Self, req: SubscriptionRequest, now_ms: u64) -> Subscription fails { PaymentError }
@@ -258,6 +258,22 @@ mirrors `verifyStandardWebhookSignature` and the Standard Webhooks scheme:
 Test vectors in `webhook_tests.blood` are independently derived (Python HMAC) for base64 and raw
 keys, rotated signature lists, tampering, tolerance boundaries and malformed headers.
 
+## When the gateway does not answer
+
+A driver fails `Unavailable` when it cannot tell what happened: the charge may or
+may not have gone through. That is different from a decline, which is a `Failed`
+payment.
+
+- `charge` and `refund` fail `Unavailable` and store nothing. Repeat them with the
+  same idempotency key.
+- `create_subscription` fails `Unavailable` and forgets the subscription, so
+  repeating it the same day uses the same key.
+- A renewal comes back as `RenewalResult.Unavailable`. The subscription stays
+  active and due, no failure is counted, and the next pass repeats the charge.
+
+`artery.app` can do the repeating for you. In tests, `MemoryDriver.outages` and
+`lose_answers` simulate both cases.
+
 ## Events
 
 Published through `artery.diagnostics.Events` under the module name `payments`. Functions that emit
@@ -269,6 +285,7 @@ declare `needs { artery.diagnostics.Events }`; `Events.Silent` drops everything.
 | `charge_failed` | The driver answered `Failed` in the same places, including a declined first charge that makes `create_subscription` fail `Declined`. | same as `charged` |
 | `refunded` | `refund` got a refund the store did not have yet, unless its status is `failed`. | `refund_id`, `payment_id`, `provider`, `amount`, `currency`, `status` |
 | `renewed` | `renew_due` opened a new period. | `subscription_id`, `provider`, `payment_id`, `amount`, `currency`, `period_end_ms` |
+| `unavailable` | The gateway did not answer | `provider`, `operation` (`charge`, `refund`, `subscription` or `renewal`). A renewal also has `subscription_id`, `amount` and `currency` |
 | `past_due` | Each declined renewal attempt in `renew_due`; `failure_count` is 1 on entering grace. | `subscription_id`, `provider`, `payment_id`, `amount`, `currency`, `next_attempt_at_ms`, `failure_count` |
 | `canceled` | `cancel` was accepted, and again when `renew_due` closes a scheduled cancellation. `status` tells them apart (`active` while scheduled). Repeating a cancellation is silent. | `subscription_id`, `provider`, `status`, `at_period_end` |
 

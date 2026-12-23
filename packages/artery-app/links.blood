@@ -1,0 +1,252 @@
+namespace artery.app
+
+// ---------------------------------------------------------------- agent + authz
+
+/// The reference an agent run carries for a user: `<kind>:<id>`.
+pub fn actor_ref(user: artery.authz.SubjectRef) -> str {
+    "${user.kind}:${user.id}"
+}
+
+fn may_use<St: artery.authz.PermissionStore, P: artery.authz.DecisionProvider>(
+    mut authz: artery.authz.AuthzService<St, P>,
+    user: artery.authz.SubjectRef,
+    tool: str,
+    options: artery.authz.CheckOptions,
+) -> bool needs { artery.diagnostics.Events, App } {
+    authz.can(.Some(user.clone()), App.tool_permission(tool), options)
+}
+
+/// `artery.agent.run_agent` on behalf of a user. The model is offered, and may
+/// call, only the tools the user has permission for. The rest of `policy` still
+/// applies on top: this can take tools away, never give them back.
+///
+/// `options` carries the tenant and the time. The run's actor and tenant are set
+/// from `user` and `options`, whatever `config` says.
+pub fn run_agent_as<M: artery.agent.ModelProvider, St: artery.authz.PermissionStore, P: artery.authz.DecisionProvider>(
+    mut model: M,
+    registry: artery.agent.ToolRegistry,
+    exec: (artery.agent.ToolRequest) -> Result<str, str>,
+    mut proposals: artery.agent.ProposalBook,
+    user_text: str,
+    config: artery.agent.LoopConfig,
+    policy: artery.agent.Policy,
+    mut authz: artery.authz.AuthzService<St, P>,
+    user: artery.authz.SubjectRef,
+    options: artery.authz.CheckOptions,
+) -> artery.agent.AgentRunResult needs { artery.diagnostics.Events, App } fails { artery.agent.AgentError } {
+    let denied = policy.deny_tools.clone()
+    for def in registry.all() {
+        if !may_use(mut authz, user, def.name, options) {
+            denied.push(def.name.clone())
+        }
+    }
+    let run = artery.agent.LoopConfig { actor_id: actor_ref(user), tenant_ref: options.tenant.clone(), ..config.clone() }
+    artery.agent.run_agent(
+        mut model,
+        registry,
+        exec,
+        mut proposals,
+        user_text,
+        run,
+        policy.with_deny_tools(denied),
+        options.now_ms,
+    )?
+}
+
+/// Execute an approved proposal, checking the permission again: approval can come
+/// long after the run, and the user may have lost it since.
+///
+/// `user` must be the one the run was for, in the same tenant. Fails `Forbidden`
+/// otherwise, and when the permission is gone. The proposal then stays approved.
+pub fn execute_proposal_as<St: artery.authz.PermissionStore, P: artery.authz.DecisionProvider>(
+    mut proposals: artery.agent.ProposalBook,
+    id: str,
+    registry: artery.agent.ToolRegistry,
+    exec: (artery.agent.ToolRequest) -> Result<str, str>,
+    mut authz: artery.authz.AuthzService<St, P>,
+    user: artery.authz.SubjectRef,
+    options: artery.authz.CheckOptions,
+) -> artery.agent.Outcome needs { artery.diagnostics.Events, App } fails { artery.agent.AgentError } {
+    let .Some(proposal) = proposals.get(id) else {
+        fail artery.agent.AgentError.NotFound
+    }
+    let same_user = proposal.actor_ref == actor_ref(user) && proposal.tenant_ref == options.tenant
+    if !same_user || !may_use(mut authz, user, proposal.tool_name, options) {
+        artery.diagnostics.emit("agent", "tool_denied", .Some(options.now_ms)) { => [
+            artery.diagnostics.text("tool", proposal.tool_name),
+            artery.diagnostics.text("reason", "permission"),
+            artery.diagnostics.text("proposal_id", proposal.id),
+        ] }
+        fail artery.agent.AgentError.Forbidden
+    }
+    proposals.execute(id, registry, exec, options.now_ms)?
+}
+
+// ------------------------------------------------------- payments + resilience
+
+/// Why a guarded payment call was refused before reaching the gateway.
+@derive(Copy, Eq, Show)
+pub enum GuardError {
+    /// Repeating a payment without an idempotency key could charge twice.
+    MissingIdempotencyKey
+}
+
+fn require_key(key: Option<str>) -> () fails { GuardError } {
+    if (key ?? "").is_empty() {
+        fail GuardError.MissingIdempotencyKey
+    }
+}
+
+/// Run one gateway call through the app's payments policy. Only `Unavailable`
+/// counts as a failure to repeat or to open the breaker: a refusal is an answer.
+fn guarded<T>(
+    mut calls: artery.resilience.State,
+    clock: () -> u64,
+    wait: u64 -> (),
+    call: () -> Result<T, artery.payments.PaymentError>,
+) -> T needs { artery.diagnostics.Events, App } fails { artery.payments.PaymentError } {
+    let outcome: Option<Result<T, artery.payments.PaymentError>> = try artery.resilience.execute<Result<T, artery.payments.PaymentError>, artery.payments.PaymentError>(
+        App.payments_policy(),
+        mut calls,
+        clock,
+        { => match call() {
+            .Ok(value) => .Ok(.Ok(value))
+            .Err(e) => if e is .Unavailable { .Err(e) } else { .Ok(.Err(e)) }
+        } },
+        { event => if event.kind is .Retry { wait(event.delay_ms) } },
+    )
+    match outcome {
+        .Some(.Ok(value)) => value
+        .Some(.Err(e)) => fail e
+        .None => fail artery.payments.PaymentError.Unavailable
+    }
+}
+
+/// `PaymentsManager.charge` through the app's payments policy.
+///
+/// When the gateway does not answer, the call is repeated as the policy says, with
+/// the same idempotency key, which is required. `wait` is called with the delay
+/// before each repeat: sleep there. When every attempt fails, or the breaker is
+/// open, it fails `Unavailable`. A declined charge is not repeated.
+///
+/// Keep `calls` for the life of the program: the breaker's memory is in it.
+pub fn charge<D: artery.payments.PaymentsDriver + Clone>(
+    mut payments: artery.payments.PaymentsManager<D>,
+    customer_id: str,
+    money: artery.payments.Money,
+    options: artery.payments.ChargeOptions,
+    mut calls: artery.resilience.State,
+    clock: () -> u64,
+    wait: u64 -> (),
+) -> artery.payments.Payment needs { artery.diagnostics.Events, App } fails { artery.payments.PaymentError, GuardError } {
+    require_key(options.idempotency_key)?
+    let now_ms = clock()
+    guarded(mut calls, clock, wait, { => try payments.charge(customer_id, money, options, now_ms) })?
+}
+
+/// `PaymentsManager.refund` through the app's payments policy, as in `charge`.
+pub fn refund<D: artery.payments.PaymentsDriver + Clone>(
+    mut payments: artery.payments.PaymentsManager<D>,
+    payment_id: str,
+    amount: Option<artery.payments.Money>,
+    idempotency_key: str,
+    mut calls: artery.resilience.State,
+    clock: () -> u64,
+    wait: u64 -> (),
+) -> artery.payments.Refund needs { artery.diagnostics.Events, App } fails { artery.payments.PaymentError, GuardError } {
+    require_key(.Some(idempotency_key.clone()))?
+    let now_ms = clock()
+    guarded(mut calls, clock, wait, { => try payments.refund(payment_id, amount, .Some(idempotency_key.clone()), now_ms) })?
+}
+
+// ------------------------------------------------------- flags, config + cache
+
+/// Why a ruleset could not be used.
+@derive(Eq, Show)
+pub enum RulesetError {
+    /// `load` had nothing.
+    NotFound
+    NotJson
+    /// The ruleset decoded, but breaks its own rules.
+    Invalid { issues: Vec<artery.flags.RulesetIssue> }
+}
+
+fn read_ruleset(text: str) -> artery.flags.Ruleset fails { RulesetError } {
+    let ruleset = try {
+        std.json.decode<artery.flags.Ruleset>(text)?
+    } catch {
+        std.json.Bad { .. } => fail RulesetError.NotJson
+    }
+    let issues = artery.flags.validate_ruleset(ruleset)
+    if !issues.is_empty() {
+        fail RulesetError.Invalid { issues }
+    }
+    ruleset
+}
+
+/// The flag ruleset called `name`, from the cache or from `load`, which returns
+/// its JSON. A ruleset that does not decode or validate is never cached.
+pub fn ruleset(name: str, now_ms: u64, load: () -> Option<str>) -> artery.flags.Ruleset
+    needs { App } fails { RulesetError } {
+    let ttl_ms = App.flags_ttl_ms()
+    let key = "flags:$name"
+    if ttl_ms > 0 && App.cache_get(key, now_ms) is .Some(text) {
+        return read_ruleset(text)?
+    }
+    let .Some(text) = load() else {
+        fail RulesetError.NotFound
+    }
+    let loaded = read_ruleset(text)?
+    if ttl_ms > 0 {
+        App.cache_put(key, text, ttl_ms, "flags", now_ms)
+    }
+    loaded
+}
+
+/// Forget cached rulesets, so the next read loads them. Call it when flags change.
+pub fn forget_rulesets(now_ms: u64) -> u64 needs { App } {
+    App.cache_drop("flags", now_ms)
+}
+
+fn public_values(config: artery.config.ResolvedConfig) -> Map<str, artery.config.ConfigValue> {
+    let out: Map<str, artery.config.ConfigValue> = Map.new()
+    for key in config.entries.keys_view() {
+        let .Some(entry) = config.entries.get_view(key) else { continue }
+        if entry.secret || entry.vault.is_some() || entry.sealed_to.is_some() {
+            continue
+        }
+        if entry.value is .Some(value) {
+            out.insert(key.clone(), value.clone())
+        }
+    }
+    out
+}
+
+/// The non-secret values of a config scope, from the cache or from `load`.
+///
+/// Secrets, vault references and sealed values are left out of the result, not
+/// only of the cache, so the answer is the same whether it was cached or not. Read
+/// those from the config store.
+pub fn config_values(scope: artery.config.ConfigScope, now_ms: u64, load: () -> Option<artery.config.ResolvedConfig>) -> Option<Map<str, artery.config.ConfigValue>>
+    needs { App } {
+    let ttl_ms = App.config_ttl_ms()
+    let key = "config:${scope.app}:${scope.environment}:${scope.label}"
+    if ttl_ms > 0 && App.cache_get(key, now_ms) is .Some(text) {
+        if artery.config.parse_config_value(text, false) is .Object(values) {
+            return .Some(values.clone())
+        }
+    }
+    let .Some(resolved) = load() else {
+        return .None
+    }
+    let values = public_values(resolved)
+    if ttl_ms > 0 {
+        App.cache_put(key, artery.config.canonical_json(.Object(values.clone())), ttl_ms, "config", now_ms)
+    }
+    .Some(values)
+}
+
+/// Forget cached config values. Call it after a write or a rollback.
+pub fn forget_config(now_ms: u64) -> u64 needs { App } {
+    App.cache_drop("config", now_ms)
+}

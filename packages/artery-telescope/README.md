@@ -11,7 +11,7 @@ RNG state or caller-supplied).
 
 ## Files
 
-- `package.blood` — package manifest (`artery.telescope`, `0.1.0`).
+- `package.blood` — package manifest (`artery.telescope`, `0.2.0`).
 - `json.blood` — small owned JSON DOM, strict parser, lossy parser, encoder and
   builders used for entry `content`.
 - `store.blood` — `Entry`, `RecordInput`, `EntryFilter`, `MemoryStore`,
@@ -296,8 +296,6 @@ Entry content and tags are never published. An entry older than everything in a
 full store is evicted as it is recorded and publishes nothing.
 
 ## Recording what modules publish
-
-> **After 0.1.0.** On `main`, and in the next version.
 
 `Recorder.Memory` records every event published inside the block:
 
