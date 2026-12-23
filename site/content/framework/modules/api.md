@@ -107,4 +107,4 @@ blood test packages/artery-api
 
 ## Module layout
 
-Package `artery-api` (implementation in `graphql.blood`, `rest.blood`; tests in `api_tests.blood`, `authz_tests.blood`, `config_tests.blood`, `crypto_tests.blood`, `durable_tests.blood`, `flags_tests.blood`, `media_tests.blood`, `openapi_tests.blood`, `payments_tests.blood`, `telescope_tests.blood`, `together_tests.blood`).
+Package `artery-api` (implementation in `graphql.blood`, `rest.blood`; tests in `api_tests.blood`, `authz_tests.blood`, `config_tests.blood`, `crypto_tests.blood`, `derived_tests.blood`, `durable_tests.blood`, `flags_tests.blood`, `media_tests.blood`, `openapi_tests.blood`, `payments_tests.blood`, `telescope_tests.blood`, `together_tests.blood`).

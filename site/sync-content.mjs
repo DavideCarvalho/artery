@@ -21,7 +21,7 @@ const modules = [
   { id: 'orm',       folder: 'artery-orm',             title: 'ORM',              group: 'Server & storage',      ns: 'artery.orm',             blurb: 'Models, relations, pagination and transactions on SQL.' },
   { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Server & storage',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
   { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in SQL',    group: 'Server & storage',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
-  { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in SQL',   group: 'Server & storage',      ns: 'artery.durable.sql',     blurb: 'Workflows that continue after a crash, shared by many workers.' },
+  { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in SQL',   group: 'Server & storage',      ns: 'artery.durable.sql',     blurb: 'Workflows that survive a crash, with API and workers apart.' },
   { id: 'payments-sql', folder: 'artery-payments-sql', title: 'Payments in SQL',  group: 'Server & storage',      ns: 'artery.payments.sql',    blurb: 'Charges and refunds that a crash neither repeats nor forgets.' },
   { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Permissions in SQL', group: 'Server & storage',    ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
   { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in SQL',     group: 'Server & storage',      ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
@@ -67,7 +67,9 @@ const modules = [
   { id: 'collaboration', folder: 'artery-collaboration', title: 'Collaboration',  group: 'Realtime',              ns: 'artery.collaboration',   blurb: 'Documents, access rules, versions, comments and presence.' },
   // Agent
   { id: 'mcp',       folder: 'artery-mcp',             title: 'MCP',              group: 'AI',                    ns: 'artery.mcp',             blurb: 'Tools for agents, and a server that speaks the Model Context Protocol.' },
-  { id: 'ai',        folder: 'artery-ai',              title: 'AI',               group: 'AI',                    ns: 'artery.ai',              blurb: 'Messages, the model as a service, structured output and history.' },
+  { id: 'ai',        folder: 'artery-ai',              title: 'AI',               group: 'AI',                    ns: 'artery.ai',              blurb: 'Text, streams and values of your own type, from any model.' },
+  { id: 'ai-anthropic', folder: 'artery-ai-anthropic', title: 'Claude',           group: 'AI',                    ns: 'artery.ai.anthropic',    blurb: 'Claude models: tools, structured answers, streams and caching.' },
+  { id: 'ai-openai', folder: 'artery-ai-openai',       title: 'OpenAI',           group: 'AI',                    ns: 'artery.ai.openai',       blurb: 'OpenAI models, and any server that speaks the same format.' },
   { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'AI',                    ns: 'artery.agent',           blurb: 'The agent loop, with budgets, approvals and guardrails.' },
   // Ops
   { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },

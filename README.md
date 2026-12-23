@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-44 modules, written in Blood, released together and made to work together.
+46 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.controller.Controller)
@@ -41,7 +41,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.7.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.8.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see
@@ -95,12 +95,14 @@ packages/
   artery-cms/                artery.cms                 collections, drafts, versions
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
   artery-mcp/                artery.mcp                 tools, schemas, MCP server
-  artery-ai/                 artery.ai                  messages, the model service, history
+  artery-ai/                 artery.ai                  generate_text, generate_object, streams, messages
+  artery-ai-anthropic/       artery.ai.anthropic        Claude models
+  artery-ai-openai/          artery.ai.openai           OpenAI models, and servers that speak the same
   artery-agent/              artery.agent               agent loop, governance, guardrails
   artery-sail/               artery.sail                local envs, ports, compose
 examples/blog/               a blog API: a controller, its docs, ORM, tokens, cache and traces
 examples/live/               a chat over WebSocket and server-sent events
-examples/orders/             an order that survives kill -9: workflow, permissions, flags
+examples/orders/             an API and its workers: orders that survive kill -9
 examples/config-server/      a configuration service over HTTP and SQLite
 examples/tour/               the code shown on the landing page
 site/                        landing page + framework docs (zero dependencies)
@@ -165,22 +167,24 @@ which includes every test that records events.
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
 | GraphQL | `artery.graphql` | 88 | 84, 4 refused | 0 | subscriptions, interfaces and unions from derives, uploads |
-| Library API | `artery.api` | 17 | 16, 1 refused | 0 | writes, CORS, an OpenAPI page |
-| MCP | `artery.mcp` | 47 | 45, 2 refused | 0 | resources, prompts, sessions, streaming |
-| AI | `artery.ai` | 20 | 16, 4 refused | 0 | provider SDKs (network) |
-| Agent | `artery.agent` | 53 | 35, 18 refused | 0 | provider SDKs (network), HTTP routes, UI |
+| Library API | `artery.api` | 18 | 17, 1 refused | 0 | writes, CORS, an OpenAPI page |
+| MCP | `artery.mcp` | 55 | 53, 2 refused | 0 | resources, prompts, sessions, streaming |
+| AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
+| Agent | `artery.agent` | 62 | 35, 27 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| Server | `artery.server` | 12 | 1, 11 refused | 0 | TLS, HTTP/2, WebSockets, streaming, parallel requests |
+| Server | `artery.server` | 13 | 1, 12 refused | 0 | TLS, HTTP/2, WebSockets, streaming, parallel requests |
 | ORM | `artery.orm` | 94 | 6, 88 refused | 0 | pivot extras, grouped counts, row locks, down migrations |
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
-| Durable in SQL | `artery.durable.sql` | 23 | 0, 23 refused | 0 | MySQL, a scheduler, renewing a lease during a step |
+| Durable in SQL | `artery.durable.sql` | 34 | 1, 33 refused | 0 | MySQL, a scheduler, renewing a lease during a step |
 | Controller | `artery.controller` | 22 | 22 | 0 | path prefix, uploads, form bodies, CSRF |
 | Validation | `artery.validate` | 21 | 21 | 0 | regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Payments in SQL | `artery.payments.sql` | 51 | 0, 51 refused | 0 | MySQL, real gateways, pruning |
-| **Total** | **44 modules** | **1,765** | **1,263, 502 refused** | **0** | |
+| Claude | `artery.ai.anthropic` | 27 | 22, 5 refused | 0 | images, server tools, Bedrock, batches |
+| OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
+| **Total** | **46 modules** | **1,868** | **1,328, 540 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
@@ -189,7 +193,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 44 built-in modules.
+is, the event bus, and a reference page for each of the 46 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md
