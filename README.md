@@ -101,7 +101,7 @@ which includes every test that records events.
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 39 | 33, 6 refused | 0 | IoC provider, config singleton, HTTP middleware |
-| Config | `artery.config` | 50 | 46, 4 refused | 0 | HTTP routes/admin, vault resolvers, SQL stores |
+| Config | `artery.config` | 52 | 46, 6 refused | 0 | HTTP routes/admin, vault resolvers, SQL stores |
 | Flags | `artery.flags` | 65 | 62, 3 refused | 0 | stats module, storage/queues, HTTP/dashboard |
 | Authorization | `artery.authz` | 62 | 57, 5 refused | 0 | HTTP middleware/admin, SQL/Redis stores, Cerbos transport |
 | Filter | `artery.filter` | 63 | 59, 4 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
@@ -113,12 +113,12 @@ which includes every test that records events.
 | Crypto | `artery.crypto` | 55 | 51, 4 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 42 | 38, 4 refused | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
-| Payments | `artery.payments` | 70 | 62, 8 refused | 0 | vendor drivers (HTTP), persistence, IoC |
+| Payments | `artery.payments` | 71 | 63, 8 refused | 0 | vendor drivers (HTTP), persistence, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Agent | `artery.agent` | 77 | 73, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| **Total** | **26 modules** | **1,173** | **991, 182 refused** | **0** | |
+| **Total** | **26 modules** | **1,176** | **992, 184 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
