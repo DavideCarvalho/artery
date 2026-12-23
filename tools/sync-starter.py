@@ -19,7 +19,7 @@ OUTPUT = ROOT / "packages" / "artery-cli" / "template.blood"
 VERSION_FROM = ROOT / "packages" / "artery-all" / "package.blood"
 
 # What running the starter leaves behind.
-SKIPPED_NAMES = {"package.lock", "target", ".blood", ".git", ".DS_Store"}
+SKIPPED_NAMES = {"package.lock", "target", ".blood", ".git", ".DS_Store", ".env"}
 DATABASE = re.compile(r"\.(db|sqlite)(-wal|-shm|-journal)?$")
 
 

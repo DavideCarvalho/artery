@@ -55,7 +55,7 @@ PORTING.md                   Playbook + Blood 0.0.19 rules and pitfalls
 packages/
   artery/                    artery                     controllers and inputs: routes, rules, answers and /docs
   artery-all/                artery.all                 every module in one package
-  artery-cli/                artery.cli                 the `artery` command: new apps, models and CRUD
+  artery-cli/                artery.cli                 the `artery` command: new apps, `dev`, models and CRUD
   artery-app/                artery.app                 one configuration that links the modules
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager

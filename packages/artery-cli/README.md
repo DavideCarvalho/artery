@@ -1,6 +1,6 @@
 # artery.cli
 
-The `artery` command. It starts an app and adds models and CRUD routes to it. It is a program,
+The `artery` command. It starts an app, runs it while you work and adds models and CRUD routes to it. It is a program,
 not a library, and is not part of `artery.all`.
 
 ## Install
@@ -26,7 +26,7 @@ artery new shop
 cd shop
 artery make:crud Post title:str body:str published:bool author_id:i64 'price:Option<f64>'
 blood test
-blood run shop.main
+artery dev
 ```
 
 Quote an `Option`. Unquoted, the shell reads `<` and `>` as redirections and `artery` never
@@ -38,6 +38,7 @@ sees them.
 | `artery make:model <Name> field:type ...` | `models/<name>.blood` and a migration |
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood` |
+| `artery dev` | Nothing you keep: it builds and runs the app (see below) |
 | `artery help`, `artery version` | |
 
 Field types are `str`, `i64`, `bool`, `f64`, and `Option` of these. A `str` is trimmed and
@@ -48,6 +49,60 @@ takes 1 to 255 characters. A field is required unless it is an `Option`. The rou
 The plural adds `s`, turns a final consonant and `y` into `ies`, and adds `es` after `s`, `x`,
 `ch` and `sh`. For anything else say it: `artery make:model Person name:str --plural people`.
 `make:controller` takes the plural from the model's table name.
+
+## `artery dev`
+
+Run it in the app's folder. It builds, runs, watches, and builds and restarts after a change.
+
+```
+dev  building shop.main; Ctrl+C stops
+dev  built in 9.2 s, starting
+app        http://localhost:3333
+dev  changed controllers/notes.blood, building
+dev  built in 4.1 s, restarting
+```
+
+- **Watched:** every `*.blood` file and `.env`, new and deleted ones too. Not `vendor/`,
+  `node_modules/`, hidden folders (`.blood/`) or hidden files. `public/` is served from disk, so
+  a change there needs no restart, and the database never starts a build.
+- It looks at modification times and sizes about three times a second. Watching 10 files took
+  0.1% of one core here.
+- Files saved within 150 ms of each other are one build. A change during a build starts another
+  when that one ends.
+- **A build that fails** prints the compiler's errors and leaves the app from before running.
+- The old app answers until the new one is built. Then it gets `SIGTERM`, and `SIGKILL` if it
+  is still there after 5 s. Between the two, for a moment, nothing answers.
+- **An app that exits or crashes** is reported, and started again after the next change.
+- Ctrl+C, `SIGTERM` and `SIGHUP` stop the compiler and the app. If `artery dev` is killed with
+  `kill -9`, a small `sh` process it keeps beside it stops both, within about 2 s. It needs
+  `/bin/sh`. Ctrl+Z suspends `artery dev` alone: the app keeps running.
+- The build is `blood build --dev`: faster to build and slower to run than a release, most of
+  all when checking passwords. `dbg()` prints. What it builds is in `.blood/dev/`, and the
+  compiler's cache makes `.blood/` some hundreds of MB.
+- The app's output goes straight to your terminal. Its standard input is empty.
+- One `artery dev` for each folder: two would write the same program.
+
+Linux is what it was tested on.
+
+### `.env`
+
+`artery dev` reads `.env` in the app's folder and gives the variables to the app. `new` writes
+`.env.example` to copy from, and a `.gitignore` that leaves `.env` out of Git.
+
+```sh
+# a comment
+PORT=4000
+export ORIGIN='http://localhost:4000'     # `export` and quotes are optional
+TELESCOPE_PASSWORD="a # inside quotes is kept"
+```
+
+One variable a line. What the environment already has wins over the file, so
+`PORT=5000 artery dev` uses 5000. In double quotes `\n`, `\"` and `\\` are read as in a shell;
+`$OTHER` is not expanded. A line that is not `KEY=value` is named by its number and left out.
+
+**Only `artery dev` reads `.env`.** The built program, `blood run` and `blood test` do not. On a
+server, give the program its variables from what starts it: `Environment=` or `EnvironmentFile=`
+in a systemd unit, `--env` or `env_file` for a container.
 
 ## Where new code goes
 

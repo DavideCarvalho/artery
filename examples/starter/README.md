@@ -4,9 +4,11 @@ What `artery new` gives you: a controller with a model, accounts, API docs, a da
 static files, already wired.
 
 ```sh
-blood run                # http://localhost:3333
+artery dev               # http://localhost:3333, again after each change
 blood test
 ```
+
+`artery dev` reads `.env` (copy `.env.example`). A server does not: give it its variables there.
 
 | Where | What |
 | --- | --- |
@@ -17,6 +19,7 @@ blood test
 | `settings.blood` | Port, database, address, who sees the dashboard |
 | `server.blood` | What the app uses, put together |
 | `public/` | Files served as they are |
+| `.env.example` | The variables `settings.blood` reads; copy to `.env` for `artery dev` |
 
 `artery make:crud Post title:str body:str` adds a model, its table, a controller and a test.
 
