@@ -41,7 +41,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.9.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.10.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see
@@ -170,13 +170,13 @@ which includes every test that records events.
 | Broadcast | `artery.broadcast` | 17 | 14, 3 refused | 0 | sharing between processes, presence |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
-| GraphQL | `artery.graphql` | 88 | 84, 4 refused | 0 | subscriptions, interfaces and unions from derives, uploads |
+| GraphQL | `artery.graphql` | 90 | 84, 6 refused | 0 | subscriptions, interfaces and unions from derives, uploads |
 | Library API | `artery.api` | 18 | 17, 1 refused | 0 | writes, CORS, an OpenAPI page |
 | MCP | `artery.mcp` | 55 | 53, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| Server | `artery.server` | 17 | 1, 16 refused | 0 | TLS, HTTP/2, sockets and event streams on many threads |
+| Server | `artery.server` | 24 | 3, 21 refused | 0 | TLS, HTTP/2, uploads, sockets answered by other threads |
 | ORM | `artery.orm` | 94 | 6, 88 refused | 0 | pivot extras, grouped counts, row locks, down migrations |
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
@@ -191,7 +191,7 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
-| **Total** | **49 modules** | **1,936** | **1,344, 592 refused** | **0** | |
+| **Total** | **49 modules** | **1,945** | **1,346, 599 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
@@ -200,7 +200,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 48 built-in modules.
+is, the event bus, and a reference page for each of the 49 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md

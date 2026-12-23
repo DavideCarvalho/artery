@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, an HTTP server, auth, sessions, payments, cache, locks, rate
-limits, feature flags, durable workflows, media, a CMS, agents and more: 48 modules
+limits, feature flags, durable workflows, media, a CMS, agents and more: 49 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -37,7 +37,7 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.10.0", path: "packages/artery" }
             caps: [.Clock, .Random]
         }
     ]
@@ -65,7 +65,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.9.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.10.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -86,12 +86,12 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.9.0 is.** The logic of each module, running in memory. The ORM, the
+> **What 0.10.0 is.** The logic of each module, running in memory. The ORM, the
 > server, and config, flags, permissions, workflows and payments in SQL go further and use a
 > real database or port. The other modules have no database store yet, and there are no
-> Redis or payment gateway drivers and no dashboards. The drivers for Claude and OpenAI have
-> not talked to the real APIs yet.
-> The server has no TLS, and WebSocket and event streams run on one thread. Each module page lists what is
+> Redis drivers and no dashboards. The drivers for Claude, OpenAI and Stripe have not talked to
+> the real services yet.
+> The server has no TLS. Each module page lists what is
 > left out. Expect breaking changes between versions.
 
 ## Make the modules work together
@@ -143,11 +143,19 @@ See [Server](/docs/modules/server/#many-requests-at-once).
 
 `serve_live` serves the same site and keeps [WebSocket](/docs/modules/websocket/) and
 [server-sent events](/docs/modules/sse/) connections open. Publish to a topic with
-[Broadcast](/docs/modules/broadcast/) and it reaches both. `examples/live` is a small chat.
+[Broadcast](/docs/modules/broadcast/) and it reaches both. `serve_live_many` does it while many
+threads answer the requests. `examples/live` is a small chat.
+
+## Take payments
+
+[Payments](/docs/modules/payments/) has charges, refunds and subscriptions,
+[Payments in SQL](/docs/modules/payments-sql/) keeps them through a crash, and
+[Stripe](/docs/modules/payments-stripe/) is a gateway for them. It takes cards, and refuses a live
+key until you allow it.
 
 ## Offer an API
 
-[GraphQL](/docs/modules/graphql/) builds one from your structs and services, with a
+[GraphQL](/docs/modules/graphql/) builds one from your structs and services, next to your controllers, with a
 playground. [MCP](/docs/modules/mcp/) does the same for agents.
 
 [Library API](/docs/modules/api/) adds the modules of Artery to yours: list payments, flags or
@@ -209,7 +217,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   48 modules in total
+  ...                   49 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

@@ -41,7 +41,7 @@ source.addEventListener("artery:gap", () => reloadEverything())
   short-lived token in the query.
 - Topics and the principal are checked when the stream opens, not again. Ending a
   session does not close its streams.
-- Only `artery.server.serve_live` opens streams. Under plain `serve` the response
+- Only `artery.server.serve_live` and `serve_live_many` open streams. Under plain `serve` the response
   goes out empty, with the `x-artery-sse` header in it.
 
 ## Deliberately left out
