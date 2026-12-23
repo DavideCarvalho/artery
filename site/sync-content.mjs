@@ -53,6 +53,9 @@ const modules = [
   { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Collections, disks, conversions and attachments.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              group: 'Product',               ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
   // Realtime
+  { id: 'broadcast', folder: 'artery-broadcast',       title: 'Broadcast',        group: 'Realtime',              ns: 'artery.broadcast',       blurb: 'Topics, who may listen, and replay for those who come back.' },
+  { id: 'websocket', folder: 'artery-websocket',       title: 'WebSocket',        group: 'Realtime',              ns: 'artery.websocket',       blurb: 'Two-way sockets, checked before they open.' },
+  { id: 'sse',       folder: 'artery-sse',             title: 'Server-sent events', group: 'Realtime',            ns: 'artery.sse',             blurb: 'One-way streams a browser reads with EventSource.' },
   { id: 'collaboration', folder: 'artery-collaboration', title: 'Collaboration',  group: 'Realtime',              ns: 'artery.collaboration',   blurb: 'Documents, access rules, versions, comments and presence.' },
   // Agent
   { id: 'mcp',       folder: 'artery-mcp',             title: 'MCP',              group: 'AI',                    ns: 'artery.mcp',             blurb: 'Tools for agents, and a server that speaks the Model Context Protocol.' },

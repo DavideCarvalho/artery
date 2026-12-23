@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. An ORM, an HTTP server, auth, sessions, payments, cache, locks, rate
-limits, feature flags, durable workflows, media, a CMS, agents and more: 30 modules
+limits, feature flags, durable workflows, media, a CMS, agents and more: 36 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -105,6 +105,18 @@ See [App](/docs/modules/app/).
 separate packages, so that a project without a network or a database does not have to
 allow either. `examples/config-server` in the repository puts both together.
 
+## Go live
+
+`serve_live` serves the same site and keeps [WebSocket](/docs/modules/websocket/) and
+[server-sent events](/docs/modules/sse/) connections open. Publish to a topic with
+[Broadcast](/docs/modules/broadcast/) and it reaches both. `examples/live` is a small chat.
+
+## Offer an API
+
+[GraphQL](/docs/modules/graphql/) builds one from your structs and services, with a
+playground. [MCP](/docs/modules/mcp/) does the same for agents, and the modules of Artery
+bring tools of their own.
+
 ## Keep your data in a database
 
 [ORM](/docs/modules/orm/) turns a struct into a model with queries, relations and
@@ -128,7 +140,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   30 modules in total
+  ...                   36 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

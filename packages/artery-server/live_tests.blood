@@ -1,0 +1,124 @@
+namespace artery.server
+
+fn live_router() -> artery.http.Router {
+    let router = artery.http.Router.new()
+    router.add(artery.http.Route.get("/plain", plain))
+    router.add(artery.http.Route.any("/events", events))
+    router.add(artery.http.Route.any("/ws", socket))
+    router.commit() ?? ()
+    router
+}
+
+fn plain(_ctx: artery.http.HttpContext) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().ok("plain")
+}
+
+fn events(ctx: artery.http.HttpContext) -> artery.http.HttpResponse {
+    let topic = ctx.request.input_or("topic", "")
+    let who = ctx.request.input_or("name", "")
+    let topics: Vec<str> = []
+    if !topic.is_empty() {
+        topics.push(topic)
+    }
+    artery.sse.Stream.of(topics).as_principal(who).response().header("x-mine", "1")
+}
+
+fn socket(ctx: artery.http.HttpContext) -> artery.http.HttpResponse {
+    let topic = ctx.request.input_or("topic", "news")
+    artery.websocket.Socket.open().listen(topic).response()
+}
+
+layer LiveSite: Site needs { artery.diagnostics.Events } {
+    let router: artery.http.Router = live_router()
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        router.dispatch(request).response
+    }
+}
+
+/// Allows the `Ask` topic of the principal who owns it.
+layer OwnOrders: Sockets {
+    fn allow(principal: str, _action: artery.broadcast.Action, _topic: str, _pattern: str, params: Map<str, str>) -> bool {
+        principal == "ana" && (params.lookup("id") ?? "") == "1"
+    }
+    fn message(_peer: Peer, _data: str) -> Option<str> { .None }
+}
+
+fn live_settings() -> Realtime {
+    Realtime.new(artery.broadcast.Rules.new().subscribe("news", .Public).subscribe("orders/:id", .Ask))
+}
+
+fn full_settings() -> Realtime {
+    let live = live_settings()
+    live.max_sockets = 0
+    live.max_streams = 0
+    live
+}
+
+fn upgrade_request(target: str) -> http.TestReq {
+    http.TestReq.get(target)
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+fn status_of(request: http.TestReq) -> u16 needs { http.Exchange } {
+    http.call_exchange(request).status
+}
+
+test "ordinary requests pass through the gateway" {
+    provide { artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(artery.broadcast.Config {}), LiveSite, Sockets.Quiet, Gateway(live_settings()) } {
+        let res = http.call_exchange(http.TestReq.get("/plain"))
+        assert res.status == 200
+        assert res.body_text()? == "plain"
+        assert status_of(http.TestReq.get("/nope")) == 404
+    }
+}
+
+test "a stream opens with the route's headers and without the marker" {
+    provide { artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(artery.broadcast.Config {}), LiveSite, Sockets.Quiet, Gateway(live_settings()) } {
+        let res = http.call_exchange(http.TestReq.get("/events?topic=news"))
+        assert res.status == 200
+        assert res.header("content-type") == Option.Some("text/event-stream")
+        assert res.header("x-mine") == Option.Some("1")
+        assert res.header("x-artery-sse").is_none()
+    }
+}
+
+test "streams are refused before anything is accepted" {
+    provide { artery.diagnostics.Events.Recorded(), artery.broadcast.Broadcast.Memory(artery.broadcast.Config {}), LiveSite, OwnOrders, Gateway(live_settings()) } {
+        assert status_of(http.TestReq.get("/events")) == 400
+        assert status_of(http.TestReq.post("/events?topic=news")) == 405
+        assert status_of(http.TestReq.get("/events?topic=secret")) == 403
+        assert status_of(http.TestReq.get("/events?topic=orders/1&name=ana")) == 200
+        assert status_of(http.TestReq.get("/events?topic=orders/2&name=ana")) == 403
+        assert status_of(http.TestReq.get("/events?topic=orders/1")) == 403
+        let denied: u64 = 0
+        for event in artery.diagnostics.EventLog.drain() {
+            if event.event == "denied" {
+                denied += 1
+            }
+        }
+        assert denied == 3
+    }
+}
+
+test "upgrades are checked and accepted" {
+    provide { artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(artery.broadcast.Config {}), LiveSite, Sockets.Quiet, Gateway(live_settings()) } {
+        let res = http.call_exchange(upgrade_request("/ws"))
+        assert res.status == 101
+        assert res.header("sec-websocket-accept") == Option.Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert res.header("x-artery-websocket").is_none()
+        assert status_of(upgrade_request("/ws").header("Origin", "http://evil.test")) == 403
+        assert status_of(upgrade_request("/ws?topic=secret")) == 403
+        assert status_of(http.TestReq.get("/ws")) == 426
+    }
+}
+
+test "the limits of streams and sockets answer 503" {
+    provide { artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(artery.broadcast.Config {}), LiveSite, Sockets.Quiet, Gateway(full_settings()) } {
+        assert status_of(upgrade_request("/ws")) == 503
+        assert status_of(http.TestReq.get("/events?topic=news")) == 503
+    }
+}

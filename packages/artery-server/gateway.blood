@@ -1,0 +1,240 @@
+namespace artery.server
+
+/// Who is on the other end of a socket.
+pub struct Peer {
+    pub id: u64
+    /// Who the route said it is. Empty when nobody signed in.
+    pub principal: str
+}
+
+/// What the application does with sockets. The default allows nothing and
+/// ignores messages.
+pub service Sockets default Sockets.Quiet {
+    /// Decide a topic whose rule is `Access.Ask`. Also used for event streams.
+    fn allow(principal: str, action: artery.broadcast.Action, topic: str, pattern: str, params: Map<str, str>) -> bool
+    /// A `message` op from a client. The answer, if any, goes back to it. To tell
+    /// others, publish: a layer can declare `needs { artery.broadcast.Broadcast }`.
+    fn message(peer: Peer, data: str) -> Option<str>
+}
+
+pub layer Sockets.Quiet: Sockets {
+    fn allow(_principal: str, _action: artery.broadcast.Action, _topic: str, _pattern: str, _params: Map<str, str>) -> bool { false }
+    fn message(_peer: Peer, _data: str) -> Option<str> { .None }
+}
+
+/// How `serve_live` treats streams and sockets.
+pub struct Realtime {
+    /// Who may use which topic. Nothing is allowed without a rule.
+    pub rules: artery.broadcast.Rules
+    pub origins: artery.websocket.Origins
+    pub socket: artery.websocket.Limits = artery.websocket.Limits {}
+    /// Sockets open at once.
+    pub max_sockets: u64 = 1_000
+    /// Event streams open at once.
+    pub max_streams: u64 = 1_000
+    /// Topics one stream or socket may start with.
+    pub max_topics: u64 = 64
+    /// Bytes waiting for one event stream before it is dropped.
+    pub stream_queue: u64 = 1_048_576
+    /// Time an event stream may make no progress before it is dropped.
+    pub stream_write_ms: u64 = 10_000
+    /// Whether the `publish` op is accepted at all. Rules still apply.
+    pub client_publish: bool = false
+}
+
+pub fn Realtime.new(move rules: artery.broadcast.Rules) -> Realtime {
+    Realtime { rules, origins: artery.websocket.Origins.same_host() }
+}
+
+/// A `start_id` for `Broadcast.Memory` taken from the wall clock, so that ids of a
+/// restarted server are above those of the one before.
+pub fn start_id() -> u64 needs { std.sys.Clock } {
+    let ms = std.time.wall_ns() / 1_000_000
+    if ms > 0 { ms.to_u64() * 1_000 } else { 0 }
+}
+
+/// Judge a topic by the rules, asking the app where they say to.
+fn permitted(rules: artery.broadcast.Rules, action: artery.broadcast.Action, principal: str, topic: str) -> bool needs { Sockets } {
+    let who: Option<str> = if principal.is_empty() { .None } else { .Some(principal.clone()) }
+    match rules.check(action, who, topic) {
+        .Allow => true
+        .Deny => false
+        .Ask { pattern, params } => Sockets.allow(principal, action, topic, pattern, params)
+    }
+}
+
+/// What the request side hands to the loop that owns the connections.
+enum Arrival {
+    /// An event stream whose head has been written.
+    Streaming { conn: http.ConnId, topics: Vec<str>, after: u64, resumed: bool, retry_ms: u64 }
+    /// An upgraded connection, with the bytes that came after the request.
+    Upgraded { fd: i32, early: std.bytes.Bytes, topics: Vec<str>, principal: str, after: Option<u64> }
+    /// The server's HTTP side closed an event stream.
+    Gone { conn: u64 }
+}
+
+struct Upgrading {
+    conn: u64
+    topics: Vec<str>
+    principal: str
+    after: Option<u64>
+}
+
+struct GateState {
+    arrivals: Vec<Arrival>
+    /// Handshakes answered and not yet handed over, by connection slot.
+    upgrading: Map<u64, Upgrading>
+    streams: Set<u64>
+    sockets: u64
+}
+
+fn gate_cell() -> std.sync.Mutex<GateState> {
+    std.sync.Mutex.new(GateState { arrivals: [], upgrading: Map.new(), streams: Set.new(), sockets: 0 })
+}
+
+service Inbox {
+    fn arrivals() -> Vec<Arrival>
+    /// Tell the request side how many sockets are open.
+    fn occupancy(sockets: u64)
+}
+
+fn status_reply(status: u16, reason: str) -> http.Outcome {
+    http.Outcome.Reply(http.Response.text(status, reason.clone()))
+}
+
+/// The route's own headers, to send with a stream or an upgrade.
+fn carried_head(status: u16, response: artery.http.HttpResponse, skip_type: bool) -> http.ResponseHead {
+    let headers = http.ClientHeaders.new()
+    let from = response.get_headers()
+    for name in from.names() {
+        if name == artery.sse.MARKER || name == artery.websocket.MARKER || name == "content-length" || name == "transfer-encoding" || name == "connection" || name == "date" || name == "upgrade" || (skip_type && name == "content-type") {
+            continue
+        }
+        for value in from.get_all(name) {
+            headers.append(name, value) ?? ()
+        }
+    }
+    http.ResponseHead { status, headers }
+}
+
+fn open_stream(live: Realtime, meta: http.RequestMeta, request: artery.http.HttpRequest, response: artery.http.HttpResponse, stream: artery.sse.Stream, state: std.sync.Mutex<GateState>) -> http.Outcome needs { Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    if request.method() != "GET" {
+        return status_reply(405, "a stream is opened with GET")
+    }
+    if stream.topics.len() == 0 || stream.topics.len() > live.max_topics {
+        return status_reply(400, "too few or too many topics")
+    }
+    for topic in stream.topics {
+        if !permitted(live.rules, .Subscribe, stream.principal, topic) {
+            artery.broadcast.denied(topic)
+            return status_reply(403, "topic not allowed")
+        }
+    }
+    if state.with({ mut s => s.streams.len() }) >= live.max_streams {
+        return status_reply(503, "too many streams")
+    }
+    let resume = artery.sse.resume_after(request)
+    let resumed = resume.is_some()
+    let after = resume ?? artery.broadcast.Broadcast.last_id()
+    let conn = meta.conn_id
+    let topics = stream.topics.clone()
+    let retry_ms = stream.retry_ms
+    state.with({ mut s =>
+        s.streams.insert(conn.raw())
+        s.arrivals.push(Arrival.Streaming { conn, topics: topics.clone(), after, resumed, retry_ms })
+    })
+    http.Outcome.Sse {
+        head: carried_head(response.get_status(), response, false)
+        config: http.SseConfig { max_queue_bytes: live.stream_queue, heartbeat_ms: stream.heartbeat_ms, write_timeout_ms: live.stream_write_ms }
+    }
+}
+
+fn open_socket(live: Realtime, meta: http.RequestMeta, request: artery.http.HttpRequest, response: artery.http.HttpResponse, socket: artery.websocket.Socket, state: std.sync.Mutex<GateState>) -> http.Outcome needs { Sockets, artery.diagnostics.Events } {
+    let key: str = match artery.websocket.handshake(request, live.origins) {
+        .Ok(accept) => accept.clone()
+        .Err(refusal) => {
+            let head = http.Response.text(refusal.status, refusal.reason.clone())
+            return http.Outcome.Reply(if refusal.status == 426 { head.with_added_header("sec-websocket-version", "13") } else { head })
+        }
+    }
+    if socket.topics.len() > live.max_topics {
+        return status_reply(400, "too many topics")
+    }
+    for topic in socket.topics {
+        if !permitted(live.rules, .Subscribe, socket.principal, topic) {
+            artery.broadcast.denied(topic)
+            return status_reply(403, "topic not allowed")
+        }
+    }
+    if state.with({ mut s => s.sockets }) >= live.max_sockets {
+        return status_reply(503, "too many sockets")
+    }
+    let conn = meta.conn_id.raw()
+    let slot = meta.conn_id.slot.to_u64()
+    let topics = socket.topics.clone()
+    let principal = socket.principal.clone()
+    let after = socket.after
+    state.with({ mut s => s.upgrading.insert(slot, Upgrading { conn, topics: topics.clone(), principal: principal.clone(), after }) })
+    let head = carried_head(101, response, true)
+    head.headers.set("Upgrade", "websocket") ?? ()
+    head.headers.set("Connection", "Upgrade") ?? ()
+    head.headers.set("Sec-WebSocket-Accept", key) ?? ()
+    http.Outcome.Upgrade { head }
+}
+
+/// Answers requests with the `Site`, and turns the responses that ask for it into
+/// event streams and sockets.
+layer Gateway(live: Realtime): http.Exchange, Inbox needs { Site, Sockets, artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    let state: std.sync.Mutex<GateState> = gate_cell()
+
+    /// None: matching is up to the site, which gets every request.
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let request: artery.http.HttpRequest = match read_request(req) {
+            .Ok(r) => r.clone()
+            .Err(status) => return http.Outcome.Reply(http.Response.status(status))
+        }
+        let response = Site.answer(request)
+        if artery.sse.requested(response) is .Some(stream) {
+            return open_stream(live, meta, request, response, stream, state)
+        }
+        if artery.websocket.requested(response) is .Some(socket) {
+            return open_socket(live, meta, request, response, socket, state)
+        }
+        http.Outcome.Reply(write_response(response))
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let slot = meta.conn_id.slot.to_u64()
+        let conn = meta.conn_id.raw()
+        let found = state.with({ mut s => s.upgrading.remove(slot) })
+        let waiting: Upgrading = match move found {
+            .Some(w) => w
+            .None => return .Some(move detached)
+        }
+        if waiting.conn != conn {
+            return .Some(move detached)
+        }
+        let (_id, fd, buffered) = http.DetachedConn.into_raw(move detached)
+        state.with({ mut s =>
+            let early = std.bytes.Bytes.new()
+            early.push_bytes(buffered.view_of())
+            s.arrivals.push(Arrival.Upgraded { fd, early, topics: waiting.topics.clone(), principal: waiting.principal.clone(), after: waiting.after })
+        })
+        .None
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let conn = meta.conn_id.raw()
+        state.with({ mut s =>
+            if s.streams.remove(conn) {
+                s.arrivals.push(Arrival.Gone { conn })
+            }
+        })
+    }
+
+    fn arrivals() -> Vec<Arrival> { state.with({ mut s => std.mem.take(mut s.arrivals) }) }
+
+    fn occupancy(sockets: u64) { state.with({ mut s => s.sockets = sockets }) }
+}

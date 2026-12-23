@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 An ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-32 modules, written in Blood, released together and made to work together.
+36 modules, written in Blood, released together and made to work together.
 
 ```blood
 let posts = artery.orm.query<Post>()
@@ -56,6 +56,9 @@ packages/
   artery-server/             artery.server              serves the router over HTTP
   artery-config-sql/         artery.config.sql          config versions in a database
   artery-orm/                artery.orm                 models, relations and transactions on SQL
+  artery-broadcast/          artery.broadcast           topics, permissions and replay
+  artery-sse/                artery.sse                 server-sent events
+  artery-websocket/          artery.websocket           WebSocket
   artery-graphql/            artery.graphql             a GraphQL API from structs and services
   artery-http/               artery.http                router, request/response, middleware
   artery-inertia/            artery.inertia             Inertia.js pages, partial reloads, deferred props
@@ -82,6 +85,7 @@ packages/
   artery-agent/              artery.agent               agent loop, governance, guardrails
   artery-sail/               artery.sail                local envs, ports, compose
 examples/blog/               a blog API: ORM, tokens, cache, rate limit and traces
+examples/live/               a chat over WebSocket and server-sent events
 examples/config-server/      a configuration service over HTTP and SQLite
 examples/tour/               the code shown on the landing page
 site/                        landing page + framework docs (zero dependencies)
@@ -159,7 +163,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 32 built-in modules.
+is, the event bus, and a reference page for each of the 36 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md

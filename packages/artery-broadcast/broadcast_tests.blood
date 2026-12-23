@@ -1,0 +1,209 @@
+namespace artery.broadcast
+
+test "topic names" {
+    assert valid_topic("chat/lobby")
+    assert valid_topic("orders:42")
+    assert !valid_topic("")
+    assert !valid_topic("/chat")
+    assert !valid_topic("chat//x")
+    assert !valid_topic("chat/a b")
+    assert !valid_topic("chat/*")
+}
+
+test "patterns bind parameters" {
+    let found = match_topic("orders/:id", "orders/42")
+    assert found.is_some()
+    if found is .Some(params) {
+        assert params.lookup("id") == Option.Some("42")
+    }
+    assert match_topic("orders/:id", "orders").is_none()
+    assert match_topic("orders/:id", "users/42").is_none()
+    assert match_topic("orders/:id", "orders/42/items").is_none()
+}
+
+fn allowed(verdict: Verdict) -> bool {
+    verdict is .Allow
+}
+
+test "topics are denied unless a rule allows them" {
+    let rules = Rules.new()
+        .subscribe("news", .Public)
+        .subscribe("room/:room", .SignedIn)
+        .subscribe("users/:id", .Owner { param: "id" })
+        .subscribe("orders/:id", .Ask)
+    assert allowed(rules.check(.Subscribe, .None, "news"))
+    assert !allowed(rules.check(.Publish, .Some("ana"), "news"))
+    assert !allowed(rules.check(.Subscribe, .None, "room/a"))
+    assert allowed(rules.check(.Subscribe, .Some("ana"), "room/a"))
+    assert allowed(rules.check(.Subscribe, .Some("ana"), "users/ana"))
+    assert !allowed(rules.check(.Subscribe, .Some("bia"), "users/ana"))
+    assert !allowed(rules.check(.Subscribe, .None, "users/ana"))
+    assert !allowed(rules.check(.Subscribe, .Some("ana"), "secret"))
+    assert rules.check(.Subscribe, .None, "orders/7") is .Ask { .. }
+    assert !allowed(Rules.new().check(.Subscribe, .Some("ana"), "news"))
+}
+
+test "events reach the listeners of their topic only" {
+    let h = Hub.new(Config {})
+    assert h.join("a", 1)
+    assert h.join("a", 2)
+    assert h.join("b", 2)
+    assert h.join("a", 1)
+    assert h.listener_count("a") == 2
+    assert h.publish("a", "x", "one") == 1
+    assert h.publish("b", "", "two") == 2
+    let batch = h.take()
+    assert batch.deliveries.len() == 3
+    assert batch.lagged.len() == 0
+    assert batch.deliveries[2].member == 2
+    assert batch.deliveries[2].event.data == "two"
+    assert h.take().deliveries.len() == 0
+}
+
+test "leaving drops what was queued" {
+    let h = Hub.new(Config {})
+    assert h.join("a", 1)
+    assert h.join("b", 1)
+    assert h.publish("a", "", "x") > 0
+    assert h.publish("b", "", "y") > 0
+    assert h.leave("a", 1)
+    assert !h.leave("a", 1)
+    assert h.take().deliveries.len() == 1
+    assert h.publish("b", "", "z") > 0
+    assert h.leave_all(1) == ["b"]
+    assert h.take().deliveries.len() == 0
+    assert h.listener_count("b") == 0
+}
+
+test "bad publishes are refused" {
+    let h = Hub.new(Config { max_data: 3 })
+    assert h.publish("", "", "x") == 0
+    assert h.publish("a", "bad\nname", "x") == 0
+    assert h.publish("a", "", "long") == 0
+    assert h.last == 0
+}
+
+test "a member that falls behind is reported once" {
+    let h = Hub.new(Config { max_pending: 2 })
+    assert h.join("a", 7)
+    for _ in 0..4 {
+        assert h.publish("a", "", "x") > 0
+    }
+    let batch = h.take()
+    assert batch.deliveries.len() == 2
+    assert batch.lagged == [7]
+    assert h.take().lagged.len() == 0
+}
+
+test "a member has a limit of topics" {
+    let h = Hub.new(Config { topics_per_member: 1 })
+    assert h.join("a", 1)
+    assert !h.join("b", 1)
+    assert h.join("a", 1)
+}
+
+test "replay merges topics in order and says when it is complete" {
+    let h = Hub.new(Config {})
+    assert h.publish("a", "", "1") == 1
+    assert h.publish("b", "", "2") == 2
+    assert h.publish("a", "", "3") == 3
+    let replay = h.replay(["a", "b", "a"], 1)
+    assert replay.complete
+    assert replay.events.len() == 2
+    assert replay.events[0].id == 2
+    assert replay.events[1].id == 3
+    assert h.replay(["a"], 3).events.len() == 0
+    // An id from another life of the server.
+    assert !h.replay(["a"], 99).complete
+}
+
+test "replay reports what the buffer let go" {
+    let h = Hub.new(Config { replay: 2 })
+    for _ in 0..4 {
+        assert h.publish("a", "", "x") > 0
+    }
+    assert !h.replay(["a"], 1).complete
+    let replay = h.replay(["a"], 2)
+    assert replay.complete
+    assert replay.events.len() == 2
+}
+
+test "replay is bounded in bytes and in topics" {
+    let h = Hub.new(Config { replay_bytes: 4, replay_topics: 2 })
+    assert h.publish("a", "", "aaaaa") == 1
+    assert h.replay(["a"], 0).events.len() == 0
+    assert !h.replay(["a"], 0).complete
+    assert h.publish("b", "", "b") == 2
+    assert h.publish("c", "", "c") == 3
+    assert !h.replay(["a"], 0).complete
+    assert h.replay(["a"], 1).complete
+    assert h.replay(["b"], 1).events.len() == 1
+}
+
+test "the topic quiet for longest is the one forgotten" {
+    let h = Hub.new(Config { replay_topics: 3 })
+    for topic in ["a", "b", "c", "a", "d", "e"] {
+        assert h.publish(topic, "", "x") > 0
+    }
+    // `b` and `c` went; `a` was published to again and stayed.
+    assert h.replay(["a"], 3).events.len() == 1
+    assert h.replay(["d"], 3).events.len() == 1
+    assert h.replay(["b"], 3).events.len() == 0
+    assert !h.replay(["b"], 1).complete
+}
+
+test "a restart that starts higher reports old ids as a gap" {
+    let h = Hub.new(Config { start_id: 1000 })
+    assert !h.replay(["a"], 5).complete
+    assert h.replay(["a"], 1000).complete
+    assert h.publish("a", "", "x") == 1001
+}
+
+// The tests below go through the layers, which keep their state in a mutex: the
+// VM refuses those.
+
+test "the memory layer delivers, replays and forgets" {
+    provide { Broadcast.Memory(Config {}), artery.diagnostics.Events.Silent } {
+        assert subscribe("a", 1)
+        assert Broadcast.listeners("a") == 1
+        assert publish("a", "", "x") == 1
+        assert Broadcast.take().deliveries.len() == 1
+        assert Broadcast.replay(["a"], 0).events.len() == 1
+        assert Broadcast.last_id() == 1
+        forget(1)
+        assert Broadcast.listeners("a") == 0
+    }
+}
+
+test "recorded keeps what was published" {
+    provide { Broadcast.Recorded(), artery.diagnostics.Events.Silent } {
+        assert publish("a", "n", "d") == 1
+        assert publish("", "n", "d") == 0
+        let seen = BroadcastLog.published()
+        assert seen.len() == 1
+        assert seen[0] == Event { topic: "a", name: "n", data: "d", id: 1 }
+    }
+}
+
+test "silent does nothing" {
+    provide { Broadcast.Silent, artery.diagnostics.Events.Silent } {
+        assert publish("a", "", "x") == 0
+        assert !subscribe("a", 1)
+    }
+}
+
+test "events name the topic and never carry the data" {
+    provide { Broadcast.Memory(Config {}), artery.diagnostics.Events.Recorded() } {
+        assert subscribe("a", 1)
+        assert publish("a", "n", "very-secret") > 0
+        assert unsubscribe("a", 1)
+        denied("b")
+        dropped("slow")
+        let names: Vec<str> = []
+        for event in artery.diagnostics.EventLog.drain() {
+            names.push("${event.lib}:${event.event}")
+            assert !std.json.encode(event).contains("very-secret")
+        }
+        assert names == ["broadcast:subscribed", "broadcast:published", "broadcast:unsubscribed", "broadcast:denied", "broadcast:dropped"]
+    }
+}
