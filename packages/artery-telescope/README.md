@@ -295,10 +295,32 @@ The `Telescope.record*` functions, `DiagnosticsWatcher.ingest` and
 Entry content and tags are never published. An entry older than everything in a
 full store is evicted as it is recorded and publishes nothing.
 
-**Feeding telescope from the bus:** a reader that records published events into a
-`Telescope` must skip lib `telescope`. Each recorded entry publishes
-`entry_recorded`, so without the filter telescope feeds itself forever. Return
-`false` from `listening("telescope")` and ignore such events in `publish`.
+## Recording what modules publish
+
+> **After 0.1.0.** On `main`, and in the next version.
+
+`Recorder.Memory` records every event published inside the block:
+
+```blood
+provide {
+    artery.diagnostics.Events.Silent,
+    artery.telescope.Recorder.Memory(Telescope.new(), DiagnosticsWatcher.new()),
+} {
+    // ... call any module ...
+    let slow = artery.telescope.Recorder.list(EntryFilter { tag: .Some("tenant:acme") })
+}
+```
+
+Each event becomes a `diagnostic` entry with the tags `lib:`, `event:`, and
+`trace:`, `tenant:` and `user:` when the event carries them. The sampling and
+redaction of the `Telescope` you pass apply. The `DiagnosticsWatcher` mutes the
+events you exclude.
+
+Events are passed on, so other readers still see them. Telescope's own events are
+passed on but not recorded, because recording one would publish another. If you
+write a reader that records into a `Telescope` yourself, skip lib `telescope` too.
+
+`Recorder` has `list`, `list_page`, `by_trace`, `stats`, `record` and `prune`.
 
 ## Tests
 

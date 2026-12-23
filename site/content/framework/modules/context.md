@@ -198,6 +198,25 @@ Nested `Scope.With` blocks shadow outer scopes. `run_with` is the explicit
 callback-scoped counterpart of `Context.run`; failures from the callback are
 forwarded through `fails E`.
 
+## Stamping events
+
+> **After 0.1.0.** On `main`, and in the next version.
+
+Every event published inside `provide { Scope.With(context) }`, by any module,
+carries the context of that moment on its envelope: `trace_id`, `request_id`,
+`tenant_id`, `user_type` and `user_id`. Nothing else is needed. After
+`Scope.set_user_ref`, later events carry the user.
+
+A nested scope with a different trace is a different piece of work, so its events
+never take the tenant or user of the outer one.
+
+List the scope after the layers that read events, so they see the stamped ones:
+`provide { reader, Scope.With(context) }`. Only the user's type and id are
+published, never the user object, so do not use an email address as the id.
+
+`run_with` passes the context explicitly and stamps only its own `bound` and
+`released`.
+
 ## Events
 
 Published through `artery.diagnostics.Events` (channel `artery:context:<event>`). Functions that
@@ -259,4 +278,4 @@ binding and diagnostics fields.
 
 ## Module layout
 
-Package `artery-context` (implementation in `context.blood`; tests in `context_tests.blood`).
+Package `artery-context` (implementation in `context.blood`; tests in `context_tests.blood`, `stamping_tests.blood`).

@@ -112,14 +112,14 @@ which includes every test that records events.
 | Inertia | `artery.inertia` | 27 | 26, 1 refused | 0 | SSR runtime, Vite, page types, browser helpers |
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
-| Context | `artery.context` | 39 | 33, 6 refused | 0 | IoC provider, config singleton, HTTP middleware |
+| Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |
 | Config | `artery.config` | 52 | 46, 6 refused | 0 | HTTP routes/admin, vault resolvers, SQL stores |
 | Flags | `artery.flags` | 65 | 62, 3 refused | 0 | stats module, storage/queues, HTTP/dashboard |
 | Authorization | `artery.authz` | 62 | 57, 5 refused | 0 | HTTP middleware/admin, SQL/Redis stores, Cerbos transport |
 | Filter | `artery.filter` | 63 | 59, 4 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
-| Events & diagnostics | `artery.diagnostics` | 32 | 28, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
+| Events & diagnostics | `artery.diagnostics` | 36 | 32, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
-| Telescope | `artery.telescope` | 41 | 37, 4 refused | 0 | HTTP/SSE server, watchers, non-memory stores, UI |
+| Telescope | `artery.telescope` | 47 | 37, 10 refused | 0 | HTTP/SSE server, watchers, non-memory stores, UI |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
 | Durable workflows | `artery.durable` | 48 | 42, 6 refused | 0 | external scheduler/queue drivers, IoC |
 | Crypto | `artery.crypto` | 55 | 51, 4 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
@@ -130,7 +130,7 @@ which includes every test that records events.
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Agent | `artery.agent` | 77 | 73, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| **Total** | **26 modules** | **1,176** | **992, 184 refused** | **0** | |
+| **Total** | **26 modules** | **1,191** | **996, 195 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
