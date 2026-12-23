@@ -47,6 +47,11 @@ start
 expect "values survive a restart" '{"site.name":"Shop","site.size":3}' "$(get /config/shop/production)"
 stop
 
+ARTERY_KEY=another-try-key-0001 start
+expect "a wrong key does not open it" 500 "$(status "${auth[@]}" "$url/config/shop/production")"
+expect "and the log says why" 1 "$(grep -c 'ARTERY_KEY does not open the secret db.password' "$work/log")"
+stop
+
 if cat "$DATABASE"* | grep -qa hunter2; then secret=found; else secret=absent; fi
 expect "the secret is not in the file" absent "$secret"
 if cat "$DATABASE"* | grep -qa Shop; then plain=found; else plain=absent; fi
