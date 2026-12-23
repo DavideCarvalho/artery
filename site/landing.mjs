@@ -1,6 +1,6 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const CLONE = 'git clone https://github.com/DavideCarvalho/artery.git && cd artery && blood test'
+const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.1.0 --name artery.lock --path packages/artery-lock'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
@@ -108,9 +108,9 @@ ${film}
       <h2 id="begin-title">Open a terminal.</h2>
       <ol class="steps">
         <li><p>Install the Blood toolchain</p><div class="cmd"><code>${esc(INSTALL)}</code><button class="copy-btn" type="button" data-copy-text="${esc(INSTALL)}" aria-label="Copy the install command">Copy</button></div></li>
-        <li><p>Clone Artery and run its tests</p><div class="cmd"><code>${esc(CLONE)}</code><button class="copy-btn" type="button" data-copy-text="${esc(CLONE)}" aria-label="Copy the clone command">Copy</button></div></li>
+        <li><p>Add a module to your project</p><div class="cmd"><code>${esc(ADD)}</code><button class="copy-btn" type="button" data-copy-text="${esc(ADD)}" aria-label="Copy the command that adds a module">Copy</button></div></li>
       </ol>
-      <p class="begin-next">Then read <a href="docs/start/">Getting started</a>, or the smallest module, <a href="docs/modules/lock/">Lock</a>.</p>
+      <p class="begin-next">To add the whole framework, see <a href="docs/start/#add-artery-to-a-project">Getting started</a>.</p>
     </div>
     <img src="assets/img/mascot.svg" alt="" width="240" height="280" loading="lazy">
   </div>
