@@ -1,7 +1,7 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
 const GET = 'curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh'
-const NEW = 'artery new shop && cd shop && blood run'
+const NEW = 'artery new shop && cd shop && artery dev'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 // What an app needs, and the modules that are the answer.

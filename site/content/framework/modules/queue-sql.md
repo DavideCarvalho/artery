@@ -7,9 +7,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-queue" } }
-        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-queue" } }
+        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
@@ -203,6 +203,8 @@ for job in artery.queue.sql.failed(50, .None)? {
 | `retry(id)`, `retry_all()` | Back to waiting, due now, with all tries and no unique key |
 | `delete(id)` | Remove a failed job. Waiting and running jobs cannot be removed |
 | `counts()` | `Counts { waiting, running, failed }` |
+| `forget_failed(name, older_than_ms)` | Remove old failed jobs of one name, when their data should not be kept |
+| `board(action)` | For the Jobs tab of `artery.telescope.ui.watch_jobs`; `.None` when the database does not answer |
 
 A successful job is removed: there is no history of done jobs.
 
@@ -306,7 +308,7 @@ until it is out of tries.
 `push`, `push_in`, `push_at`, `push_with`, `run`, `run_beside`, `run_until`, `run_all_now`,
 `Config`, `Seat`, `Seat.work`, `Seat.number`, `RunError` (`Threads`, `Deserted`), `Ran`,
 `failed`, `FailedJob`, `retry`, `retry_all`, `delete`, `counts`, `Counts`, `migrations`,
-`MIGRATION_COUNT`, `now_ms`.
+`MIGRATION_COUNT`, `now_ms`, `forget_failed`, `board`.
 
 `run` fails `Deserted` when the worker function returns on the keeper or on every other thread
 without being asked, usually a database that cannot be opened. It first runs it again 50 times,

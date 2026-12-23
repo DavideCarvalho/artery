@@ -81,6 +81,7 @@ Code that pushes with `artery.queue.sql.push` is tested against SQLite in memory
 | `Outcome` | `Unhandled`, `Done`, `Error { message }`, `Unreadable { message }` |
 | `Failed`, `check(result)` | A handler's failure with a message |
 | `every(period_ms, job)`, `every_with(period_ms, job, options)`, `Every.named(key)` | A periodic job, for the workers' settings |
+| `Board`, `BoardJob`, `BoardAction` (`Count`, `List`, `Retry`, `Delete`), `BOARD_LIMIT` | What a dashboard asks of a store and is told; never a job's data |
 | `Memory.new()`, `push`, `push_with`, `run_all(handle)`, `waiting()`, `failed()` | The store for tests; `run_all` answers `Ran { done, failed }` |
 | `NewJob.of(job, options)`, `NewJob.run_at(now_ms)` | A job ready to be stored, for a store of your own |
 | `backoff_ms`, `next_period`, `clip`, `Stored`, `DEFAULT_QUEUE`, `DEFAULT_TRIES`, `MAX_ERROR_BYTES` | What the stores share |

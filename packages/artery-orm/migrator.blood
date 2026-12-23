@@ -1,0 +1,329 @@
+namespace artery.orm
+
+// Running migrations: forward through `sql.migrate`, and back.
+
+@derive(Copy, Eq, Show)
+pub enum MigrationState {
+    Applied,
+    Pending,
+    /// It ran, and its text is not what ran.
+    Changed,
+    /// It ran, and the list no longer has it.
+    Missing,
+    /// It has not run, and a later one has: `sql.migrate` refuses to run it.
+    Late,
+}
+
+pub struct MigrationStatus {
+    pub version: i64
+    pub name: str
+    pub state: MigrationState
+    pub reversible: bool
+}
+
+@derive(sql.Row)
+priv struct AppliedRow {
+    version: i64
+    name: str
+    checksum: str
+}
+
+@derive(sql.Row)
+priv struct TableRow {
+    name: str
+    kind: str
+}
+
+priv fn applied_rows() -> Vec<AppliedRow> needs { sql.Db } fails { sql.Error } {
+    let found: i64 = match sql.Db.dialect() {
+        .Postgres => sql.scalar<i64>("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'schema_migrations'", [])?
+        _ => sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'", [])?
+    }
+    if found == 0 {
+        return []
+    }
+    sql.query_as<AppliedRow>("SELECT version, name, checksum FROM schema_migrations ORDER BY version", [])?
+}
+
+/// Every migration of the list, and every one that ran, by version.
+pub fn status(migrations: [Migration]) -> Vec<MigrationStatus> needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let steps = to_sql(migrations, sql.Db.dialect())?
+    let ran = applied_rows()?
+    let highest: i64 = if ran.is_empty() { 0 } else { ran[ran.len() - 1].version }
+    let out: Vec<MigrationStatus> = []
+    let next: u64 = 0
+    for i in 0..steps.len() {
+        let version = steps[i].version
+        while next < ran.len() && ran[next].version < version {
+            out.push(missing(ran[next]))
+            next += 1
+        }
+        let state: MigrationState = if next < ran.len() && ran[next].version == version {
+            next += 1
+            if ran[next - 1].checksum == sql.Migration.checksum(steps[i].up) { .Applied } else { .Changed }
+        } else if version < highest {
+            .Late
+        } else {
+            .Pending
+        }
+        out.push(MigrationStatus { version, name: steps[i].name.clone(), state, reversible: migrations[i].reversible() })
+    }
+    while next < ran.len() {
+        out.push(missing(ran[next]))
+        next += 1
+    }
+    out
+}
+
+priv fn missing(row: AppliedRow) -> MigrationStatus {
+    MigrationStatus { version: row.version, name: row.name.clone(), state: .Missing, reversible: false }
+}
+
+priv fn changed(version: i64, name: str) -> MigrationRefused {
+    refuse("migration $version `$name` was changed after it ran. Put it back as it was, and write the change as a new migration.")
+}
+
+/// Runs what has not run, and says which. Call it from one process at a time.
+pub fn migrate(migrations: [Migration]) -> Vec<str> needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let pending: Vec<str> = []
+    for step in status(migrations)? {
+        if step.state is .Changed {
+            fail changed(step.version, step.name)
+        }
+        if step.state is .Late {
+            fail refuse("migration ${step.version} `${step.name}` has not run, and a later one has. Give it a number after the last.")
+        }
+        if step.state is .Pending {
+            pending.push("${step.version} ${step.name}")
+        }
+    }
+    let _ = sql.migrate(to_sql(migrations, sql.Db.dialect())?.view_of())?
+    pending
+}
+
+priv struct Undo {
+    version: i64
+    name: str
+    statements: Vec<str>
+}
+
+/// Undoes the last `steps` migrations that ran, the newest first. All of them are checked
+/// before any is undone. Each one and its record in `schema_migrations` change together.
+pub fn rollback(migrations: [Migration], steps: u64) -> Vec<str> needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let dialect = sql.Db.dialect()
+    let ran = applied_rows()?
+    let undos: Vec<Undo> = []
+    for back in 0..ran.len() {
+        if undos.len() >= steps {
+            break
+        }
+        let row = ran[ran.len() - 1 - back]
+        let found = false
+        for i in 0..migrations.len() {
+            if migrations[i].version != row.version {
+                continue
+            }
+            found = true
+            if sql.Migration.checksum(up_of(migrations[i], dialect)?) != row.checksum {
+                fail changed(row.version, row.name)
+            }
+            let .Some(down) = down_of(migrations[i], dialect)? else {
+                fail refuse("migration ${row.version} `${row.name}` cannot be rolled back: it has no reverse. Nothing was rolled back.")
+            }
+            undos.push(Undo { version: row.version, name: row.name.clone(), statements: split_statements(down) })
+        }
+        if !found {
+            fail refuse("migration ${row.version} `${row.name}` ran, and the list does not have it. Nothing was rolled back.")
+        }
+    }
+    let done: Vec<str> = []
+    for undo in undos {
+        undo_one(undo)?
+        done.push("${undo.version} ${undo.name}")
+    }
+    done
+}
+
+priv fn undo_one(undo: Undo) -> () needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let gone: bool = sql.tx_write(|mut t: sql.Tx| -> bool {
+        // The record goes first: a second rollback at the same time waits here, then finds nothing.
+        let version = undo.version
+        let removed = t.exec(sql"DELETE FROM schema_migrations WHERE version = $version")?
+        if removed == 1 {
+            for statement in undo.statements {
+                let _ = t.exec(sql.unsafe_raw(statement.clone()))?
+            }
+        }
+        removed == 1
+    })?
+    if !gone {
+        fail refuse("migration ${undo.version} `${undo.name}` was rolled back by somebody else")
+    }
+}
+
+/// Drops every table and view, and runs all the migrations on the empty database. It
+/// loses every row, so it refuses when `production` is true.
+pub fn fresh(migrations: [Migration], production: bool) -> Vec<str> needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    if production {
+        fail refuse("`fresh` deletes every row, and this is a production database. Nothing was changed.")
+    }
+    // A list that cannot be written must not leave an empty database behind.
+    let dialect = sql.Db.dialect()
+    let _ = to_sql(migrations, dialect)?
+    drop_everything(dialect)?
+    migrate(migrations)?
+}
+
+priv fn drop_everything(dialect: sql.Dialect) -> () needs { sql.Db } fails { sql.Error } {
+    let listing: str = match dialect {
+        .Postgres => "SELECT table_name AS name, CASE table_type WHEN 'VIEW' THEN 'view' ELSE 'table' END AS kind FROM information_schema.tables WHERE table_schema = current_schema()"
+        _ => "SELECT name, type AS kind FROM sqlite_master WHERE type IN ('table', 'view') AND substr(name, 1, 7) <> 'sqlite_'"
+    }
+    let found = sql.query_as<TableRow>(listing, [])?
+    let tail = if dialect is .Postgres { " CASCADE" } else { "" }
+    sql.tx_write(|mut t: sql.Tx| -> () {
+        if dialect is .Sqlite {
+            // Tables go in any order: the keys between them are checked at the end.
+            let _ = t.exec(sql"PRAGMA defer_foreign_keys = ON")?
+        }
+        for wanted in ["view", "table"] {
+            for one in found {
+                if one.kind == wanted {
+                    let quoted_name = one.name.replace("\"", "\"\"")
+                    let what = if wanted == "view" { "VIEW" } else { "TABLE" }
+                    let _ = t.exec(sql.unsafe_raw("DROP $what IF EXISTS \"$quoted_name\"$tail"))?
+                }
+            }
+        }
+    })?
+}
+
+/// `script` cut at the `;` that end statements: not those in quotes, comments or `$tag$` bodies.
+priv fn split_statements(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let has_code = false
+    let semicolon: u8 = ';'
+    let single: u8 = '\''
+    let double: u8 = '"'
+    let dash: u8 = '-'
+    let slash: u8 = '/'
+    let star: u8 = '*'
+    let dollar: u8 = '$'
+    let newline: u8 = '\n'
+    let n = script.len()
+    while i < n {
+        let c = script.byte(i)
+        if c == semicolon {
+            if has_code {
+                out.push(script[start..i].trim().clone())
+            }
+            i += 1
+            start = i
+            has_code = false
+        } else if c == single || c == double {
+            // A doubled quote reads as two strings next to each other, which is as good.
+            i += 1
+            while i < n && script.byte(i) != c {
+                i += 1
+            }
+            i += 1
+            has_code = true
+        } else if c == dash && i + 1 < n && script.byte(i + 1) == dash {
+            while i < n && script.byte(i) != newline {
+                i += 1
+            }
+        } else if c == slash && i + 1 < n && script.byte(i + 1) == star {
+            i += 2
+            while i + 1 < n && !(script.byte(i) == star && script.byte(i + 1) == slash) {
+                i += 1
+            }
+            i += 2
+        } else if c == dollar {
+            has_code = true
+            let end = i + 1
+            while end < n && tag_byte(script.byte(end)) {
+                end += 1
+            }
+            if end < n && script.byte(end) == dollar {
+                let tag = script[i..end + 1].clone()
+                i = (script.find_from(tag, end + 1) ?? n) + tag.len()
+            } else {
+                i += 1
+            }
+        } else {
+            if c > ' ' {
+                has_code = true
+            }
+            i += 1
+        }
+    }
+    if has_code {
+        out.push(script[start..n].trim().clone())
+    }
+    out
+}
+
+priv fn tag_byte(c: u8) -> bool {
+    let a: u8 = 'a'
+    let z: u8 = 'z'
+    let big_a: u8 = 'A'
+    let big_z: u8 = 'Z'
+    let mark: u8 = '_'
+    (c >= a && c <= z) || (c >= big_a && c <= big_z) || c == mark
+}
+
+/// The commands `db:status`, `db:migrate`, `db:rollback [n]` and `db:fresh`, as the lines to
+/// print. An app gives it the words it was started with. `production` is for `db:fresh`.
+pub fn database_command(words: [str], migrations: [Migration], production: bool) -> Vec<str>
+    needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let verb = if words.len() == 0 { "" } else { words[0].clone() }
+    let takes: u64 = if verb == "db:rollback" { 2 } else { 1 }
+    if words.len() > takes {
+        fail refuse("too many words after `$verb`")
+    }
+    if verb == "db:status" {
+        let out: Vec<str> = []
+        for step in status(migrations)? {
+            let state = match step.state {
+                .Applied => "applied"
+                .Pending => "pending"
+                .Changed => "CHANGED after it ran"
+                .Missing => "applied, not in the list"
+                .Late => "NOT RUN, older than one that did"
+            }
+            let note = if step.reversible || step.state is .Missing { "" } else { " (no rollback)" }
+            out.push("${step.version}  ${step.name}  $state$note")
+        }
+        return out
+    }
+    if verb == "db:migrate" {
+        return said("ran", "nothing to migrate", migrate(migrations)?)
+    }
+    if verb == "db:rollback" {
+        let steps: u64 = 1
+        if words.len() == 2 {
+            steps = std.num.parse_u64(words[1]) ?? 0
+            if steps == 0 {
+                fail refuse("`${words[1]}` is not a number of migrations")
+            }
+        }
+        return said("rolled back", "nothing to roll back", rollback(migrations, steps)?)
+    }
+    if verb == "db:fresh" {
+        return said("ran", "nothing to migrate", fresh(migrations, production)?)
+    }
+    fail refuse("there is no command `$verb`: db:status, db:migrate, db:rollback [n], db:fresh, db:seed")
+}
+
+priv fn said(verb: str, none: str, names: Vec<str>) -> Vec<str> {
+    if names.is_empty() {
+        return [none.clone()]
+    }
+    let out: Vec<str> = []
+    for name in names {
+        out.push("$verb $name")
+    }
+    out
+}

@@ -3,9 +3,19 @@ namespace artery.cli
 fn help() -> str {
     let commands = r#"
   artery new <name>                        a folder with a working app
+  artery new <name> --postgres             the same on PostgreSQL instead of SQLite
+  artery dev                               run the app here, and again after each change
   artery make:model <Name> field:type ...  a model and its migration
   artery make:controller <Name>            CRUD routes for a model that exists
   artery make:crud <Name> field:type ...   both, and a test file
+  artery make:job <Name> field:type ...    a background job and a test
+  artery make:migration <name> field:type  create_x, add_y_to_x or drop_y_from_x
+  artery make:seeder <name>                rows to start with
+  artery db:status                         which migrations ran
+  artery db:migrate                        run those that did not
+  artery db:rollback [n]                   undo the last one, or the last n
+  artery db:fresh                          drop every table and migrate again
+  artery db:seed                           run the seeders
   artery help
   artery version
 
@@ -24,6 +34,7 @@ struct Line {
     words: Vec<str>
     from: Option<str>
     plural: Option<str>
+    postgres: bool = false
 }
 
 fn parse_line(args: [str]) -> Line fails { Refusal } {
@@ -38,6 +49,8 @@ fn parse_line(args: [str]) -> Line fails { Refusal } {
             waiting = ""
         } else if arg == "--from" || arg == "--plural" {
             waiting = arg.clone()
+        } else if arg == "--postgres" {
+            line.postgres = true
         } else if arg.starts_with("--") && arg != "--help" && arg != "--version" {
             fail Refusal { message: "there is no option `$arg`. See artery help." }
         } else {
@@ -55,6 +68,8 @@ struct Done {
     said: Vec<str>
     lock: Option<str> = .None
     vendored: bool = false
+    postgres: bool = false
+    run: Option<AppRun> = .None
 }
 
 /// Run a command in the folder `here`.
@@ -65,7 +80,10 @@ fn command(args: [str], here: str) -> Done needs { std.sys.Fs } fails { Refusal,
     if line.from.is_some() && verb != "new" {
         fail Refusal { message: "`--from` goes with `new` only" }
     }
-    if line.plural.is_some() && !verb.starts_with("make:") {
+    if line.postgres && verb != "new" {
+        fail Refusal { message: "`--postgres` goes with `new` only" }
+    }
+    if line.plural.is_some() && (!verb.starts_with("make:") || verb == "make:job") {
         fail Refusal { message: "`--plural` goes with `make:*` only" }
     }
     if verb == "help" || verb == "--help" || verb == "-h" {
@@ -74,7 +92,13 @@ fn command(args: [str], here: str) -> Done needs { std.sys.Fs } fails { Refusal,
     if verb == "version" || verb == "--version" {
         return Done { said: ["artery ${release()}"] }
     }
-    let known = verb == "new" || verb == "make:model" || verb == "make:controller" || verb == "make:crud"
+    if verb == "dev" {
+        fail Refusal { message: "`dev` takes nothing after it. Set PORT and the like in the environment or in .env." }
+    }
+    if database_verb(verb) {
+        return Done { said: [], run: .Some(app_run(here, words)?) }
+    }
+    let known = verb == "make:migration" || verb == "make:seeder" || verb == "new" || verb == "make:model" || verb == "make:controller" || verb == "make:crud" || verb == "make:job"
     if !known {
         fail Refusal { message: "there is no command `$verb`. See artery help." }
     }
@@ -88,8 +112,20 @@ fn command(args: [str], here: str) -> Done needs { std.sys.Fs } fails { Refusal,
             fail Refusal { message: "`new` takes one name" }
         }
         let vendored = line.from.is_some()
-        let said = create_app(here, name, line.from)?
-        return Done { said: said, lock: .Some(join(here, name)), vendored: vendored }
+        let said = create_app(here, name, line.from, line.postgres)?
+        return Done { said: said, lock: .Some(join(here, name)), vendored: vendored, postgres: line.postgres }
+    }
+    if verb == "make:job" {
+        return Done { said: make_job(here, name, rest)? }
+    }
+    if verb == "make:migration" {
+        return Done { said: make_migration(here, name, rest)? }
+    }
+    if verb == "make:seeder" {
+        if rest.len() > 0 {
+            fail Refusal { message: "`make:seeder` takes one name" }
+        }
+        return Done { said: make_seeder(here, name)? }
     }
     if verb == "make:model" {
         return Done { said: make_model(here, name, rest, line.plural)? }
@@ -112,11 +148,11 @@ fn say(text: str) -> () needs { std.sys.Stdio } {
 
 /// Lock the new app's dependencies and say what to do next. `blood` is the only thing here
 /// that uses the network.
-fn finish(folder: str, name: str, vendored: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn finish(folder: str, name: str, vendored: bool, postgres: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let next = "\nNext:\n  cd $name\n"
     let found = std.sys.which("blood", .BinaryOnly)
     let .Some(blood) = found else {
-        say("$next  blood pkg lock\n  blood run $name.main")
+        say("$next  blood pkg lock\n  artery dev")
         std.sys.Stdio.eprintln("artery: `blood` is not on your PATH, so package.lock was not written. Install Blood first.")
         return 0
     }
@@ -140,23 +176,31 @@ fn finish(folder: str, name: str, vendored: bool) -> u8 needs { std.sys.Env, std
     }
     // A plain `blood test` in a workspace would take the copied packages too.
     let tests = if vendored { "blood test ." } else { "blood test" }
-    say("locked $name/package.lock$next  $tests\n  blood run $name.main")
+    let database: str = if postgres { "  docker compose up -d   # PostgreSQL; see POSTGRES.md\n" } else { "" }
+    say("locked $name/package.lock$next$database  $tests\n  artery dev")
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Host } {
+/// `dev` alone runs until a signal; with anything after it, `command` refuses it.
+pub fn main() -> u8 needs { std.sys.Host, std.sys.ProcSys } {
     let args: Vec<str> = []
     loop {
         let .Some(arg) = std.sys.Env.arg(args.len()) else { break }
         args.push(arg)
     }
     try {
+        if args.len() == 1 && args[0] == "dev" {
+            return develop()?
+        }
         let done = command(args.view_of(), ".")?
         for line in done.said {
             say(line.trim_end())
         }
+        if done.run is .Some(run) {
+            return run_in_app(AppRun { folder: run.folder.clone(), args: copied_words(run.args.view_of()) })
+        }
         match done.lock {
-            .Some(folder) => finish(folder, folder, done.vendored)
+            .Some(folder) => finish(folder, folder, done.vendored, done.postgres)
             .None => 0
         }
     } catch {

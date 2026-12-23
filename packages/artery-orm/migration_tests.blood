@@ -1,0 +1,295 @@
+namespace artery.orm
+
+@derive(sql.Table, sql.Params)
+@sql.Table(name: "notes")
+priv struct FrozenNote {
+    id: i64 = 0
+    title: str
+    body: str = ""
+    created_at: i64 = 0
+}
+
+@derive(sql.Table, sql.Params)
+@sql.Table(name: "things")
+priv struct EveryType {
+    id: i64 = 0
+    name: str
+    count: i64
+    done: bool
+    price: f64
+    note: Option<str> = .None
+    rank: Option<i64> = .None
+    seen: Option<bool> = .None
+    score: Option<f64> = .None
+    created_at: i64 = 0
+}
+
+@derive(sql.Table, sql.Params)
+@sql.Table(name: "posts")
+priv struct MigratedPost {
+    id: i64 = 0
+    title: str
+    slug: str
+    published: bool
+    rating: Option<f64> = .None
+    user_id: i64
+    created_at: i64 = 0
+}
+
+priv fn notes() -> Migration {
+    new_table(1, "notes") { mut t =>
+        t.id()
+        t.text("title")
+        t.text("body")
+        t.created_at()
+    }
+}
+
+priv fn history() -> Vec<Migration> {
+    let users = sql.Migration { version: 1, name: "users", up: "CREATE TABLE users (id BIGINT PRIMARY KEY)" }
+    with_library([users], [
+        new_table(2, "posts") { mut t =>
+            t.id()
+            t.text("title")
+            t.boolean("published", default: .Some(false))
+            t.float("rating", optional: true)
+            t.belongs_to("user_id", "users")
+            t.created_at()
+        },
+        change_table(3, "posts") { mut t =>
+            t.text("slug", default: .Some("it's; new"))
+            t.belongs_to("editor_id", "users", optional: true)
+            t.integer("views", default: .Some(0), unique: false)
+            t.index(["title", "slug"])
+        },
+        change_table(4, "posts") { mut t =>
+            t.rename("views", "reads")
+            t.unique(["slug", "id"])
+        },
+        raw(5, "first_user", up: "INSERT INTO users (id) VALUES (1); INSERT INTO users (id) VALUES (2) -- ;", down: "DELETE FROM users WHERE id = 2; DELETE FROM users WHERE id = 1"),
+    ])
+}
+
+priv fn count(query: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>(query, [])?
+}
+
+/// The whole life of a schema, on whatever database is around.
+priv fn round_trip() needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let list = history()
+    assert migrate(list.view_of())?.len() == 5
+    assert migrate(list.view_of())?.is_empty()
+    assert count("SELECT COUNT(*) FROM users")? == 2
+    // Not one of the users that the last migration adds: its rollback deletes those, and their posts.
+    let _ = sql.exec("INSERT INTO users (id) VALUES (3)", [])?
+    let _ = sql.exec("INSERT INTO posts (title, published, user_id, created_at) VALUES ('kept', FALSE, 3, 7)", [])?
+    assert count("SELECT COUNT(*) FROM posts WHERE slug = 'it''s; new' AND reads = 0")? == 1
+    assert check_model<MigratedPost>()? == ""
+
+    for step in status(list.view_of())? {
+        assert step.state == .Applied
+    }
+    let undone = rollback(list.view_of(), 3)?
+    assert undone.len() == 3 && undone[0] == "5 first_user" && undone[2] == "3 add_slug_editor_id_views_to_posts"
+    assert count("SELECT COUNT(*) FROM users")? == 1
+    // Undoing columns keeps the rows.
+    assert count("SELECT COUNT(*) FROM posts WHERE title = 'kept'")? == 1
+    assert check_model<MigratedPost>()?.starts_with("posts.slug: the model has it")
+    assert status(list.view_of())?[2].state == .Pending
+    assert migrate(list.view_of())?.len() == 3
+    assert check_model<MigratedPost>()? == ""
+
+    // The library's has no reverse: nothing at all is undone.
+    assert why_not_rolled_back(list.view_of(), 5)?.contains("`users` cannot be rolled back")
+    for step in status(list.view_of())? {
+        assert step.state == .Applied
+    }
+
+    assert why_not_fresh(list.view_of())?.contains("production")
+    assert count("SELECT COUNT(*) FROM users")? == 3
+    let _ = sql.exec("INSERT INTO posts (title, published, user_id, created_at) VALUES ('lost', FALSE, 1, 7)", [])?
+    assert fresh(list.view_of(), false)?.len() == 5
+    assert count("SELECT COUNT(*) FROM posts")? == 0 && count("SELECT COUNT(*) FROM users")? == 2
+}
+
+test "written migrations run, roll back and run again" {
+    provide { sql.sqlite.Memory } {
+        round_trip()?
+    }
+}
+
+test "a written create is the text create_table gave, so it can replace it" {
+    for dialect in [sql.Dialect.Sqlite, sql.Dialect.Postgres] {
+        let followed = create_table<FrozenNote>(1, "create_notes", dialect)
+        let written = to_sql([notes()], dialect)?
+        assert written[0].up == followed.up
+        let things = new_table(1, "things") { mut t =>
+            t.id()
+            t.text("name")
+            t.integer("count")
+            t.boolean("done")
+            t.float("price")
+            t.text("note", optional: true)
+            t.integer("rank", optional: true)
+            t.boolean("seen", optional: true)
+            t.float("score", optional: true)
+            t.created_at()
+        }
+        assert to_sql([things], dialect)?[0].up == create_table<EveryType>(1, "create_things", dialect).up
+    }
+}
+
+test "the text of a migration does not change" {
+    let written = to_sql(history().view_of(), .Sqlite)?
+    assert written[1].up == "CREATE TABLE IF NOT EXISTS \"posts\" (\"id\" INTEGER PRIMARY KEY NOT NULL, \"title\" TEXT NOT NULL, \"published\" INTEGER NOT NULL DEFAULT 0, \"rating\" REAL, \"user_id\" INTEGER NOT NULL REFERENCES \"users\" (\"id\") ON DELETE CASCADE, \"created_at\" INTEGER NOT NULL); CREATE INDEX \"posts_user_id_index\" ON \"posts\" (\"user_id\")"
+    assert written[3].up == "ALTER TABLE \"posts\" RENAME COLUMN \"views\" TO \"reads\"; CREATE UNIQUE INDEX \"posts_slug_id_unique\" ON \"posts\" (\"slug\", \"id\")"
+    let postgres = to_sql(history().view_of(), .Postgres)?
+    assert postgres[1].up.contains("\"published\" BOOLEAN NOT NULL DEFAULT FALSE")
+    assert postgres[1].up.contains("\"id\" BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY NOT NULL")
+}
+
+test "what cannot work is refused with a reason" {
+    let bad: Vec<Migration> = [
+        change_table(1, "posts") { mut t => t.text("slug") },
+        change_table(1, "posts") { mut t => t.belongs_to("user_id", "users") },
+        change_table(1, "posts") { mut t => t.id() },
+        change_table(1, "posts") { mut t => t.index([]) },
+        new_table(1, "posts") { mut t => t.drop("x") },
+        new_table(1, "posts") { mut t => t.text("a b") },
+    ]
+    for i in 0..bad.len() {
+        let out: Result<Vec<sql.Migration>, MigrationRefused> = try to_sql(bad[i..i + 1], .Sqlite)
+        assert out.is_err()
+    }
+}
+
+test "a dropped column cannot come back" {
+    let step = change_table(1, "posts") { mut t => t.drop("body") }
+    assert !step.reversible() && step.name == "drop_body_from_posts"
+}
+
+test "a changed migration is named, and not run over" {
+    provide { sql.sqlite.Memory } {
+        assert migrate([notes()])?.len() == 1
+        let edited = new_table(1, "notes") { mut t =>
+            t.id()
+            t.text("title")
+        }
+        assert why_not_migrated([edited])?.contains("1 `create_notes` was changed")
+    }
+}
+
+test "check_model says what is missing" {
+    provide { sql.sqlite.Memory } {
+        assert check_model<FrozenNote>()?.starts_with("there is no table `notes`")
+        let _ = migrate([new_table(1, "notes") { mut t =>
+            t.id()
+            t.integer("title")
+            t.text("body", optional: true)
+            t.text("extra")
+        }])?
+        let all = check_model<FrozenNote>()?
+        assert all.contains("notes.title: the model has text, the table integer")
+        assert all.contains("make:migration add_created_at_to_notes created_at:i64")
+        assert all.contains("notes.body: the table may leave it empty")
+        assert all.contains("notes.extra: the table requires it")
+    }
+}
+
+test "statements are cut where they end" {
+    let parts = split_statements("a 'x;y'; -- ; no\n /* ; */ b \"c;\"; $$$$ d; $$$$; ;")
+    assert parts.len() == 3 && parts[0] == "a 'x;y'"
+}
+
+priv fn why_not_rolled_back(list: [Migration], steps: u64) -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        let _ = rollback(list, steps)?
+        ""
+    } catch {
+        MigrationRefused { message } => message.clone()
+        _ => ?
+    }
+}
+
+priv fn why_not_fresh(list: [Migration]) -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        let _ = fresh(list, true)?
+        ""
+    } catch {
+        MigrationRefused { message } => message.clone()
+        _ => ?
+    }
+}
+
+priv fn why_not_migrated(list: [Migration]) -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        let _ = migrate(list)?
+        ""
+    } catch {
+        MigrationRefused { message } => message.clone()
+        _ => ?
+    }
+}
+
+/// A reverse that fails half way leaves the schema and the record as they were.
+priv fn half_way() needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let list = [raw(1, "extra", up: "CREATE TABLE extra (id BIGINT)", down: "DROP TABLE extra; DROP TABLE not_there")]
+    assert migrate(list)?.len() == 1
+    let failed: Option<u64> = try undo_count(list)
+    assert failed.is_none()
+    assert count("SELECT COUNT(*) FROM extra")? == 0
+    assert status(list)?[0].state == .Applied
+}
+
+priv fn undo_count(list: [Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    try {
+        rollback(list, 1)?.len()
+    } catch {
+        MigrationRefused { .. } => 0
+        _ => ?
+    }
+}
+
+test "a rollback that fails changes nothing" {
+    provide { sql.sqlite.Memory } {
+        half_way()?
+    }
+}
+
+priv fn words_said(words: [str], production: bool) -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        std.text.join(database_command(words, history(), production)?, "\n")
+    } catch {
+        MigrationRefused { message } => message.clone()
+        _ => ?
+    }
+}
+
+test "the db commands say what they did" {
+    provide { sql.sqlite.Memory } {
+        assert words_said(["db:status"], false)?.contains("2  create_posts  pending")
+        assert words_said(["db:migrate"], false)?.contains("ran 5 first_user")
+        assert words_said(["db:migrate"], false)? == "nothing to migrate"
+        assert words_said(["db:status"], false)?.contains("1  users  applied (no rollback)")
+        assert words_said(["db:rollback"], false)? == "rolled back 5 first_user"
+        assert words_said(["db:rollback", "2"], false)?.contains("rolled back 3 add_slug")
+        assert words_said(["db:rollback", "x"], false)?.contains("not a number")
+        assert words_said(["db:rollback", "9"], false)?.contains("cannot be rolled back")
+        assert words_said(["db:fresh"], true)?.contains("production")
+        assert words_said(["db:fresh"], false)?.contains("ran 1 users")
+        assert words_said(["db:nothing"], false)?.contains("there is no command")
+    }
+}
+
+test "a library added later runs after what the app had" {
+    provide { sql.sqlite.Memory } {
+        let first: sql.Migration = sql.Migration { version: 1, name: "lib_one", up: "CREATE TABLE lib_one (id INTEGER)" }
+        let later: sql.Migration = sql.Migration { version: 3, name: "lib_two", up: "CREATE TABLE lib_two (id INTEGER)" }
+        let own: Migration = new_table(2, "things") { mut t => t.id() }
+        assert migrate(with_library([first.clone()], [new_table(2, "things") { mut t => t.id() }]))?.len() == 2
+        let ran = migrate(with_library([first.clone(), later.clone()], [move own, new_table(4, "more") { mut t => t.id() }]))?
+        assert ran == ["3 lib_two", "4 create_more"]
+        let twice: Option<Vec<str>> = try migrate(with_library([first.clone(), sql.Migration { version: 2, name: "clash", up: "SELECT 1" }], [new_table(2, "things") { mut t => t.id() }]))
+        assert twice.is_none()
+    }
+}

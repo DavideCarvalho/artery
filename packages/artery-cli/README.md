@@ -1,6 +1,6 @@
 # artery.cli
 
-The `artery` command. It starts an app and adds models and CRUD routes to it. It is a program,
+The `artery` command. It starts an app, runs it while you work and adds models and CRUD routes to it. It is a program,
 not a library, and is not part of `artery.all`.
 
 ## Install
@@ -9,7 +9,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.11.0     # that release
+sh tools/install.sh 0.12.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.
@@ -26,7 +26,7 @@ artery new shop
 cd shop
 artery make:crud Post title:str body:str published:bool author_id:i64 'price:Option<f64>'
 blood test
-blood run shop.main
+artery dev
 ```
 
 Quote an `Option`. Unquoted, the shell reads `<` and `>` as redirections and `artery` never
@@ -35,9 +35,15 @@ sees them.
 | Command | What it writes |
 | --- | --- |
 | `artery new <name>` | A folder with a working app, then `blood pkg lock` |
+| `artery new <name> --postgres` | The same app on PostgreSQL |
 | `artery make:model <Name> field:type ...` | `models/<name>.blood` and a migration |
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood` |
+| `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
+| `artery dev` | Nothing you keep: it builds and runs the app (see below) |
+| `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |
+| `artery make:seeder <name>` | `seeders/<name>.blood` and its call in `seeders.blood` |
+| `artery db:status`, `db:migrate`, `db:rollback [n]`, `db:fresh`, `db:seed` | Builds the app and runs the command in it |
 | `artery help`, `artery version` | |
 
 Field types are `str`, `i64`, `bool`, `f64`, and `Option` of these. A `str` is trimmed and
@@ -49,6 +55,96 @@ The plural adds `s`, turns a final consonant and `y` into `ies`, and adds `es` a
 `ch` and `sh`. For anything else say it: `artery make:model Person name:str --plural people`.
 `make:controller` takes the plural from the model's table name.
 
+## `artery dev`
+
+Run it in the app's folder. It builds, runs, watches, and builds and restarts after a change.
+
+```
+dev  building shop.main; Ctrl+C stops
+dev  built in 9.2 s, starting
+app        http://localhost:3333
+dev  changed controllers/notes.blood, building
+dev  built in 4.1 s, restarting
+```
+
+- **Watched:** every `*.blood` file and `.env`, new and deleted ones too. Not `vendor/`,
+  `node_modules/`, hidden folders (`.blood/`) or hidden files. `public/` is served from disk, so
+  a change there needs no restart, and the database never starts a build.
+- It looks at modification times and sizes about three times a second. Watching 10 files took
+  0.1% of one core here.
+- Files saved within 150 ms of each other are one build. A change during a build starts another
+  when that one ends.
+- **A build that fails** prints the compiler's errors and leaves the app from before running.
+- The old app answers until the new one is built. Then it gets `SIGTERM`, and `SIGKILL` if it
+  is still there after 5 s. Between the two, for a moment, nothing answers.
+- **An app that exits or crashes** is reported, and started again after the next change.
+- Ctrl+C, `SIGTERM` and `SIGHUP` stop the compiler and the app. If `artery dev` is killed with
+  `kill -9`, a small `sh` process it keeps beside it stops both, within about 2 s. It needs
+  `/bin/sh`. Ctrl+Z suspends `artery dev` alone: the app keeps running.
+- The build is `blood build --dev`: faster to build and slower to run than a release, most of
+  all when checking passwords. `dbg()` prints. What it builds is in `.blood/dev/`, and the
+  compiler's cache makes `.blood/` some hundreds of MB.
+- The app's output goes straight to your terminal. Its standard input is empty.
+- One `artery dev` for each folder: two would write the same program.
+
+Linux is what it was tested on.
+
+### `.env`
+
+`artery dev` and `artery db:*` read `.env` in the app's folder and give the variables to the app. `new` writes
+`.env.example` to copy from, and a `.gitignore` that leaves `.env` out of Git.
+
+```sh
+# a comment
+PORT=4000
+export ORIGIN='http://localhost:4000'     # `export` and quotes are optional
+TELESCOPE_PASSWORD="a # inside quotes is kept"
+```
+
+One variable a line. What the environment already has wins over the file, so
+`PORT=5000 artery dev` uses 5000. In double quotes `\n`, `\"` and `\\` are read as in a shell;
+`$OTHER` is not expanded. A line that is not `KEY=value` is named by its number and left out.
+
+**Only `artery dev` and `artery db:*` read `.env`.** The built program, `blood run` and `blood test` do not. On a
+server, give the program its variables from what starts it: `Environment=` or `EnvironmentFile=`
+in a systemd unit, `--env` or `env_file` for a container.
+
+## On PostgreSQL
+
+`--postgres` writes the same app with `sql.pg`: `DATABASE_URL`, a `compose.yaml` with PostgreSQL
+for development, and `POSTGRES.md`. Its tests need a PostgreSQL server: `TEST_DATABASE_URL`, or
+the one of `compose.yaml`. Each test works in temporary tables.
+
+## On a server
+
+Every new app has a `Dockerfile`. [DEPLOY.md](DEPLOY.md) covers systemd, Docker, HTTPS with
+Caddy, settings, backups and updating.
+
+## Changing a table
+
+```sh
+artery make:migration add_slug_to_posts slug:str     # then add `slug: str = ""` to the model
+artery db:migrate
+artery db:rollback                                   # undoes it
+```
+
+| Name | What it writes |
+| --- | --- |
+| `create_<table>` | `new_table` with `id`, the fields and `created_at` |
+| `add_<what>_to_<table>` | `change_table` adding the fields. A required one gets `""`, `0` or `false` |
+| `drop_<column>_from_<table>` | `change_table` dropping the column, or the fields listed. It cannot be rolled back |
+
+A migration does not edit the model. `make:model` also writes `models/<name>_tests.blood`,
+which fails when table and model differ and says what to write.
+
+## Database commands
+
+The migrations are the app's code, so `artery db:*` builds the app and runs `blood run
+<app>.main -- db:status`; the exit status is the app's. The same works on a built program:
+`./shop db:migrate`. They use the variables the app reads (`DATABASE`, ...), from `.env` too. The app migrates
+when it starts; `MIGRATE=no` turns that off. `db:fresh` refuses when `APP_ENV=production`,
+`PUBLIC=yes` or `ORIGIN` is not `http://localhost...`.
+
 ## Where new code goes
 
 Run `make:*` in the app's folder. They insert above these comments, wherever the files are:
@@ -58,10 +154,13 @@ Run `make:*` in the app's folder. They insert above these comments, wherever the
 | `// artery:endpoints` | `Posts.endpoints(),` |
 | `// artery:layers` | `PostsController,` |
 | `// artery:handlers` | `?? Posts.handle(ctx)` |
-| `// artery:migrations` | `artery.orm.create_table<Post>(2, "create_posts", .Sqlite),` |
+| `// artery:jobs` | `claim.on({ job => try send_welcome(job) })` |
+| `// artery:migrations` | `artery.orm.new_table(4, "posts") { mut t => ... },` |
+| `// artery:seeders` | `if seed_posts()? { ran.push("seeded posts") }` |
 
-A migration gets one more than the highest number in the file with the marker. It is
-`.Postgres` when that file already says so.
+A migration gets one more than the highest number in the file with the marker. In an app
+made before 0.12 the list holds `sql.Migration`s, and `make:*` says how to change it first:
+see [artery.orm](../artery-orm/README.md#an-app-made-before-012).
 
 ## When it refuses
 
@@ -97,7 +196,11 @@ python3 tools/sync-starter.py --check  # exit 1 when it is stale
 ```
 
 The script copies every text file of the starter, and works out the `grants` an app outside
-this repository needs from the package manifests. In the new app, `starter` becomes the app's
+this repository needs from the package manifests. For `--postgres` it also keeps the files of
+`tools/starter-postgres`, a `package.blood` with `sql.pg` for `sql.sqlite`, and a `Dockerfile`
+without the SQLite lines; `for_postgres` in `postgres.blood` rewrites the tests and migrations.
+Nothing builds those files here: after changing them or the starter, make an app with
+`artery new pgshop --from . --postgres` and run its tests. In the new app, `starter` becomes the app's
 name wherever it stands as a whole word, comments included.
 
 The generated model and controller follow `models/note.blood` and `controllers/notes.blood`.

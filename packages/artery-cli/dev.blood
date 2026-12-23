@@ -1,0 +1,358 @@
+namespace artery.cli
+
+// `artery dev`. The compiler and the app each run in a process group of their own, so that
+// stopping one takes everything it started, and Ctrl+C reaches only `artery dev`, which then
+// stops them. `std.sys.Process` waits for a child to end; these calls are `std.sys.ProcSys`,
+// which lets one live beside us.
+
+/// How long the loop sleeps between looks at its children, and how often it looks at files.
+const TICK_MS: u64 = 50
+const SCAN_MS: u64 = 300
+/// Files must be quiet this long before a build, so that saving several is one build.
+const QUIET_MS: u64 = 150
+/// How long the app has to stop after SIGTERM before it is killed.
+const STOP_MS: u64 = 5000
+
+/// What `artery dev` was started with.
+struct Project {
+    entry: str
+    blood: str
+    /// `.blood/dev`, where the built app, the build's output and the process ids are.
+    work: str
+    app_pid: str
+    build_pid: str
+}
+
+/// The two children, by process id, `0` for none.
+struct Running {
+    app: i32 = 0
+    build: i32 = 0
+    build_began: u64 = 0
+    /// The files as they were when the last build began.
+    built: Vec<Stamp> = []
+}
+
+/// `entry: "shop.main"` of `package.blood`.
+fn entry_of(manifest: str) -> Option<str> {
+    let code = code_only(manifest)
+    let opens = "entry: \""
+    let at = code.find(opens) ?? code.len()
+    if at == code.len() {
+        return .None
+    }
+    let start = at + opens.len()
+    let end = code.find_from("\"", start) ?? start
+    if end == start { .None } else { .Some(code[start..end].clone()) }
+}
+
+fn tell(text: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("dev  $text")
+}
+
+/// `1.4 s` since `began`.
+fn since(began: u64) -> str needs { std.sys.Clock } {
+    let tenths = (std.sys.Clock.now() - began) / 100_000_000
+    "${tenths / 10}.${tenths % 10} s"
+}
+
+/// Start `argv` in a process group of its own, with our output, and no signal held back or
+/// ignored because we hold or ignore it.
+fn launch(argv: Vec<str>, envp: Vec<str>) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let pid = std.sys.SpawnPid { value: 0i32 }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let flags = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+    let none = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+    // HUP 1, INT 2, QUIT 3, PIPE 13 and TERM 15: signal `n` is bit `n - 1`.
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = 1u64 | 2u64 | 4u64 | 4096u64 | 16384u64
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults)
+    let program = argv[0].clone()
+    let code = std.sys.ProcSys.spawn_attrs(mut pid, program, .None, .Some(attrs), argv, envp)?
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    if code != 0i32 {
+        fail std.os.Errno { code }
+    }
+    pid.value
+}
+
+fn reap(pid: i32) -> () needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0i32 }
+    let waited: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(pid, mut status, 0i32)
+    let _ = waited.is_ok()
+}
+
+/// How the child ended, if it has. What it left running in its group is killed before it is
+/// reaped, while its id is still its own.
+fn ended(pid: i32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    let peeked: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.peek_child_exit(pid)
+    let found = match peeked {
+        .Ok(exit) => exit
+        // It can only be gone: nothing else reaps our children.
+        .Err(_) => Option<std.sys.Exit>.Some(std.sys.Exit.Unknown)
+    }
+    let .Some(exit) = found else { return .None }
+    let _ = std.sys.ProcSys.kill(0i32 - pid, std.sys.SIGKILL)
+    reap(pid)
+    .Some(exit)
+}
+
+/// End a child and its group: SIGTERM, then SIGKILL after `patience` milliseconds. True when
+/// it had to be killed.
+fn stop(pid: i32, patience: u64) -> bool needs { std.sys.ProcSys, std.sys.Clock } {
+    if patience > 0 {
+        let _ = std.sys.ProcSys.kill(0i32 - pid, 15i32)
+        for _ in 0..patience / 10 {
+            if ended(pid).is_some() {
+                return false
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    let _ = std.sys.ProcSys.kill(0i32 - pid, std.sys.SIGKILL)
+    reap(pid)
+    patience > 0
+}
+
+fn forget(path: str) -> () needs { std.sys.Fs } {
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    let _ = removed.is_ok()
+}
+
+fn stop_app(mut running: Running, project: Project) -> () needs { std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if running.app == 0 {
+        return
+    }
+    if stop(running.app, STOP_MS) {
+        tell("the app did not stop in ${STOP_MS / 1000} s, so it was killed")
+    }
+    running.app = 0
+    forget(project.app_pid)
+}
+
+/// The environment of the app in `folder`: ours, and what its `.env` adds to it.
+fn environment(folder: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(join(folder, ".env"))
+    let file = match read {
+        .Ok(bytes) => dotenv(std.text.from_utf8_lossy(bytes.view_of()))
+        .Err(problem) => {
+            if !(problem.kind is .NotFound) {
+                tell(".env cannot be read: ${problem.kind}")
+            }
+            DotEnv { pairs: [], bad: [] }
+        }
+    }
+    // The line numbers only: a line that is wrong may still hold a password.
+    for line in file.bad {
+        tell(".env line $line is not KEY=value and was left out")
+    }
+    let own = std.sys.Env.vars()
+    child_env(own.view_of(), file.pairs.view_of())
+}
+
+/// The shell writes its own process id, which `exec` keeps, where the watchdog finds it.
+fn start_build(mut running: Running, project: Project)
+    needs { std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let script = r#"echo $$ > "$1"; exec "$2" build "$3" --dev -o "$4" </dev/null > "$5" 2>&1"#
+    let argv: Vec<str> = [
+        "/bin/sh", "-c", script, "sh", project.build_pid.clone(), project.blood.clone(), project.entry.clone(),
+        "${project.work}/next", "${project.work}/build.log"
+    ]
+    running.built = watched()
+    running.build_began = std.sys.Clock.now()
+    forget("${project.work}/next")
+    // `.blood` is a cache, and may be deleted while we run.
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(project.work)
+    let _ = made.is_ok()
+    let own = std.sys.Env.vars()
+    let started: Result<i32, std.os.Errno> = try launch(argv, child_env(own.view_of(), []))
+    match started {
+        .Ok(pid) => running.build = pid
+        .Err(problem) => tell("the compiler could not be started (error ${problem.code})")
+    }
+}
+
+fn start_app(mut running: Running, project: Project)
+    needs { std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let script = r#"echo $$ > "$1"; exec "$2" </dev/null"#
+    let argv: Vec<str> = ["/bin/sh", "-c", script, "sh", project.app_pid.clone(), "${project.work}/app"]
+    let started: Result<i32, std.os.Errno> = try launch(argv, environment("."))
+    match started {
+        .Ok(pid) => running.app = pid
+        .Err(problem) => tell("the app could not be started (error ${problem.code})")
+    }
+}
+
+/// What the compiler wrote, without its line about success.
+fn show_log(project: Project) -> () needs { std.sys.Fs, std.sys.Stdio } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("${project.work}/build.log")
+    let .Ok(bytes) = read else { return }
+    for line in std.text.from_utf8_lossy(bytes.view_of()).trim_end().split("\n") {
+        if !line.is_empty() && !line.starts_with("ok: built ") {
+            std.sys.Stdio.eprintln(line)
+        }
+    }
+}
+
+/// The build ended: swap the app for the new one, or say why not and leave it be.
+fn built(mut running: Running, project: Project, exit: std.sys.Exit)
+    needs { std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    running.build = 0
+    forget(project.build_pid)
+    let took = since(running.build_began)
+    show_log(project)
+    if !(exit is .Code(0)) {
+        let state = if running.app == 0 { "nothing is running" } else { "the app from before still runs" }
+        tell("build failed after $took; $state")
+        return
+    }
+    let again = running.app != 0
+    stop_app(mut running, project)
+    let moved: Result<(), std.sys.IoError> = try std.sys.Fs.rename("${project.work}/next", "${project.work}/app")
+    if moved is .Err(problem) {
+        tell("built in $took, but the new program cannot be put in place: ${problem.kind}")
+        return
+    }
+    tell("built in $took, ${if again { "restarting" } else { "starting" }}")
+    start_app(mut running, project)
+}
+
+fn how_it_ended(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code(0) => "the app stopped by itself"
+        .Code(code) => "the app exited with $code"
+        .Signal(number) => "the app was killed by signal $number"
+        .Unknown => "the app is gone"
+    }
+}
+
+fn named(files: [str]) -> str {
+    if files.len() == 1 { files[0].clone() } else { "${files[0]} and ${files.len() - 1} more" }
+}
+
+/// True when a signal asked us to stop, having waited `ms` for one.
+fn asked_to_stop(signals: std.sys.SignalWatcher, ms: u64) -> bool needs { std.sys.Signals, std.sys.Clock } {
+    let waited: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(signals, .Some(ms * 1_000_000))
+    match waited {
+        .Ok(signal) => signal.is_some()
+        .Err(_) => {
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            false
+        }
+    }
+}
+
+/// The loop, until a signal. Changes made during a build are seen against what that build
+/// began with, so they start another one after it.
+fn follow(project: Project, signals: std.sys.SignalWatcher)
+    needs { std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let running = Running {}
+    tell("building ${project.entry}; Ctrl+C stops")
+    start_build(mut running, project)
+    let scanned = std.sys.Clock.now()
+    while !asked_to_stop(signals, TICK_MS) {
+        if running.build != 0 && ended(running.build) is .Some(exit) {
+            built(mut running, project, exit)
+        }
+        if running.app != 0 && ended(running.app) is .Some(exit) {
+            running.app = 0
+            forget(project.app_pid)
+            tell("${how_it_ended(exit)}; it starts again after your next change")
+        }
+        if running.build != 0 || std.sys.Clock.now() - scanned < SCAN_MS * 1_000_000 {
+            continue
+        }
+        scanned = std.sys.Clock.now()
+        let now = watched()
+        let files = changed_files(running.built.view_of(), now.view_of())
+        if files.is_empty() {
+            continue
+        }
+        // Wait for the writing to end, but not for ever.
+        let quit = false
+        for _ in 0..20 {
+            if asked_to_stop(signals, QUIET_MS) {
+                quit = true
+                break
+            }
+            let later = watched()
+            let moving = !changed_files(now.view_of(), later.view_of()).is_empty()
+            now = later
+            if !moving {
+                break
+            }
+        }
+        if quit {
+            break
+        }
+        tell("changed ${named(changed_files(running.built.view_of(), now.view_of()).view_of())}, building")
+        start_build(mut running, project)
+    }
+    if running.build != 0 {
+        let _ = stop(running.build, 0)
+        forget(project.build_pid)
+    }
+    stop_app(mut running, project)
+    forget("${project.work}/next")
+    tell("stopped")
+}
+
+/// Should `artery dev` be killed outright, this is left to end its children: it waits on a
+/// pipe that only we hold, which closes when we are gone. It takes the ids from files because
+/// they change with each restart.
+fn watchdog(project: Project) -> std.sys.Command {
+    let script = r#"read -r _
+signal() { for f in "$1" "$2"; do if [ -f "$f" ]; then read -r g < "$f" && kill "-$3" "-$g"; fi; done 2>/dev/null; }
+signal "$1" "$2" TERM; sleep 2; signal "$1" "$2" KILL; rm -f "$1" "$2""#
+    let command = std.sys.command("/bin/sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, script)
+    std.sys.arg(mut command, "sh")
+    std.sys.arg(mut command, project.app_pid)
+    std.sys.arg(mut command, project.build_pid)
+    command
+}
+
+fn project() -> Project needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    if !std.sys.Fs.exists("package.blood")? {
+        fail Refusal { message: "there is no package.blood here. Run `artery dev` in your app's folder." }
+    }
+    let .Some(entry) = entry_of(read("package.blood")?) else {
+        fail Refusal { message: "package.blood names no `entry`, so there is no program to run" }
+    }
+    let .Some(blood) = std.sys.which("blood", .BinaryOnly) else {
+        fail Refusal { message: "`blood` is not on your PATH. Install Blood first." }
+    }
+    std.sys.Fs.make_dir_all(".blood/dev")?
+    let id = std.sys.Process.pid()
+    let found = Project { entry, blood, work: ".blood/dev", app_pid: ".blood/dev/$id.app", build_pid: ".blood/dev/$id.build" }
+    // Left by one that had our id and no chance to tidy up: the watchdog must not act on them.
+    forget(found.app_pid)
+    forget(found.build_pid)
+    found
+}
+
+/// Run the app in this folder until a signal.
+fn develop() -> u8
+    needs { std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Refusal, std.sys.IoError } {
+    let found = project()?
+    // Before the children: a signal that arrives from here on waits for us to read it.
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+    let guard: Result<std.sys.PipeChild, std.sys.IoError> = try std.sys.spawn_stdin(watchdog(found))
+    match guard {
+        .Ok(child) => {
+            follow(found, signals)
+            std.sys.PipeChild.abort(move child)
+        }
+        .Err(problem) => {
+            tell("if `artery dev` is killed with -9, the app will stay behind: no watchdog (${problem.kind})")
+            follow(found, signals)
+        }
+    }
+    std.sys.Signals.close(move signals) ?? ()
+    0
+}

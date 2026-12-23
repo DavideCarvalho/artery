@@ -4,21 +4,41 @@ What `artery new` gives you: a controller with a model, accounts, API docs, a da
 static files, already wired.
 
 ```sh
-blood run                # http://localhost:3333
+artery dev               # http://localhost:3333, again after each change
 blood test
 ```
+
+`artery dev` and `artery db:*` read `.env` (copy `.env.example`). A server does not: give it its variables there.
 
 | Where | What |
 | --- | --- |
 | `controllers/` | Routes and what they do |
 | `models/` | Your tables, as structs |
 | `migrations.blood` | The tables, in order |
+| `database.blood` | Which database, and how it is opened |
+| `jobs/` | Work done after the answer has gone |
+| `seeders.blood`, `seeders/` | Rows to start with |
+| `db_commands.blood` | The `db:*` commands |
 | `routes.blood` | The list of controllers |
-| `settings.blood` | Port, database, address, who sees the dashboard |
+| `settings.blood` | Port, database, address, proxies, who sees the dashboard |
 | `server.blood` | What the app uses, put together |
 | `public/` | Files served as they are |
+| `.env.example` | The variables `settings.blood` reads; copy to `.env` for `artery dev` |
+| `Dockerfile` | The image of the app, for a server |
+
+`GET /health` answers 200 when the database does and 503 when not. To put the app on a server,
+see [DEPLOY.md](https://github.com/DavideCarvalho/artery/blob/main/packages/artery-cli/DEPLOY.md).
 
 `artery make:crud Post title:str body:str` adds a model, its table, a controller and a test.
+
+To change a table, add a migration, never edit one that ran:
+
+```sh
+artery make:migration add_slug_to_notes slug:str    # and add `slug: str = ""` to Note
+artery db:migrate                                   # also: db:status, db:rollback, db:seed, db:fresh
+```
+
+The app migrates when it starts. `MIGRATE=no` leaves that to `db:migrate`.
 
 To ask for a signed in person in a controller, add `ctx: artery.http.HttpContext` to the
 operation, `artery.login.Login` to the controller's `needs`, and:
@@ -28,4 +48,31 @@ let user = artery.login.require(ctx)?
 ```
 
 E-mails are printed in the terminal. To send them, put `artery.mail.smtp.Smtp` in place of
-`artery.mail.terminal.Terminal` in `server.blood`.
+`artery.mail.terminal.Terminal` in `workers.blood`, add the package to `package.blood` as its
+README says, and add what it `needs` to the functions of `workers.blood`.
+
+## Jobs
+
+`artery make:job SendWelcome email:str` writes `jobs/send_welcome.blood` and a test, and adds its
+line to `jobs/run.blood`. Ask for one where there is a `sql.Db`:
+
+```blood
+let _ = artery.queue.sql.push(SendWelcome { email: user.email.clone() })?
+```
+
+The workers run beside the server, two jobs at once (`WORKERS`, up to 64). `WORKERS=0` runs the
+server alone; `starter work` runs the workers alone, as a second process on the same database,
+once the server has made the tables. A job runs at least once: one cut off by a crash runs again,
+after up to 30 seconds. A failure is printed in the terminal and tried again; one given up is in
+the Jobs tab of `/telescope`, to try again or delete.
+
+The e-mails of sign up and passwords are jobs (`jobs/send_email.blood`), so a request does not
+wait for the mail server:
+
+- The request queues the message before it answers. If the database refuses, the e-mail is lost,
+  the terminal says so, and the person asks for another with "forgot password". The same if the
+  process dies between saving an account and queuing its e-mail.
+- **The row holds the whole message, and its link is a secret.** It is deleted when sent. One
+  given up, after ten tries in about 40 minutes, is kept for a day. With no workers running,
+  rows stay until some do. Treat the database and its backups accordingly. The dashboard never
+  shows a job's data.

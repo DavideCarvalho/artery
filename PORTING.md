@@ -158,6 +158,8 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 - Services (only if needed): `fn f() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }`
   and tests `provide { std.sys.Clock.Fixed } { ... }`. For `std.sys.Clock.Test`
   read `blood guide testing`. Most ports should take `now_ms: u64` instead.
+- `blood test` type-checks only what a test reaches: an error in `main`'s path, or in a public
+  function no test calls, shows up first in `blood build`. Build the program too.
 - No `/* */` comments, only `//` and `///`. One statement per line. `;` optional
   but avoid.
 - Error type must be `Discard` (struct/enum of plain values is fine).
@@ -174,7 +176,7 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 
 ## Package deliverable checklist
 
-- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.11.0"`)
+- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.12.0"`)
 - [ ] implementation `.blood` file(s), `namespace` matching the package name
 - [ ] `<name>_tests.blood` with solid coverage (aim 10–30 tests)
 - [ ] `README.md`: source repo/files, ported API (signatures), behaviour notes,

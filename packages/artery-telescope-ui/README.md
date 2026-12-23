@@ -54,6 +54,28 @@ Open http://127.0.0.1:3333/telescope.
 A layer that needs services of its own cannot be provided inside the closure: put the `provide`
 in a named function and call that, as `respond` does above.
 
+## Jobs
+
+`watch_jobs` is `watch` with a **Jobs** tab: what waits, runs and was given up, with each error,
+and buttons to try a failed job again or delete it. This package does not depend on the queue's
+database package; you pass it a function:
+
+```blood
+artery.telescope.ui.watch_jobs(request, context.trace_id, config, { action => artery.queue.sql.board(action) }) { =>
+    respond(context)
+}
+```
+
+That needs `artery.queue.sql` and its `sql.Db` where the request is answered. The function answers
+`.None` when the queue cannot be read, and the dashboard then answers 503.
+
+- Whoever may see the dashboard may use the buttons.
+- A job's data is never shown. Its name and error are, so keep secrets out of errors.
+- At most 100 jobs of each state are listed, the newest failures first.
+- A change needs a `POST` with the header `x-telescope`, which a form of another site cannot
+  send and a script of another site may not. A request a browser marks as coming from another
+  site, or another host of the same site, is refused (`Sec-Fetch-Site`, else `Origin`).
+
 ## Who may see it
 
 `Config.access` has no default, and is decided for each request.
@@ -136,7 +158,9 @@ All under `/telescope/api`, with the same access as the page.
 | `GET entries?type=&tag=&q=&trace=&only=&limit=` | `{rows, more}`, newest first. `only` is `failed`, `slow`, `4xx` or `5xx`. At most 1,000 rows |
 | `GET entry?id=` | One entry with its payload, 404 once it made room for newer ones |
 | `GET trace?id=` | `{rows, cut}`: the request first, at most 500 rows |
-| `POST clear` | Needs `clear: true`, the header `x-telescope: 1` and, when the browser sends it, a same-origin `Sec-Fetch-Site` |
+| `POST clear` | Needs `clear: true`, and as the two below the header `x-telescope: 1` and a `Sec-Fetch-Site`, or else an `Origin`, of this host |
+| `GET jobs` | With `watch_jobs`: the counts and the jobs, 503 when the queue does not answer |
+| `POST jobs/retry?id=`, `POST jobs/delete?id=` | With `watch_jobs`. 404 unless that job is in the failed list |
 
 ## Public API
 
@@ -151,6 +175,9 @@ pub fn watch(request: artery.http.HttpRequest, trace_id: str, config: Config, an
 pub fn serve(request: artery.http.HttpRequest, config: Config) -> artery.http.HttpResponse
     needs { artery.telescope.Recorder, std.sys.Clock }
 ```
+
+`watch_jobs` and `serve_jobs` are the same with one more parameter before the last, `jobs:
+artery.queue.BoardAction -> Option<artery.queue.Board>`.
 
 `serve` answers the dashboard without recording anything, for an app that records requests its
 own way. It is not a controller: the dashboard has to answer before the router

@@ -32,22 +32,43 @@ export PATH="$HOME/.blood/bin:$PATH"
 ```sh
 curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh
 artery new shop
-cd shop && blood run
+cd shop && artery dev
 ```
 
 The first line downloads Artery and builds its command, so it needs `git` and takes a minute.
 Open http://localhost:3333. The app has a controller with its model, sign up and sign in,
-API docs at `/docs`, a [dashboard](/docs/modules/telescope-ui/) at `/telescope`, and a folder
-for your pages. E-mails are printed in the terminal until you give it a mail server.
+background jobs, API docs at `/docs`, a [dashboard](/docs/modules/telescope-ui/) at `/telescope`,
+and a folder for your pages. E-mails are printed in the terminal until you give it a mail server.
+
+`artery dev` builds the app again each time you save, and the one from before keeps answering
+until the new one is ready. Its data is in SQLite; `artery new shop --postgres` uses PostgreSQL.
 
 Then grow it:
 
 ```sh
 artery make:crud Post title:str body:str published:bool
+artery make:job SendWelcome email:str
 ```
 
-That writes the model, its table, a controller with five routes and a test. The new routes are
-in `/docs` when you run it again. See [Command line](/docs/modules/cli/).
+The first writes the model, its table, a controller with five routes and a test. See
+[Command line](/docs/modules/cli/).
+
+## Change a table
+
+Add the field to the model, and write what changes in the database:
+
+```sh
+artery make:migration add_slug_to_posts slug:str
+artery db:migrate
+```
+
+`artery db:rollback` undoes it, `artery db:status` lists what ran, and `artery db:seed` writes your
+first rows. A test in the app says when a model and its table do not agree.
+
+## Put it on a server
+
+A new app has a `Dockerfile` and answers `/health`. [Deploy](/docs/modules/deploy/) has the rest:
+HTTPS, settings, backups, and updating without losing requests.
 
 ## Add Artery to a project
 
@@ -59,7 +80,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.11.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -92,7 +113,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.11.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.12.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -113,7 +134,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.11.0 is.** The logic of each module, running in memory. The ORM, the
+> **What 0.12.0 is.** The logic of each module, running in memory. The ORM, the
 > server, and config, flags, permissions, workflows and payments in SQL go further and use a
 > real database or port. Login and jobs keep theirs there too. The other modules have no database store yet, and there
 > are no Redis drivers. The drivers for Claude, OpenAI and Stripe, and the one that sends mail, have
@@ -177,7 +198,8 @@ answers, and stops them from acting as your visitors.
 
 [Jobs](/docs/modules/queue/) are saved in your database, in the same transaction as your data, and
 run by workers. One that fails is tried again; `kill -9` loses none.
-[Jobs in SQL](/docs/modules/queue-sql/) has the workers.
+[Jobs in SQL](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
+the dashboard shows what failed, with a button to try again.
 
 ## Run a server
 

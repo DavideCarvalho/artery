@@ -5,6 +5,10 @@
 With --check nothing is written and the exit status is 1 when the copy is stale.
 
 The starter's file names are not used: every text file under it is copied.
+
+`artery new --postgres` writes the same files, except those of `postgres_template()`: the ones
+under tools/starter-postgres, and the package.blood and Dockerfile made here from the starter's.
+The rest of the difference (tests and migrations) is made by `for_postgres` in the CLI.
 """
 
 import json
@@ -14,12 +18,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STARTER = ROOT / "examples" / "starter"
+POSTGRES = ROOT / "tools" / "starter-postgres"
 OUTPUT = ROOT / "packages" / "artery-cli" / "template.blood"
 # The one place the released version is written; the bundle is what a release is named after.
 VERSION_FROM = ROOT / "packages" / "artery-all" / "package.blood"
 
 # What running the starter leaves behind.
-SKIPPED_NAMES = {"package.lock", "target", ".blood", ".git", ".DS_Store"}
+SKIPPED_NAMES = {"package.lock", "target", ".blood", ".git", ".DS_Store", ".env"}
 DATABASE = re.compile(r"\.(db|sqlite)(-wal|-shm|-journal)?$")
 
 
@@ -126,9 +131,9 @@ def with_grants(manifest):
     return manifest[:end].rstrip() + "\n    grants: [\n" + "\n".join(lines) + "\n    ]\n}\n"
 
 
-def files():
-    for path in sorted(STARTER.rglob("*")):
-        relative = path.relative_to(STARTER)
+def files(folder=STARTER):
+    for path in sorted(folder.rglob("*")):
+        relative = path.relative_to(folder)
         if not path.is_file() or SKIPPED_NAMES.intersection(relative.parts):
             continue
         if DATABASE.search(path.name):
@@ -152,6 +157,46 @@ def raw(text):
     return "r" + "#" * hashes + '"' + text + '"' + "#" * hashes
 
 
+# What the PostgreSQL app depends on in place of `sql.sqlite`.
+PG_DEPS = [
+    'Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }',
+    'Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }',
+]
+def postgres_manifest(manifest):
+    found = re.search(r'(?m)^([ \t]*)Dep \{ name: "sql\.sqlite".*\n', manifest)
+    if not found:
+        raise Stale("the starter's package.blood has no `sql.sqlite` line to replace")
+    pg = "".join(found.group(1) + dep + "\n" for dep in PG_DEPS)
+    return manifest[: found.start()] + pg + manifest[found.end() :]
+
+
+def without_sqlite(dockerfile):
+    cut, found = re.subn(r"(?ms)^# sqlite-begin\n.*?^# sqlite-end\n", "", dockerfile)
+    if not found:
+        raise Stale("the starter's Dockerfile has no `# sqlite-begin` part")
+    return cut
+
+
+def postgres_files():
+    starter = dict(files())
+    made = {
+        "package.blood": with_grants(postgres_manifest(starter["package.blood"])),
+        "Dockerfile": without_sqlite(starter["Dockerfile"]),
+    }
+    made.update(files(POSTGRES))
+    return sorted(made.items())
+
+
+def listing(name, about, entries):
+    out = ["/// " + about, "fn %s() -> Vec<TemplateFile> {" % name, "    ["]
+    for path, text in entries:
+        out.append("        TemplateFile {")
+        out.append("            path: %s" % json.dumps(path))
+        out.append("            text: " + raw(text))
+        out.append("        },")
+    return out + ["    ]", "}", ""]
+
+
 def generate():
     version = re.search(r'version:\s*"([^"]+)"', VERSION_FROM.read_text(encoding="utf-8"))
     if not version:
@@ -159,7 +204,8 @@ def generate():
     out = [
         "namespace artery.cli",
         "",
-        "// Written by tools/sync-starter.py from examples/starter. Do not edit: change the starter.",
+        "// Written by tools/sync-starter.py from examples/starter and tools/starter-postgres.",
+        "// Do not edit: change those.",
         "",
         "/// The release an app made by `artery new` depends on.",
         "fn release() -> str {",
@@ -171,17 +217,10 @@ def generate():
         "    text: str",
         "}",
         "",
-        "fn template() -> Vec<TemplateFile> {",
-        "    [",
     ]
-    for path, text in files():
-        if path == "package.blood":
-            text = with_grants(text)
-        out.append("        TemplateFile {")
-        out.append("            path: %s" % json.dumps(path))
-        out.append("            text: " + raw(text))
-        out.append("        },")
-    out += ["    ]", "}", ""]
+    plain = [(path, with_grants(text) if path == "package.blood" else text) for path, text in files()]
+    out += listing("template", "The app `new` writes.", plain)
+    out += listing("postgres_template", "What `new --postgres` writes in place of those, or beside them.", postgres_files())
     return "\n".join(out)
 
 

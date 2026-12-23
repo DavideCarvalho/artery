@@ -41,7 +41,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.11.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.12.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see
@@ -55,7 +55,8 @@ PORTING.md                   Playbook + Blood 0.0.19 rules and pitfalls
 packages/
   artery/                    artery                     controllers and inputs: routes, rules, answers and /docs
   artery-all/                artery.all                 every module in one package
-  artery-cli/                artery.cli                 the `artery` command: new apps, models and CRUD
+  artery-cli/                artery.cli                 the `artery` command: new apps, `dev`, models and CRUD
+  artery-cli/                artery.cli                 the `artery` command: new apps, models, CRUD and migrations
   artery-app/                artery.app                 one configuration that links the modules
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
@@ -73,7 +74,7 @@ packages/
   artery-queue-sql/          artery.queue.sql           jobs in a database, workers, retries, periodic jobs
   artery-payments-sql/       artery.payments.sql        charges, refunds and renewals that survive a crash
   artery-payments-stripe/    artery.payments.stripe     Stripe, tested only against a fake
-  artery-orm/                artery.orm                 models, relations and transactions on SQL
+  artery-orm/                artery.orm                 models, relations, transactions and migrations on SQL
   artery-broadcast/          artery.broadcast           topics, permissions and replay
   artery-sse/                artery.sse                 server-sent events
   artery-websocket/          artery.websocket           WebSocket
@@ -117,7 +118,9 @@ examples/live/               a chat over WebSocket and server-sent events
 examples/chat/               a chat page with useChat, streamed, with approvals
 examples/orders/             an API and its workers: orders that survive kill -9
 examples/config-server/      a configuration service over HTTP and SQLite
+examples/starter/            the app `artery new` writes
 examples/tour/               the code shown on the landing page
+tools/starter-postgres/      what `artery new --postgres` writes differently
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
   sync-content.mjs           pulls module READMEs into the docs pages
@@ -169,7 +172,7 @@ which includes every test that records events.
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
 | Telescope | `artery.telescope` | 58 | 46, 12 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
-| Telescope dashboard | `artery.telescope.ui` | 16 | 2, 14 refused | 0 | the caller's address, charts over time, several processes in one view |
+| Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Background jobs | `artery.queue` | 11 | 11 | 0 | batches, chains, rate limits |
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
@@ -188,7 +191,7 @@ which includes every test that records events.
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 28 | 3, 25 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
-| ORM | `artery.orm` | 95 | 6, 89 refused | 0 | pivot extras, grouped counts, row locks, down migrations |
+| ORM | `artery.orm` | 107 | 11, 96 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
@@ -203,13 +206,13 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
-| Command line | `artery.cli` | 16 | 10, 6 refused | 0 | database changes, other databases, removing what it wrote |
+| Command line | `artery.cli` | 30 | 17, 13 refused | 0 | other databases, removing what it wrote |
 | Mail | `artery.mail` | 2 | 1, 1 refused | 0 | attachments, templates |
 | Mail in the terminal | `artery.mail.terminal` | 2 | 1, 1 refused | 0 | attachments |
 | SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, attachments, pooling |
 | Login | `artery.login` | 15 | 2, 13 refused | 0 | e-mail change, second factor, pages |
 | Login in SQL | `artery.login.sql` | 4 | 0, 4 refused | 0 | MySQL |
-| **Total** | **58 modules** | **2,056** | **1,399, 657 refused** | **0** | |
+| **Total** | **58 modules** | **2,085** | **1,411, 674 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

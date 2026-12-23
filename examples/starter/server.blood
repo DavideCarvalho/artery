@@ -1,30 +1,12 @@
 namespace starter
 
-/// One thread of the server, with a database connection of its own.
-fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    // Opening fails `Busy` while another thread is opening the same file.
-    for _ in 0..100 {
-        let ended: Result<(), sql.Error> = try attend(seat, app, hashing, config)
-        match ended {
-            .Ok(_) => return
-            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(20))
-            .Err(_) => break
-        }
-    }
-    std.sys.Stdio.eprintln("a thread could not open ${config.database}")
-}
-
-/// Everything the app uses, from the outside in.
-fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
-    // `trusted`: `prepare` already had the whole file checked. Otherwise each write by another
-    // thread makes this connection check it all again.
-    let options = sql.sqlite.OpenOptions { trusted: true }
-    provide { artery.diagnostics.Events.Silent, sql.sqlite.Open(config.database, options), artery.server.Outlet.At(seat) } {
+/// What a thread of the server does with its database connection. `database.blood` calls it.
+fn serve(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { artery.diagnostics.Events.Silent, artery.server.Outlet.At(seat) } {
         provide { artery.app.App.Over(app) } {
-            // E-mails are printed here. `artery.mail.smtp.Smtp` sends them.
-            provide { artery.login.sql.SqlLogins, artery.mail.terminal.Terminal(artery.mail.terminal.Config {}) } {
+            // E-mails go in the queue: see jobs/send_email.blood.
+            provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
                 provide { artery.login.Login.With(accounts(config), hashing) } {
                     provide { Site(telescope(config)) } { seat.attend() }
                 }
@@ -34,15 +16,16 @@ fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.
 }
 
 layer Site(dashboard: artery.telescope.ui.Config): artery.server.Site
-    needs { sql.Db, artery.login.Login, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs } {
+    needs { sql.Db, artery.login.Login, artery.mail.Outbox, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let docs: artery.Docs = documentation()
     let table: artery.http.RouteTable = routes(documentation())
     let web: artery.web.Web = policy()
     let public: artery.server.Folder = files()
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        if request.pathname() == "/health" { return health() }
         let context = artery.server.context_of(request, std.sys.Clock.now())
-        artery.telescope.ui.watch(request, context.trace_id, dashboard) { =>
+        artery.telescope.ui.watch_jobs(request, context.trace_id, dashboard, { action => artery.queue.sql.board(action) }) { =>
             if web.before(request) is .Some(refused) { return refused }
             let response = public.answer(request) ?? respond(table, docs, request, context)
             web.after(request, response)
@@ -50,13 +33,25 @@ layer Site(dashboard: artery.telescope.ui.Config): artery.server.Site
     }
 }
 
+/// GET /health, for a load balancer or a supervisor: whether the database answers, and nothing
+/// more. It is answered before Telescope, so it is not recorded, and it asks for no session.
+fn health() -> artery.http.HttpResponse needs { sql.Db } {
+    let asked: Result<i64, sql.Error> = try sql"SELECT count(*) FROM schema_migrations".scalar<i64>()
+    let status: u16 = if asked.is_ok() { 200 } else { 503 }
+    let said: str = if asked.is_ok() { "ok" } else { "unavailable" }
+    artery.http.HttpResponse.new().status(status).header("cache-control", "no-store").text(said)
+}
+
 /// What the modules record in here belongs to this request.
 fn respond(table: artery.http.RouteTable, docs: artery.Docs, request: artery.http.HttpRequest, context: artery.context.Context) -> artery.http.HttpResponse
-    needs { sql.Db, artery.login.Login, artery.diagnostics.Events, std.sys.Clock } {
+    needs { sql.Db, artery.login.Login, artery.mail.Outbox, artery.diagnostics.Events, std.sys.Clock, std.sys.Stdio } {
     provide { artery.context.Scope.With(context.clone()) } {
         // Each query, shown in Telescope under its request.
         provide { artery.orm.Watched } {
-            table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            // E-mails go in the queue: see jobs/send_email.blood.
+            if (try queue_mail()).is_err() { std.sys.Stdio.eprintln("an e-mail could not be queued, and is lost") }
+            response
         }
     }
 }
