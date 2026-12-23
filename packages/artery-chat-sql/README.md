@@ -9,6 +9,23 @@ pub fn set_up() -> () needs { sql.Db } fails { sql.Error } {
 }
 ```
 
+In `package.blood`, next to what [artery.chat](../artery-chat/README.md#install) lists:
+
+```blood
+Package {
+    name: "app"
+    deps: [
+        Dep { name: "artery.chat", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-chat" }, caps: [.Random] }
+        Dep { name: "artery.chat.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.9.0", path: "packages/artery-chat-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+```
+
 Then, where the [program of artery.chat](../artery-chat/README.md#a-complete-program) provides
 `artery.chat.ChatStore.Memory`, provide a database and this layer over it:
 
