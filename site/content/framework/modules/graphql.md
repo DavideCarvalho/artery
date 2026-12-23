@@ -61,6 +61,21 @@ ORM, load the relation for the whole list:
 fn post_author(posts: Vec<Post>) -> Vec<Person> { .. Post.author().load(posts)? .. }
 ```
 
+That is what DataLoader's batching is for, without a loader to set up. Its other half is
+remembering: the author of the posts and the author of their comments are two fields, and
+may be the same people. A `Loader` in the layer keeps what one request read, so that the
+second field asks only for who is new:
+
+```blood
+let missing = people.with({ l => l.missing(ids) })
+let rows = read_people(missing)?
+people.with({ mut l => l.remember(missing, rows) })
+people.with({ l => l.answers(ids) })
+```
+
+Make it with `shared_loader` in the state of a layer you provide for each request, never in
+one that lives longer: it knows nothing of permissions or of changes made elsewhere.
+
 `post_author` answers `author` of `Post`; use `name` when the operation is called something else.
 
 ## Failures and permissions
@@ -176,4 +191,4 @@ blood lint packages/artery-graphql
 
 ## Module layout
 
-Package `artery-graphql` (implementation in `api.blood`, `ast.blood`, `coerce.blood`, `derive.blood`, `errors.blood`, `execute.blood`, `introspection.blood`, `lexer.blood`, `meta.blood`, `overlap.blood`, `parser.blood`, `playground.blood`, `schema.blood`, `schema_validate.blood`, `sdl.blood`, `types.blood`, `validate.blood`; tests in `attack_tests.blood`, `coerce_tests.blood`, `derive_tests.blood`, `errors_tests.blood`, `execute_tests.blood`, `fixtures_tests.blood`, `fuzz_tests.blood`, `introspection_tests.blood`, `parser_tests.blood`, `playground_tests.blood`, `readme_tests.blood`, `schema_tests.blood`, `sdl_tests.blood`, `validate_tests.blood`).
+Package `artery-graphql` (implementation in `api.blood`, `ast.blood`, `coerce.blood`, `derive.blood`, `errors.blood`, `execute.blood`, `introspection.blood`, `lexer.blood`, `loader.blood`, `meta.blood`, `overlap.blood`, `parser.blood`, `playground.blood`, `schema.blood`, `schema_validate.blood`, `sdl.blood`, `types.blood`, `validate.blood`; tests in `attack_tests.blood`, `coerce_tests.blood`, `derive_tests.blood`, `errors_tests.blood`, `execute_tests.blood`, `fixtures_tests.blood`, `fuzz_tests.blood`, `introspection_tests.blood`, `loader_tests.blood`, `parser_tests.blood`, `playground_tests.blood`, `readme_tests.blood`, `schema_tests.blood`, `sdl_tests.blood`, `validate_tests.blood`).

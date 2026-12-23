@@ -21,6 +21,9 @@ const modules = [
   { id: 'orm',       folder: 'artery-orm',             title: 'ORM',              group: 'Server & storage',      ns: 'artery.orm',             blurb: 'Models, relations, pagination and transactions on SQL.' },
   { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Server & storage',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
   { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in SQL',    group: 'Server & storage',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
+  { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in SQL',   group: 'Server & storage',      ns: 'artery.durable.sql',     blurb: 'Workflows that continue after a crash, shared by many workers.' },
+  { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Permissions in SQL', group: 'Server & storage',    ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
+  { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in SQL',     group: 'Server & storage',      ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
   // Core
   { id: 'app',       folder: 'artery-app',             title: 'App',              group: 'Core',                  ns: 'artery.app',             blurb: 'One configuration that makes the modules work together.' },
   { id: 'context',   folder: 'artery-context',         title: 'Context',          group: 'Core',                  ns: 'artery.context',         blurb: 'Request-scoped values, baggage and W3C trace parents.' },

@@ -1,0 +1,208 @@
+namespace artery.flags.sql
+
+/// The most rows one page of history answers.
+pub const MAX_PAGE: u64 = 200
+
+/// Who made a version, without the ruleset itself.
+@derive(Eq, Show)
+pub struct VersionInfo {
+    pub number: u64
+    pub actor: str
+    pub reason: Option<str>
+    pub at_ms: u64
+}
+
+/// One thing a change did. For a flag, `before` and `after` are its definition as JSON,
+/// `.None` when it did not exist. With no `flag` they are the rest of the ruleset
+/// (segments, layers, holdout, metrics), or for `prune` how many versions went.
+///
+/// Definitions are kept whole, targeting keys in `overrides` and segments included.
+@derive(Eq, Show)
+pub struct AuditEntry {
+    pub number: u64
+    pub seq: u64
+    /// `publish`, `set_flag`, `enable`, `disable`, `delete_flag`, `rollback` or `prune`.
+    pub operation: str
+    pub flag: Option<str>
+    pub actor: str
+    pub reason: Option<str>
+    pub at_ms: u64
+    pub before: Option<str>
+    pub after: Option<str>
+}
+
+struct Changed {
+    flag: Option<str>
+    before: Option<str>
+    after: Option<str>
+}
+
+@derive(sql.Row)
+struct VersionInfoRow {
+    version: u64
+    actor: str
+    reason: Option<str>
+    at: u64
+}
+
+@derive(sql.Row)
+struct AuditRow {
+    version: u64
+    seq: u64
+    operation: str
+    flag_key: Option<str>
+    actor: str
+    reason: Option<str>
+    at: u64
+    before_json: Option<str>
+    after_json: Option<str>
+}
+
+/// Everything of a ruleset but its flags and number, as JSON.
+fn shared_json(ruleset: artery.flags.Ruleset) -> str {
+    let rest = ruleset.clone()
+    rest.flags = Map.new()
+    rest.version = "0"
+    std.json.encode(rest)
+}
+
+fn flag_json(flag: Option<artery.flags.FlagDefinition>) -> Option<str> {
+    match flag {
+        .Some(found) => .Some(std.json.encode(found))
+        .None => .None
+    }
+}
+
+/// One entry per flag that differs, and one when the rest of the ruleset does.
+fn changes_between(before: artery.flags.Ruleset, after: artery.flags.Ruleset) -> Vec<Changed> {
+    let keys: Set<str> = Set.new()
+    for key in before.flags.keys_view() {
+        let _ = keys.insert(key.clone())
+    }
+    for key in after.flags.keys_view() {
+        let _ = keys.insert(key.clone())
+    }
+    let sorted: Vec<str> = []
+    for key in keys.items_view() {
+        sorted.push(key.clone())
+    }
+    sorted.sort()
+    let out: Vec<Changed> = []
+    for key in sorted {
+        let was = before.flags.lookup(key)
+        let now = after.flags.lookup(key)
+        if was != now {
+            out.push(Changed { flag: .Some(key.clone()), before: flag_json(was), after: flag_json(now) })
+        }
+    }
+    let was = shared_json(before)
+    let now = shared_json(after)
+    // A first version with nothing but flags has nothing shared to record.
+    if was != now {
+        out.push(Changed { flag: .None, before: .Some(was), after: .Some(now) })
+    }
+    out
+}
+
+fn insert_audit(scope: Scope, number: u64, operation: str, author: Author, changes: Vec<Changed>) -> ()
+    needs { sql.Db } fails { sql.Error } {
+    let cols: Vec<str> = ["app", "environment", "version", "seq", "operation", "flag_key", "actor", "reason", "at", "before_json", "after_json"]
+    let numbered_rows: Vec<(u64, Changed)> = []
+    for i in 0..changes.len() {
+        let change = changes[i]
+        numbered_rows.push((i, Changed { flag: change.flag.clone(), before: change.before.clone(), after: change.after.clone() }))
+    }
+    let _ = sql.insert_many_chunked("flags_audit", cols, numbered_rows, 10_000, { row, mut vals =>
+        let (seq, change) = row
+        vals.push(sql.ToVal.to_val(scope.app.clone())?)
+        vals.push(sql.ToVal.to_val(scope.environment.clone())?)
+        vals.push(sql.ToVal.to_val(number)?)
+        vals.push(sql.ToVal.to_val(seq)?)
+        vals.push(sql.ToVal.to_val(operation.clone())?)
+        vals.push(sql.ToVal.to_val(change.flag.clone())?)
+        vals.push(sql.ToVal.to_val(author.actor.clone())?)
+        vals.push(sql.ToVal.to_val(author.reason.clone())?)
+        vals.push(sql.ToVal.to_val(author.now_ms)?)
+        vals.push(sql.ToVal.to_val(change.before.clone())?)
+        vals.push(sql.ToVal.to_val(change.after.clone())?)
+    })?
+}
+
+fn page_size(limit: u64) -> u64 {
+    if limit == 0 { 1 } else if limit > MAX_PAGE { MAX_PAGE } else { limit }
+}
+
+/// Versions, newest first: those below `below`, or the newest ones. Ask for the next
+/// page with the last `number`. 1 query.
+pub fn SqlStore.list_versions(_s: SqlStore, scope: Scope, below: Option<u64>, limit: u64) -> Vec<VersionInfo>
+    needs { sql.Db } fails { sql.Error } {
+    let top: u64 = below ?? std.i64.MAX.to_u64()
+    let size = page_size(limit)
+    let rows = sql"SELECT version, actor, reason, at FROM flags_rulesets WHERE app = ${scope.app} AND environment = ${scope.environment} AND version < $top ORDER BY version DESC LIMIT $size".query_as<VersionInfoRow>()?
+    let out: Vec<VersionInfo> = []
+    for row in rows {
+        out.push(VersionInfo { number: row.version, actor: row.actor.clone(), reason: row.reason.clone(), at_ms: row.at })
+    }
+    out
+}
+
+/// Which audit entries to list.
+pub struct AuditQuery {
+    /// Only this flag's.
+    pub flag: Option<str> = .None
+    /// Those older than this entry, to ask for the next page with the last one's
+    /// `number` and `seq`.
+    pub after: Option<(u64, u64)> = .None
+    pub limit: u64 = 50
+}
+
+/// The audit trail, newest version first. It outlives pruned versions. 1 query.
+pub fn SqlStore.list_audit(_s: SqlStore, scope: Scope, query: AuditQuery) -> Vec<AuditEntry>
+    needs { sql.Db } fails { sql.Error } {
+    let (number, seq) = query.after ?? (std.i64.MAX.to_u64(), 0)
+    let size = page_size(query.limit)
+    let rows = match query.flag {
+        .Some(key) => sql"SELECT version, seq, operation, flag_key, actor, reason, at, before_json, after_json FROM flags_audit WHERE app = ${scope.app} AND environment = ${scope.environment} AND flag_key = $key AND (version < $number OR (version = $number AND seq < $seq)) ORDER BY version DESC, seq DESC LIMIT $size".query_as<AuditRow>()?
+        .None => sql"SELECT version, seq, operation, flag_key, actor, reason, at, before_json, after_json FROM flags_audit WHERE app = ${scope.app} AND environment = ${scope.environment} AND (version < $number OR (version = $number AND seq < $seq)) ORDER BY version DESC, seq DESC LIMIT $size".query_as<AuditRow>()?
+    }
+    let out: Vec<AuditEntry> = []
+    for row in rows {
+        out.push(AuditEntry {
+            number: row.version
+            seq: row.seq
+            operation: row.operation.clone()
+            flag: row.flag_key.clone()
+            actor: row.actor.clone()
+            reason: row.reason.clone()
+            at_ms: row.at
+            before: row.before_json.clone()
+            after: row.after_json.clone()
+        })
+    }
+    out
+}
+
+/// Delete old versions, keeping the newest `keep`, and never the current one. Records
+/// one audit entry when any went. The audit trail itself stays. Returns how many went.
+/// 4 queries, 2 when nothing goes.
+pub fn SqlStore.prune(s: SqlStore, scope: Scope, keep: u64, author: Author) -> u64
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let kept: u64 = if keep == 0 { 1 } else { keep }
+    provide { artery.orm.Atomic() } {
+        lock_scope(scope)?
+        let number = s.latest_version(scope)?
+        if number <= kept {
+            0
+        } else {
+            let highest = number - kept
+            let gone = sql"DELETE FROM flags_rulesets WHERE app = ${scope.app} AND environment = ${scope.environment} AND version <= $highest".exec()?
+            let count: u64 = if gone > 0 { gone.to_u64() } else { 0 }
+            if count > 0 {
+                let next: u64 = sql"SELECT coalesce(max(seq), -1) + 1 FROM flags_audit WHERE app = ${scope.app} AND environment = ${scope.environment} AND version = $number".scalar<u64>()?
+                let note: Option<str> = .Some("{\"deleted\":$count,\"upTo\":$highest}")
+                let _ = sql"INSERT INTO flags_audit (app, environment, version, seq, operation, flag_key, actor, reason, at, before_json, after_json) VALUES (${scope.app}, ${scope.environment}, $number, $next, 'prune', NULL, ${author.actor}, ${author.reason}, ${author.now_ms}, NULL, $note)".exec()?
+            }
+            count
+        }
+    }
+}

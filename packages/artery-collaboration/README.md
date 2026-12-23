@@ -18,7 +18,7 @@ and tests need no clock provider.
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | `Package { name: "artery.collaboration"  version: "0.5.0" }` |
+| `package.blood` | `Package { name: "artery.collaboration"  version: "0.6.0" }` |
 | `types.blood` | `CollabError`, `Permission`, `TokenUser`, `ConnectionContext`, `ListOrder`, `ListPage`, pagination helpers, JSON helpers, constants |
 | `documents.blood` | Document name/pattern validation, `DocumentRegistry` |
 | `auth.blood` | JWT-style HS256 tokens, `TokenClaims`, `TokenError`, `AccessRule`, `AccessPolicy` |

@@ -65,6 +65,10 @@ repair_instruction(instruction, issues: Vec<artery.mcp.ValidationIssue>) -> str
 
 This package publishes no events and ships no real provider.
 
+**A provider for a real model cannot be written yet.** `ModelProvider` is a trait, and the
+functions of a trait cannot declare `needs` in Blood, so `complete` cannot reach the network.
+It will become a service. Until then, use it with `ScriptedModel`.
+
 ## Tests
 
 ```sh

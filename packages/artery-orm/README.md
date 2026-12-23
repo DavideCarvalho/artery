@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.5.0", path: "packages/artery" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -32,6 +32,18 @@ Package {
 ```
 
 Only the driver may touch the disk. Then run `blood pkg lock`.
+
+It works on SQLite and PostgreSQL, and its tests ran on both. For PostgreSQL use Blood's
+`sql.pg` instead of `sql.sqlite`:
+
+```blood
+Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+```
+
+with `Grant { via: ["sql.pg", "tls"], caps: [.Fs] }` and
+`Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }`. Then provide
+`sql.pg.Open(config)`, and pass `.Postgres` to `create_table` and the other migrations.
 
 `provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) }` around your program
 opens a file. Tests use `sql.sqlite.Memory`.
@@ -215,8 +227,7 @@ and traces.
 ## Deliberately left out
 
 Extra columns on pivot tables, `where_has` through `has_one` and `has_many_through`, grouped counts,
-`increment`, row locks, after-commit hooks, down migrations and a table builder. The SQL
-is written for SQLite and PostgreSQL, but only SQLite is tested. Blood's SQLite engine
+`increment`, row locks, after-commit hooks, down migrations and a table builder. Blood's SQLite engine
 refuses some valid subqueries that refer to the outer query. `where_has` avoids them; one
 written by hand may not.
 

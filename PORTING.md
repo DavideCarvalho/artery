@@ -40,6 +40,10 @@ semantics** faithfully, do not invent a different behaviour.
    `Map`, traits/services only where Blood needs them. Use explicit `now_ms:
    u64` parameters or `needs { std.sys.Clock }` for time (prefer explicit
    parameters: deterministic, no `provide` needed).
+   The functions of a trait cannot declare `needs`, so a trait is the wrong shape for anything
+   that talks to the outside: a gateway, a model, the steps of a workflow. Use a service, or
+   take a closure (`{ mut ctx, input => try ship(mut ctx, input) }`), which uses the services of
+   the function around it.
 2. **Core first, then breadth.** A package must compile, have meaningful tests
    covering the main behaviours of the TS original, and a `README.md` mapping
    the TS API to Blood and listing what is intentionally omitted (HTTP
@@ -170,7 +174,7 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 
 ## Package deliverable checklist
 
-- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.5.0"`)
+- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.6.0"`)
 - [ ] implementation `.blood` file(s), `namespace` matching the package name
 - [ ] `<name>_tests.blood` with solid coverage (aim 10–30 tests)
 - [ ] `README.md`: source repo/files, ported API (signatures), behaviour notes,

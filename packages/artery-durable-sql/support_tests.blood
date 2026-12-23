@@ -1,0 +1,253 @@
+namespace artery.durable.sql
+
+fn prepare_db() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(migrations(1, sql.Db.dialect()))?
+}
+
+/// Three steps that record every execution by its idempotency key.
+struct ThreeWf {
+    pub executed: Vec<str>
+    pub bodies: u64
+}
+
+fn three_wf() -> ThreeWf { ThreeWf { executed: [], bodies: 0 } }
+
+impl artery.durable.Workflow<u64, u64> for ThreeWf {
+    fn run(mut wf: ThreeWf, mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 fails { artery.durable.WorkflowError } {
+        wf.bodies += 1
+        let ka = ctx.step_key()
+        let a = ctx.step<u64, artery.durable.WorkflowError>("a", { => {
+            wf.executed.push(ka.clone())
+            input + 1
+        } })?
+        let kb = ctx.step_key()
+        let b = ctx.step<u64, artery.durable.WorkflowError>("b", { => {
+            wf.executed.push(kb.clone())
+            a * 2
+        } })?
+        let kc = ctx.step_key()
+        ctx.step<u64, artery.durable.WorkflowError>("c", { => {
+            wf.executed.push(kc.clone())
+            b + 5
+        } })?
+    }
+}
+
+/// A clock reading, a step, a signal, a step, a timer, a step.
+struct MixWf {
+    pub work: u64
+    pub finish: u64
+    pub last: u64
+    pub seen: Vec<i64>
+}
+
+fn mix_wf() -> MixWf { MixWf { work: 0, finish: 0, last: 0, seen: [] } }
+
+impl artery.durable.Workflow<u64, u64> for MixWf {
+    fn run(mut wf: MixWf, mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 fails { artery.durable.WorkflowError } {
+        let started = ctx.now_ms()?
+        let a = ctx.step<u64, artery.durable.WorkflowError>("work", { => {
+            wf.work += 1
+            wf.seen.push(started)
+            input + 10
+        } })?
+        let sig = ctx.wait_for_signal<u64>("go")?
+        let b = ctx.step<u64, artery.durable.WorkflowError>("finish", { => {
+            wf.finish += 1
+            a + sig
+        } })?
+        ctx.sleep(1000)?
+        ctx.step<u64, artery.durable.WorkflowError>("last", { => {
+            wf.last += 1
+            b + 1
+        } })?
+    }
+}
+
+/// Swallows whatever its steps fail with, the stop of a turn included.
+@derive(Copy)
+struct SwallowWf {
+    pub calls: u64
+}
+
+impl artery.durable.Workflow<u64, u64> for SwallowWf {
+    fn run(mut wf: SwallowWf, mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 fails { artery.durable.WorkflowError } {
+        let total = input
+        for name in ["a", "b", "c"] {
+            total += ctx.step<u64, artery.durable.WorkflowError>(name, { => {
+                wf.calls += 1
+                1
+            } }) ?? 1000
+        }
+        total += 0
+        let _ = ctx.now_ms() ?? 7
+        total
+    }
+}
+
+/// Catches the failure of its first step and goes on.
+@derive(Copy)
+struct CatchWf {
+    pub bad: u64
+    pub good: u64
+}
+
+impl artery.durable.Workflow<u64, u64> for CatchWf {
+    fn run(mut wf: CatchWf, mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 fails { artery.durable.WorkflowError } {
+        let a = ctx.step<u64, artery.durable.WorkflowError>("ok", { => {
+            wf.good += 1
+            input
+        } })?
+        let b = ctx.step<u64, artery.durable.WorkflowError>("bad", { => {
+            wf.bad += 1
+            fail artery.durable.WorkflowError.StepFailed { step: "bad", message: "no" }
+        } }) ?? 100
+        let c = ctx.step<u64, artery.durable.WorkflowError>("after", { => {
+            wf.good += 1
+            a + b
+        } })?
+        c
+    }
+}
+
+/// Fails twice, then works.
+@derive(Copy)
+struct FlakyWf {
+    pub tries: u64
+}
+
+impl artery.durable.Workflow<u64, u64> for FlakyWf {
+    fn run(mut wf: FlakyWf, mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 fails { artery.durable.WorkflowError } {
+        ctx.step_with<u64, artery.durable.WorkflowError>("flaky", artery.durable.StepPolicy.retrying(3, 100), { => {
+            wf.tries += 1
+            if wf.tries < 3 { fail artery.durable.WorkflowError.StepFailed { step: "flaky", message: "later" } }
+            input
+        } })?
+    }
+}
+
+/// `input` steps of one number each.
+@derive(Copy)
+struct LongWf {
+    pub calls: u64
+    pub bodies: u64
+}
+
+impl artery.durable.Workflow<u64, u64> for LongWf {
+    fn run(mut wf: LongWf, mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 fails { artery.durable.WorkflowError } {
+        wf.bodies += 1
+        let total = 0
+        for i in 0..input {
+            total += ctx.step<u64, artery.durable.WorkflowError>("s$i", { => {
+                wf.calls += 1
+                1
+            } })?
+        }
+        total
+    }
+}
+
+/// The process dies: only the first `commits` transactions reach the database.
+layer DieAfter(commits: u64): sql.Db needs { sql.Db } {
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(id: u64) fails { sql.Error } {
+        if done.fetch_add(1, .SeqCst) >= commits { fail sql.Error.Transaction }
+        sql.Db.commit(id)?
+    }
+    fn rollback(id: u64) fails { sql.Error } { sql.Db.rollback(id)? }
+    fn run_savepoint(scope: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(scope, op, seq)? }
+}
+
+/// What somebody else does just before the `at`-th transaction starts.
+@derive(Copy)
+enum Meanwhile {
+    Signal
+    Cancel
+    Takeover
+}
+
+fn do_meanwhile(what: Meanwhile, run_id: str) needs { sql.Db, artery.diagnostics.Events } {
+    try {
+        match what {
+            .Signal => { let _ = SqlStore.new().signal<u64>(run_id, "go", 5, 1)? }
+            .Cancel => { let _ = SqlStore.new().cancel(run_id, 1)? }
+            .Takeover => { let _ = sql"UPDATE durable_runs SET fence = fence + 1 WHERE id = $run_id".exec()? }
+        }
+    } catch {
+        _ => assert false
+    }
+}
+
+layer Interrupt(at: u64, what: Meanwhile, run_id: str): sql.Db needs { sql.Db, artery.diagnostics.Events } {
+    let begun: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if begun.fetch_add(1, .SeqCst) + 1 == at { do_meanwhile(what, run_id) }
+        sql.Db.begin(mode)?
+    }
+    fn commit(id: u64) fails { sql.Error } { sql.Db.commit(id)? }
+    fn rollback(id: u64) fails { sql.Error } { sql.Db.rollback(id)? }
+    fn run_savepoint(scope: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(scope, op, seq)? }
+}
+
+/// The kinds, steps and details of a history.
+fn story(events: [artery.durable.EngineEvent]) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in events {
+        out.push("${event.kind} ${event.step} ${event.detail}")
+    }
+    out
+}
+
+fn past_lease() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(31))
+}
+
+/// Whether running it fails the way these tests provoke: another holds the run, the
+/// claim was lost or the database stopped committing. Anything else fails the test.
+fn run_fails<W: ?Discard + artery.durable.Workflow<u64, u64>>(store: SqlStore, id: str, mut workflow: W) -> bool
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    try {
+        let _ = store.run<u64, u64, W>(id, mut workflow)?
+        false
+    } catch {
+        sql.Error.Transaction => true
+        StoreError.Busy { .. } => true
+        StoreError.LeaseLost { .. } => true
+        _ => ?
+    }
+}
+
+fn claimed_fails(store: SqlStore, claim: Claim, mut workflow: ThreeWf) -> bool
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    try {
+        let _ = store.run_claimed<u64, u64, ThreeWf>(claim, mut workflow)?
+        false
+    } catch {
+        StoreError.LeaseLost { .. } => true
+        _ => ?
+    }
+}
+
+fn run_three(store: SqlStore, id: str) -> artery.durable.RunResult
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let wf = three_wf()
+    store.run<u64, u64, ThreeWf>(id, mut wf)?
+}

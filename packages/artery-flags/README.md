@@ -5,11 +5,13 @@ deterministic bucketing, the ruleset model with JSON round-trips, the fail-close
 evaluation engine, regex safety/matching and ruleset validation. Depends only on `artery.diagnostics`,
 `artery.mcp` (for its tools) and `std`, no FFI, no `let mut`, no `dbg`.
 
+To keep rulesets in a SQL database, with versions, an audit trail and safe concurrent edits, see [`artery.flags.sql`](../artery-flags-sql/README.md).
+
 ## Files
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | Package manifest (`artery.flags`, 0.5.0). |
+| `package.blood` | Package manifest (`artery.flags`, 0.6.0). |
 | `value.blood` | `Value` JSON value wrapper, constructors, accessors and type helpers. |
 | `ruleset.blood` | `Ruleset` / flag / rule / condition / segment / layer / metric structs, operators and builders. |
 | `bucket.blood` | MurmurHash3 x86 32-bit, `BUCKET_COUNT`, `bucket_of`, `pick_variant`. |

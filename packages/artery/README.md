@@ -1,7 +1,8 @@
 # artery
 
-Every Artery module in one package, except the two that open a port or bring their own
-encrypted tables: `artery.server` and `artery.config.sql`. It adds no API of its own besides
+Every Artery module in one package, except the one that opens a port, `artery.server`,
+and the four that bring their own tables: `artery.config.sql`, `artery.flags.sql`,
+`artery.authz.sql` and `artery.durable.sql`. It adds no API of its own besides
 `artery.VERSION`; use the modules by their own names, such as `artery.lock`.
 
 Put this in your `package.blood` and run `blood pkg lock`:
@@ -12,7 +13,7 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.5.0", path: "packages/artery" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.6.0", path: "packages/artery" }
             caps: [.Clock, .Random]
         }
     ]
