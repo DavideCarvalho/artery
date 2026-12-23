@@ -1,5 +1,32 @@
 > **After 0.2.0.** On `main`, and in the next version.
 
+## Install
+
+It is not part of the `artery` package, so that programs without a server or a
+database do not have to approve network and disk access. This `package.blood` adds
+`artery.server` and `artery.config.sql` with SQLite. Remove what you do not need, then
+run `blood pkg lock`:
+
+```blood
+Package {
+    name: "app"
+    deps: [
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "...", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "...", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["artery.server", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["artery.server", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["artery.server", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["artery.server", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["artery.config.sql", "artery.encryption"], caps: [.Random] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+```
+
 ## Usage
 
 Write a layer that answers requests. It can hold a router and state, and use any
