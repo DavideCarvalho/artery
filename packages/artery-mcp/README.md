@@ -83,7 +83,7 @@ let reply: Option<str> = server.handle(body, caller, { request =>
 ```
 
 `handle` takes one message or batch and returns the reply, or `.None` when nothing is owed.
-It needs `artery.diagnostics.Events` and `std.sys.Clock` (to time calls).
+It needs `artery.diagnostics.Events`.
 
 ### From an HTTP route
 
@@ -99,7 +99,7 @@ fn serve_mcp(
     store: artery.config.sql.SqlStore,
     request: artery.http.HttpRequest,
 ) -> artery.http.HttpResponse
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events } {
+    needs { sql.Db, std.sys.Stdio, artery.diagnostics.Events } {
     let call = artery.mcp.McpHttpRequest {
         method: request.method(),
         body: request.raw() ?? "",
@@ -220,7 +220,7 @@ Published under the module name `mcp`.
 
 | Event | When it fires | Fields |
 | --- | --- | --- |
-| `tool_called` | A tool ran, from the server or a `ToolRegistry`. | `tool`, `ok`; from the server `duration_ms`; from an agent `run_id` or `proposal_id` |
+| `tool_called` | A tool ran, from the server or a `ToolRegistry`. | `tool`, `ok`; from an agent `run_id` or `proposal_id` |
 
 Arguments, outputs, error messages, caller ids and tokens are never published. A refused call
 (unknown tool, invalid arguments) publishes nothing.
