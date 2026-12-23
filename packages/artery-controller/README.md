@@ -72,6 +72,19 @@ fn answer(router: artery.http.Router, request: artery.http.HttpRequest) -> arter
 }
 ```
 
+**Provide the layer for each request, inside its scope.** A layer sees the services that were
+there when it was made. One made at startup does not know the request, and its events have no
+trace:
+
+```blood
+provide { artery.context.Scope.With(context) } {
+    provide { PostsLive } { router.dispatch_with(request) { ctx => handle(ctx) } }
+}
+```
+
+Such a layer costs next to nothing. Give it what outlives a request, such as a rate limiter, as
+an argument or as another service. `examples/blog` does both.
+
 With more services, chain them:
 `Posts.handle(ctx) ?? Users.handle(ctx) ?? artery.controller.not_found()`.
 `handle` gives `None` when the matched route is not one of its own. Route names are
@@ -80,7 +93,8 @@ With more services, chain them:
 ## Actions
 
 Mark an operation with `get`, `post`, `put`, `patch` or `delete`. Keys: `path` (the whole path,
-with `:name` for a param), `status`, `summary`, `deprecated` and `tag`. Operations without a
+with `:name` for a param), `status`, `summary`, `deprecated`, `tag` and `security` (the name of
+the scheme a caller needs, for the documentation: it checks nothing). Operations without a
 mark are left alone. The service itself takes no attributes, so there is no path prefix.
 
 The name of a parameter says where it comes from:
@@ -113,11 +127,12 @@ is turned into numbers and booleans there, and never in the body.
 | a value with `std.Json` | JSON, with `status` or 200 |
 | `()` | no body, `status` or 204 |
 | `Option<T>` | `T` as above, and 404 for `None` |
+| `artery.controller.Reply<T>` | `T` as above, with the headers you put on it |
 | `artery.http.HttpResponse` | as it is, and `status` is refused |
 
 An action may fail only with `artery.controller.Failure`: `NotFound` (404), `Forbidden` (403),
 `Unauthorized` (401), `Conflict` (409), `Unprocessable` (422), `TooMany` (429), each with a
-`message` the caller reads, and `Broken` (500), where the caller reads only "something went
+`message` the caller reads (`TooMany` also takes `retry_after`, in seconds), and `Broken` (500), where the caller reads only "something went
 wrong". `or_broken` turns any failure of a call into `Broken`. It drops the cause, so log it
 inside the closure if you need it.
 
@@ -160,7 +175,7 @@ whole path in the action instead.
 ## Describing the API
 
 `<Service>.endpoints()` needs no layer. An `Endpoint` has `method`, `path`, `action`,
-`service`, `doc`, `summary`, `status` (0 for an `HttpResponse`), `deprecated`, `tag` (the
+`service`, `doc`, `summary`, `status` (0 for an `HttpResponse`), `deprecated`, `security`, `tag` (the
 service's name unless given), `inputs` (source, JSON Schema, required), `answer` (JSON Schema
 or `None`), `fails` and `missing`. Its methods are `id()`, `body()`, `parameters()` (name, in,
 required, schema, description) and `failures()` (the statuses it can answer besides `status`).
