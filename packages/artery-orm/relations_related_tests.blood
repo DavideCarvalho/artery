@@ -1,0 +1,203 @@
+namespace artery.orm
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "rq_nodes")
+struct RqNode {
+    id: i64 = 0
+    parent_id: Option<i64> = .None
+    name: str
+    deleted_at: Option<i64> = .None
+}
+
+impl Model for RqNode {
+    fn deleted_at_column() -> str { "deleted_at" }
+}
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "rq_tags")
+struct RqTag {
+    @sql.Table(pk: true)
+    label: str
+    deleted_at: Option<i64> = .None
+}
+
+impl Model for RqTag {
+    fn deleted_at_column() -> str { "deleted_at" }
+}
+
+fn RqNode.children() -> HasMany<RqNode, RqNode> { has_many("parent_id") }
+fn RqNode.parent() -> BelongsTo<RqNode, RqNode> { belongs_to("parent_id") }
+fn RqNode.tags() -> ManyToMany<RqNode, RqTag> { many_to_many("rq_node_tag", "node_id", "tag_label") }
+
+fn RqNode.grandchildren() -> HasManyThrough<RqNode, RqNode> {
+    has_many_through<RqNode, RqNode, RqNode>("parent_id", "parent_id")
+}
+fn RqNode.follows() -> ManyToMany<RqNode, RqNode> { many_to_many("rq_follows", "from_id", "to_id") }
+
+fn rq_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(RqNode.create_table_sql(.Sqlite))?
+    sql.exec_script(RqTag.create_table_sql(.Sqlite))?
+    sql.exec_script("CREATE TABLE rq_node_tag (node_id INTEGER, tag_label TEXT)")?
+}
+
+fn rq_node(parent: Option<i64>, name: str) -> RqNode
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    create(RqNode { parent_id: parent, name: name.clone() })?
+}
+
+fn rq_names(filter: sql.Query) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = query<RqNode>().where(filter.clone()).order_by(sql.asc(RqNode.c().name)).all()?
+    let out: Vec<str> = []
+    for row in rows {
+        out.push(row.name.clone())
+    }
+    out
+}
+
+/// root -> (a -> a1, b), leaf; `dead` is a deleted child of `leaf`.
+fn rq_tree() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    rq_tables()?
+    let root = rq_node(.None, "root")?
+    let a = rq_node(.Some(root.id), "a")?
+    let _ = rq_node(.Some(a.id), "a1")?
+    let _ = rq_node(.Some(root.id), "b")?
+    let leaf = rq_node(.None, "leaf")?
+    delete(rq_node(.Some(leaf.id), "dead")?)?
+}
+
+test "where has filters a table that points at itself" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        rq_tree()?
+        let any = query<RqNode>()
+        assert rq_names(RqNode.children().where_has(any.clone()))? == ["a", "root"]
+        assert rq_names(RqNode.children().where_missing(any.clone()))? == ["a1", "b", "leaf"]
+        let named_b = query<RqNode>().where(sql.eq(RqNode.c().name, "b"))
+        assert rq_names(RqNode.children().where_has(named_b))? == ["root"]
+        let with_grandchildren = query<RqNode>().where(RqNode.children().where_has(any.clone()))
+        assert rq_names(RqNode.children().where_has(with_grandchildren))? == ["root"]
+        assert rq_names(RqNode.parent().where_has(any.clone()))? == ["a", "a1", "b"]
+        assert rq_names(RqNode.parent().where_missing(any.clone()))? == ["leaf", "root"]
+        let under_root = query<RqNode>().where(sql.eq(RqNode.c().name, "root"))
+        assert rq_names(RqNode.parent().where_has(under_root))? == ["a", "b"]
+    }
+}
+
+test "where has sees deleted parents and many to many links only when live" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        rq_tables()?
+        let top = rq_node(.None, "top")?
+        let under = rq_node(.Some(top.id), "under")?
+        let plain = rq_node(.None, "plain")?
+        let red = create(RqTag { label: "red" })?
+        let old = create(RqTag { label: "old" })?
+        assert RqNode.tags().attach(top.clone(), ["red", "old"])? == 2
+        assert RqNode.tags().attach(under.clone(), ["old"])? == 1
+        delete(old)?
+        delete(top.clone())?
+        assert rq_names(RqNode.parent().where_has(query<RqNode>()))?.is_empty()
+        assert rq_names(RqNode.parent().where_missing(query<RqNode>()))? == ["plain", "under"]
+        assert rq_names(RqNode.tags().where_has(query<RqTag>()))?.is_empty()
+        assert rq_names(RqNode.tags().where_missing(query<RqTag>()))? == ["plain", "under"]
+        let gone = query<RqTag>().only_trashed()
+        assert rq_names(RqNode.tags().where_has(gone))? == ["under"]
+        let is_red = query<RqTag>().where(sql.eq(RqTag.c().label, red.label))
+        assert query<RqNode>().with_trashed().where(RqNode.tags().where_has(is_red)).count()? == 1
+        let counts = RqNode.tags().load_count([top.clone(), under.clone(), plain.clone()])?
+        assert counts.of(top)? == 1
+        assert counts.of(under)? == 0
+        assert counts.of(plain)? == 0
+    }
+}
+
+test "where has nests and combines across relations" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        rq_tree()?
+        let _ = create(RqTag { label: "x" })?
+        let tagged = query<RqNode>().where(sql.eq(RqNode.c().name, "a1")).all()?
+        assert RqNode.tags().attach(tagged[0].clone(), ["x"])? == 1
+        let has_tag = query<RqNode>().where(RqNode.tags().where_has(query<RqTag>()))
+        assert rq_names(RqNode.children().where_has(has_tag.clone()))? == ["a"]
+        assert rq_names(RqNode.parent().where_has(has_tag))? == []
+        let over_tag = query<RqNode>().where(RqNode.children().where_has(query<RqNode>().where(RqNode.tags().where_has(query<RqTag>()))))
+        assert rq_names(RqNode.children().where_has(over_tag))? == ["root"]
+        let inner = query<RqNode>()
+            .where(RqNode.children().where_missing(query<RqNode>()))
+            .where(RqNode.parent().where_has(query<RqNode>()))
+        assert rq_names(RqNode.children().where_has(inner))? == ["a", "root"]
+        let both: Vec<sql.Query> = [
+            RqNode.parent().where_has(query<RqNode>())
+            RqNode.tags().where_missing(query<RqTag>())
+        ]
+        assert rq_names(sql.and_all(both.view_of()))? == ["a", "b"]
+        let either: Vec<sql.Query> = [
+            RqNode.tags().where_has(query<RqTag>())
+            RqNode.children().where_has(query<RqNode>())
+        ]
+        assert rq_names(sql.or_all(either.view_of()))? == ["a", "a1", "root"]
+        assert query<RqNode>().where(RqNode.children().where_has(query<RqNode>())).count()? == 2
+    }
+}
+
+test "a table related to itself loads through and many to many" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        rq_tree()?
+        sql.exec_script("CREATE TABLE rq_follows (from_id INTEGER, to_id INTEGER)")?
+        let nodes = query<RqNode>().order_by(sql.asc(RqNode.c().id)).all()?
+        let root = nodes[0].clone()
+        let a = nodes[1].clone()
+        let a1 = nodes[2].clone()
+        assert RqNode.grandchildren().load(nodes.view_of())?.of(root.clone())? == [a1.clone()]
+        assert RqNode.grandchildren().query_for(root.clone())?.all()? == [a1.clone()]
+        assert RqNode.follows().attach(a.clone(), [root.id, a1.id])? == 2
+        let followed = RqNode.follows().load_where(nodes.view_of(), query<RqNode>().order_by(sql.asc(RqNode.c().id)))?
+        assert followed.of(a.clone())? == [root.clone(), a1.clone()]
+        assert followed.of(root)?.is_empty()
+        assert rq_names(RqNode.follows().where_has(query<RqNode>()))? == ["a"]
+        assert RqNode.follows().load_count(nodes.view_of())?.of(a)? == 2
+    }
+}
+
+test "a pivot row stored twice counts twice and sync removes both" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        rq_tables()?
+        let node = rq_node(.None, "n")?
+        let _ = create(RqTag { label: "x" })?
+        sql.exec_script("INSERT INTO rq_node_tag VALUES (1, 'x'), (1, 'x')")?
+        assert RqNode.tags().load([node.clone()])?.of(node.clone())?.len() == 2
+        assert RqNode.tags().load_count([node.clone()])?.of(node.clone())? == 2
+        assert rq_names(RqNode.tags().where_has(query<RqTag>()))? == ["n"]
+        let empty: Vec<str> = []
+        assert RqNode.tags().sync(node, empty.view_of())? == Synced { attached: 0, detached: 2 }
+    }
+}
+
+test "load count is one grouped query per 500 parents" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        rq_tables()?
+        let _ = create(RqTag { label: "x" })?
+        for i in 0..501 {
+            let node = rq_node(.None, "n$i")?
+            let _ = rq_node(.Some(node.id), "child")?
+            let _ = rq_node(.Some(node.id), "child")?
+            delete(rq_node(.Some(node.id), "dead")?)?
+            let _ = RqNode.tags().attach(node, ["x"])?
+        }
+        let roots = query<RqNode>().where(sql.is_null(RqNode.c().parent_id)).all()?
+        provide { sql.QueryBudget(20) } {
+            let none: Vec<RqNode> = []
+            let _ = RqNode.children().load_count(none.view_of())?
+            let _ = RqNode.tags().load_count(none.view_of())?
+            assert sql.QueryBudgetCtrl.used() == 0
+            let children = RqNode.children().load_count(roots.view_of())?
+            assert sql.QueryBudgetCtrl.used() == 2
+            let tags = RqNode.tags().load_count(roots.view_of())?
+            assert sql.QueryBudgetCtrl.used() == 4
+            for root in roots {
+                assert children.of(root.clone())? == 2
+                assert tags.of(root.clone())? == 1
+            }
+        }
+        let named = RqNode.children().load_count_where(roots.view_of(), query<RqNode>().with_trashed())?
+        assert named.of(roots[0].clone())? == 3
+    }
+}

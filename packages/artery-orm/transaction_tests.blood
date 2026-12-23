@@ -1,0 +1,237 @@
+namespace artery.orm
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "tx_entries")
+struct TxEntry {
+    id: i64 = 0
+    label: str
+}
+
+impl Model for TxEntry {
+    fn before_save(mut row: TxEntry, _ctx: SaveContext) -> () fails { Rejected } {
+        if row.label == "refused" {
+            fail Rejected { reason: "refused" }
+        }
+    }
+}
+
+fn tx_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(TxEntry.create_table_sql(.Sqlite))?
+}
+
+fn tx_add(label: str) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    let _ = create(TxEntry { label: label.clone() })?
+}
+
+fn tx_labels() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for row in query<TxEntry>().order_by(sql.asc(TxEntry.c().id)).all()? {
+        out.push(row.label.clone())
+    }
+    out
+}
+
+/// How many events arrived since the last call.
+fn tx_seen() -> u64 needs { artery.diagnostics.EventLog } {
+    artery.diagnostics.EventLog.drain().len()
+}
+
+fn tx_two_then_refused() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    provide { Atomic() } {
+        tx_add("a")?
+        tx_add("b")?
+        tx_add("refused")?
+    }
+}
+
+// `assert` is refused inside a `provide` of a layer with state outside a test body.
+fn tx_expect_failure(outcome: Option<()>) -> () fails { Rejected } {
+    if outcome.is_some() {
+        fail Rejected { reason: "expected a failure" }
+    }
+}
+
+fn tx_check_refusals() -> () needs { sql.Db } fails { Rejected } {
+    let script: Option<sql.Error> = (try sql.exec_script("SELECT 1;")).err()
+    let stale: Option<sql.Error> = (try sql.Db.run(.In(999), .Exec, "SELECT 1", [], 0)).err()
+    if script != .Some(sql.Error.Usage) || stale != .Some(sql.Error.Transaction) {
+        fail Rejected { reason: "expected a refusal" }
+    }
+}
+
+fn tx_inner_fails() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    provide { Atomic() } {
+        tx_add("inner")?
+        tx_add("refused")?
+    }
+}
+
+fn tx_outer_survives_inner() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    provide { Atomic() } {
+        tx_add("before")?
+        tx_expect_failure(try tx_inner_fails())?
+        provide { Atomic() } {
+            tx_add("second")?
+            provide { Atomic() } {
+                tx_add("third")?
+            }
+        }
+        tx_add("after")?
+    }
+}
+
+fn tx_outer_fails_after_inner() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    provide { Atomic() } {
+        provide { Atomic() } {
+            tx_add("inner")?
+        }
+        tx_add("refused")?
+    }
+}
+
+fn tx_returns_early() -> u64 needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    provide { Atomic() } {
+        tx_add("early")?
+        if query<TxEntry>().count()? > 0 {
+            return 1
+        }
+        tx_add("never")?
+    }
+    0
+}
+
+fn tx_savepoint_refused() -> () needs { sql.Db } fails { sql.Error, Rejected } {
+    sql.savepoint(|| -> () {
+        sql"INSERT INTO tx_entries (label) VALUES ('raw')".exec()?
+        fail Rejected { reason: "undo" }
+    })?
+}
+
+// `sql`'s block helpers are called from a function of their own: the compiler refuses
+// them written directly inside a `provide` of a layer with state.
+fn tx_insert_by_handle() -> () needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> () {
+        let _ = t.exec(sql"INSERT INTO tx_entries (label) VALUES ('handle')")?
+    })?
+}
+
+fn tx_uses_sql_helpers() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    provide { Atomic() } {
+        tx_add("kept")?
+        tx_expect_failure(try tx_savepoint_refused())?
+        tx_insert_by_handle()?
+        tx_check_refusals()?
+    }
+}
+
+fn tx_orphan() -> () needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { Atomic() } {
+        sql"INSERT INTO tx_child (parent_id) VALUES (99)".exec()?
+        artery.diagnostics.emit("orm", "orphaned", .None) { => [] }
+    }
+}
+
+test "atomic commits and publishes only after the commit" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        tx_tables()?
+        provide { Atomic() } {
+            tx_add("a")?
+            tx_add("b")?
+            assert query<TxEntry>().count()? == 2
+        }
+        assert tx_labels()? == ["a", "b"]
+        assert tx_seen() == 2
+    }
+}
+
+test "atomic holds events while the block runs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        tx_tables()?
+        let during: u64 = 9
+        {
+            provide { Atomic() } {
+                tx_add("a")?
+                during = tx_seen()
+            }
+        }
+        // `tx_seen` reads the outer log, which has nothing before the commit.
+        assert during == 0
+        assert tx_seen() == 1
+    }
+}
+
+test "atomic rollback leaves no rows and no events" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        tx_tables()?
+        let done: Option<()> = try tx_two_then_refused()
+        assert done.is_none()
+        assert tx_labels()?.is_empty()
+        assert tx_seen() == 0
+        // The connection is free again.
+        tx_add("next")?
+        assert tx_labels()? == ["next"]
+    }
+}
+
+test "atomic nested failure undoes only the inner block" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        tx_tables()?
+        tx_outer_survives_inner()?
+        assert tx_labels()? == ["before", "second", "third", "after"]
+        assert tx_seen() == 4
+    }
+}
+
+test "atomic outer failure undoes a committed inner block" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        tx_tables()?
+        let done: Option<()> = try tx_outer_fails_after_inner()
+        assert done.is_none()
+        assert tx_labels()?.is_empty()
+        assert tx_seen() == 0
+    }
+}
+
+test "atomic commits on an early return" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        tx_tables()?
+        assert tx_returns_early()? == 1
+        assert tx_labels()? == ["early"]
+    }
+}
+
+test "atomic turns sql transaction helpers into savepoints" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        tx_tables()?
+        tx_uses_sql_helpers()?
+        assert tx_labels()? == ["kept", "handle"]
+    }
+}
+
+fn tx_under_in_tx(id: u64) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    provide { sql.InTx(id) } {
+        tx_add("outer")?
+        tx_expect_failure(try tx_inner_fails())?
+        tx_outer_survives_inner()?
+    }
+}
+
+test "atomic nests inside sql.InTx" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        tx_tables()?
+        sql.tx_write(|mut t: sql.Tx| -> () {
+            tx_under_in_tx(t.id())?
+        })?
+        assert tx_labels()? == ["outer", "before", "second", "third", "after"]
+    }
+}
+
+test "atomic reports a failed commit and drops its events" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        sql.exec_script("CREATE TABLE tx_parent (id INTEGER PRIMARY KEY); CREATE TABLE tx_child (parent_id INTEGER REFERENCES tx_parent(id) DEFERRABLE INITIALLY DEFERRED);")?
+        let failed: Option<sql.Error> = (try tx_orphan()).err()
+        assert failed == .Some(sql.Error.ForeignKeyViolation)
+        assert sql"SELECT COUNT(*) FROM tx_child".scalar<u64>()? == 0
+        assert tx_seen() == 0
+    }
+}

@@ -1,0 +1,158 @@
+namespace artery.orm
+
+/// Savepoint names start here so that they never meet the ones `sql.InTx` allocates,
+/// which count up from 1.
+priv const ATOMIC_SAVEPOINT_BASE: u64 = 7_000_000_000
+
+priv struct AtomicState {
+    /// Savepoints opened inside this scope, innermost last.
+    open: Vec<u64>
+    last: u64
+    /// Events waiting for the commit.
+    held: Vec<artery.diagnostics.DiagnosticEvent>
+    failed: bool
+}
+
+/// Everything called inside the block is one transaction:
+///
+/// ```blood
+/// provide { artery.orm.Atomic() } {
+///     let order = artery.orm.create(Order { .. })?
+///     let _ = artery.orm.create(Line { order_id: order.id })?
+/// }
+/// ```
+///
+/// - The block commits when it ends and rolls back when a failure leaves it. Only a
+///   failure does: `return`, `break`, `continue` and `?` on an `Option` or `Result`
+///   value commit. A failure caught inside the block commits too.
+/// - A failed commit fails the block with its `sql.Error`.
+/// - Blocks nest. An inner one is a savepoint: its failure undoes only its own writes
+///   when the outer block catches it. `sql.tx`, `sql.tx_write` and `sql.savepoint`
+///   inside a block are savepoints as well.
+/// - Events published inside are held until the commit and dropped on rollback; an
+///   inner block's events also wait for the outermost commit. A `sql.savepoint` rolls
+///   back rows but not events, so nest `Atomic` instead.
+/// - The outermost block takes the write lock at once (`TxMode.Immediate`). Do not
+///   open one inside a `sql.tx` that was not rebound with `sql.InTx`.
+/// - Code binds its services where it is written. A closure written outside the block
+///   and called inside it still uses the outer connection.
+/// - Use it from one task at a time. `sql.exec_script` fails with `sql.Error.Usage`.
+pub layer Atomic(): sql.Db, artery.diagnostics.Events
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let id: u64 = atomic_begin()?
+    let state: std.sync.Mutex<AtomicState> = atomic_state()
+    defer atomic_finish(id, state)?
+    errdefer atomic_abandon(id, state)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        atomic_check(id, state, scope)?
+        sql.Db.run(.In(id), kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        atomic_check(id, state, scope)?
+        sql.Db.run_batch(.In(id), ops)?
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let savepoint = atomic_push(state)
+        sql.Db.run_savepoint(id, .Save, savepoint)?
+        savepoint
+    }
+
+    fn commit(savepoint: u64) fails { sql.Error } {
+        atomic_pop(state, savepoint)?
+        sql.Db.run_savepoint(id, .Release, savepoint)?
+    }
+
+    fn rollback(savepoint: u64) fails { sql.Error } {
+        atomic_pop(state, savepoint)?
+        sql.Db.run_savepoint(id, .Rollback, savepoint)?
+        sql.Db.run_savepoint(id, .Release, savepoint)?
+    }
+
+    fn run_savepoint(scope: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        atomic_check(id, state, .In(scope))?
+        sql.Db.run_savepoint(id, op, seq)?
+    }
+
+    fn listening(lib: str) -> bool {
+        artery.diagnostics.Events.listening(lib)
+    }
+
+    fn publish(ev: artery.diagnostics.DiagnosticEvent) -> () {
+        state.with({ mut s => s.held.push(ev.clone()) })
+    }
+}
+
+priv fn atomic_begin() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.Db.begin(.Immediate)?
+}
+
+priv fn atomic_state() -> std.sync.Mutex<AtomicState> {
+    std.sync.Mutex.new(AtomicState { open: [], last: ATOMIC_SAVEPOINT_BASE, held: [], failed: false })
+}
+
+/// Accepts statements for this transaction or its innermost savepoint.
+priv fn atomic_check(id: u64, state: std.sync.Mutex<AtomicState>, scope: sql.TxScope) -> () fails { sql.Error } {
+    if scope is .In(wanted) {
+        let innermost: u64 = state.with({ mut s => if s.open.is_empty() { id } else { s.open[s.open.len() - 1] } })
+        if wanted != id && wanted != innermost {
+            fail sql.Error.Transaction
+        }
+    }
+}
+
+priv fn atomic_push(state: std.sync.Mutex<AtomicState>) -> u64 {
+    state.with({ mut s =>
+        s.last += 1
+        s.open.push(s.last)
+        s.last
+    })
+}
+
+priv fn atomic_pop(state: std.sync.Mutex<AtomicState>, savepoint: u64) -> () fails { sql.Error } {
+    let innermost: bool = state.with({ mut s =>
+        if !s.open.is_empty() && s.open[s.open.len() - 1] == savepoint {
+            let _ = s.open.pop() ?? 0
+            true
+        } else {
+            false
+        }
+    })
+    if !innermost {
+        fail sql.Error.Transaction
+    }
+}
+
+/// Runs first when a failure leaves the block.
+priv fn atomic_abandon(id: u64, state: std.sync.Mutex<AtomicState>) -> () needs { sql.Db } {
+    state.with({ mut s => s.failed = true })
+    // The failure that brought us here is the one to report.
+    let _ = (try sql.Db.rollback(id)).ok()
+}
+
+/// Commits, then publishes what was held. Does nothing after `atomic_abandon`.
+priv fn atomic_finish(id: u64, state: std.sync.Mutex<AtomicState>)
+    -> () needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    if state.with({ mut s => s.failed }) {
+        return
+    }
+    try {
+        sql.Db.commit(id)?
+    } catch {
+        e => {
+            let _ = (try sql.Db.rollback(id)).ok()
+            fail e
+        }
+    }
+    for ev in state.with({ mut s => std.mem.take(mut s.held) }) {
+        artery.diagnostics.Events.publish(ev.clone())
+    }
+}

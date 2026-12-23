@@ -1,0 +1,255 @@
+namespace artery.orm
+
+/// `L` and `R` linked by rows of a pivot table: `left_fk` holds the primary key of `L`,
+/// `right_fk` that of `R`.
+///
+/// The pivot table is not a model. `attach`, `detach` and `sync` write only those two
+/// columns: no hooks, no timestamps, and unlinking removes the pivot row for good. Declare
+/// a unique index on `(left_fk, right_fk)` so that concurrent writers cannot double a link.
+/// Inside `Atomic` the events wait for its commit; inside a plain `sql.tx` they do not, and
+/// a later rollback does not take them back.
+pub struct ManyToMany<L, R> {
+    priv pivot: str
+    priv left_fk: str
+    priv right_fk: str
+    priv left_key: str
+    priv right_key: str
+}
+
+/// What `sync` changed.
+@derive(Copy, Eq, Show)
+pub struct Synced {
+    pub attached: u64
+    pub detached: u64
+}
+
+pub fn many_to_many<L: sql.Table, R: sql.Table>(pivot_table: str, left_fk: str, right_fk: str) -> ManyToMany<L, R> {
+    ManyToMany {
+        pivot: pivot_table.clone()
+        left_fk: left_fk.clone()
+        right_fk: right_fk.clone()
+        left_key: sql.Table.pk_column<L>()
+        right_key: sql.Table.pk_column<R>()
+    }
+}
+
+/// Loads the related rows of every left row with two queries per 500 left rows. A pivot
+/// row stored twice lists its related row twice. `rows()` of the result repeats a row for
+/// each left row that has it.
+pub fn ManyToMany.load<L: sql.Row + sql.Params, R: sql.Table + sql.Row + sql.Params + Model + std.Clone>(
+    relation: ManyToMany<L, R>,
+    lefts: [L],
+) -> Loaded<R> needs { sql.Db } fails { sql.Error } {
+    relation.load_where(lefts, query<R>())?
+}
+
+/// Like `load`, keeping only what `narrowed` selects. Do not limit it.
+pub fn ManyToMany.load_where<L: sql.Row + sql.Params, R: sql.Table + sql.Row + sql.Params + Model + std.Clone>(
+    relation: ManyToMany<L, R>,
+    lefts: [L],
+    narrowed: Select<R>,
+) -> Loaded<R> needs { sql.Db } fails { sql.Error } {
+    let keys = distinct_keys(lefts, relation.left_key)?
+    let link = ThroughLink {
+        table: relation.pivot.clone()
+        parent_column: relation.left_fk.clone()
+        link_column: relation.right_fk.clone()
+        live_column: ""
+        target_column: relation.right_key.clone()
+    }
+    let groups = linked<R>(keys, link, narrowed)?
+    Loaded { parent_column: relation.left_key.clone(), groups }
+}
+
+/// The related rows of one left row, as a query to narrow further.
+pub fn ManyToMany.query_for<L: sql.Row + sql.Params, R: sql.Table + sql.Row + Model>(
+    relation: ManyToMany<L, R>,
+    left: L,
+) -> Select<R> fails { sql.Error } {
+    let key = value_of(left, relation.left_key)?
+    let table: str = sql.Table.table_name<R>()
+    let right_col = qualified(relation.pivot, relation.right_fk)
+    let owned = sql.eq(qualified(relation.pivot, relation.left_fk), key)
+    query<R>().where(sql"${qualified(table, relation.right_key)} IN (SELECT $right_col FROM ${sql.ident(relation.pivot)} WHERE $owned)")
+}
+
+/// Links `left` to each of `keys` it is not linked to yet, and returns how many links were
+/// added. An existing link is left alone and a repeated key counts once. A NULL key fails
+/// with `sql.Error.Usage`. It does not check that the related rows exist or are not soft
+/// deleted: that is what a foreign key in the pivot table is for. All or nothing. Emits
+/// `orm.attached` when something was added.
+pub fn ManyToMany.attach<L: sql.Row + sql.Params, R: sql.Table, K: sql.ToVal>(
+    relation: ManyToMany<L, R>,
+    left: L,
+    keys: [K],
+) -> u64 needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let owner = owner_key(left, relation.left_key)?
+    let wanted = link_keys<K>(keys)?
+    let added = sql.tx_write(|mut tx| -> u64 { attach_in(tx.id(), relation.pivot, relation.left_fk, relation.right_fk, owner, wanted)? })?
+    announce_links("attached", relation.pivot, added)
+    added
+}
+
+/// Unlinks `left` from each of `keys`, and returns how many pivot rows were removed. No
+/// keys removes nothing: `detach_all` is for that. All or nothing. Emits `orm.detached`
+/// when something was removed.
+pub fn ManyToMany.detach<L: sql.Row + sql.Params, R: sql.Table, K: sql.ToVal>(
+    relation: ManyToMany<L, R>,
+    left: L,
+    keys: [K],
+) -> u64 needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let owner = owner_key(left, relation.left_key)?
+    let unwanted = link_keys<K>(keys)?
+    let removed = sql.tx_write(|mut tx| -> u64 { detach_in(tx.id(), relation.pivot, relation.left_fk, relation.right_fk, owner, unwanted)? })?
+    announce_links("detached", relation.pivot, removed)
+    removed
+}
+
+/// Removes every link of `left`, and returns how many pivot rows there were. Emits
+/// `orm.detached` when something was removed.
+pub fn ManyToMany.detach_all<L: sql.Row + sql.Params, R: sql.Table>(
+    relation: ManyToMany<L, R>,
+    left: L,
+) -> u64 needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let owner = owner_key(left, relation.left_key)?
+    let owned = sql.eq(sql.ident(relation.left_fk), owner)
+    let removed = sql"DELETE FROM ${sql.ident(relation.pivot)} WHERE $owned".exec()?.to_u64()
+    announce_links("detached", relation.pivot, removed)
+    removed
+}
+
+/// Makes the links of `left` exactly `keys`: missing ones are added, others removed, and
+/// links already right are not touched. No keys removes every link, links to soft deleted
+/// rows included. Keys must have the type the pivot column returns (`i64` for an integer
+/// column). All or nothing. Emits `orm.attached` and `orm.detached` for what changed.
+pub fn ManyToMany.sync<L: sql.Row + sql.Params, R: sql.Table, K: sql.ToVal>(
+    relation: ManyToMany<L, R>,
+    left: L,
+    keys: [K],
+) -> Synced needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let owner = owner_key(left, relation.left_key)?
+    let wanted = link_keys<K>(keys)?
+    let changed = sql.tx_write(|mut tx| -> Synced { sync_in(tx.id(), relation.pivot, relation.left_fk, relation.right_fk, owner, wanted)? })?
+    announce_links("attached", relation.pivot, changed.attached)
+    announce_links("detached", relation.pivot, changed.detached)
+    changed
+}
+
+priv fn announce_links(event: str, pivot: str, count: u64) -> () needs { std.sys.Clock, artery.diagnostics.Events } {
+    if count == 0 {
+        return
+    }
+    let now = now_ms()
+    artery.diagnostics.emit("orm", event, .Some(now.to_u64())) { => [
+        artery.diagnostics.text("table", pivot),
+        artery.diagnostics.uint("count", count),
+    ] }
+}
+
+priv fn owner_key<L: sql.Row + sql.Params>(left: L, column: str) -> sql.Val fails { sql.Error } {
+    let key = value_of(left, column)?
+    if key_text(key) is .None {
+        fail sql.Error.Usage
+    }
+    key
+}
+
+/// The keys as values, each once.
+priv fn link_keys<K: sql.ToVal>(keys: [K]) -> Vec<sql.Val> fails { sql.Error } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<sql.Val> = []
+    for key in keys {
+        let value: sql.Val = sql.ToVal.to_val(key)?
+        match key_text(value) {
+            .Some(text) => {
+                if seen.insert(text.clone()) {
+                    out.push(value)
+                }
+            }
+            .None => fail sql.Error.Usage
+        }
+    }
+    out
+}
+
+/// The right keys `owner` is linked to now.
+priv fn current_links(pivot: str, left_fk: str, right_fk: str, owner: sql.Val) -> Vec<sql.Val> needs { sql.Db } fails { sql.Error } {
+    let left_col = qualified(pivot, left_fk)
+    let right_col = qualified(pivot, right_fk)
+    let owned = sql.eq(qualified(pivot, left_fk), owner)
+    let rows: Vec<ThroughPair> = sql"SELECT $left_col AS orm_key, $right_col AS orm_value FROM ${sql.ident(pivot)} WHERE $owned".query_as<ThroughPair>()?
+    let out: Vec<sql.Val> = []
+    for row in rows {
+        out.push(row.value.clone())
+    }
+    out
+}
+
+/// The keys of `from` that are not in `without`.
+priv fn keys_missing(from: Vec<sql.Val>, without: Vec<sql.Val>) -> Vec<sql.Val> {
+    let taken: Set<str> = Set.new()
+    for value in without {
+        if key_text(value) is .Some(text) {
+            let _ = taken.insert(text.clone())
+        }
+    }
+    let out: Vec<sql.Val> = []
+    for value in from {
+        if key_text(value) is .Some(text) {
+            if !taken.contains(text) {
+                out.push(value.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn insert_links(pivot: str, left_fk: str, right_fk: str, owner: sql.Val, keys: Vec<sql.Val>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let added: u64 = 0
+    for part in key_chunks(keys) {
+        let rows: Vec<sql.Query> = []
+        for key in part {
+            rows.push(sql"(${bound(owner)}, ${bound(key)})")
+        }
+        let values = sql.join_queries(rows.view_of(), ", ")
+        let n = sql"INSERT INTO ${sql.ident(pivot)} (${sql.ident(left_fk)}, ${sql.ident(right_fk)}) VALUES $values".exec()?
+        added += n.to_u64()
+    }
+    added
+}
+
+priv fn delete_links(pivot: str, left_fk: str, right_fk: str, owner: sql.Val, keys: Vec<sql.Val>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let removed: u64 = 0
+    let owned = sql.eq(qualified(pivot, left_fk), owner)
+    for part in key_chunks(keys) {
+        let listed = sql.in_list(qualified(pivot, right_fk), part.view_of())
+        let n = sql"DELETE FROM ${sql.ident(pivot)} WHERE $owned AND $listed".exec()?
+        removed += n.to_u64()
+    }
+    removed
+}
+
+priv fn attach_in(tx_id: u64, pivot: str, left_fk: str, right_fk: str, owner: sql.Val, wanted: Vec<sql.Val>) -> u64
+    needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx_id) } {
+        let now = current_links(pivot, left_fk, right_fk, owner)?
+        insert_links(pivot, left_fk, right_fk, owner, keys_missing(wanted, now))?
+    }
+}
+
+priv fn detach_in(tx_id: u64, pivot: str, left_fk: str, right_fk: str, owner: sql.Val, unwanted: Vec<sql.Val>) -> u64
+    needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx_id) } {
+        delete_links(pivot, left_fk, right_fk, owner, unwanted)?
+    }
+}
+
+priv fn sync_in(tx_id: u64, pivot: str, left_fk: str, right_fk: str, owner: sql.Val, wanted: Vec<sql.Val>) -> Synced
+    needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx_id) } {
+        let now = current_links(pivot, left_fk, right_fk, owner)?
+        let detached = delete_links(pivot, left_fk, right_fk, owner, keys_missing(now, wanted))?
+        let attached = insert_links(pivot, left_fk, right_fk, owner, keys_missing(wanted, now))?
+        Synced { attached, detached }
+    }
+}

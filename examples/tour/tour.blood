@@ -87,6 +87,96 @@ fn inertia_stop() -> () needs { artery.diagnostics.Events } fails { artery.http.
     // tour:end
 }
 
+// tour:begin model
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "users")
+struct User {
+    id: i64 = 0
+    email: str
+    deleted_at: Option<i64> = .None
+}
+
+impl artery.orm.Model for User {
+    fn deleted_at_column() -> str { "deleted_at" }
+}
+
+fn User.posts() -> artery.orm.HasMany<User, Post> {
+    artery.orm.has_many("user_id")
+}
+
+/// The first 20 users with a published post, and their posts.
+fn authors() -> () needs { sql.Db } fails { sql.Error } {
+    let published = artery.orm.query<Post>()
+        .where(sql.eq(Post.c().published, true))
+    let page = artery.orm.query<User>()
+        .where(User.posts().where_has(published))
+        .paginate(1, 20)?
+
+    // One query for all of them, not one per user.
+    let posts = User.posts().load(page.rows.view_of())?
+    for user in page.rows {
+        assert !posts.of(user)?.is_empty()
+    }
+}
+// tour:end
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "posts")
+struct Post {
+    id: i64 = 0
+    user_id: i64
+    title: str
+    published: bool = false
+}
+
+impl artery.orm.Model for Post {}
+
+fn orm_stop() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.orm.Rejected } {
+    let _ = sql.migrate([
+        artery.orm.create_table<User>(1, "users", .Sqlite),
+        artery.orm.create_table<Post>(2, "posts", .Sqlite),
+    ])?
+    // tour:begin ORM
+    let ana = artery.orm.create(User { email: "ana@example.com" })?
+    let post = artery.orm.create(Post { user_id: ana.id, title: "Hello" })?
+
+    post.published = true
+    let _ = artery.orm.save(post)?
+
+    // Users have a `deleted_at` column, so the row is marked and can come back.
+    artery.orm.delete(ana)?
+    assert artery.orm.query<User>().count()? == 0
+    let _ = artery.orm.restore(ana)?
+    // tour:end
+    authors()?
+}
+
+// tour:begin together
+fn wiring() -> artery.app.AppConfig {
+    artery.app.AppConfig {
+        // Flags are loaded once and reused for 30 seconds.
+        flags_ttl_ms: 30_000
+        // A charge without an answer is repeated, until the breaker opens.
+        payments: artery.resilience.wrap([
+            artery.resilience.circuit_breaker("gateway", 5, 30_000, 1),
+            artery.resilience.retry(3, artery.resilience.fixed_backoff(200)),
+        ])
+    }
+}
+
+fn run() -> u64 needs { artery.diagnostics.Events } {
+    let request = artery.context.Context { trace_id: "t1" }
+    provide {
+        artery.app.App.Standalone(wiring()),
+        artery.context.Scope.With(request),
+    } {
+        limiter_stop()
+        // Telescope kept what the request did, under one trace.
+        artery.telescope.Recorder.by_trace("t1").len()
+    }
+}
+// tour:end
+
 // tour:begin reader
 /// How many requests were denied.
 pub service Denials {
@@ -125,14 +215,18 @@ fn show(title: str) -> () needs { artery.diagnostics.EventLog, std.sys.Stdio } f
     }
 }
 
-fn walk() -> () needs { artery.diagnostics.Events, artery.diagnostics.EventLog, std.sys.Stdio } fails {
+fn walk() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, artery.diagnostics.EventLog, std.sys.Stdio } fails {
     artery.http.HttpError,
     artery.inertia.InertiaError,
     artery.lock.LockError,
+    artery.orm.Rejected,
     artery.payments.MoneyError,
     artery.payments.PaymentError,
+    sql.Error,
     std.sys.IoError,
 } {
+    orm_stop()?
+    show("ORM")?
     lock_stop()?
     show("Lock")?
     limiter_stop()
@@ -145,11 +239,15 @@ fn walk() -> () needs { artery.diagnostics.Events, artery.diagnostics.EventLog, 
     show("Inertia")?
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { artery.diagnostics.Events.Recorded(), CountDenials() } {
+pub fn main() -> u8 needs { std.sys.Stdio } fails { sql.Error } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded(), CountDenials() } {
         let outcome: Option<()> = try walk()
         if outcome.is_none() {
             std.sys.Stdio.eprintln("a tour stop failed")
+            return 1
+        }
+        if run() != 4 {
+            std.sys.Stdio.eprintln("the trace is incomplete")
             return 1
         }
         if Denials.count() == 1 { 0 } else { 1 }

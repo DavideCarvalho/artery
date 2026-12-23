@@ -1,0 +1,139 @@
+namespace artery.orm
+
+/// How many related rows each parent has, soft deleted ones left out.
+pub struct LoadedCounts {
+    priv parent_column: str
+    priv counts: Map<str, u64>
+}
+
+/// The count for `parent`, `0` when it has none.
+pub fn LoadedCounts.of<P: sql.Row + sql.Params>(l: LoadedCounts, parent: P) -> u64 fails { sql.Error } {
+    match key_text(value_of(parent, l.parent_column)?) {
+        .Some(text) => l.counts.get_cloned(text) ?? 0
+        .None => 0
+    }
+}
+
+/// The rows `narrowed` selects, as a table named `orm_rel`. Inside it `C` keeps its own
+/// name, so its filters work, and outside it that name is free for the outer query, which
+/// may be the same table. Ordering, limit and offset of `narrowed` do not apply.
+priv fn selection<C: sql.Table + sql.Row + Model>(narrowed: Select<C>) -> sql.Query {
+    let table: sql.Query = sql.Table.table<C>()
+    let clause = select_where(narrowed)
+    sql"(SELECT * FROM $table $clause) AS orm_rel"
+}
+
+priv fn add_counts(mut into: Map<str, u64>, statement: sql.Query) -> () needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<ThroughPair> = statement.query_as<ThroughPair>()?
+    for row in rows {
+        if key_text(row.key) is .Some(text) {
+            match row.value.as_i64() {
+                .Some(n) => { let _ = into.insert(text.clone(), n.to_u64()) }
+                .None => fail sql.Error.Decode
+            }
+        }
+    }
+}
+
+/// Counts the children of every parent with one grouped query per 500 parents.
+pub fn HasMany.load_count<P: sql.Row + sql.Params, C: sql.Table + sql.Row + Model>(
+    relation: HasMany<P, C>,
+    parents: [P],
+) -> LoadedCounts needs { sql.Db } fails { sql.Error } {
+    relation.load_count_where(parents, query<C>())?
+}
+
+/// Like `load_count`, counting only what `narrowed` selects.
+pub fn HasMany.load_count_where<P: sql.Row + sql.Params, C: sql.Table + sql.Row + Model>(
+    relation: HasMany<P, C>,
+    parents: [P],
+    narrowed: Select<C>,
+) -> LoadedCounts needs { sql.Db } fails { sql.Error } {
+    let counts: Map<str, u64> = Map.new()
+    let from = selection<C>(narrowed)
+    for part in key_chunks(distinct_keys(parents, relation.local_key)?) {
+        let key = qualified("orm_rel", relation.foreign_key)
+        let listed = sql.in_list(qualified("orm_rel", relation.foreign_key), part.view_of())
+        add_counts(mut counts, sql"SELECT $key AS orm_key, COUNT(*) AS orm_value FROM $from WHERE $listed GROUP BY $key")?
+    }
+    LoadedCounts { parent_column: relation.local_key.clone(), counts }
+}
+
+/// Counts the related rows of every left row with one grouped query per 500 rows.
+pub fn ManyToMany.load_count<L: sql.Row + sql.Params, R: sql.Table + sql.Row + Model>(
+    relation: ManyToMany<L, R>,
+    lefts: [L],
+) -> LoadedCounts needs { sql.Db } fails { sql.Error } {
+    relation.load_count_where(lefts, query<R>())?
+}
+
+/// Like `load_count`, counting only what `narrowed` selects.
+pub fn ManyToMany.load_count_where<L: sql.Row + sql.Params, R: sql.Table + sql.Row + Model>(
+    relation: ManyToMany<L, R>,
+    lefts: [L],
+    narrowed: Select<R>,
+) -> LoadedCounts needs { sql.Db } fails { sql.Error } {
+    let counts: Map<str, u64> = Map.new()
+    let from = selection<R>(narrowed)
+    for part in key_chunks(distinct_keys(lefts, relation.left_key)?) {
+        let key = qualified("orm_pivot", relation.left_fk)
+        let listed = sql.in_list(qualified("orm_pivot", relation.left_fk), part.view_of())
+        let joined = sql"${qualified("orm_pivot", relation.right_fk)} = ${qualified("orm_rel", relation.right_key)}"
+        add_counts(mut counts, sql"SELECT $key AS orm_key, COUNT(*) AS orm_value FROM ${sql.ident(relation.pivot)} AS orm_pivot, $from WHERE $joined AND $listed GROUP BY $key")?
+    }
+    LoadedCounts { parent_column: relation.left_key.clone(), counts }
+}
+
+/// The `EXISTS (...)` body of a has many relation.
+priv fn HasMany.matching<P: sql.Table, C: sql.Table + sql.Row + Model>(relation: HasMany<P, C>, narrowed: Select<C>) -> sql.Query {
+    let parent: str = sql.Table.table_name<P>()
+    let from = selection<C>(narrowed)
+    sql"(SELECT 1 FROM $from WHERE ${qualified("orm_rel", relation.foreign_key)} = ${qualified(parent, relation.local_key)})"
+}
+
+/// A filter for `query<P>().where(..)`: parents with a child that `narrowed` selects.
+/// Pass `query<C>()` for any child.
+pub fn HasMany.where_has<P: sql.Table, C: sql.Table + sql.Row + Model>(relation: HasMany<P, C>, narrowed: Select<C>) -> sql.Query {
+    sql"EXISTS ${relation.matching(narrowed)}"
+}
+
+/// Parents with no child that `narrowed` selects.
+pub fn HasMany.where_missing<P: sql.Table, C: sql.Table + sql.Row + Model>(relation: HasMany<P, C>, narrowed: Select<C>) -> sql.Query {
+    sql"NOT EXISTS ${relation.matching(narrowed)}"
+}
+
+priv fn BelongsTo.matching<C: sql.Table, P: sql.Table + sql.Row + Model>(relation: BelongsTo<C, P>, narrowed: Select<P>) -> sql.Query {
+    let child: str = sql.Table.table_name<C>()
+    let from = selection<P>(narrowed)
+    sql"(SELECT 1 FROM $from WHERE ${qualified("orm_rel", relation.owner_key)} = ${qualified(child, relation.foreign_key)})"
+}
+
+/// A filter for `query<C>().where(..)`: children whose parent `narrowed` selects.
+pub fn BelongsTo.where_has<C: sql.Table, P: sql.Table + sql.Row + Model>(relation: BelongsTo<C, P>, narrowed: Select<P>) -> sql.Query {
+    sql"EXISTS ${relation.matching(narrowed)}"
+}
+
+/// Children with no such parent, those with a NULL key included.
+pub fn BelongsTo.where_missing<C: sql.Table, P: sql.Table + sql.Row + Model>(relation: BelongsTo<C, P>, narrowed: Select<P>) -> sql.Query {
+    sql"NOT EXISTS ${relation.matching(narrowed)}"
+}
+
+/// The pivot stays the only table of the correlated `FROM`: `bsqlite` refuses an outer
+/// column there when the `FROM` has two.
+priv fn ManyToMany.matching<L: sql.Table, R: sql.Table + sql.Row + Model>(relation: ManyToMany<L, R>, narrowed: Select<R>) -> sql.Query {
+    let left: str = sql.Table.table_name<L>()
+    let owned = sql"${qualified("orm_pivot", relation.left_fk)} = ${qualified(left, relation.left_key)}"
+    let from = selection<R>(narrowed)
+    let selected = sql"SELECT ${qualified("orm_rel", relation.right_key)} FROM $from"
+    sql"(SELECT 1 FROM ${sql.ident(relation.pivot)} AS orm_pivot WHERE $owned AND ${qualified("orm_pivot", relation.right_fk)} IN ($selected))"
+}
+
+/// A filter for `query<L>().where(..)`: rows linked to one that `narrowed` selects.
+pub fn ManyToMany.where_has<L: sql.Table, R: sql.Table + sql.Row + Model>(relation: ManyToMany<L, R>, narrowed: Select<R>) -> sql.Query {
+    sql"EXISTS ${relation.matching(narrowed)}"
+}
+
+/// Rows linked to none that `narrowed` selects.
+pub fn ManyToMany.where_missing<L: sql.Table, R: sql.Table + sql.Row + Model>(relation: ManyToMany<L, R>, narrowed: Select<R>) -> sql.Query {
+    sql"NOT EXISTS ${relation.matching(narrowed)}"
+}

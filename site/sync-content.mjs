@@ -17,6 +17,10 @@ mkdirSync(moduleDir, { recursive: true })
 // ---- Built-in framework modules ----------------------------------------------
 // The order here is the order shown in the docs sidebar.
 const modules = [
+  // Server & storage
+  { id: 'orm',       folder: 'artery-orm',             title: 'ORM',              group: 'Server & storage',      ns: 'artery.orm',             blurb: 'Models, relations, pagination and transactions on SQL.' },
+  { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Server & storage',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
+  { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in SQL',    group: 'Server & storage',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
   // Core
   { id: 'app',       folder: 'artery-app',             title: 'App',              group: 'Core',                  ns: 'artery.app',             blurb: 'One configuration that makes the modules work together.' },
   { id: 'context',   folder: 'artery-context',         title: 'Context',          group: 'Core',                  ns: 'artery.context',         blurb: 'Request-scoped values, baggage and W3C trace parents.' },
@@ -53,9 +57,6 @@ const modules = [
   { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'Agent',                 ns: 'artery.agent',           blurb: 'Tool registry, agent loop, governance and guardrails.' },
   // Ops
   { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },
-  // Adapters
-  { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Server & storage',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
-  { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in SQL',    group: 'Server & storage',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
 ]
 
 // ---------------------------------------------------------------------------

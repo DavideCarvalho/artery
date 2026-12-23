@@ -1,0 +1,140 @@
+namespace artery.orm
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "mn_items")
+struct MnItem {
+    id: i64 = 0
+    sku: str
+    qty: i64 = 0
+    deleted_at: Option<i64> = .None
+}
+
+impl Model for MnItem {
+    fn deleted_at_column() -> str { "deleted_at" }
+    fn before_save(mut row: MnItem, _ctx: SaveContext) -> () fails { Rejected } {
+        row.sku = std.text.ascii_lower_str(row.sku)
+        if row.qty < 0 {
+            fail Rejected { reason: "negative" }
+        }
+    }
+}
+
+fn mn_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(MnItem.create_table_sql(.Sqlite))?
+    sql.exec_script("CREATE UNIQUE INDEX mn_items_sku ON mn_items(sku);")?
+}
+
+fn mn_item(sku: str, qty: i64) -> MnItem {
+    MnItem { sku: sku.clone(), qty }
+}
+
+fn mn_refused_third() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    let _ = create_many<MnItem>([mn_item("a", 1), mn_item("b", 1), mn_item("c", -1), mn_item("d", 1), mn_item("e", 1)])?
+}
+
+test "create many stores every row and announces each" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        mn_tables()?
+        let stored = create_many<MnItem>([mn_item("A", 1), mn_item("B", 2)])?
+        assert stored.len() == 2
+        assert stored[0].sku == "a"
+        assert stored[1].id == 2
+        let names: Vec<str> = []
+        for ev in artery.diagnostics.EventLog.drain() {
+            names.push(ev.event.clone())
+        }
+        assert names == ["created", "created"]
+        let none: Vec<MnItem> = []
+        assert create_many(none)?.is_empty()
+    }
+}
+
+test "create many writes nothing when the third row is refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        mn_tables()?
+        let done: Option<()> = try mn_refused_third()
+        assert done.is_none()
+        assert query<MnItem>().count()? == 0
+        assert artery.diagnostics.EventLog.drain().is_empty()
+        let duplicated: Option<Vec<MnItem>> = try create_many<MnItem>([mn_item("a", 1), mn_item("a", 2)])
+        assert duplicated.is_none()
+        assert query<MnItem>().count()? == 0
+    }
+}
+
+test "save many is all or nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        mn_tables()?
+        let stored = create_many<MnItem>([mn_item("a", 1), mn_item("b", 2)])?
+        let _ = artery.diagnostics.EventLog.drain()
+        let first = MnItem { qty: 10, ..stored[0].clone() }
+        let refused: Option<Vec<MnItem>> = try save_many<MnItem>([first.clone(), MnItem { qty: -1, ..stored[1].clone() }])
+        assert refused.is_none()
+        let missing: Option<Vec<MnItem>> = try save_many<MnItem>([first.clone(), MnItem { id: 99, ..stored[1].clone() }])
+        assert missing.is_none()
+        assert find<MnItem, i64>(1)?.qty == 1
+        assert artery.diagnostics.EventLog.drain().is_empty()
+        let saved = save_many<MnItem>([first, MnItem { qty: 20, ..stored[1].clone() }])?
+        assert saved[0].qty == 10
+        assert saved[1].qty == 20
+        assert artery.diagnostics.EventLog.drain().len() == 2
+    }
+}
+
+test "fetch or create many keeps input order and shares duplicates" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        mn_tables()?
+        let held = create(mn_item("b", 5))?
+        let _ = artery.diagnostics.EventLog.drain()
+        let rows = fetch_or_create_many<MnItem>("sku", [mn_item("c", 1), mn_item("B", 9), mn_item("a", 2), mn_item("C", 7)])?
+        assert rows.len() == 4
+        assert rows[0].sku == "c" && rows[0].qty == 1
+        assert rows[1] == held
+        assert rows[2].sku == "a"
+        assert rows[3] == rows[0]
+        assert query<MnItem>().count()? == 3
+        assert artery.diagnostics.EventLog.drain().len() == 2
+    }
+}
+
+test "fetch or create many is all or nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        mn_tables()?
+        let refused: Option<Vec<MnItem>> = try fetch_or_create_many<MnItem>("sku", [mn_item("a", 1), mn_item("b", -1)])
+        assert refused.is_none()
+        assert query<MnItem>().count()? == 0
+        // A row that exists is returned even when the input for it would be refused.
+        let held = create(mn_item("a", 1))?
+        assert fetch_or_create_many<MnItem>("sku", [mn_item("a", -1)])? == [held.clone()]
+        delete(held)?
+        let unique = try {
+            let _ = fetch_or_create_many<MnItem>("sku", [mn_item("z", 1), mn_item("a", 1)])?
+            false
+        } catch {
+            sql.Error.UniqueViolation => true
+            _ => ?
+        }
+        assert unique
+        assert query<MnItem>().count()? == 0
+        let usage = try {
+            let _ = fetch_or_create_many<MnItem>("nope", [mn_item("a", 1)])?
+            false
+        } catch {
+            sql.Error.Usage => true
+            _ => ?
+        }
+        assert usage
+    }
+}
+
+test "fetch or create many looks again after a unique violation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        // A column that ignores case makes two different values collide on insert.
+        sql.exec_script("CREATE TABLE mn_items (id INTEGER PRIMARY KEY, sku TEXT NOT NULL COLLATE NOCASE UNIQUE, qty INTEGER NOT NULL, deleted_at INTEGER);")?
+        sql"INSERT INTO mn_items (sku, qty) VALUES ('AB', 4)".exec()?
+        let rows = fetch_or_create_many<MnItem>("sku", [mn_item("ab", 1), mn_item("new", 2)])?
+        assert rows[0].qty == 4
+        assert rows[1].qty == 2
+        assert query<MnItem>().count()? == 2
+    }
+}

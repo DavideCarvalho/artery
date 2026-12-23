@@ -1,10 +1,9 @@
 # Getting started
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
-29 modules built in — cache, locks, rate limits, sessions, HTTP, feature flags,
-authorization, durable workflows, payments, media, CMS, collaboration, agents
-and more — all written in Blood and all sharing one event bus where every action
-emits an event anyone can read.
+batteries included. An ORM, an HTTP server, auth, sessions, payments, cache, locks, rate
+limits, feature flags, durable workflows, media, a CMS, agents and more: 30 modules
+written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
 > cryptography: `artery.hash`, `artery.encryption` and `artery.crypto` sit on
@@ -38,14 +37,15 @@ Package {
     deps: [
         Dep {
             name: "artery"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.2.0", path: "packages/artery" }
-            caps: [.Random]
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.3.0", path: "packages/artery" }
+            caps: [.Clock, .Random]
         }
     ]
     grants: [
         Grant { via: ["artery", "artery.authkit"], caps: [.Random] }
         Grant { via: ["artery", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery", "artery.orm"], caps: [.Clock] }
     ]
 }
 ```
@@ -56,14 +56,14 @@ Then download it:
 blood pkg lock
 ```
 
-The `Random` permission is for three modules that generate keys, salts and
-tokens. Blood asks you to approve what a package may use, and Artery asks for
-nothing else.
+Blood asks you to approve what a package may use. `Random` is for the three modules
+that generate keys, salts and tokens, and `Clock` is for the timestamps of the ORM.
+Artery asks for nothing else: no disk and no network.
 
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.2.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.3.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -84,10 +84,11 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.2.0 is.** The logic of each module, running in memory. It has no
-> database, Redis or payment gateway drivers, no network server and no
-> dashboards. A server and a SQL store for config come next. Each module page lists what is left out. Expect breaking
-> changes between versions.
+> **What 0.3.0 is.** The logic of each module, running in memory. Three
+> go further: the ORM, the HTTP server and config in SQL use a real database or port. The other
+> modules have no database store yet, and there are no Redis or payment gateway drivers
+> and no dashboards. Each module page lists what is left out. Expect breaking changes
+> between versions.
 
 ## Make the modules work together
 
@@ -100,8 +101,14 @@ See [App](/docs/modules/app/).
 
 [Server](/docs/modules/server/) serves the router over HTTP, and
 [Config in SQL](/docs/modules/config-sql/) keeps configuration in a database. They are
-separate packages, newer than 0.2.0. `examples/config-server` in the repository puts
-both together.
+separate packages, so that a project without a network or a database does not have to
+allow either. `examples/config-server` in the repository puts both together.
+
+## Keep your data in a database
+
+[ORM](/docs/modules/orm/) turns a struct into a model with queries, relations and
+transactions. It comes with the framework; add the database driver you want.
+`examples/blog` is a small API built with it.
 
 ## Work on Artery itself
 
@@ -120,7 +127,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   29 modules in total
+  ...                   30 modules in total
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies
 PORTING.md            Blood 0.0.19 rules and pitfalls used while building Artery
@@ -153,13 +160,14 @@ pages list the counts for both engines.
 
 Artery is **batteries included**, the Blood way. There is no plugin to install
 to get a cache, a lock, a rate limit, feature flags, authorization, sessions,
-HTTP routing, durable workflows, payments, media, CMS, collaboration or an
-agent loop. Each module is a public package in the workspace, and every module
-emits an event for what it does: anyone who wants to can read them.
+HTTP routing, a database layer, durable workflows, payments, media, CMS, collaboration
+or an agent loop. They are tested together and carry one version number, and each one
+publishes what it does, so you can follow a request through all of them.
 
-- [What is Artery?](/docs/framework/) — the three rules every module follows.
-- [Events](/docs/events/) — the bus at the centre of the framework.
 - [Built-in modules](/docs/modules/) — every module, its namespace and its API.
+- [What is Artery?](/docs/framework/) — how the modules fit together.
+- [ORM](/docs/modules/orm/) — models, relations and transactions.
+- [Events](/docs/events/) — follow what every module does.
 - [Lock](/docs/modules/lock/) — the smallest complete module and a good first read.
 
 ## How the pieces fit
@@ -191,7 +199,7 @@ network access. From a terminal with Blood installed: `blood guide`,
 
 ## Next steps
 
-Read [Events](/docs/events/) to see how modules talk to each other, then pick a
-module from [Built-in modules](/docs/modules/). If you are porting or adding a
+Pick what your app needs from [Built-in modules](/docs/modules/), then read
+[App](/docs/modules/app/) to link them. If you are porting or adding a
 module, [PORTING.md](https://github.com/DavideCarvalho/artery/blob/main/PORTING.md)
 records the Blood 0.0.19 rules that keep the workspace green.

@@ -3,8 +3,6 @@
 Keeps `artery.config` in a SQL database, on Blood's own `sql` package. The rules are
 the same as in memory, because both stores share them.
 
-> **After 0.2.0.** On `main`, and in the next version.
-
 ## Install
 
 It is not part of the `artery` package. See [Server](/docs/modules/server/#install)

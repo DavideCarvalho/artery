@@ -1,0 +1,166 @@
+namespace artery.orm
+
+/// A key read from the database next to a second value, both of types known only at runtime.
+priv struct ThroughPair {
+    key: sql.Val
+    value: sql.Val
+}
+
+impl sql.Row for ThroughPair {
+    fn columns() -> Vec<str> { ["orm_key", "orm_value"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> ThroughPair fails { sql.Error } {
+        if map.len() != 2 || map[0].to_u64() >= r.vals.len() || map[1].to_u64() >= r.vals.len() {
+            fail sql.Error.Decode
+        }
+        ThroughPair { key: r.vals[map[0].to_u64()].clone(), value: r.vals[map[1].to_u64()].clone() }
+    }
+}
+
+/// `"table"."column"`. A column the table lacks is then an error, where SQLite would read a
+/// lone quoted name as text.
+priv fn qualified(table: str, column: str) -> sql.Query {
+    sql"${sql.ident(table)}.${sql.ident(column)}"
+}
+
+/// The keys cut in lists short enough for one `IN (...)` each.
+priv fn key_chunks(keys: Vec<sql.Val>) -> Vec<Vec<sql.Val>> {
+    let chunks: Vec<Vec<sql.Val>> = []
+    let from: u64 = 0
+    while from < keys.len() {
+        let to = std.num.min(from + KEYS_PER_QUERY, keys.len())
+        let part: Vec<sql.Val> = []
+        for i in from..to {
+            part.push(keys[i].clone())
+        }
+        chunks.push(part)
+        from = to
+    }
+    chunks
+}
+
+/// The path from parent keys to rows of another table: `parent_column` of `table` holds a
+/// parent key and `link_column` the value `target_column` has in the far table.
+priv struct ThroughLink {
+    table: str
+    parent_column: str
+    link_column: str
+    /// The soft delete column of `table`, or empty.
+    live_column: str
+    target_column: str
+}
+
+/// Rows of `R` reached from `keys` over `link`, grouped by parent key, in the order
+/// `narrowed` gives. Two queries per 500 keys.
+priv fn linked<R: sql.Table + sql.Row + sql.Params + Model + std.Clone>(
+    keys: Vec<sql.Val>,
+    link: ThroughLink,
+    narrowed: Select<R>,
+) -> Map<str, Vec<R>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<str, Vec<R>> = Map.new()
+    let table: str = sql.Table.table_name<R>()
+    for part in key_chunks(keys) {
+        let filters: Vec<sql.Query> = [sql.in_list(qualified(link.table, link.parent_column), part.view_of())]
+        if !link.live_column.is_empty() {
+            filters.push(sql.is_null(qualified(link.table, link.live_column)))
+        }
+        let parent_col = qualified(link.table, link.parent_column)
+        let link_col = qualified(link.table, link.link_column)
+        let matching = sql.where_all(filters.view_of())
+        let links: Vec<ThroughPair> = sql"SELECT $parent_col AS orm_key, $link_col AS orm_value FROM ${sql.ident(link.table)} $matching".query_as<ThroughPair>()?
+        if links.is_empty() {
+            continue
+        }
+        let parents: Map<str, Vec<str>> = Map.new()
+        for row in links {
+            if key_text(row.value) is .Some(target) {
+                if key_text(row.key) is .Some(parent) {
+                    let owners = parents.remove(target) ?? []
+                    owners.push(parent.clone())
+                    let _ = parents.insert(target.clone(), owners)
+                }
+            }
+        }
+        let reached = sql"${qualified(table, link.target_column)} IN (SELECT $link_col FROM ${sql.ident(link.table)} $matching)"
+        let rows: Vec<R> = narrowed.clone().where(reached).all()?
+        for row in rows {
+            if key_text(value_of(row, link.target_column)?) is .Some(target) {
+                for parent in parents.get_cloned(target) ?? [] {
+                    let group = groups.remove(parent) ?? []
+                    group.push(row.clone())
+                    let _ = groups.insert(parent.clone(), group)
+                }
+            }
+        }
+    }
+    groups
+}
+
+/// `P` has many `C` through a middle table: `first_key` in the middle table holds the
+/// primary key of `P`, and `second_key` in `C` holds the primary key of the middle table.
+/// Soft deleted middle rows lead nowhere.
+pub struct HasManyThrough<P, C> {
+    priv through_table: str
+    priv through_key: str
+    priv through_deleted: str
+    priv first_key: str
+    priv second_key: str
+    priv local_key: str
+}
+
+/// A relation from `P` to `C` through `M`.
+pub fn has_many_through<P: sql.Table, M: sql.Table + Model, C: sql.Table>(
+    first_key: str,
+    second_key: str,
+) -> HasManyThrough<P, C> {
+    HasManyThrough {
+        through_table: sql.Table.table_name<M>()
+        through_key: sql.Table.pk_column<M>()
+        through_deleted: Model.deleted_at_column<M>()
+        first_key: first_key.clone()
+        second_key: second_key.clone()
+        local_key: sql.Table.pk_column<P>()
+    }
+}
+
+/// Loads the far rows of every parent with two queries per 500 parents.
+pub fn HasManyThrough.load<P: sql.Row + sql.Params, C: sql.Table + sql.Row + sql.Params + Model + std.Clone>(
+    relation: HasManyThrough<P, C>,
+    parents: [P],
+) -> Loaded<C> needs { sql.Db } fails { sql.Error } {
+    relation.load_where(parents, query<C>())?
+}
+
+/// Like `load`, keeping only what `narrowed` selects. Do not limit it.
+pub fn HasManyThrough.load_where<P: sql.Row + sql.Params, C: sql.Table + sql.Row + sql.Params + Model + std.Clone>(
+    relation: HasManyThrough<P, C>,
+    parents: [P],
+    narrowed: Select<C>,
+) -> Loaded<C> needs { sql.Db } fails { sql.Error } {
+    let keys = distinct_keys(parents, relation.local_key)?
+    let link = ThroughLink {
+        table: relation.through_table.clone()
+        parent_column: relation.first_key.clone()
+        link_column: relation.through_key.clone()
+        live_column: relation.through_deleted.clone()
+        target_column: relation.second_key.clone()
+    }
+    let groups = linked<C>(keys, link, narrowed)?
+    Loaded { parent_column: relation.local_key.clone(), groups }
+}
+
+/// The far rows of one parent, as a query to narrow further.
+pub fn HasManyThrough.query_for<P: sql.Row + sql.Params, C: sql.Table + sql.Row + Model>(
+    relation: HasManyThrough<P, C>,
+    parent: P,
+) -> Select<C> fails { sql.Error } {
+    let key = value_of(parent, relation.local_key)?
+    let table: str = sql.Table.table_name<C>()
+    let middle = relation.through_table
+    let filters: Vec<sql.Query> = [sql.eq(qualified(middle, relation.first_key), key)]
+    if !relation.through_deleted.is_empty() {
+        filters.push(sql.is_null(qualified(middle, relation.through_deleted)))
+    }
+    let through_key = qualified(middle, relation.through_key)
+    let matching = sql.where_all(filters.view_of())
+    query<C>().where(sql"${qualified(table, relation.second_key)} IN (SELECT $through_key FROM ${sql.ident(middle)} $matching)")
+}

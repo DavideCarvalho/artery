@@ -1,0 +1,113 @@
+namespace artery.orm
+
+priv fn announce<T: sql.Table>(event: str, now_ms: i64) -> () needs { artery.diagnostics.Events } {
+    let table: str = sql.Table.table_name<T>()
+    artery.diagnostics.emit("orm", event, .Some(now_ms.to_u64())) { => [artery.diagnostics.text("table", table)] }
+}
+
+/// The row's values in column order, with the timestamps this write sets.
+priv fn stamped<T: sql.Row + sql.Params + Model>(row: T, ctx: SaveContext) -> Vec<sql.Val> fails { sql.Error } {
+    let columns: Vec<str> = sql.Row.columns<T>()
+    let values: Vec<sql.Val> = sql.Params.encode_params(row)?
+    let created: str = Model.created_at_column<T>()
+    let updated: str = Model.updated_at_column<T>()
+    for i in 0..columns.len() {
+        if columns[i] == updated || ctx.creating && columns[i] == created {
+            values[i] = .Int(ctx.now_ms)
+        }
+    }
+    values
+}
+
+/// Writes a new row and returns it as stored. A primary key of `0` is left to the
+/// database. Emits `orm.created`.
+pub fn create<T: sql.Table + sql.Row + sql.Params + Model>(move row: T) -> T
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    let ctx = SaveContext { creating: true, now_ms: now_ms() }
+    Model.before_save(mut row, ctx)?
+    let columns: Vec<str> = sql.Row.columns<T>()
+    let values: Vec<sql.Val> = stamped(row, ctx)?
+    let pk: str = sql.Table.pk_column<T>()
+    let names: Vec<sql.Query> = []
+    let params: Vec<sql.Query> = []
+    for i in 0..columns.len() {
+        if columns[i] == pk && values[i] == sql.Val.Int(0) {
+            continue
+        }
+        names.push(sql.ident(columns[i]))
+        params.push(bound(values[i]))
+    }
+    let table: sql.Query = sql.Table.table<T>()
+    let cols: sql.Query = sql.Table.cols<T>()
+    let written = if names.is_empty() {
+        sql"DEFAULT VALUES"
+    } else {
+        sql"(${sql.join_queries(names.view_of(), ", ")}) VALUES (${sql.join_queries(params.view_of(), ", ")})"
+    }
+    let stored: T = sql"INSERT INTO $table $written RETURNING $cols".returning_one<T>()?
+    announce<T>("created", ctx.now_ms)
+    stored
+}
+
+/// Writes every column of an existing row and returns it as stored. Fails with
+/// `sql.Error.NotFound` when the row is gone. Emits `orm.updated`.
+pub fn save<T: sql.Table + sql.Row + sql.Params + Model>(move row: T) -> T
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    let ctx = SaveContext { creating: false, now_ms: now_ms() }
+    Model.before_save(mut row, ctx)?
+    let columns: Vec<str> = sql.Row.columns<T>()
+    let values: Vec<sql.Val> = stamped(row, ctx)?
+    let pk: str = sql.Table.pk_column<T>()
+    let sets: Vec<sql.Query> = []
+    for i in 0..columns.len() {
+        if columns[i] != pk {
+            sets.push(sql"${sql.ident(columns[i])} = ${bound(values[i])}")
+        }
+    }
+    let stored: T = update_row<T>(sets, key_of(row)?)?
+    announce<T>("updated", ctx.now_ms)
+    stored
+}
+
+/// `UPDATE ... SET sets WHERE pk = key`, returning the row.
+priv fn update_row<T: sql.Table + sql.Row>(sets: Vec<sql.Query>, key: sql.Val) -> T needs { sql.Db } fails { sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let cols: sql.Query = sql.Table.cols<T>()
+    let pk: str = sql.Table.pk_column<T>()
+    sql"UPDATE $table SET ${sql.join_queries(sets.view_of(), ", ")} WHERE ${sql.ident(pk)} = ${bound(key)} RETURNING $cols".returning_one<T>()?
+}
+
+/// Deletes a row: marks it when the model has soft deletes, removes it otherwise.
+/// Fails with `sql.Error.NotFound` when the row is gone or already marked. Emits
+/// `orm.deleted`.
+pub fn delete<T: sql.Table + sql.Row + sql.Params + Model>(row: T) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    Model.before_delete(row)?
+    let now = now_ms()
+    let key = key_of(row)?
+    let deleted: str = Model.deleted_at_column<T>()
+    if deleted.is_empty() {
+        remove_row<T>(key)?
+    } else {
+        let table: sql.Query = sql.Table.table<T>()
+        let pk: str = sql.Table.pk_column<T>()
+        let marked = sql"UPDATE $table SET ${sql.ident(deleted)} = $now WHERE ${sql.ident(pk)} = ${bound(key)} AND ${sql.ident(deleted)} IS NULL".exec()?
+        if marked == 0 {
+            fail sql.Error.NotFound
+        }
+    }
+    announce<T>("deleted", now)
+}
+
+priv fn remove_row<T: sql.Table>(key: sql.Val) -> () needs { sql.Db } fails { sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let pk: str = sql.Table.pk_column<T>()
+    let removed = sql"DELETE FROM $table WHERE ${sql.ident(pk)} = ${bound(key)}".exec()?
+    if removed == 0 {
+        fail sql.Error.NotFound
+    }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
