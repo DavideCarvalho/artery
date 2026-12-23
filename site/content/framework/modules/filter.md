@@ -306,4 +306,4 @@ round trips flat and grouped).
 
 ## Module layout
 
-Package `artery-filter` (implementation in `client.blood`, `engine.blood`, `policy.blood`, `query.blood`, `types.blood`; tests in `client_tests.blood`, `engine_tests.blood`, `events_tests.blood`, `parser_tests.blood`, `policy_tests.blood`).
+Package `artery-filter` (implementation in `client.blood`, `engine.blood`, `policy.blood`, `query.blood`, `types.blood`; tests in `client_tests.blood`, `engine_tests.blood`, `events_tests.blood`, `hostile_tests.blood`, `parser_tests.blood`, `policy_tests.blood`).

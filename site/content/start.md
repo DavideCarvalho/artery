@@ -99,6 +99,29 @@ recorded in Telescope, agents respect the user's permissions, payments are
 repeated safely, and flags and config are cached. One configuration decides which.
 See [App](/docs/modules/app/).
 
+## Write a controller
+
+A [controller](/docs/modules/controller/) is a service: each operation says its route, what it
+takes and what it answers. Put the rules on the structs, with
+[Validation](/docs/modules/validate/).
+
+```blood
+@derive(artery.validate.Input)
+struct NewPost { @artery.validate.Input(trim: true, min: 3, max: 120) title: str }
+
+@derive(artery.controller.Controller)
+service Posts {
+    /// Write a post.
+    @artery.controller.post(path: "/posts", status: 201)
+    fn store(body: NewPost) -> Post fails { artery.controller.Failure }
+}
+```
+
+The name of a parameter says where it comes from: `params`, `query`, `body`, `headers` or
+`cookies`. A request that is wrong answers 422 with everything wrong with it. From the same
+services, `artery.controller.Docs` serves [OpenAPI](/docs/modules/openapi/) documentation at
+`/docs`. `examples/blog` is a whole API written this way.
+
 ## Run a server
 
 [Server](/docs/modules/server/) serves the router over HTTP, and

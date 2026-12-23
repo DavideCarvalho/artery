@@ -63,6 +63,17 @@ if artery.api.answer_rest(gate, exposed, "/api", request, caller, { tool => libr
 | 404 | There is no such tool, or this caller may not know there is |
 | 422 | The library could not answer, for instance because the id does not exist |
 
+The document is written by [`artery.openapi`](/docs/modules/openapi/). To put your own
+operations in the same one, and to serve a page that reads it:
+
+```blood
+let all = artery.api.operations(gate, exposed, "/api", caller)
+all.push(artery.openapi.Operation { method: "GET", path: "/posts", id: "posts.index" })
+let info = artery.openapi.Info { title: "Shop", version: "1" }
+let document = artery.openapi.document(info, artery.api.security_schemes(), all)?
+let page = artery.openapi.docs_page(.Scalar, "/openapi.json", "Shop")
+```
+
 Lists in the query string are `a,b`. Answers are sent with `cache-control: no-store`,
 because they depend on who asks.
 
@@ -85,7 +96,7 @@ answer them. Set `api.schema.introspection = false` if the names should not show
 - **Writes.** Actions such as a refund need confirmation and an audit trail, so only read
   tools are served. An action never appears here, even when a gate allows actions.
 - Rate limiting: do it in the route, for instance with `artery.limiter`.
-- CORS headers and an HTML page for the OpenAPI document.
+- CORS headers. For a page that reads the document, see `artery.openapi.docs_page`.
 - GraphQL for tools that do not declare what they answer. REST serves those too.
 
 ## Tests
@@ -96,4 +107,4 @@ blood test packages/artery-api
 
 ## Module layout
 
-Package `artery-api` (implementation in `graphql.blood`, `rest.blood`; tests in `api_tests.blood`, `authz_tests.blood`, `config_tests.blood`, `crypto_tests.blood`, `durable_tests.blood`, `flags_tests.blood`, `media_tests.blood`, `payments_tests.blood`, `telescope_tests.blood`, `together_tests.blood`).
+Package `artery-api` (implementation in `graphql.blood`, `rest.blood`; tests in `api_tests.blood`, `authz_tests.blood`, `config_tests.blood`, `crypto_tests.blood`, `durable_tests.blood`, `flags_tests.blood`, `media_tests.blood`, `openapi_tests.blood`, `payments_tests.blood`, `telescope_tests.blood`, `together_tests.blood`).

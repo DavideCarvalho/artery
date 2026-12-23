@@ -41,6 +41,9 @@ const modules = [
   // Web
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             group: 'Web',                   ns: 'artery.http',            blurb: 'Router, request, response and cookies.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          group: 'Web',                   ns: 'artery.inertia',         blurb: 'Inertia.js pages, partial reloads, deferred props and scroll.' },
+  { id: 'controller', folder: 'artery-controller',     title: 'Controller',       group: 'Web',                   ns: 'artery.controller',      blurb: 'Routes from a service, with inputs checked and docs written for you.' },
+  { id: 'validate',  folder: 'artery-validate',        title: 'Validation',       group: 'Web',                   ns: 'artery.validate',        blurb: 'Rules on your structs. Every problem at once, and where it is.' },
+  { id: 'openapi',   folder: 'artery-openapi',         title: 'OpenAPI',          group: 'Web',                   ns: 'artery.openapi',         blurb: 'An OpenAPI 3.1 document, with Scalar, Swagger, Redoc or Elements.' },
   { id: 'graphql',   folder: 'artery-graphql',         title: 'GraphQL',          group: 'Web',                   ns: 'artery.graphql',         blurb: 'A GraphQL API from your structs and services, without N+1.' },
   { id: 'api',       folder: 'artery-api',             title: 'Library API',      group: 'Web',                   ns: 'artery.api',             blurb: 'The libraries in your REST and GraphQL API, from one declaration.' },
   // Security
