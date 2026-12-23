@@ -52,11 +52,11 @@ pub fn generate_key() -> str needs { std.sys.Random } fails { std.os.Errno }
 pub fn generate_key_hex() -> str needs { std.sys.Random } fails { std.os.Errno }
 
 // Encrypt / decrypt
-pub fn Encryption.encrypt(e: Encryption, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno }
-pub fn Encryption.encrypt_with_nonce(e: Encryption, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str fails { EncryptionError }
-pub fn Encryption.decrypt(e: Encryption, payload: str, purpose: Option<str>) -> str fails { EncryptionError }
-pub fn Encryption.encrypt_json<T: std.Json>(e: Encryption, value: T, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno }
-pub fn Encryption.decrypt_json<T: std.Json>(e: Encryption, payload: str, purpose: Option<str>) -> T fails { EncryptionError, std.json.Bad }
+pub fn Encryption.encrypt(e: Encryption, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { EncryptionError, std.os.Errno }
+pub fn Encryption.encrypt_with_nonce(e: Encryption, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str needs { artery.diagnostics.Events } fails { EncryptionError }
+pub fn Encryption.decrypt(e: Encryption, payload: str, purpose: Option<str>) -> str needs { artery.diagnostics.Events } fails { EncryptionError }
+pub fn Encryption.encrypt_json<T: std.Json>(e: Encryption, value: T, purpose: Option<str>) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { EncryptionError, std.os.Errno }
+pub fn Encryption.decrypt_json<T: std.Json>(e: Encryption, payload: str, purpose: Option<str>) -> T needs { artery.diagnostics.Events } fails { EncryptionError, std.json.Bad }
 
 // HMAC
 pub fn Hmac.new(key: str) -> Hmac
@@ -72,11 +72,11 @@ pub fn EncryptionManager.set_default(mut m: EncryptionManager, name: str)
 pub fn EncryptionManager.default_name(m: EncryptionManager) -> Option<str>
 pub fn EncryptionManager.has(m: EncryptionManager, name: str) -> bool
 pub fn EncryptionManager.use(m: EncryptionManager, name: Option<str>) -> Encryption fails { EncryptionError }
-pub fn EncryptionManager.encrypt(m: EncryptionManager, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno }
-pub fn EncryptionManager.encrypt_with_nonce(m: EncryptionManager, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str fails { EncryptionError }
-pub fn EncryptionManager.decrypt(m: EncryptionManager, payload: str, purpose: Option<str>) -> str fails { EncryptionError }
-pub fn EncryptionManager.encrypt_json<T: std.Json>(m: EncryptionManager, value: T, purpose: Option<str>) -> str needs { std.sys.Random } fails { EncryptionError, std.os.Errno }
-pub fn EncryptionManager.decrypt_json<T: std.Json>(m: EncryptionManager, payload: str, purpose: Option<str>) -> T fails { EncryptionError, std.json.Bad }
+pub fn EncryptionManager.encrypt(m: EncryptionManager, plaintext: str, purpose: Option<str>) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { EncryptionError, std.os.Errno }
+pub fn EncryptionManager.encrypt_with_nonce(m: EncryptionManager, plaintext: str, purpose: Option<str>, nonce: [u8; 12]) -> str needs { artery.diagnostics.Events } fails { EncryptionError }
+pub fn EncryptionManager.decrypt(m: EncryptionManager, payload: str, purpose: Option<str>) -> str needs { artery.diagnostics.Events } fails { EncryptionError }
+pub fn EncryptionManager.encrypt_json<T: std.Json>(m: EncryptionManager, value: T, purpose: Option<str>) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { EncryptionError, std.os.Errno }
+pub fn EncryptionManager.decrypt_json<T: std.Json>(m: EncryptionManager, payload: str, purpose: Option<str>) -> T needs { artery.diagnostics.Events } fails { EncryptionError, std.json.Bad }
 ```
 
 ## Algorithms and parameters
@@ -139,6 +139,26 @@ pub fn EncryptionManager.decrypt_json<T: std.Json>(m: EncryptionManager, payload
   from config); construct encrypters and register them explicitly.
 - No fake encrypter mode in the manager.
 
+## Events
+
+Published through `artery.diagnostics.Events` under the lib name `encryption`. Functions
+that emit declare `needs { artery.diagnostics.Events }`; provide `Events.Silent`
+to drop them. No payload carries plaintext, wire payloads, nonces,
+tags or keys.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `encrypted` | `encrypt`, `encrypt_with_nonce` or `encrypt_json` sealed a message. | `algorithm`, `id`, `bytes` (plaintext size), `purpose` if given |
+| `decrypted` | `decrypt` or `decrypt_json` opened a payload and the purpose matched. | `algorithm`, `id`, `bytes` (plaintext size), `purpose` if given |
+| `rejected` | `decrypt` / `decrypt_json` failed. | `algorithm`, `id`, `bytes` (payload size), `purpose` if given, `reason` |
+| `rejected` | The manager found no encrypter to decrypt with. | `bytes` (payload size), `reason` |
+
+`purpose` is the one the caller passed. `reason` is the returned error:
+`invalid_payload`, `invalid_purpose`, `tampered`, `no_default_encrypter` or
+`encrypter_not_found`. Purposes are published, so do not put secrets in them.
+`Hmac` and the key helpers publish nothing. These functions take no clock, so
+events carry no time.
+
 ## Tests
 
 ```sh
@@ -147,7 +167,7 @@ blood test --engine vm packages/artery-encryption
 blood lint packages/artery-encryption
 ```
 
-16 tests pass natively (0 refused), including deterministic Python-verified
+20 tests pass natively (0 refused), including deterministic Python-verified
 AES-256-GCM/ChaCha20-Poly1305/HMAC vectors. Under `--engine vm`, tests touching
 `std.crypto` or randomness are refused by the VM engine
 (`host effects require native execution`); the remaining pure tests pass.

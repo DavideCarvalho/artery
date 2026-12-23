@@ -370,6 +370,22 @@ pub fn Attachments.delete(mut a: Attachments, att: Attachment)
   fails `ImageProcessorMissing` before writing. `from_upload` runs the converter
   for every requested variant.
 
+## Events
+
+Published through `artery.diagnostics.Events` under the module name `media`. Functions that emit
+declare `needs { artery.diagnostics.Events }`; `Events.Silent` drops everything.
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `attached` | A file passed the policy and its record was saved. | `media_id`, `owner_type`, `owner_id`, `collection`, `disk`, `mime_type`, `size` |
+| `rejected` | The MIME, content signature or size policy refused an upload. | `owner_type`, `owner_id`, `collection`, `mime_type` (as declared), `size`, `reason` |
+| `converted` | A conversion was generated, during attach (`eager`) or by `get_conversion`. | `media_id`, `collection`, `conversion`, `content_type`, `eager` |
+| `deleted` | A record and its files were removed, one event per record, including the file a single-file collection replaces. | same as `attached` |
+
+`reason` is `mime_not_allowed`, `file_too_large`, `content_type_mismatch` or
+`content_signature_unrecognized`. File names are never published. Column `Attachments` create no
+media record and publish nothing; neither does using `MemoryDisk` or `MemoryStore` directly.
+
 ## Design choices
 
 - **Synchronous and deterministic.** No clock or RNG access: callers pass
@@ -450,4 +466,4 @@ The test suite (`media_tests.blood`) has 38 tests covering:
 
 ## Module layout
 
-Package `artery-media` (implementation in `media.blood`; tests in `media_tests.blood`).
+Package `artery-media` (implementation in `media.blood`; tests in `events_tests.blood`, `media_tests.blood`).

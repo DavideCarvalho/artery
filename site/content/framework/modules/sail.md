@@ -154,6 +154,24 @@ effects and are intentionally not implemented:
 Everything is in-memory and deterministic: file contents are passed in as
 strings and returned as strings.
 
+## Events
+
+Published with lib `sail` through the `Events` service of `artery.diagnostics`.
+`generate_compose_file`, `generate_app_compose_file`, `resolve_host_ports`,
+`resolve_host_ports_avoiding`, `allocate_free_port` and
+`resolve_port_from_files` declare `needs { artery.diagnostics.Events }`.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `compose_generated` | A compose file was generated | `services`, `app` (whether it has an app service) |
+| `port_resolved` | A host port was assigned | `port`, `preferred`, `collided`, `env_var` (absent for `allocate_free_port`) |
+
+Images, commands and environment values are never published. `collided` says the
+preferred port was in the occupied list; only `resolve_host_ports_avoiding` and
+`allocate_free_port` check one. `build_stack_info` describes a stack without
+assigning ports, so it publishes nothing. `config_merged` from the catalog is
+not published: nothing here merges environment files into the environment.
+
 ## Tests
 
 From the repository root, with Blood on `PATH`:

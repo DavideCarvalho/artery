@@ -23,7 +23,8 @@ for (const m of source.matchAll(/^ *\/\/ tour:begin (.+)\n([\s\S]*?)^ *\/\/ tour
 
 const output = execFileSync('blood', ['run', 'artery.examples.tour.main'], { cwd: repo, encoding: 'utf8' })
 
-const plain = (payload) => (payload !== null && typeof payload === 'object' ? Object.values(payload)[0] : payload)
+// A payload is encoded as {"Text":{"0":value}}.
+const plain = (payload) => Object.values(Object.values(payload)[0])[0]
 const events = new Map()
 let stop = null
 for (const line of output.split('\n')) {

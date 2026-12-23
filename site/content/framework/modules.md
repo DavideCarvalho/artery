@@ -30,5 +30,5 @@ Each module page follows the same structure:
 | **Explicit randomness** | Nonces, seeds and ids come from the caller, so tests are deterministic. |
 | **Traits for pluggable stores** | A contract (`Store`, `Disk`, `Driver`, `Repository`) plus an in-memory implementation; swap the implementation, keep the logic. |
 | **Typed errors** | Each module has one error enum with `fail`-compatible variants and `?` propagation. |
-| **Events built in** | Each module has reserved channels (`artery:<module>:<event>`). Publishing on them is [in progress](/docs/events/). |
+| **Events built in** | Modules publish what they do on `artery:<module>:<event>`, through a service you [provide](/docs/events/). |
 | **Honest omissions** | Network transports, ORM/Redis/Lucid stores, React dashboards and vendor drivers are documented as left out rather than stubbed. |

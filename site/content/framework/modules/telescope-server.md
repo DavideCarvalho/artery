@@ -149,6 +149,24 @@ of the TypeScript server are intentionally not implemented:
 - Long-term retention schedulers or background timers; `prune` is exposed as a
   synchronous call.
 
+## Events
+
+Published with lib `telescope-server` through the `Events` service of `artery.diagnostics`.
+`TelescopeServer.ingest`, `ingest`, `TelescopeServer.whoami` and
+`MemoryStore.prune` declare `needs { artery.diagnostics.Events }`.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `entry_ingested` | A batch was accepted (once per 202 response) | `app`, `accepted`, `duplicates`, `rejected` |
+| `entry_deduplicated` | An entry was dropped inside the dedupe window | `app`, `id` |
+| `auth_rejected` | `ingest` or `whoami` answered 401 | `reason` (`missing`, `invalid`, `expired`), `app` |
+| `retention_pruned` | `MemoryStore.prune` removed entries | `count`, `older_than` |
+
+Tokens and entry content are never published. A revoked, wrong or unknown-app
+token is `invalid`: the registry keeps no record of revoked secrets. `app` on
+`auth_rejected` is what the sender claimed, and is only present when that app is
+registered. A valid token without the ingest capability (403) publishes nothing.
+
 ## Tests
 
 From the repository root, with Blood on `PATH`:

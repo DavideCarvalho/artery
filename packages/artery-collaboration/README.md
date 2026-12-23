@@ -26,6 +26,7 @@ and tests need no clock provider.
 | `presence.blood` | `PresenceMember`, `PresenceService` |
 | `storage.blood` | `CollaborationStorage` trait, `InMemoryStorage`, version helpers |
 | `collaboration_tests.blood` | 45 tests covering all of the above |
+| `events_tests.blood` | 6 tests covering the published events (native engine only) |
 
 ## Ported API
 
@@ -128,6 +129,25 @@ and tests need no clock provider.
   returns `None` for a missing or expired connection. `list`, `get` and
   `count_active` filter expired peers non-destructively; `prune` removes them
   and returns the count.
+
+## Events
+
+Published through `artery.diagnostics.Events` under the module name `collaboration`. Functions that emit
+declare `needs { artery.diagnostics.Events }`; `Events.Silent` drops everything.
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `auth_denied` | A `verify_token*` function refused a token, or `AccessPolicy.authorize` granted nothing. | `document`, `source` (`token` / `rule`), `reason`, `user_id` (rules only) |
+| `document_saved` | `InMemoryStorage.save_document` or `restore_version` advanced the revision. | `document`, `revision`, `size` |
+| `revision_conflict` | `InMemoryStorage.save_document` got a stale expected revision. | `document`, `expected`, `actual` |
+| `version_restored` | `InMemoryStorage.restore_version` succeeded, after its `document_saved`. | `document`, `version_id`, `revision`, `restored_by?` |
+| `comment_created` | `CommentService.create` anchored a thread. Replies are not threads. | `document`, `comment_id`, `space`, `user_id`, `anchor` (kind) |
+| `presence_joined` | `PresenceService.join` added or refreshed a connection. Heartbeats are silent. | `document`, `connection_id`, `user_id`, `refreshed` |
+| `presence_expired` | A connection left, or an expired one was removed by `heartbeat`, `touch`, `update_state` or `prune`. | `document`, `connection_id`, `user_id`, `reason` (`left` / `expired`) |
+
+Tokens, document state and comment text are never published. Blood traits cannot carry services, so
+`InMemoryStorage` has its own `save_document` and `restore_version` that wrap the trait methods and
+publish. Code generic over `CollaborationStorage` calls the trait methods and publishes nothing.
 
 ## Omitted
 

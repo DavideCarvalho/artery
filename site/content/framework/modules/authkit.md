@@ -30,7 +30,7 @@
   list from the caller.
 - Legacy hash verifier callback (e.g. bcrypt/legacy formats) and rehash write
   side effects: `verify_password_with_peppers` only returns `{ ok, rehash }`.
-- Embedded OTel/audit events, localization catalogs (only stable i18n keys are
+- Embedded OTel, localization catalogs (only stable i18n keys are
   returned), React UI, MCP/agents runtime.
 - The host limiter's long TTL for the lockout `lock_count` key
   (`max_lockout_sec * 4`): the state value retains `lock_count` until the
@@ -97,7 +97,7 @@ pub const OPAQUE_TOKEN_ENTROPY_BYTES: u64 = 32
 pub fn token_from_entropy(prefix: str, entropy: [u8]) -> str
 pub fn generate_opaque_token(prefix: str) -> str needs { std.sys.Random } fails { std.os.Errno }
 pub fn hash_opaque_token(token: str) -> str
-pub fn verify_opaque_token(token: str, stored_hash: str) -> bool
+pub fn verify_opaque_token(token: str, stored_hash: str) -> bool needs { artery.diagnostics.Events }
 
 pub const PAT_PREFIX: str = "pat_"
 pub const PAT_ENTROPY_BYTES: u64 = 32
@@ -106,23 +106,23 @@ pub const MS_PER_DAY: u64 = 86_400_000
 pub const PAT_LAST_USED_RESOLUTION_MS: u64 = 60_000
 pub fn is_base64url_byte(b: u8) -> bool
 pub fn pat_from_entropy(entropy: [u8]) -> str
-pub fn generate_pat_token() -> str needs { std.sys.Random } fails { std.os.Errno }
+pub fn generate_pat_token() -> str needs { std.sys.Random, artery.diagnostics.Events } fails { std.os.Errno }
 pub fn is_valid_pat_format(token: str) -> bool
 pub struct PatToken { pub raw: str, pub body: str }
-pub fn parse_pat_token(token: str) -> PatToken fails { AuthkitError }
+pub fn parse_pat_token(token: str) -> PatToken needs { artery.diagnostics.Events } fails { AuthkitError }
 pub fn redact_pat_token(token: str) -> str
 pub fn hash_pat_token(token: str) -> str
 pub fn pat_is_expired(expires_at_ms: Option<u64>, now_ms: u64) -> bool
 pub fn pat_expiry_from_days(now_ms: u64, expires_in_days: Option<u64>) -> Option<u64>
 pub fn pat_should_touch_last_used(last_used_at_ms: Option<u64>, now_ms: u64) -> bool
-pub fn verify_pat_token(token: str, stored_hash: str, expires_at_ms: Option<u64>, now_ms: u64) -> bool
+pub fn verify_pat_token(token: str, stored_hash: str, expires_at_ms: Option<u64>, now_ms: u64) -> bool needs { artery.diagnostics.Events }
 
 pub const OTP_UNLOCK_PREFIX: str = "ou:"
 pub struct OtpUnlockToken { pub raw: str, pub db_value: str }
 pub fn otp_unlock_token_from_entropy(entropy: [u8]) -> OtpUnlockToken
 pub fn generate_otp_unlock_token() -> OtpUnlockToken needs { std.sys.Random } fails { std.os.Errno }
 pub fn raw_to_db_otp_unlock_token(raw: str) -> str
-pub fn verify_otp_unlock_token(raw: str, stored_db_value: str) -> bool
+pub fn verify_otp_unlock_token(raw: str, stored_db_value: str) -> bool needs { artery.diagnostics.Events }
 
 pub fn parse_scope(value: str) -> Vec<str>
 pub fn format_scope(scopes: Vec<str>) -> str
@@ -325,8 +325,8 @@ pub struct FailureOutcome {
 }
 pub fn lockout_retry_after_sec(now_ms: u64, until_ms: u64) -> u64
 pub fn LockoutState.is_locked(s: LockoutState, config: LockoutConfig, now_ms: u64) -> LockCheck
-pub fn LockoutState.record_failure(mut s: LockoutState, config: LockoutConfig, now_ms: u64) -> FailureOutcome
-pub fn LockoutState.clear_failures(mut s: LockoutState) -> ()
+pub fn LockoutState.record_failure(mut s: LockoutState, config: LockoutConfig, now_ms: u64) -> FailureOutcome needs { artery.diagnostics.Events }
+pub fn LockoutState.clear_failures(mut s: LockoutState) -> () needs { artery.diagnostics.Events }
 ```
 
 Defaults: enabled, 5 attempts in a 900 s sliding window, 60 s base lockout
@@ -335,6 +335,25 @@ doubling per lock (`base * 2^(lock_count - 1)`) capped at 3600 s. Reaching
 and returns `locked_now: true`. Failures while locked are no-ops returning the
 remaining `retry_after_sec`. A fresh failure at `now_ms >= window_start_ms +
 window_sec * 1000` starts a new window.
+
+## Events
+
+Published through `artery.diagnostics.Events` under the lib name `authkit`. Functions
+that emit declare `needs { artery.diagnostics.Events }`; provide `Events.Silent`
+to drop them. No payload carries a token, its prefix or its hash.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `token_issued` | `generate_pat_token` created a personal access token. | `kind` (`pat`) |
+| `token_rejected` | `verify_pat_token`, `verify_opaque_token` or `verify_otp_unlock_token` returned `false`, or `parse_pat_token` failed. | `kind` (`pat`, `opaque`, `otp_unlock`) |
+| `locked_out` | `LockoutState.record_failure` started a lock. | `lock_count`, `retry_after_sec` |
+| `unlocked` | `record_failure` found the lock expired, or `clear_failures` removed one. | `reason` (`expired`, `cleared`), `lock_count` |
+
+`token_rejected` does not say which check failed, because the functions return a
+bare `bool`. The lockout state has no account key, so its events have none either.
+An expiry is noticed on the next failure, not when it happens: `is_locked` only
+reads. `token_revoked` is not published, because revoking happens in the caller's
+store. `pat_from_entropy` and the scope helpers publish nothing.
 
 ## Tests
 
@@ -346,7 +365,8 @@ blood check
 blood lint packages/artery-authkit
 ```
 
-Expected: 64 tests pass on both engines, `blood check` ok, 0 lint findings.
+Expected: 68 tests pass natively, `blood check` ok, 0 lint findings. Under
+`--engine vm` the 4 tests that record events are refused; the other 64 pass.
 Argon2id tests use deliberately tiny parameters (`mem_kib: 8`, `iterations: 1`,
 `parallelism: 1`) so they stay within the VM byte budget; production callers
 should choose stronger parameters in `Argon2idParams`.

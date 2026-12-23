@@ -45,6 +45,24 @@ Time is passed explicitly (`now_ms: u64`) so tests are deterministic. Errors are
   with constant-time signature comparison and expiry checked against `now_ms`
   (`now_ms >= exp` is expired).
 
+## Events
+
+Published through `artery.diagnostics.Events` under the module name `cms`. Functions that emit
+declare `needs { artery.diagnostics.Events }`; `Events.Silent` drops everything.
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `created` | `create`, or the first `update_global`, stored a document. | `collection`, `document_id`, `status`, `version` |
+| `updated` | `update` or a later `update_global` stored a change, pending drafts included. | same |
+| `published` | `publish` / `publish_global` succeeded, or a create, update or restore moved the document to published. | same |
+| `unpublished` | `unpublish`, an update or a restore moved a published document to draft. | same |
+| `version_restored` | `restore_version` stored a snapshot as a new version. | same, plus `restored_version` |
+| `validation_failed` | Schema or relation validation refused a write. | `collection`, `operation`, `errors` (count), `document_id?` |
+
+Creating a document directly as published fires `created` then `published`. Globals use their slug
+as both `collection` and `document_id`. Field values and error messages are never published. Unique
+conflicts, `delete` and `discard_draft` have no event.
+
 ## Deliberately left out
 
 Lucid / SQL storage and migrations, the admin React UI, REST/HTTP routes, the preview server,
@@ -62,8 +80,8 @@ blood lint packages/artery-cms
 ```
 
 The suite covers config validation, document validation, preview tokens and repository
-CRUD/drafts/versions/globals/localization/relations (39 tests).
+CRUD/drafts/versions/globals/localization/relations, and published events (43 tests).
 
 ## Module layout
 
-Package `artery-cms` (implementation in `errors.blood`, `preview.blood`, `repository.blood`, `schema.blood`, `validate.blood`, `value.blood`; tests in `cms_test_support.blood`, `config_tests.blood`, `preview_tests.blood`, `repository_tests.blood`, `validation_tests.blood`).
+Package `artery-cms` (implementation in `errors.blood`, `preview.blood`, `repository.blood`, `schema.blood`, `validate.blood`, `value.blood`; tests in `cms_test_support.blood`, `config_tests.blood`, `events_tests.blood`, `preview_tests.blood`, `repository_tests.blood`, `validation_tests.blood`).

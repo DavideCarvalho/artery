@@ -11,10 +11,6 @@ vocabulary: the event bus.
 
 ## Three rules
 
-These are the rules Artery is built around. Rule 3 holds today. For rules 1 and
-2 the bus and its readers exist, and wiring each module to publish on it is
-[still in progress](/docs/events/).
-
 1. **Events are the core, not a plugin.** Every module publishes typed events
    for everything it does — a cache hit, a lock taken, a route matched, a
    policy decision, a workflow step persisted, a charge settled. Emitting is a
@@ -37,9 +33,8 @@ These are the rules Artery is built around. Rule 3 holds today. For rules 1 and
 The **bus** carries every event. The **modules** are Artery's built-in
 features; groups are shown for navigation only, all of them ship together.
 **Readers** subscribe to the bus: the built-in diagnostics and Telescope
-collect, sample, redact and alert; on top of that the durable engine, the agent
-governance layer and the authorization cache consume the same stream; and so
-can your code with a `Handler`.
+collect, sample, redact and alert, and so can your own code, with a `Handler` or
+a layer of your own.
 
 ## What ships built in
 

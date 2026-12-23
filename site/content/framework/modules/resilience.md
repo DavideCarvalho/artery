@@ -281,9 +281,35 @@ accumulated metrics.
 - The `testing.ts` helpers and TypeScript-specific options (e.g. function overloads,
   promises, AbortSignal) are not carried over.
 
+## Events
+
+Published with lib `resilience` through the `Events` service of `artery.diagnostics`.
+`execute`, `execute_log`, `execute_with_fallback`, `failover`, `Service.run`,
+`Service.run_log` and `Service.failover_run` declare
+`needs { artery.diagnostics.Events }`.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `retry` | An attempt failed and another one follows | `attempt`, `delay_ms`, `error` |
+| `breaker_opened` | A recorded failure left the circuit open | `key` |
+| `breaker_half_open` | A probe was let through | `key` |
+| `breaker_closed` | A probe succeeded and the circuit closed | `key` |
+| `timeout` | An operation used up its budget | `ms`, `elapsed_ms` |
+| `fallback` | The fallback produced the result | `cause` |
+
+`error` and `cause` name the error variant (`operation`, `timeout`, ...). The
+error text comes from the operation and may hold secrets, so it is not
+published. `retry` and `fallback` carry no time of their own: reading the clock
+again would change what the caller's `clock` returns.
+
+The `on_event` callback and `EventLog` of this package work as before and still
+report the outcomes that have no published event: `ShortCircuited`, `Failover`,
+`BulkheadRejected` and `FallbackFailed`. The callback's `Fallback` fires before
+the fallback runs; the published `fallback` only after it succeeded.
+
 ## Tests
 
-`resilience_tests.blood` contains 43 tests covering:
+`resilience_tests.blood` contains 47 tests covering:
 
 - timeout under/over budget with an injected clock, timeout events/metrics and fast
   operation error propagation;
@@ -326,7 +352,7 @@ blood test --engine vm packages/artery-resilience
 blood lint packages/artery-resilience
 ```
 
-Last verified status: `blood check` ok; 43/43 tests passed on native and VM engines;
+Last verified status: `blood check` ok; 47/47 tests passed on native, 43 on the VM (the 4 event tests need native);
 `blood lint` reported 0 findings; no `dbg(...)` calls and no `let mut` in the package.
 
 ## Module layout

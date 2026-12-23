@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { landingBody } from './landing.mjs'
 
 const ROOT = dirname(fileURLToPath(import.meta.url))
 const OUT = join(ROOT, 'dist')
@@ -26,6 +27,9 @@ const SITE = {
 const catalog = JSON.parse(readFileSync(join(CONTENT, 'events-catalog.json'), 'utf8'))
 const moduleIndexPath = join(CONTENT, 'framework', 'modules', 'index.json')
 const modules = existsSync(moduleIndexPath) ? JSON.parse(readFileSync(moduleIndexPath, 'utf8')) : []
+const tour = JSON.parse(readFileSync(join(CONTENT, 'tour.json'), 'utf8'))
+const FILM = join(ROOT, 'assets', 'video', 'artery-launch.mp4')
+const film = existsSync(FILM) ? JSON.parse(readFileSync(join(CONTENT, 'film.json'), 'utf8')) : null
 const moduleById = new Map(modules.map((m) => [m.id, m]))
 
 const pages = []
@@ -46,9 +50,9 @@ function addPage(section, p) {
 }
 {
   const items = [
-    { slug: 'framework', title: 'What is Artery?', seoTitle: 'What is Artery? The framework for Blood', description: 'How Artery, the framework for the Blood programming language, is put together: 25 built-in modules, one event bus and deterministic cores with explicit inputs.', blurb: 'The framework for Blood: what ships built in, and the three rules it follows.', file: 'content/framework/index.md' },
+    { slug: 'framework', title: 'What is Artery?', seoTitle: 'What is Artery? The framework for Blood', description: `How Artery, the framework for the Blood programming language, is put together: ${modules.length} built-in modules, one event bus and deterministic cores with explicit inputs.`, blurb: 'The framework for Blood: what ships built in, and the three rules it follows.', file: 'content/framework/index.md' },
     { slug: 'events', title: 'Events', seoTitle: 'Event bus for Blood: channels, handlers and spans', description: 'The Artery event bus for Blood: event envelopes, typed handlers, subscriptions, spans, recording and replay, plus the channel catalog for every module.', blurb: 'Everything Artery does emits an event. Anyone who wants to can read them.', file: 'content/framework/events.md' },
-    { slug: 'modules', title: 'All built-in modules', seoTitle: 'All 25 built-in modules for Blood', description: 'Reference index of the 25 modules built into Artery for Blood: cache, locks, rate limits, sessions, HTTP, auth, crypto, durable workflows, payments and more.', blurb: 'Every module, its namespace, and what it does.', file: 'content/framework/modules.md' },
+    { slug: 'modules', title: 'All built-in modules', seoTitle: `All ${modules.length} built-in modules for Blood`, description: `Reference index of the ${modules.length} modules built into Artery for Blood: cache, locks, rate limits, sessions, HTTP, auth, crypto, durable workflows, payments and more.`, blurb: 'Every module, its namespace, and what it does.', file: 'content/framework/modules.md' },
   ]
   const modPages = modules.map((m) =>
     addPage('Framework', {
@@ -575,7 +579,7 @@ function moduleEventsHtml(page, toc) {
   if (!mod) return ''
   toc.push({ level: 2, id: 'event-channels', text: 'Event channels' })
   return `<h2 id="event-channels">Event channels<a class="anchor" href="#event-channels" aria-label="Link to this section"></a></h2>
-<p>Channels reserved for this module on the <a href="${hrefBetween(page, 'events')}">event bus</a>. The module does not publish on them yet.</p>
+<p>What this module publishes to <a href="${hrefBetween(page, 'events')}">whoever is listening</a>.</p>
 ${eventRows(mod)}`
 }
 
@@ -757,7 +761,7 @@ function docsTemplate(page, rendered) {
       <dl class="mod-facts">
         <div><dt>Namespace</dt><dd><code>${esc(m.ns)}</code></dd></div>
         <div><dt>Source</dt><dd><a href="${SITE.repo}/tree/main/packages/${m.folder}" target="_blank" rel="noopener">packages/${m.folder}</a></dd></div>
-        ${eventMod ? `<div><dt>Event channels</dt><dd><a href="#event-channels">${eventMod.events.length} reserved</a></dd></div>` : ''}
+        ${eventMod ? `<div><dt>Event channels</dt><dd><a href="#event-channels">${eventMod.events.length} published</a></dd></div>` : ''}
       </dl>`
     : ''
   const tocList = `<ul>${rendered.toc.map((t) => `<li class="toc-l${t.level}"><a href="#${t.id}">${esc(t.text)}</a></li>`).join('')}</ul>`
@@ -838,37 +842,8 @@ ${body}
 // ---------------------------------------------------------------------------
 // Landing page
 // ---------------------------------------------------------------------------
-function statCard(value, unit, label, sub) {
-  return `<div class="stat-card reveal"><div class="stat-value">${value}${unit ? `<span class="stat-unit">${unit}</span>` : ''}</div><div class="stat-label">${label}</div><div class="stat-sub">${sub}</div></div>`
-}
-
-function featureCard(title, tag, body, code, extraClass = '') {
-  const codeHtml = code ? codeBlock(code.code, code.lang || 'blood') : ''
-  return `<article class="feat-card reveal ${extraClass}">
-    <div class="feat-top"><span class="feat-tag">${esc(tag)}</span><h3>${esc(title)}</h3></div>
-    <div class="feat-body">${body}</div>
-    ${codeHtml}
-  </article>`
-}
-
 function landingHtml() {
   const prefix = ''
-  const moduleChips = modules
-    .map((m) => `<a class="mod-chip" href="docs/modules/${m.id}/" data-module="${m.id}">${esc(m.title)}</a>`)
-    .join('')
-  const totalEvents = catalog.modules.reduce((a, m) => a + m.events.length, 0)
-
-  const docCards = [
-    ['Getting started', 'Install Blood, clone Artery, and run the whole test suite in one go.', 'docs/start/'],
-    ['What is Artery?', 'The framework for Blood: what ships built in, and the three rules every module follows.', 'docs/framework/'],
-    ['Events', 'Everything Artery does emits an event. Anyone who wants to can read them.', 'docs/events/'],
-    ['Built-in modules', `All ${modules.length} modules that ship inside the framework, from cache to durable workflows.`, 'docs/modules/'],
-    ['Lock', 'The smallest complete module: named mutexes and leases with TTL and ownership tokens.', 'docs/modules/lock/'],
-    ['Telescope', 'Entries, sampling, redaction, fingerprints and alerts — a reader on the same bus as everyone else.', 'docs/modules/telescope/'],
-  ]
-    .map(([t, d, href]) => `<a class="doc-card reveal" href="${href}"><span class="doc-card-arrow" aria-hidden="true">&nearr;</span><h3>${esc(t)}</h3><p>${esc(d)}</p></a>`)
-    .join('')
-
   const jsonLd = [
     { '@type': 'WebSite', '@id': `${SITE.url}#website`, name: SITE.name, url: SITE.url, description: SITE.description, inLanguage: 'en' },
     {
@@ -881,157 +856,22 @@ function landingHtml() {
       codeRepository: SITE.repo,
       programmingLanguage: { '@type': 'ComputerLanguage', name: 'Blood', url: 'https://blood-lang.org/' },
     },
+    ...(film ? [{
+      '@type': 'VideoObject',
+      name: 'Artery launch film',
+      description: 'A short film about Artery, the framework for the Blood programming language.',
+      thumbnailUrl: `${SITE.url}assets/video/poster.jpg`,
+      contentUrl: `${SITE.url}assets/video/artery-launch.mp4`,
+      uploadDate: film.date,
+      duration: `PT${film.seconds}S`,
+    }] : []),
   ]
 
   const body = `${topbar(prefix, '', true)}
 
-<main id="main">
-<section class="hero" aria-labelledby="hero-title">
-  <div class="hero-bg" aria-hidden="true">
-    <div class="hero-glow"></div>
-    <div class="hero-scan"></div>
-    <div class="hero-grid"></div>
-  </div>
-  <div class="hero-inner">
-    <div class="hero-copy">
-      <div class="hero-kicker"><span class="pulse-dot"></span> early pre-alpha <span class="sep">/</span> toolchain 0.0.19 <span class="sep">/</span> 2027: the year of the blood</div>
-      <h1 class="hero-h1" id="hero-title"><span class="hero-title"><span class="hero-title-text" data-text="ARTERY">Artery</span></span>
-      <span class="hero-tagline">the <em>framework</em> for Blood. Every action <span class="uline">emits an event</span>.</span></h1>
-      <p class="hero-meta">${modules.length} modules built in <span>&middot;</span> one event bus <span>&middot;</span> anyone can read them <span>&middot;</span> written in Blood</p>
-      <div class="hero-cta">
-        <a class="btn btn-red" href="docs/framework/">Explore the framework <span aria-hidden="true">&rarr;</span></a>
-        <a class="btn btn-ghost" href="docs/start/">Read the docs</a>
-        <a class="btn btn-ghost" href="${SITE.repo}" target="_blank" rel="noopener">GitHub</a>
-      </div>
-      <div class="install-box">
-        <span class="install-prompt" aria-hidden="true">$</span>
-        <code>git clone https://github.com/DavideCarvalho/artery.git &amp;&amp; cd artery</code>
-        <button class="copy-btn copy-btn-inline" type="button" data-copy-text="git clone https://github.com/DavideCarvalho/artery.git && cd artery" aria-label="Copy clone command">copy</button>
-      </div>
-      <div class="hero-note">needs the Blood toolchain: <code>curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &amp;&amp; sh install.sh</code></div>
-    </div>
-    <div class="hero-art" aria-hidden="true">
-      <div class="hero-stage">
-        <div class="hero-ring hero-ring-a"></div>
-        <div class="hero-ring hero-ring-b"></div>
-        <div class="hero-year"><span>2027</span><small>the year of the blood</small></div>
-        <img class="hero-mascot" src="assets/img/mascot.svg" alt="" width="360" height="420">
-        <a class="hero-vhs" href="#reel" aria-label="Skip to the 2027 reel">PLAY &nbsp;&#9654;</a>
-        <div class="hero-rec"><span class="rec-dot"></span> REC</div>
-      </div>
-    </div>
-  </div>
-  <div class="hero-eventbar" aria-label="Simulated Artery events">
-    <div class="eventbar-head"><span class="ev-dot"></span><span>artery bus, simulated</span><span class="ev-sep">/</span><span>artery:&lt;module&gt;:&lt;event&gt;</span><span class="ev-sep">/</span><span data-event-counter>0 events read</span></div>
-    <div class="eventbar-feed" data-hero-feed aria-hidden="true"></div>
-  </div>
-</section>
-
-<div class="ticker" aria-hidden="true">
-  <div class="ticker-track">
-    ${'<span>built in, not bolted on</span><span class="t-star">&#10022;</span><span>25 modules</span><span class="t-star">&#10022;</span><span>one event bus</span><span class="t-star">&#10022;</span><span>every action emits an event</span><span class="t-star">&#10022;</span><span>anyone can read them</span><span class="t-star">&#10022;</span><span>artery:&lt;module&gt;:&lt;event&gt;</span><span class="t-star">&#10022;</span><span>written in Blood</span><span class="t-star">&#10022;</span><span>deterministic cores</span><span class="t-star">&#10022;</span>'.repeat(3)}
-  </div>
-</div>
-
-<section class="section section-framework" id="framework">
-  <div class="section-head reveal">
-    <span class="section-kicker">01 / the framework</span>
-    <h2>Built-in, <em>not bolted on.</em></h2>
-    <p>Artery is the framework for Blood. No plugin hunt, no glue packages: cache, locks, rate limits, sessions, flags, authorization, config, durable workflows, payments, media, CMS, collaboration and agents are part of the framework — and every action emits an event <strong>anyone can read</strong>.</p>
-  </div>
-  <div class="fw-rules reveal">
-    <div class="fw-rule"><span class="fw-num">01</span><h3>Events are the core</h3><p>Every module publishes typed events on one bus, right from its own code path. A cache hit, a lock taken, a route matched, a policy decision, a workflow step — all of it goes on the wire as <code>artery:&lt;module&gt;:&lt;event&gt;</code>.</p></div>
-    <div class="fw-rule"><span class="fw-num">02</span><h3>Anyone can read them</h3><p>There is no privileged observer. Diagnostics, Telescope, your audit log, a metrics exporter and a test double are all just <code>Handler</code>s subscribing to the same bus, with the same envelope and filters.</p></div>
-    <div class="fw-rule"><span class="fw-num">03</span><h3>Deterministic by construction</h3><p>Synchronous cores, explicit <code>now_ms: u64</code> clocks, caller-supplied randomness and in-memory stores behind traits. The same inputs produce the same events, every time.</p></div>
-  </div>
-
-  <div class="reveal">${frameworkDiagramHtml()}</div>
-
-  <div class="fw-explorer reveal" data-explorer>
-    <div class="fw-explorer-head">
-      <div>
-        <span class="panel-kicker">read the stream</span>
-        <h3>Pick a module. Watch it talk.</h3>
-        <p class="fw-explorer-note">A simulated stream. The bus ships today; modules are still being wired to publish on it. <a href="docs/events/">Current status</a></p>
-      </div>
-      <div class="fw-explorer-stat"><strong>${totalEvents}</strong><span>events across ${catalog.modules.length} event namespaces</span></div>
-    </div>
-    <div class="fw-explorer-grid">
-      <div class="fw-module-list" data-explorer-list role="tablist" aria-label="Artery modules"></div>
-      <div class="fw-terminal">
-        <div class="term-head"><span class="term-dots"><i></i><i></i><i></i></span><span class="term-title" data-explorer-title>artery &middot; event bus</span><button class="copy-btn" type="button" data-explorer-copy>copy code</button></div>
-        <div class="term-feed" data-explorer-feed></div>
-        <pre class="term-code" data-explorer-code></pre>
-      </div>
-    </div>
-  </div>
-
-  <div class="fw-modules-strip reveal">
-    <div class="fw-strip-head"><h3>${modules.length} modules ship inside Artery</h3><a href="docs/modules/">Read the reference <span aria-hidden="true">&rarr;</span></a></div>
-    <div class="mod-chips">${moduleChips}</div>
-  </div>
-</section>
-
-<section class="section section-features" id="features">
-  <div class="section-head reveal">
-    <span class="section-kicker">02 / events, built in</span>
-    <h2>Every action emits an event. <em>Anyone can read them.</em></h2>
-    <p>The event bus is not a plugin you switch on. It is Artery's nervous system: one envelope, one wire format, static dispatch, explicit time — and no privileged observer.</p>
-  </div>
-  <div class="feat-grid">
-    ${featureCard('One bus, every module', 'artery:<module>:<event>', 'Each module is the producer. A cache hit, a lock lease, a matched route, a policy decision, a workflow step: the event is emitted inside the module when the work happens, with a typed payload and an explicit timestamp.', { code: `let mut bus: Bus<Audit> = Bus.new<Audit>()\nlet _ = bus.subscribe_lib("cache", Audit.new())\n\n// inside the built-in cache module\nlet report = bus.emit("cache", "hit",\n    Payload.Text("key=orders:42"), trace_id, now_ms)` })}
-    ${featureCard('Subscribe to what you care about', 'Handler', 'A reader implements one method. Subscribe by module, by event, by phase, by exact channel or to everything. Dispatch is static and a failing reader is counted in <code>BusStats.handler_errors</code> — never thrown into the emitter.', { code: `impl Handler for Alerts {\n    fn on_event(mut h: Alerts, e: DiagnosticEvent) -> () fails { HandlerError } {\n        if e.lib == "limiter" && e.event == "blocked" {\n            h.blocked += 1\n        }\n    }\n}\n\nlet _ = bus.subscribe_event("blocked", Alerts.new())\nlet _ = bus.subscribe_channel("artery:lock:conflict", Alerts.new())` })}
-    ${featureCard('Spans for anything with a duration', 'start / finish / error', 'Start a span when work begins, finish it with the result or fail it with the error. Each span carries a <code>span_id</code> and shares the <code>trace_id</code> of everything else in the same piece of work.', { code: `let span = bus.start_span("durable", "run",\n    Payload.Text(run_id), trace_id, now_ms)\n// ... do the work ...\nlet report = span.finish_with(mut bus, now_ms + 12,\n    Payload.Text("ok"))` })}
-    ${featureCard('Record now, replay later', 'Relay', 'A <code>Relay</code> is just another <code>Handler</code>: it records envelopes instead of reacting to them. Publish or replay them into another bus without altering <code>ts</code>, <code>payload</code>, <code>trace_id</code>, <code>duration_ms</code>, <code>span_id</code> or <code>phase</code>.', { code: `let mut relay: Bus<Relay> = Bus.new<Relay>()\nlet _ = relay.subscribe_all(Relay.all())\n// ... later ...\nlet events = relay.take_handler(sub).events\nbus.replay(events)` })}
-    ${featureCard('Deterministic cores, explicit inputs', 'now_ms: u64', 'Time arrives as <code>now_ms: u64</code>. Randomness, ids and seeds come from the caller, and state lives in in-memory stores behind traits. Replace the clock and the same inputs produce the same events — in tests and everywhere else.', { code: `// no hidden clock: the caller passes time in\nlet report = bus.emit("limiter", "blocked",\n    Payload.Text("key=ip:1.2.3.4"), trace_id, now_ms)\n\n// the reader saw exactly the event that was emitted\nassert report.delivered == 1` })}
-    ${featureCard('Readers are built in too', 'diagnostics · telescope', 'Diagnostics is the bus itself. Telescope keeps entries, samples by rate, redacts secrets and raises alerts. Telescope server ingests centrally. Durable, authorization and agent governance consume the same stream — and your audit trail sits beside them.', { code: `let mut bus: Bus<Metrics> = Bus.new<Metrics>()\nlet _ = bus.subscribe_all(TelescopeFeed.new())\nlet _ = bus.subscribe_event("denied", AuthzAudit.new())\nlet _ = bus.subscribe_lib("payments", Ledger.new())` })}
-  </div>
-</section>
-
-<section class="section-cinema" id="reel" aria-labelledby="cinema-title">
-  <div class="cinema-bg" aria-hidden="true"></div>
-  <div class="cinema-inner">
-    <div class="cinema-kicker reveal">built in, not bolted on</div>
-    <p class="cinema-line cinema-serif reveal" id="cinema-title">2027 <span class="cinema-dash">&mdash;</span> <em>the year of the</em></p>
-    <p class="cinema-blood reveal" data-text="BLOOD">BLOOD</p>
-    <div class="cinema-cols reveal">
-      <div><span>${modules.length} MODULES</span><span>BUILT IN, NOT BOLTED ON</span></div>
-      <div><span>${totalEvents} EVENTS</span><span>${catalog.modules.length} EVENT NAMESPACES</span></div>
-      <div><span>ONE BUS</span><span>ANYONE CAN READ IT</span></div>
-    </div>
-  </div>
-</section>
-
-<section class="section section-docs" id="docs">
-  <div class="section-head reveal">
-    <span class="section-kicker">03 / read the docs</span>
-    <h2>One framework. <em>Every module documented.</em></h2>
-    <p>From your first <code>git clone</code> to the full event catalog: the docs cover Artery's rules, the bus every module speaks, and the reference for all ${modules.length} built-in modules.</p>
-  </div>
-  <div class="doc-cards">${docCards}</div>
-  <div class="cta-final reveal">
-    <div class="cta-copy">
-      <span class="section-kicker">start now</span>
-      <h2>Open a terminal.<br><em>Say hello to Artery.</em></h2>
-      <div class="cta-install">
-        <pre><code><span class="c-prompt">$</span> git clone https://github.com/DavideCarvalho/artery.git &amp;&amp; cd artery
-<span class="c-prompt">$</span> blood test</code></pre>
-        <button class="copy-btn" type="button" data-copy-text="git clone https://github.com/DavideCarvalho/artery.git && cd artery && blood test" aria-label="Copy quickstart command">copy</button>
-      </div>
-      <div class="hero-cta">
-        <a class="btn btn-red" href="docs/start/">Getting started <span aria-hidden="true">&rarr;</span></a>
-        <a class="btn btn-ghost" href="docs/events/">Read about events</a>
-      </div>
-    </div>
-    <div class="cta-art" aria-hidden="true">
-      <img src="assets/img/mascot.svg" alt="" width="260" height="300">
-    </div>
-  </div>
-</section>
-</main>
+${landingBody({ SITE, modules, tour, video: film, esc, codeBlock })}
 
 ${footer(prefix, false)}
-<script>window.__EVENTS__ = ${JSON.stringify({ modules: catalog.modules.map((m) => ({ id: m.id, title: m.title, ns: m.ns, events: m.events })) }).replace(/</g, '\\u003c')};</script>
 <div class="search-modal" data-search-modal hidden>
   <div class="search-panel" role="dialog" aria-modal="true" aria-label="Search documentation">
     <div class="search-input-row">
@@ -1043,7 +883,7 @@ ${footer(prefix, false)}
   </div>
 </div>
 `
-  return `${head({ title: SITE.title, description: SITE.description, prefix, path: '', fonts: ['anton-400', 'plex-mono-400'], jsonLd })}<body class="landing" data-root="./">
+  return `${head({ title: SITE.title, description: SITE.description, prefix, path: '', fonts: ['anton-400', 'plex-sans-400'], jsonLd })}<body class="landing" data-root="./">
 <a class="skip" href="#main">Skip to content</a>
 ${body}
 </body>
@@ -1132,7 +972,7 @@ const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://w
 writeFileSync(join(OUT, 'sitemap.xml'), sitemap)
 writeFileSync(
   join(OUT, 'llms.txt'),
-  `# Artery\n\n> Artery is the framework for Blood (blood-lang.org): 25 modules built in — cache, locks, rate limits, sessions, HTTP, flags, authorization, durable workflows, payments, media, CMS, collaboration, agents and more.\n\nThe event bus (\`artery.diagnostics\`) is implemented; the other modules have reserved channels (\`artery:<module>:<event>\`) but do not publish on them yet.\n\n## Pages\n\n${orderedPages
+  `# Artery\n\n> Artery is the framework for Blood (blood-lang.org): ${modules.length} modules built in — cache, locks, rate limits, sessions, HTTP, flags, authorization, durable workflows, payments, media, CMS, collaboration, agents and more.\n\nModules publish what they do on \`artery:<module>:<event>\`, through the \`artery.diagnostics.Events\` service.\n\n## Pages\n\n${orderedPages
     .filter((p) => existsSync(join(ROOT, p.file)))
     .map((p) => `- [${p.title}](${SITE.url}${p.urlFromRoot}): ${p.blurb || ''}`)
     .join('\n')}\n`

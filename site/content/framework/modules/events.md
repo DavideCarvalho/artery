@@ -151,4 +151,4 @@ blood lint packages/artery-diagnostics
 
 ## Module layout
 
-Package `artery-diagnostics` (implementation in `diagnostics.blood`; tests in `diagnostics_tests.blood`).
+Package `artery-diagnostics` (implementation in `diagnostics.blood`, `events.blood`; tests in `diagnostics_tests.blood`, `events_tests.blood`).

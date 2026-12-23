@@ -67,7 +67,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   <div class="wrap">
     <div class="lead-in">
       <h2 id="tour-title">Call a module. <em>Read what happened.</em></h2>
-      <p>You write ordinary calls and the modules publish the events. These are real: the code on the left ran, and the lines on the right are what came out.</p>
+      <p>You write ordinary calls and the modules publish the events. Nothing here is a mock-up: this code ran, and these are the events it published.</p>
     </div>
     <div class="tour-tabs" role="tablist" aria-label="Modules" data-tabs>${tabs}</div>
     ${panels}
@@ -82,7 +82,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <dl>
         <div><dt>Nobody listening?</dt><dd>Then the payload is never built. A program that provides no reader stays silent.</dd></div>
         <div><dt>In tests</dt><dd><code>Events.Recorded()</code> keeps the events, so a test can assert on what happened inside.</dd></div>
-        <div><dt>No secrets</dt><dd>Tokens, session ids, keys and plaintext are kept out of every payload.</dd></div>
+        <div><dt>No secrets</dt><dd>Passwords, tokens, session ids and key material are kept out of every payload.</dd></div>
       </dl>
       <a class="more" href="docs/events/">How events work</a>
     </div>

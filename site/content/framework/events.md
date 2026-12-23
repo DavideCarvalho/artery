@@ -9,10 +9,42 @@ config store, the flags evaluator, the authorization service, the workflow
 engine, the payment manager and every other module publish on the same bus,
 with the same envelope, in the same process.
 
-> **Status.** The bus, handlers, spans, relays and replay described here are
-> implemented and tested in `artery.diagnostics`. The other modules do not
-> publish to it yet: the [event catalog](#event-catalog) is the contract they
-> are being wired to. Until then, emit from your own code at the call site.
+## Where modules send events
+
+Modules publish through a service, `artery.diagnostics.Events`. A function that
+publishes says so in its signature with `needs { artery.diagnostics.Events }`,
+and you decide what happens to the events by providing a layer:
+
+| Layer | What it does |
+| --- | --- |
+| `Events.Silent` | Drops everything. The default for a `main` that names the service. |
+| `Events.Recorded()` | Keeps events in memory. Read them with `EventLog.all` or `EventLog.drain`. |
+| `Events.Traced(trace_id)` | Stamps a trace id on every event, then passes it on. |
+| Your own | Any layer that implements `listening` and `publish`. |
+
+```blood
+test "a second worker cannot take the lock" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let locks = artery.lock.Manager.new()
+        let _ = locks.acquire("invoice:42", "worker-a", .None, 1_000)
+        let _ = locks.acquire("invoice:42", "worker-b", .None, 1_250)
+
+        let events = artery.diagnostics.EventLog.drain()
+        assert events[1].channel() == "artery:lock:conflict"
+    }
+}
+```
+
+A layer that also `needs { artery.diagnostics.Events }` can forward to the one
+below it, so several readers see the same event. Payloads are built only when a
+layer says it is listening.
+
+An operation that takes no clock publishes with `ts` 0. `Events.Recorded`
+stamps those events with the latest time it has seen.
+
+Payloads never carry passwords, tokens, session ids, key material, plaintext or
+secret config values. Cache keys, limiter keys and lock names are published as
+you wrote them, so do not build them from secrets.
 
 ## The shape of an event
 
@@ -142,8 +174,7 @@ test assertion is a `Handler` asserting the event happened.
 
 ## Event catalog
 
-The channel names reserved for each module. See the status note at the top of
-this page: these are not published by the modules yet.
+Every event the modules publish. Each module page lists the fields.
 
 {{EVENT_CATALOG}}
 
@@ -157,8 +188,8 @@ this page: these are not published by the modules yet.
 - **Reader failures are isolated.** `HandlerError` from one subscriber is
   recorded in `EmitReport.failed` and `BusStats.handler_errors`; other
   subscribers and the emitter continue.
-- **No process-global registry.** A bus is a value. Pass it where it's needed
-  through `needs`, and provide it in tests like any other service.
+- **No process-global registry.** A bus is a value and `Events` is a service.
+  Nothing is published to a place you did not provide.
 - **Payloads are typed.** `Payload` is `Null`, `Bool`, `Int`, `Uint`, `Text`,
   `List` or `Map` with string keys; `check_event` rejects malformed envelopes.
 - **Synchronous spans only.** Async phase names exist on the wire for

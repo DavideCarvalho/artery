@@ -202,11 +202,126 @@ pub fn PaymentsManager.create_customer<D: PaymentsDriver + Clone>(mut m: Payment
     stored
 }
 
+fn int_field(key: str, value: i64) -> artery.diagnostics.Field {
+    artery.diagnostics.Field { key: key.clone(), value: artery.diagnostics.Payload.Int(value) }
+}
+
+fn payment_fields(payment: Payment) -> Vec<artery.diagnostics.Field> {
+    let fields: Vec<artery.diagnostics.Field> = [
+        artery.diagnostics.text("payment_id", payment.gateway_id),
+        artery.diagnostics.text("provider", payment.provider),
+        int_field("amount", payment.amount.amount),
+        artery.diagnostics.text("currency", payment.amount.currency),
+        artery.diagnostics.text("status", payment.status.as_str()),
+    ]
+    if payment.customer_id is .Some(id) {
+        fields.push(artery.diagnostics.text("customer_id", id))
+    }
+    if payment.subscription_id is .Some(id) {
+        fields.push(artery.diagnostics.text("subscription_id", id))
+    }
+    fields
+}
+
+/// Publish `charged` or `charge_failed` when `payment` reached that outcome since `before`.
+/// A payment `before` already holds in the same outcome is an idempotent replay and stays quiet.
+fn publish_payment(before: BillingStore, payment: Payment, now_ms: Option<u64>) -> () needs { artery.diagnostics.Events } {
+    let prior: Option<BillingStatus> = match before.payment_by_gateway_id(payment.gateway_id) {
+        .Some(row) => if row.provider == payment.provider { .Some(row.status) } else { .None }
+        .None => .None
+    }
+    if payment.status is .Paid {
+        let already_paid = match prior {
+            .Some(status) => status == .Paid || status == .Refunded || status == .Disputed
+            .None => false
+        }
+        if !already_paid {
+            artery.diagnostics.emit("payments", "charged", now_ms) { => payment_fields(payment) }
+        }
+    } else if payment.status is .Failed {
+        let already_failed = match prior {
+            .Some(status) => status == .Failed
+            .None => false
+        }
+        if !already_failed {
+            artery.diagnostics.emit("payments", "charge_failed", now_ms) { => payment_fields(payment) }
+        }
+    }
+}
+
+/// Publish the declined first charge of the managed subscription that was just opened in `after`.
+fn publish_declined_opening(before: BillingStore, after: BillingStore, provider: str, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    if after.subscriptions.len() == 0u64 {
+        return
+    }
+    let opened: str = after.subscriptions[after.subscriptions.len() - 1u64].id.clone()
+    for row in after.payments {
+        if row.status is .Failed && row.subscription_id == .Some(opened.clone()) {
+            publish_payment(before, Payment { provider: provider.clone(), ..row.clone() }, .Some(now_ms))
+        }
+    }
+}
+
+fn publish_canceled(before: Subscription, after: Subscription, at_period_end: bool, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    let already = before.status is .Canceled || before.status is .Ended || (at_period_end && before.cancel_at_period_end)
+    if already {
+        return
+    }
+    artery.diagnostics.emit("payments", "canceled", .Some(now_ms)) { => [
+        artery.diagnostics.text("subscription_id", after.id),
+        artery.diagnostics.text("provider", after.provider),
+        artery.diagnostics.text("status", after.status.as_str()),
+        artery.diagnostics.flag("at_period_end", at_period_end),
+    ] }
+}
+
+/// Publish one renewal outcome: the charge it made (if any), then what became of the subscription.
+fn publish_renewal(before: BillingStore, after: BillingStore, outcome: RenewalOutcome, provider: str, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    if outcome.payment_id is .Some(payment_id) {
+        if after.payment_by_gateway_id(payment_id) is .Some(payment) {
+            publish_payment(before, Payment { provider: provider.clone(), ..payment }, .Some(now_ms))
+        }
+    }
+    let event = outcome.result.as_str()
+    artery.diagnostics.emit("payments", event, .Some(now_ms)) { => renewal_fields(after, outcome, provider) }
+}
+
+fn renewal_fields(after: BillingStore, outcome: RenewalOutcome, provider: str) -> Vec<artery.diagnostics.Field> {
+    let fields: Vec<artery.diagnostics.Field> = [
+        artery.diagnostics.text("subscription_id", outcome.subscription_id),
+        artery.diagnostics.text("provider", provider),
+    ]
+    if outcome.result is .Canceled {
+        fields.push(artery.diagnostics.text("status", "canceled"))
+        fields.push(artery.diagnostics.flag("at_period_end", true))
+        return fields
+    }
+    if outcome.payment_id is .Some(payment_id) {
+        fields.push(artery.diagnostics.text("payment_id", payment_id))
+    }
+    if after.find_subscription(outcome.subscription_id) is .Some(sub) {
+        if sub.amount is .Some(money) {
+            fields.push(int_field("amount", money.amount))
+            fields.push(artery.diagnostics.text("currency", money.currency))
+        }
+        if outcome.result is .Renewed && sub.current_period_end_ms is .Some(end) {
+            fields.push(artery.diagnostics.uint("period_end_ms", end))
+        }
+        if outcome.result is .PastDue && sub.next_charge_at_ms is .Some(at) {
+            fields.push(artery.diagnostics.uint("next_attempt_at_ms", at))
+        }
+    }
+    if outcome.result is .PastDue {
+        fields.push(artery.diagnostics.uint("failure_count", outcome.failure_count))
+    }
+    fields
+}
+
 /// Charge a customer (looked up by local id, gateway id, or owner id in the store). If
 /// `options.method` is set and routed via `route`, the routed driver is used; otherwise the
 /// default driver is charged and must advertise support for that method. Declines come back
 /// as a `Failed` payment (the payment is still stored).
-pub fn PaymentsManager.charge<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, customer_id: str, money: Money, options: ChargeOptions, now_ms: u64) -> Payment fails { PaymentError } {
+pub fn PaymentsManager.charge<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, customer_id: str, money: Money, options: ChargeOptions, now_ms: u64) -> Payment needs { artery.diagnostics.Events } fails { PaymentError } {
     if money.amount <= 0i64 {
         fail PaymentError.InvalidAmount
     }
@@ -247,6 +362,7 @@ pub fn PaymentsManager.charge<D: PaymentsDriver + Clone>(mut m: PaymentsManager<
         setup_future_usage: options.setup_future_usage.clone()
     }
     let payment: Payment = working.charge(req, now_ms)
+    publish_payment(m.store, payment, .Some(now_ms))
     m.drivers[idx].driver = working
     let working_store: BillingStore = m.store.clone()
     let stored = working_store.save_payment(payment)
@@ -266,7 +382,7 @@ fn driver_index_for_provider<D: PaymentsDriver + Clone>(m: PaymentsManager<D>, p
 /// store (partial refunds keep the payment `Paid`; the full amount flips it to `Refunded`).
 /// Retrying with the same driver idempotency key returns the first refund without double
 /// counting it in the store.
-pub fn PaymentsManager.refund<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, payment_id: str, amount: Option<Money>, idempotency_key: Option<str>, now_ms: u64) -> Refund fails { PaymentError } {
+pub fn PaymentsManager.refund<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, payment_id: str, amount: Option<Money>, idempotency_key: Option<str>, now_ms: u64) -> Refund needs { artery.diagnostics.Events } fails { PaymentError } {
     let payment: Payment = match m.store.payment_by_id(payment_id) {
         .Some(p) => p
         .None => fail PaymentError.NotFound
@@ -297,6 +413,16 @@ pub fn PaymentsManager.refund<D: PaymentsDriver + Clone>(mut m: PaymentsManager<
     let working_store: BillingStore = m.store.clone()
     if working_store.refund_by_id(refund.gateway_id) is .None {
         let _ = working_store.apply_refund(refund.clone())
+        if refund.status != .Failed {
+            artery.diagnostics.emit("payments", "refunded", .Some(now_ms)) { => [
+                artery.diagnostics.text("refund_id", refund.gateway_id),
+                artery.diagnostics.text("payment_id", refund.payment_id),
+                artery.diagnostics.text("provider", refund.provider),
+                int_field("amount", refund.amount.amount),
+                artery.diagnostics.text("currency", refund.amount.currency),
+                artery.diagnostics.text("status", refund.status.as_str()),
+            ] }
+        }
     }
     m.store = working_store
     refund
@@ -306,7 +432,7 @@ pub fn PaymentsManager.refund<D: PaymentsDriver + Clone>(mut m: PaymentsManager<
 /// `resolve_subscription_mode(config, provider, request.managed)`. Gateway mode requires the
 /// provider to perform the create operation; managed mode charges through the driver and
 /// owns recurrence locally.
-pub fn PaymentsManager.create_subscription<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, request: SubscriptionRequest, now_ms: u64) -> SubscriptionResult fails { PaymentError } {
+pub fn PaymentsManager.create_subscription<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, request: SubscriptionRequest, now_ms: u64) -> SubscriptionResult needs { artery.diagnostics.Events } fails { PaymentError } {
     let target: Option<str> = match request.via.clone() {
         .Some(v) => .Some(v)
         .None => match request.method.clone() {
@@ -351,7 +477,19 @@ pub fn PaymentsManager.create_subscription<D: PaymentsDriver + Clone>(mut m: Pay
         }
     }
     let working_store: BillingStore = m.store.clone()
-    let result: ManagedSubscriptionResult = create_managed_subscription(mut working, mut working_store, request, now_ms)?
+    let result: ManagedSubscriptionResult = try {
+        create_managed_subscription(mut working, mut working_store, request, now_ms)?
+    } catch {
+        e => {
+            if e is .Declined {
+                publish_declined_opening(m.store, working_store, provider, now_ms)
+            }
+            fail e
+        }
+    }
+    if result.charge is .Some(payment) {
+        publish_payment(m.store, payment, .Some(now_ms))
+    }
     m.drivers[idx].driver = working
     m.store = working_store
     SubscriptionResult {
@@ -368,7 +506,7 @@ pub fn PaymentsManager.create_subscription<D: PaymentsDriver + Clone>(mut m: Pay
 
 /// Cancel a subscription. Managed rows are cancelled locally (at period end or immediately);
 /// gateway rows delegate to the driver when it performs cancellation.
-pub fn PaymentsManager.cancel<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, subscription_id: str, at_period_end: bool, now_ms: u64) -> Subscription fails { PaymentError } {
+pub fn PaymentsManager.cancel<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, subscription_id: str, at_period_end: bool, now_ms: u64) -> Subscription needs { artery.diagnostics.Events } fails { PaymentError } {
     let sub: Subscription = match m.store.find_subscription(subscription_id) {
         .Some(s) => s
         .None => fail PaymentError.NotFound
@@ -377,6 +515,7 @@ pub fn PaymentsManager.cancel<D: PaymentsDriver + Clone>(mut m: PaymentsManager<
         let working_store: BillingStore = m.store.clone()
         let updated: Subscription = cancel_managed_subscription(mut working_store, subscription_id, at_period_end, now_ms)?
         m.store = working_store
+        publish_canceled(sub, updated, at_period_end, now_ms)
         return updated
     }
     let idx: u64 = match driver_index_for_provider(m, sub.provider.clone()) {
@@ -396,6 +535,7 @@ pub fn PaymentsManager.cancel<D: PaymentsDriver + Clone>(mut m: PaymentsManager<
     let working_store: BillingStore = m.store.clone()
     let stored = working_store.save_gateway_subscription(updated)
     m.store = working_store
+    publish_canceled(sub, stored, at_period_end, now_ms)
     stored
 }
 
@@ -476,24 +616,26 @@ pub fn PaymentsManager.update_subscription<D: PaymentsDriver + Clone>(mut m: Pay
 
 /// Run one managed renewal pass across every registered driver, up to `limit` due rows per
 /// driver, and return all outcomes (driver order, then due order).
-pub fn PaymentsManager.renew_due<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, now_ms: u64, limit: u64) -> Vec<RenewalOutcome> {
+pub fn PaymentsManager.renew_due<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, now_ms: u64, limit: u64) -> Vec<RenewalOutcome> needs { artery.diagnostics.Events } {
     let outcomes: Vec<RenewalOutcome> = []
     for element in mut m.drivers {
         let working: D = element.driver.clone()
         let working_store: BillingStore = m.store.clone()
         let batch: Vec<RenewalOutcome> = renew_due_managed_subscriptions(mut working, mut working_store, now_ms, limit)
-        element.driver = working
-        m.store = working_store
+        let provider: str = working.provider()
         for outcome in batch {
+            publish_renewal(m.store, working_store, outcome, provider, now_ms)
             outcomes.push(outcome.clone())
         }
+        element.driver = working
+        m.store = working_store
     }
     outcomes
 }
 
 /// Fetch a payment from a driver by gateway id and upsert it into the store (webhook sync
 /// style). Returns `.None` when the driver is unknown or does not know the payment.
-pub fn PaymentsManager.sync_payment<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, payment_gateway_id: str, driver_name: Option<str>) -> Option<Payment> {
+pub fn PaymentsManager.sync_payment<D: PaymentsDriver + Clone>(mut m: PaymentsManager<D>, payment_gateway_id: str, driver_name: Option<str>) -> Option<Payment> needs { artery.diagnostics.Events } {
     let idx: Option<u64> = resolve_driver_index(m, driver_name)
     let i: u64 = match idx {
         .Some(v) => v
@@ -502,6 +644,9 @@ pub fn PaymentsManager.sync_payment<D: PaymentsDriver + Clone>(mut m: PaymentsMa
     let working: D = m.drivers[i].driver.clone()
     match working.find_payment(payment_gateway_id) {
         .Some(payment) => {
+            if m.store.payment_by_gateway_id(payment.gateway_id) is .Some(_) {
+                publish_payment(m.store, payment, .None)
+            }
             let working_store: BillingStore = m.store.clone()
             let stored = working_store.save_payment(payment)
             m.store = working_store

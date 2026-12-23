@@ -769,36 +769,30 @@ pub fn MediaLibrary.disk_count(lib: MediaLibrary, disk: str) -> u64 {
     }
 }
 
-/// Attach a file to an owner collection. Enforces the whitelist (declared type
-/// and content signature), max file size and single-file replacement. Fails with
-/// `ImageProcessorMissing` when the collection has eager conversions; use
-/// `attach_with_converter` for those.
-pub fn MediaLibrary.attach(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64) -> MediaRecord fails { MediaError } {
-    let config = lib.collections.get(collection)
-    for i in 0..config.conversions.len() {
-        if config.conversions[i].eager { fail MediaError.ImageProcessorMissing }
-    }
-    lib.attach_impl(owner_type, owner_id, collection, upload, now_ms, false, { req =>
-        ConvertOutput { data: [], format: req.format.clone(), content_type: "application/octet-stream" }
-    })?
+priv fn record_fields(record: MediaRecord) -> Vec<artery.diagnostics.Field> {
+    [
+        artery.diagnostics.text("media_id", record.id),
+        artery.diagnostics.text("owner_type", record.owner_type),
+        artery.diagnostics.text("owner_id", record.owner_id),
+        artery.diagnostics.text("collection", record.collection),
+        artery.diagnostics.text("disk", record.disk),
+        artery.diagnostics.text("mime_type", record.mime_type),
+        artery.diagnostics.uint("size", record.size),
+    ]
 }
 
-/// Attach a file, generating the collection's eager conversions through `converter`.
-pub fn MediaLibrary.attach_with_converter(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64, converter: ConvertRequest -> ConvertOutput) -> MediaRecord fails { MediaError } {
-    lib.attach_impl(owner_type, owner_id, collection, upload, now_ms, true, converter)?
+priv fn publish_converted(record: MediaRecord, conv: Conversion, eager: bool, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("media", "converted", .Some(now_ms)) { => [
+        artery.diagnostics.text("media_id", record.id),
+        artery.diagnostics.text("collection", record.collection),
+        artery.diagnostics.text("conversion", conv.name),
+        artery.diagnostics.text("content_type", conv.content_type),
+        artery.diagnostics.flag("eager", eager),
+    ] }
 }
 
-priv fn MediaLibrary.attach_impl(
-    mut lib: MediaLibrary,
-    owner_type: str,
-    owner_id: str,
-    collection: str,
-    upload: Upload,
-    now_ms: u64,
-    run_conversions: bool,
-    converter: ConvertRequest -> ConvertOutput
-) -> MediaRecord fails { MediaError } {
-    let config = lib.collections.get(collection)
+/// Apply the collection's MIME and size policy. Returns the MIME type to record.
+priv fn check_policy(config: MediaCollection, upload: Upload) -> str fails { MediaError } {
     let accepted = config.accepts_mime_types.clone()
     let declared = match resolve_declared_mime(upload.mime_type, upload.file_name, accepted) {
         .Some(m) => m,
@@ -815,6 +809,64 @@ priv fn MediaLibrary.attach_impl(
             .Mismatch(_) => fail MediaError.ContentTypeMismatch,
             .NotAccepted(_) => fail MediaError.MimeNotAllowed,
             .Unrecognized => fail MediaError.ContentSignatureUnrecognized
+        }
+    }
+    declared
+}
+
+priv fn rejection_reason(err: MediaError) -> str {
+    match err {
+        .MimeNotAllowed => "mime_not_allowed",
+        .FileTooLarge => "file_too_large",
+        .ContentTypeMismatch => "content_type_mismatch",
+        .ContentSignatureUnrecognized => "content_signature_unrecognized",
+        _ => "policy"
+    }
+}
+
+/// Attach a file to an owner collection. Enforces the whitelist (declared type
+/// and content signature), max file size and single-file replacement. Fails with
+/// `ImageProcessorMissing` when the collection has eager conversions; use
+/// `attach_with_converter` for those.
+pub fn MediaLibrary.attach(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64) -> MediaRecord needs { artery.diagnostics.Events } fails { MediaError } {
+    let config = lib.collections.get(collection)
+    for i in 0..config.conversions.len() {
+        if config.conversions[i].eager { fail MediaError.ImageProcessorMissing }
+    }
+    lib.attach_impl(owner_type, owner_id, collection, upload, now_ms, false, { req =>
+        ConvertOutput { data: [], format: req.format.clone(), content_type: "application/octet-stream" }
+    })?
+}
+
+/// Attach a file, generating the collection's eager conversions through `converter`.
+pub fn MediaLibrary.attach_with_converter(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64, converter: ConvertRequest -> ConvertOutput) -> MediaRecord needs { artery.diagnostics.Events } fails { MediaError } {
+    lib.attach_impl(owner_type, owner_id, collection, upload, now_ms, true, converter)?
+}
+
+priv fn MediaLibrary.attach_impl(
+    mut lib: MediaLibrary,
+    owner_type: str,
+    owner_id: str,
+    collection: str,
+    upload: Upload,
+    now_ms: u64,
+    run_conversions: bool,
+    converter: ConvertRequest -> ConvertOutput
+) -> MediaRecord needs { artery.diagnostics.Events } fails { MediaError } {
+    let config = lib.collections.get(collection)
+    let declared: str = try {
+        check_policy(config, upload)?
+    } catch {
+        e => {
+            artery.diagnostics.emit("media", "rejected", .Some(now_ms)) { => [
+                artery.diagnostics.text("owner_type", owner_type),
+                artery.diagnostics.text("owner_id", owner_id),
+                artery.diagnostics.text("collection", collection),
+                artery.diagnostics.text("mime_type", upload.mime_type),
+                artery.diagnostics.uint("size", upload.bytes.len()),
+                artery.diagnostics.text("reason", rejection_reason(e)),
+            ] }
+            fail e
         }
     }
     let safe_name = sanitize_file_name(upload.file_name)?
@@ -864,6 +916,7 @@ priv fn MediaLibrary.attach_impl(
         updated_at: now_ms
     }
     let current = lib.store.save(record)
+    artery.diagnostics.emit("media", "attached", .Some(now_ms)) { => record_fields(current) }
     if run_conversions {
         for i in 0..config.conversions.len() {
             let preset = config.conversions[i].clone()
@@ -872,6 +925,7 @@ priv fn MediaLibrary.attach_impl(
                 let list = put_conversion(current.conversions.clone(), conv)
                 current = MediaRecord { conversions: list, ..current }
                 current = lib.store.save(current)
+                publish_converted(current, conv, true, now_ms)
             }
         }
     }
@@ -887,7 +941,7 @@ priv fn MediaLibrary.attach_impl(
         } else if shares_row {
             lib.delete_artifacts(prev)
         } else {
-            lib.delete_record_fully(prev)
+            lib.delete_record_fully(prev, .Some(now_ms))
         }
     }
     current
@@ -971,7 +1025,7 @@ pub fn MediaLibrary.get_conversion(
     name: str,
     now_ms: u64,
     converter: ConvertRequest -> ConvertOutput
-) -> (MediaRecord, bool) fails { MediaError } {
+) -> (MediaRecord, bool) needs { artery.diagnostics.Events } fails { MediaError } {
     let record = match lib.store.find(id) {
         .Some(r) => r,
         .None => fail MediaError.MediaNotFound
@@ -993,6 +1047,7 @@ pub fn MediaLibrary.get_conversion(
     let list = put_conversion(record.conversions, conv)
     let updated = MediaRecord { conversions: list, updated_at: now_ms, ..record }
     let saved = lib.store.save(updated)
+    publish_converted(saved, conv, false, now_ms)
     (saved, true)
 }
 
@@ -1045,17 +1100,18 @@ priv fn MediaLibrary.delete_artifacts(mut lib: MediaLibrary, record: MediaRecord
     }
 }
 
-priv fn MediaLibrary.delete_record_fully(mut lib: MediaLibrary, record: MediaRecord) {
+priv fn MediaLibrary.delete_record_fully(mut lib: MediaLibrary, record: MediaRecord, now_ms: Option<u64>) -> () needs { artery.diagnostics.Events } {
     lib.delete_artifacts(record)
     let _ = lib.store.delete(record.id)
+    artery.diagnostics.emit("media", "deleted", now_ms) { => record_fields(record) }
 }
 
 /// Delete a record (original bytes, conversion artifacts and store row).
 /// Returns false when the record does not exist.
-pub fn MediaLibrary.delete(mut lib: MediaLibrary, id: str) -> bool {
+pub fn MediaLibrary.delete(mut lib: MediaLibrary, id: str) -> bool needs { artery.diagnostics.Events } {
     match lib.store.find(id) {
         .Some(record) => {
-            lib.delete_record_fully(record)
+            lib.delete_record_fully(record, .None)
             true
         }
         .None => false
@@ -1063,19 +1119,19 @@ pub fn MediaLibrary.delete(mut lib: MediaLibrary, id: str) -> bool {
 }
 
 /// Delete every record of an owner in one collection. Returns the count removed.
-pub fn MediaLibrary.delete_collection(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str) -> u64 {
+pub fn MediaLibrary.delete_collection(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str) -> u64 needs { artery.diagnostics.Events } {
     let records = lib.store.list_by_owner(owner_type, owner_id, .Some(collection.clone()))
     for i in 0..records.len() {
-        lib.delete_record_fully(records[i])
+        lib.delete_record_fully(records[i], .None)
     }
     records.len()
 }
 
 /// Delete every record of an owner across all collections. Returns the count removed.
-pub fn MediaLibrary.clear(mut lib: MediaLibrary, owner_type: str, owner_id: str) -> u64 {
+pub fn MediaLibrary.clear(mut lib: MediaLibrary, owner_type: str, owner_id: str) -> u64 needs { artery.diagnostics.Events } {
     let records = lib.store.list_by_owner(owner_type, owner_id, .None)
     for i in 0..records.len() {
-        lib.delete_record_fully(records[i])
+        lib.delete_record_fully(records[i], .None)
     }
     records.len()
 }
@@ -1089,7 +1145,7 @@ pub struct StoredSingleFile {
 
 /// Store a file in a (normally `single: true`) collection and return its URL
 /// plus a `thumb` conversion URL when a generated `thumb` exists.
-pub fn MediaLibrary.store_single_file(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64) -> StoredSingleFile fails { MediaError } {
+pub fn MediaLibrary.store_single_file(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64) -> StoredSingleFile needs { artery.diagnostics.Events } fails { MediaError } {
     let record = lib.attach(owner_type, owner_id, collection, upload, now_ms)?
     let id = record.id.clone()
     let url = lib.url_of_record(record, .None)?
@@ -1102,7 +1158,7 @@ pub fn MediaLibrary.store_single_file(mut lib: MediaLibrary, owner_type: str, ow
 }
 
 /// Empty an owner's collection (single-file removal).
-pub fn MediaLibrary.remove_single_file(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str) -> u64 {
+pub fn MediaLibrary.remove_single_file(mut lib: MediaLibrary, owner_type: str, owner_id: str, collection: str) -> u64 needs { artery.diagnostics.Events } {
     lib.delete_collection(owner_type, owner_id, collection)
 }
 
@@ -1115,15 +1171,15 @@ pub fn MediaManager.new(default_disk: str, collections: Vec<MediaCollection>) ->
     MediaManager { library: MediaLibrary.new(default_disk, collections)? }
 }
 
-pub fn MediaManager.attach(mut m: MediaManager, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64) -> MediaRecord fails { MediaError } {
+pub fn MediaManager.attach(mut m: MediaManager, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64) -> MediaRecord needs { artery.diagnostics.Events } fails { MediaError } {
     m.library.attach(owner_type, owner_id, collection, upload, now_ms)?
 }
 
-pub fn MediaManager.attach_with_converter(mut m: MediaManager, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64, converter: ConvertRequest -> ConvertOutput) -> MediaRecord fails { MediaError } {
+pub fn MediaManager.attach_with_converter(mut m: MediaManager, owner_type: str, owner_id: str, collection: str, upload: Upload, now_ms: u64, converter: ConvertRequest -> ConvertOutput) -> MediaRecord needs { artery.diagnostics.Events } fails { MediaError } {
     m.library.attach_with_converter(owner_type, owner_id, collection, upload, now_ms, converter)?
 }
 
-pub fn MediaManager.get_conversion(mut m: MediaManager, id: str, name: str, now_ms: u64, converter: ConvertRequest -> ConvertOutput) -> (MediaRecord, bool) fails { MediaError } {
+pub fn MediaManager.get_conversion(mut m: MediaManager, id: str, name: str, now_ms: u64, converter: ConvertRequest -> ConvertOutput) -> (MediaRecord, bool) needs { artery.diagnostics.Events } fails { MediaError } {
     m.library.get_conversion(id, name, now_ms, converter)?
 }
 
@@ -1135,15 +1191,15 @@ pub fn MediaManager.list(m: MediaManager, owner_type: str, owner_id: str, collec
     m.library.list(owner_type, owner_id, collection)
 }
 
-pub fn MediaManager.delete(mut m: MediaManager, id: str) -> bool {
+pub fn MediaManager.delete(mut m: MediaManager, id: str) -> bool needs { artery.diagnostics.Events } {
     m.library.delete(id)
 }
 
-pub fn MediaManager.delete_collection(mut m: MediaManager, owner_type: str, owner_id: str, collection: str) -> u64 {
+pub fn MediaManager.delete_collection(mut m: MediaManager, owner_type: str, owner_id: str, collection: str) -> u64 needs { artery.diagnostics.Events } {
     m.library.delete_collection(owner_type, owner_id, collection)
 }
 
-pub fn MediaManager.clear(mut m: MediaManager, owner_type: str, owner_id: str) -> u64 {
+pub fn MediaManager.clear(mut m: MediaManager, owner_type: str, owner_id: str) -> u64 needs { artery.diagnostics.Events } {
     m.library.clear(owner_type, owner_id)
 }
 

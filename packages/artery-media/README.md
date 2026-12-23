@@ -12,6 +12,7 @@ processing dependency.
 | `package.blood` | Package manifest (`artery.media`, `0.1.0`). |
 | `media.blood` | Full implementation: errors, MIME/content tables, magic-byte verification, sanitizer, layouts, collections, disks, store, library, manager, attachments. |
 | `media_tests.blood` | 38 tests covering policies, storage, conversions and attachments. |
+| `events_tests.blood` | 4 tests covering the published events (native engine only). |
 | `README.md` | This document. |
 
 ## Public API
@@ -385,6 +386,22 @@ pub fn Attachments.delete(mut a: Attachments, att: Attachment)
 - `Attachments.create` writes no variants; if `options.variants` is non-empty it
   fails `ImageProcessorMissing` before writing. `from_upload` runs the converter
   for every requested variant.
+
+## Events
+
+Published through `artery.diagnostics.Events` under the module name `media`. Functions that emit
+declare `needs { artery.diagnostics.Events }`; `Events.Silent` drops everything.
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `attached` | A file passed the policy and its record was saved. | `media_id`, `owner_type`, `owner_id`, `collection`, `disk`, `mime_type`, `size` |
+| `rejected` | The MIME, content signature or size policy refused an upload. | `owner_type`, `owner_id`, `collection`, `mime_type` (as declared), `size`, `reason` |
+| `converted` | A conversion was generated, during attach (`eager`) or by `get_conversion`. | `media_id`, `collection`, `conversion`, `content_type`, `eager` |
+| `deleted` | A record and its files were removed, one event per record, including the file a single-file collection replaces. | same as `attached` |
+
+`reason` is `mime_not_allowed`, `file_too_large`, `content_type_mismatch` or
+`content_signature_unrecognized`. File names are never published. Column `Attachments` create no
+media record and publish nothing; neither does using `MemoryDisk` or `MemoryStore` directly.
 
 ## Design choices
 
