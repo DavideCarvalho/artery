@@ -210,11 +210,60 @@ fn is_global_doc(repo: MemoryRepository, slug: str) -> bool {
     find_global(repo.config, slug) is .Some(_)
 }
 
-fn run_validation(fields: Vec<Field>, input: Value, config: CmsConfig) -> Value fails { CmsError } {
+/// What a write is aimed at, for the events it publishes. `id` is empty while creating.
+struct WriteTarget {
+    slug: str
+    id: str
+    operation: str
+    now_ms: u64
+}
+
+fn write_target(slug: str, id: str, operation: str, now_ms: u64) -> WriteTarget {
+    WriteTarget { slug: slug.clone(), id: id.clone(), operation: operation.clone(), now_ms }
+}
+
+fn publish_validation_failed(target: WriteTarget, errors: u64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("cms", "validation_failed", .Some(target.now_ms)) { =>
+        let fields: Vec<artery.diagnostics.Field> = [
+            artery.diagnostics.text("collection", target.slug),
+            artery.diagnostics.text("operation", target.operation),
+            artery.diagnostics.uint("errors", errors),
+        ]
+        if !target.id.is_empty() {
+            fields.push(artery.diagnostics.text("document_id", target.id))
+        }
+        fields
+    }
+}
+
+fn document_event_fields(doc: Document) -> Vec<artery.diagnostics.Field> {
+    [
+        artery.diagnostics.text("collection", doc.collection),
+        artery.diagnostics.text("document_id", doc.id),
+        artery.diagnostics.text("status", doc.status.as_str()),
+        artery.diagnostics.uint("version", doc.version),
+    ]
+}
+
+fn publish_document(event: str, doc: Document, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("cms", event, .Some(now_ms)) { => document_event_fields(doc) }
+}
+
+/// Publish `published` / `unpublished` when a write moved `doc` across the live boundary.
+fn publish_transition(before: DocStatus, doc: Document, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    if before != .Published && doc.status == .Published {
+        publish_document("published", doc, now_ms)
+    } else if before == .Published && doc.status != .Published {
+        publish_document("unpublished", doc, now_ms)
+    }
+}
+
+fn run_validation(fields: Vec<Field>, input: Value, config: CmsConfig, target: WriteTarget) -> Value needs { artery.diagnostics.Events } fails { CmsError } {
     let opts = ValidationOptions.from_config(config)
     let result = validate_document(fields, input, opts)
     if result.errors.len() > 0 {
         let errors = result.errors.clone()
+        publish_validation_failed(target, errors.len())
         fail CmsError.Validation { errors }
     }
     result.data
@@ -674,16 +723,18 @@ fn MemoryRepository.record_version(
 
 // ------------------------------------------------------------------ create
 
-pub fn MemoryRepository.create(mut repo: MemoryRepository, slug: str, input: Value, now_ms: u64, options: WriteOptions) -> Document fails { CmsError } {
+pub fn MemoryRepository.create(mut repo: MemoryRepository, slug: str, input: Value, now_ms: u64, options: WriteOptions) -> Document needs { artery.diagnostics.Events } fails { CmsError } {
+    let target = write_target(slug, "", "create", now_ms)
     let col = require_collection(repo, slug)?
     let fields = col.fields.clone()
-    let validated = run_validation(fields, input, repo.config)?
+    let validated = run_validation(fields, input, repo.config, target)?
     let conflict = unique_conflict(repo.config, repo.docs, slug, .None, fields, validated)
     if conflict is .Some(name) {
         fail CmsError.Conflict { message: "\"${name}\" must be unique" }
     }
     let rels = relation_errors(repo.docs, fields, validated, "")
     if rels.len() > 0 {
+        publish_validation_failed(target, rels.len())
         fail CmsError.Validation { errors: rels }
     }
     let status: DocStatus = match options.status {
@@ -707,6 +758,8 @@ pub fn MemoryRepository.create(mut repo: MemoryRepository, slug: str, input: Val
         pending_data: .None,
     }
     repo.docs.push(doc.clone())
+    publish_document("created", doc, now_ms)
+    publish_transition(.Draft, doc, now_ms)
     repo.view_document(slug, doc, options.locale)
 }
 
@@ -792,7 +845,8 @@ pub fn MemoryRepository.find_by_id(repo: MemoryRepository, slug: str, id: str, o
 
 // ------------------------------------------------------------------ update
 
-pub fn MemoryRepository.update(mut repo: MemoryRepository, slug: str, id: str, patch: Value, now_ms: u64, options: WriteOptions) -> Document fails { CmsError } {
+pub fn MemoryRepository.update(mut repo: MemoryRepository, slug: str, id: str, patch: Value, now_ms: u64, options: WriteOptions) -> Document needs { artery.diagnostics.Events } fails { CmsError } {
+    let target = write_target(slug, id, "update", now_ms)
     let col = require_collection(repo, slug)?
     let fields = col.fields.clone()
     let idx = match doc_index(repo.docs, slug, id) {
@@ -814,13 +868,14 @@ pub fn MemoryRepository.update(mut repo: MemoryRepository, slug: str, id: str, p
         current.data.clone()
     }
     let merged = if options.replace { patch.clone() } else { merge_values(base, patch) }
-    let validated = run_validation(fields, merged, repo.config)?
+    let validated = run_validation(fields, merged, repo.config, target)?
     let conflict = unique_conflict(repo.config, repo.docs, slug, .Some(id.clone()), fields, validated)
     if conflict is .Some(name) {
         fail CmsError.Conflict { message: "\"${name}\" must be unique" }
     }
     let rels = relation_errors(repo.docs, fields, validated, "")
     if rels.len() > 0 {
+        publish_validation_failed(target, rels.len())
         fail CmsError.Validation { errors: rels }
     }
     if keep_live {
@@ -838,6 +893,8 @@ pub fn MemoryRepository.update(mut repo: MemoryRepository, slug: str, id: str, p
             pending_data: .Some(validated.clone()),
         }
         let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+        publish_document("updated", stored, now_ms)
+        publish_transition(current.status, stored, now_ms)
         let response = Document { data: validated, ..stored }
         repo.view_document(slug, response, options.locale)
     } else {
@@ -867,6 +924,8 @@ pub fn MemoryRepository.update(mut repo: MemoryRepository, slug: str, id: str, p
             pending_data: .None,
         }
         let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+        publish_document("updated", stored, now_ms)
+        publish_transition(current.status, stored, now_ms)
         let response = Document { data: validated, ..stored }
         repo.view_document(slug, response, options.locale)
     }
@@ -906,7 +965,8 @@ pub fn MemoryRepository.delete(mut repo: MemoryRepository, slug: str, id: str) -
 
 // ------------------------------------------------------------- publish flow
 
-pub fn MemoryRepository.publish(mut repo: MemoryRepository, slug: str, id: str, now_ms: u64) -> Document fails { CmsError } {
+pub fn MemoryRepository.publish(mut repo: MemoryRepository, slug: str, id: str, now_ms: u64) -> Document needs { artery.diagnostics.Events } fails { CmsError } {
+    let target = write_target(slug, id, "publish", now_ms)
     let col = require_collection(repo, slug)?
     let fields = col.fields.clone()
     let idx = match doc_index(repo.docs, slug, id) {
@@ -921,13 +981,14 @@ pub fn MemoryRepository.publish(mut repo: MemoryRepository, slug: str, id: str, 
         .Some(p) => p,
         .None => current.data.clone()
     }
-    let validated = run_validation(fields, data, repo.config)?
+    let validated = run_validation(fields, data, repo.config, target)?
     let conflict = unique_conflict(repo.config, repo.docs, slug, .Some(id.clone()), fields, validated)
     if conflict is .Some(name) {
         fail CmsError.Conflict { message: "\"${name}\" must be unique" }
     }
     let rels = relation_errors(repo.docs, fields, validated, "")
     if rels.len() > 0 {
+        publish_validation_failed(target, rels.len())
         fail CmsError.Validation { errors: rels }
     }
     let version = repo.record_version(slug, id, .Published, validated.clone(), false, .None, now_ms)
@@ -944,10 +1005,12 @@ pub fn MemoryRepository.publish(mut repo: MemoryRepository, slug: str, id: str, 
         pending_data: .None,
     }
     let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    publish_document("published", stored, now_ms)
     repo.view_document(slug, stored, .None)
 }
 
-pub fn MemoryRepository.unpublish(mut repo: MemoryRepository, slug: str, id: str, now_ms: u64) -> Document fails { CmsError } {
+pub fn MemoryRepository.unpublish(mut repo: MemoryRepository, slug: str, id: str, now_ms: u64) -> Document needs { artery.diagnostics.Events } fails { CmsError } {
+    let target = write_target(slug, id, "unpublish", now_ms)
     let col = require_collection(repo, slug)?
     let fields = col.fields.clone()
     let idx = match doc_index(repo.docs, slug, id) {
@@ -962,13 +1025,14 @@ pub fn MemoryRepository.unpublish(mut repo: MemoryRepository, slug: str, id: str
         .Some(p) => p,
         .None => current.data.clone()
     }
-    let validated = run_validation(fields, data, repo.config)?
+    let validated = run_validation(fields, data, repo.config, target)?
     let conflict = unique_conflict(repo.config, repo.docs, slug, .Some(id.clone()), fields, validated)
     if conflict is .Some(name) {
         fail CmsError.Conflict { message: "\"${name}\" must be unique" }
     }
     let rels = relation_errors(repo.docs, fields, validated, "")
     if rels.len() > 0 {
+        publish_validation_failed(target, rels.len())
         fail CmsError.Validation { errors: rels }
     }
     let version = repo.record_version(slug, id, .Draft, validated.clone(), false, .None, now_ms)
@@ -985,6 +1049,7 @@ pub fn MemoryRepository.unpublish(mut repo: MemoryRepository, slug: str, id: str
         pending_data: .None,
     }
     let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    publish_transition(current.status, stored, now_ms)
     repo.view_document(slug, stored, .None)
 }
 
@@ -1099,7 +1164,8 @@ pub fn MemoryRepository.get_version(repo: MemoryRepository, slug: str, id: str, 
     .None
 }
 
-pub fn MemoryRepository.restore_version(mut repo: MemoryRepository, slug: str, id: str, version_number: u64, now_ms: u64, options: WriteOptions) -> Document fails { CmsError } {
+pub fn MemoryRepository.restore_version(mut repo: MemoryRepository, slug: str, id: str, version_number: u64, now_ms: u64, options: WriteOptions) -> Document needs { artery.diagnostics.Events } fails { CmsError } {
+    let target = write_target(slug, id, "restore", now_ms)
     let fields = require_slug_fields(repo, slug)?
     let is_global = is_global_doc(repo, slug)
     let idx = if is_global {
@@ -1133,7 +1199,7 @@ pub fn MemoryRepository.restore_version(mut repo: MemoryRepository, slug: str, i
         fail CmsError.NotFound { message: "version ${version_number} has no snapshot" }
     }
     let data = strip_system_fields(snap)
-    let validated = run_validation(fields, data, repo.config)?
+    let validated = run_validation(fields, data, repo.config, target)?
     let conflict = if is_global {
         unique_conflict(repo.config, repo.globals, slug, .Some(id.clone()), fields, validated)
     } else {
@@ -1144,6 +1210,7 @@ pub fn MemoryRepository.restore_version(mut repo: MemoryRepository, slug: str, i
     }
     let rels = relation_errors(repo.docs, fields, validated, "")
     if rels.len() > 0 {
+        publish_validation_failed(target, rels.len())
         fail CmsError.Validation { errors: rels }
     }
     let status = record.status
@@ -1166,6 +1233,12 @@ pub fn MemoryRepository.restore_version(mut repo: MemoryRepository, slug: str, i
     } else {
         let _ = try { repo.docs.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
     }
+    artery.diagnostics.emit("cms", "version_restored", .Some(now_ms)) { =>
+        let event_fields = document_event_fields(stored)
+        event_fields.push(artery.diagnostics.uint("restored_version", version_number))
+        event_fields
+    }
+    publish_transition(current.status, stored, now_ms)
     let response = Document { data: validated, ..stored }
     repo.view_document(slug, response, options.locale)
 }
@@ -1185,18 +1258,20 @@ pub fn MemoryRepository.get_global(repo: MemoryRepository, slug: str, locale: Op
     .Some(repo.view_document(slug, doc, locale))
 }
 
-pub fn MemoryRepository.update_global(mut repo: MemoryRepository, slug: str, patch: Value, now_ms: u64, options: WriteOptions) -> Document fails { CmsError } {
+pub fn MemoryRepository.update_global(mut repo: MemoryRepository, slug: str, patch: Value, now_ms: u64, options: WriteOptions) -> Document needs { artery.diagnostics.Events } fails { CmsError } {
+    let target = write_target(slug, slug, "update", now_ms)
     let glob = require_global(repo, slug)?
     let fields = glob.fields.clone()
     let idx_op = doc_index(repo.globals, slug, slug)
     if idx_op is .None {
-        let validated = run_validation(fields, patch, repo.config)?
+        let validated = run_validation(fields, patch, repo.config, target)?
         let conflict = unique_conflict(repo.config, repo.globals, slug, .None, fields, validated)
         if conflict is .Some(name) {
             fail CmsError.Conflict { message: "\"${name}\" must be unique" }
         }
         let rels = relation_errors(repo.docs, fields, validated, "")
         if rels.len() > 0 {
+            publish_validation_failed(target, rels.len())
             fail CmsError.Validation { errors: rels }
         }
         let status: DocStatus = match options.status {
@@ -1218,6 +1293,8 @@ pub fn MemoryRepository.update_global(mut repo: MemoryRepository, slug: str, pat
             pending_data: .None,
         }
         repo.globals.push(doc.clone())
+        publish_document("created", doc, now_ms)
+        publish_transition(.Draft, doc, now_ms)
         return repo.view_document(slug, doc, options.locale)
     }
     let idx = match idx_op {
@@ -1229,13 +1306,14 @@ pub fn MemoryRepository.update_global(mut repo: MemoryRepository, slug: str, pat
         .None => fail CmsError.NotFound { message: "global \"$slug\" not found" }
     }
     let merged = if options.replace { patch.clone() } else { merge_values(current.data, patch) }
-    let validated = run_validation(fields, merged, repo.config)?
+    let validated = run_validation(fields, merged, repo.config, target)?
     let conflict = unique_conflict(repo.config, repo.globals, slug, .Some(slug.clone()), fields, validated)
     if conflict is .Some(name) {
         fail CmsError.Conflict { message: "\"${name}\" must be unique" }
     }
     let rels = relation_errors(repo.docs, fields, validated, "")
     if rels.len() > 0 {
+        publish_validation_failed(target, rels.len())
         fail CmsError.Validation { errors: rels }
     }
     let status: DocStatus = match options.status {
@@ -1264,11 +1342,14 @@ pub fn MemoryRepository.update_global(mut repo: MemoryRepository, slug: str, pat
         pending_data: .None,
     }
     let _ = try { repo.globals.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    publish_document("updated", stored, now_ms)
+    publish_transition(current.status, stored, now_ms)
     let response = Document { data: validated, ..stored }
     repo.view_document(slug, response, options.locale)
 }
 
-pub fn MemoryRepository.publish_global(mut repo: MemoryRepository, slug: str, now_ms: u64) -> Document fails { CmsError } {
+pub fn MemoryRepository.publish_global(mut repo: MemoryRepository, slug: str, now_ms: u64) -> Document needs { artery.diagnostics.Events } fails { CmsError } {
+    let target = write_target(slug, slug, "publish", now_ms)
     let glob = require_global(repo, slug)?
     let fields = glob.fields.clone()
     let idx = match doc_index(repo.globals, slug, slug) {
@@ -1279,13 +1360,14 @@ pub fn MemoryRepository.publish_global(mut repo: MemoryRepository, slug: str, no
         .Some(d) => d,
         .None => fail CmsError.NotFound { message: "global \"$slug\" not found" }
     }
-    let validated = run_validation(fields, current.data, repo.config)?
+    let validated = run_validation(fields, current.data, repo.config, target)?
     let conflict = unique_conflict(repo.config, repo.globals, slug, .Some(slug.clone()), fields, validated)
     if conflict is .Some(name) {
         fail CmsError.Conflict { message: "\"${name}\" must be unique" }
     }
     let rels = relation_errors(repo.docs, fields, validated, "")
     if rels.len() > 0 {
+        publish_validation_failed(target, rels.len())
         fail CmsError.Validation { errors: rels }
     }
     let version = repo.record_version(slug, slug, .Published, validated.clone(), false, .None, now_ms)
@@ -1302,6 +1384,7 @@ pub fn MemoryRepository.publish_global(mut repo: MemoryRepository, slug: str, no
         pending_data: .None,
     }
     let _ = try { repo.globals.replace(idx, stored.clone())? } catch { std.NotFound { .. } => current }
+    publish_document("published", stored, now_ms)
     repo.view_document(slug, stored, .None)
 }
 

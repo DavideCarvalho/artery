@@ -685,6 +685,14 @@ pub fn MemoryStore.exists(mut s: MemoryStore, id: str, now_ms: u64) -> bool {
     live
 }
 
+/// `exists` without dropping anything.
+priv fn MemoryStore.has_live(s: MemoryStore, id: str, now_ms: u64) -> bool {
+    match s.entries.get_view(id) {
+        .Some(e) => !entry_expired(e, now_ms),
+        .None => false,
+    }
+}
+
 /// Number of stored entries (including not-yet-dropped expired ones).
 pub fn MemoryStore.len(s: MemoryStore) -> u64 {
     s.entries.len()
@@ -1236,25 +1244,47 @@ priv fn Session.build(m: SessionManager, id: str, id_from_cookie: Option<str>, r
     }
 }
 
+/// Publish a session event. Session ids are credentials, so no payload has one.
+priv fn SessionManager.emit(m: SessionManager, event: str, now_ms: Option<u64>) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("session", event, now_ms) { => [artery.diagnostics.text("cookie", m.config.cookie_name)] }
+}
+
+priv fn SessionManager.emit_read(m: SessionManager, event: str, readonly: bool, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("session", event, .Some(now_ms)) { => [
+        artery.diagnostics.text("cookie", m.config.cookie_name),
+        artery.diagnostics.flag("readonly", readonly),
+    ] }
+}
+
+priv fn SessionManager.emit_destroyed(m: SessionManager, reason: str, now_ms: Option<u64>) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("session", "destroyed", now_ms) { => [
+        artery.diagnostics.text("cookie", m.config.cookie_name),
+        artery.diagnostics.text("reason", reason),
+    ] }
+}
+
 /// Create a fresh, empty, initiated session with a generated id.
-pub fn SessionManager.create(mut m: SessionManager, now_ms: u64) -> Session {
+pub fn SessionManager.create(mut m: SessionManager, now_ms: u64) -> Session needs { artery.diagnostics.Events } {
     let id = m.next_id()
     m.create_with_id(id, now_ms)
 }
 
 /// Create a fresh, empty, initiated session with a chosen id.
-pub fn SessionManager.create_with_id(mut m: SessionManager, id: str, now_ms: u64) -> Session {
+pub fn SessionManager.create_with_id(mut m: SessionManager, id: str, now_ms: u64) -> Session needs { artery.diagnostics.Events } {
     let expires_at = expiry_after(m.config.ttl_ms, now_ms)
+    m.emit("created", .Some(now_ms))
     Session.build(m, id, .None, false, ValuesStore.new(), ValuesStore.new(), expires_at)
 }
 
 /// Load a stored session. Returns `None` when missing or expired at `now_ms`.
 /// Flash data in `__flash__` is read and pulled out (aging it into the current
 /// request's flash messages store), so it is readable now but gone next request.
-pub fn SessionManager.load(mut m: SessionManager, id: str, now_ms: u64) -> Option<Session> {
+pub fn SessionManager.load(mut m: SessionManager, id: str, now_ms: u64) -> Option<Session> needs { artery.diagnostics.Events } {
     let .Some(record) = m.store.read(id, now_ms) else {
+        m.emit_read("invalid", false, now_ms)
         return .None
     }
+    m.emit_read("loaded", false, now_ms)
     let expires_at = record.expires_at
     let values = ValuesStore.from_map(record.data)
     let flash = extract_flash(mut values, m.config.flash_key, false)
@@ -1263,10 +1293,12 @@ pub fn SessionManager.load(mut m: SessionManager, id: str, now_ms: u64) -> Optio
 
 /// Load a stored session in readonly mode: flash data is visible but not pulled
 /// and commit is a no-op.
-pub fn SessionManager.load_readonly(mut m: SessionManager, id: str, now_ms: u64) -> Option<Session> {
+pub fn SessionManager.load_readonly(mut m: SessionManager, id: str, now_ms: u64) -> Option<Session> needs { artery.diagnostics.Events } {
     let .Some(record) = m.store.read(id, now_ms) else {
+        m.emit_read("invalid", true, now_ms)
         return .None
     }
+    m.emit_read("loaded", true, now_ms)
     let expires_at = record.expires_at
     let values = ValuesStore.from_map(record.data)
     let flash = extract_flash(mut values, m.config.flash_key, true)
@@ -1275,11 +1307,12 @@ pub fn SessionManager.load_readonly(mut m: SessionManager, id: str, now_ms: u64)
 
 /// Load `id`, or return a fresh empty session that keeps `id` as its cookie id
 /// (so it is not `fresh`, matching Session's constructor).
-pub fn SessionManager.load_or_create(mut m: SessionManager, id: str, now_ms: u64) -> Session {
+pub fn SessionManager.load_or_create(mut m: SessionManager, id: str, now_ms: u64) -> Session needs { artery.diagnostics.Events } {
     match m.load(id, now_ms) {
         .Some(session) => session,
         .None => {
             let expires_at = expiry_after(m.config.ttl_ms, now_ms)
+            m.emit("created", .Some(now_ms))
             Session.build(m, id, .Some(id.clone()), false, ValuesStore.new(), ValuesStore.new(), expires_at)
         },
     }
@@ -1288,16 +1321,22 @@ pub fn SessionManager.load_or_create(mut m: SessionManager, id: str, now_ms: u64
 /// Commit `session` and apply the result to the store: write, migrate (destroy
 /// old id + write new id), touch (extend expiry), discard (destroy old id), or
 /// nothing. Returns the commit description.
-pub fn SessionManager.save(mut m: SessionManager, mut s: Session, now_ms: u64) -> SessionCommit {
+pub fn SessionManager.save(mut m: SessionManager, mut s: Session, now_ms: u64) -> SessionCommit needs { artery.diagnostics.Events } {
     let commit = s.commit(now_ms)
     match commit.action {
         .None => {}
         .Discarded => {
+            let stored = false
             if commit.previous_id is .Some(previous) {
+                stored = m.store.has_live(previous, now_ms)
                 m.store.destroy(previous)
             }
             if s.force_destroy {
+                stored = m.store.has_live(s.id, now_ms) || stored
                 m.store.destroy(s.id)
+            }
+            if stored {
+                m.emit_destroyed(if s.force_destroy { "discarded" } else { "empty" }, .Some(now_ms))
             }
         }
         .Touched => {
@@ -1308,10 +1347,15 @@ pub fn SessionManager.save(mut m: SessionManager, mut s: Session, now_ms: u64) -
             m.store.write(commit.id.clone(), SessionRecord { data: commit.data.clone(), expires_at: commit.expires_at })
         }
         .Migrated => {
+            // Saving the same regenerated session again does not rotate it again.
+            let rotated = !m.store.has_live(commit.id, now_ms)
             if commit.previous_id is .Some(previous) {
                 m.store.destroy(previous)
             }
             m.store.write(commit.id.clone(), SessionRecord { data: commit.data.clone(), expires_at: commit.expires_at })
+            if rotated {
+                m.emit("rotated", .Some(now_ms))
+            }
         }
     }
     commit
@@ -1337,7 +1381,10 @@ pub fn SessionManager.touch(mut m: SessionManager, id: str, now_ms: u64) -> bool
 }
 
 /// Destroy a session by id (also drops its tag).
-pub fn SessionManager.destroy(mut m: SessionManager, id: str) {
+pub fn SessionManager.destroy(mut m: SessionManager, id: str) needs { artery.diagnostics.Events } {
+    if m.store.entries.contains(id) {
+        m.emit_destroyed("destroy", .None)
+    }
     m.store.destroy(id)
 }
 

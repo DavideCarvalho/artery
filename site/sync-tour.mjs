@@ -1,0 +1,45 @@
+#!/usr/bin/env node
+// Runs examples/tour and stores its code and the events it published in
+// content/tour.json, so the landing page only shows code that ran.
+// Usage: node site/sync-tour.mjs   (needs the Blood toolchain and Clang)
+import { execFileSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const site = dirname(fileURLToPath(import.meta.url))
+const repo = resolve(site, '..')
+const source = readFileSync(join(repo, 'examples/tour/tour.blood'), 'utf8')
+
+function dedent(text) {
+  const lines = text.replace(/^\n+|\s+$/g, '').split('\n')
+  const indent = Math.min(...lines.filter((l) => l.trim()).map((l) => l.match(/^ */)[0].length))
+  return lines.map((l) => l.slice(indent)).join('\n')
+}
+
+// Code between `// tour:begin <name>` and `// tour:end`.
+const blocks = new Map()
+for (const m of source.matchAll(/^ *\/\/ tour:begin (.+)\n([\s\S]*?)^ *\/\/ tour:end/gm)) blocks.set(m[1].trim(), dedent(m[2]))
+
+const output = execFileSync('blood', ['run', 'artery.examples.tour.main'], { cwd: repo, encoding: 'utf8' })
+
+// A payload is encoded as {"Text":{"0":value}}.
+const plain = (payload) => Object.values(Object.values(payload)[0])[0]
+const events = new Map()
+let stop = null
+for (const line of output.split('\n')) {
+  if (line.startsWith('# ')) events.set((stop = line.slice(2)), [])
+  else if (line.trim()) {
+    const e = JSON.parse(line)
+    events.get(stop).push({ ts: e.ts, lib: e.lib, event: e.event, fields: plain(e.payload).map((f) => [f.key, plain(f.value)]) })
+  }
+}
+
+const stops = [...events].map(([title, list]) => {
+  if (!blocks.has(title)) throw new Error(`examples/tour has no code block named ${title}`)
+  if (!list.length) throw new Error(`${title} published nothing`)
+  const id = title.toLowerCase().replace(/[^a-z]+/g, '-')
+  return { id, title, module: list[0].lib, code: blocks.get(title), events: list }
+})
+writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, reader: blocks.get('reader') }, null, 2) + '\n')
+console.log(`tour: ${stops.map((s) => `${s.title} (${s.events.length})`).join(', ')}`)

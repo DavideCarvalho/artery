@@ -3664,15 +3664,87 @@ fn minimal_error_response(code: u16, text: str) -> HttpResponse {
     HttpResponse.new().status(code).text(text)
 }
 
+// Names (never values) of the captured params, comma separated. A path value can
+// be a credential, for example a password reset token.
+fn param_names(params: Params) -> str {
+    let names = params.values.keys()
+    for name in params.wildcards.keys_view() {
+        names.push(name.clone())
+    }
+    std.text.join(names, ",")
+}
+
+fn emit_matched(method: str, matched: MatchedRoute) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("http", "matched", .None) { =>
+        let fields = [
+            artery.diagnostics.text("method", method),
+            artery.diagnostics.text("route", matched.route_key),
+            artery.diagnostics.text("params", param_names(matched.params)),
+        ]
+        if matched.route.name is .Some(name) {
+            fields.push(artery.diagnostics.text("name", name))
+        }
+        fields
+    }
+}
+
+fn emit_response(method: str, status: u64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("http", "response", .None) { => [artery.diagnostics.text("method", method), artery.diagnostics.uint("status", status)] }
+}
+
 // Run a request through matching, middleware (global, group, route order) and
 // the matched handler. Missing routes produce a minimal 404 response, method
 // mismatches a 405 response with an `Allow` header.
-pub fn Router.dispatch(r: Router, request: HttpRequest) -> DispatchResult {
+//
+// Handlers registered on routes are plain function pointers: they cannot use
+// services or state from the caller. Use `dispatch_with` for handlers that do.
+pub fn Router.dispatch(r: Router, request: HttpRequest) -> DispatchResult needs { artery.diagnostics.Events } {
+    r.dispatch_through(request) { route, ctx => call_handler(route, ctx) }
+}
+
+fn call_handler(route: Route, ctx: HttpContext) -> HttpResponse {
+    let handler = route.handler
+    handler(ctx).clone()
+}
+
+// Handler for routes answered by `Router.dispatch_with`. Under plain
+// `dispatch` it answers 501, since no code is attached to the route.
+pub fn by_name(_ctx: HttpContext) -> HttpResponse {
+    minimal_error_response(501, "Not Implemented")
+}
+
+// The name of the matched route, or "" when it has none.
+pub fn HttpContext.route_name(c: HttpContext) -> str {
+    match c.route {
+        .Some(info) => info.name.clone() ?? ""
+        .None => ""
+    }
+}
+
+// Like `dispatch`, but `handle` answers every matched route, usually with a
+// `match ctx.route_name()`. The closure can call anything the caller can:
+// modules that publish events, a cache, a lock manager. Matching, middleware,
+// 404 and 405 work as in `dispatch`.
+pub fn Router.dispatch_with(
+    r: Router,
+    request: HttpRequest,
+    handle: HttpContext -> HttpResponse,
+) -> DispatchResult needs { artery.diagnostics.Events } {
+    r.dispatch_through(request) { _, ctx => handle(ctx) }
+}
+
+fn Router.dispatch_through(
+    r: Router,
+    request: HttpRequest,
+    answer: (Route, HttpContext) -> HttpResponse,
+) -> DispatchResult needs { artery.diagnostics.Events } {
     let method = HttpRequest.method(request)
     let uri = request.parsed.path
     let decode = request.parsed.needs_param_decode
+    artery.diagnostics.emit("http", "request", .None) { => [artery.diagnostics.text("method", method)] }
     match Router.match(r, uri, method, decode) {
         .Matched(matched) => {
+            emit_matched(method, matched)
             let req = request.clone()
             req.params = matched.params.clone()
             let ctx = HttpContext.new(req)
@@ -3714,13 +3786,11 @@ pub fn Router.dispatch(r: Router, request: HttpRequest) -> DispatchResult {
                     out
                 }
                 .None => {
-                    let handler = matched.route.handler
-                    let raw: HttpResponse = handler(ctx)
-                    let owned: HttpResponse = raw.clone()
-                    owned
+                    answer(matched.route, ctx)
                 }
             }
             let status = response.status_code
+            emit_response(method, status.to_u64())
             DispatchResult {
                 response
                 status
@@ -3733,6 +3803,12 @@ pub fn Router.dispatch(r: Router, request: HttpRequest) -> DispatchResult {
         }
         .MethodNotAllowed { allowed } => {
             let allow = join_allowed(allowed)
+            artery.diagnostics.emit("http", "unmatched", .None) { => [
+                artery.diagnostics.text("method", method),
+                artery.diagnostics.uint("status", 405),
+                artery.diagnostics.text("allowed", allow),
+            ] }
+            emit_response(method, 405)
             let resp = HttpResponse.new()
                 .status(405)
                 .header("allow", allow)
@@ -3748,6 +3824,12 @@ pub fn Router.dispatch(r: Router, request: HttpRequest) -> DispatchResult {
             }
         }
         .NotFound => {
+            artery.diagnostics.emit("http", "unmatched", .None) { => [
+                artery.diagnostics.text("method", method),
+                artery.diagnostics.uint("status", 404),
+                artery.diagnostics.text("path", uri),
+            ] }
+            emit_response(method, 404)
             let resp = minimal_error_response(404, "Not Found")
             DispatchResult {
                 response: resp

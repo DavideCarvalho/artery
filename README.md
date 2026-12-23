@@ -1,16 +1,13 @@
 # Artery
 
 **Artery is the framework for [Blood](https://blood-lang.org).** Built in, not
-bolted on: 25 modules — cache, locks, rate limits, sessions, HTTP, feature
+bolted on: 26 modules — cache, locks, rate limits, sessions, HTTP, Inertia, feature
 flags, authorization, configuration, resilience, durable workflows, payments,
 media, CMS, collaboration, agents, Sail and the Telescope observability stack —
 all written natively in Blood and all sharing one event bus.
 
-> **Status.** The bus is implemented in `artery.diagnostics`. The other modules
-> have reserved channels but do not publish on them yet.
-
-Events are not an add-on package and not something you opt into. By design,
-every module emits an event for what it does on `artery:<module>:<event>` (and `:start` /
+Events are not an add-on package and not something you opt into. Every
+module emits an event for what it does on `artery:<module>:<event>` (and `:start` /
 `:end` / `:error` for spans), and **anyone who wants to can read them**:
 Diagnostics, Telescope, an audit log, a metrics exporter or a test double are
 all just `Handler`s on the same bus.
@@ -40,6 +37,7 @@ packages/
   artery-limiter/            artery.limiter             fixed-window rate limits
   artery-session/            artery.session             session store, flash, cookies
   artery-http/               artery.http                router, request/response, middleware
+  artery-inertia/            artery.inertia             Inertia.js pages, partial reloads, deferred props
   artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
   artery-encryption/         artery.encryption          AES-256-GCM / ChaCha20-Poly1305
   artery-context/            artery.context             request context, baggage, traceparent
@@ -60,6 +58,7 @@ packages/
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
   artery-agent/              artery.agent               tool registry, loop, governance
   artery-sail/               artery.sail                local envs, ports, compose
+examples/tour/               the code shown on the landing page
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
   sync-content.mjs           pulls module READMEs into the docs pages
@@ -88,36 +87,38 @@ If `/tmp` is under pressure, point the native linker's temp files elsewhere:
 
 Test counts are native-engine results verified per module in an isolated
 workspace (same package files, minimal `workspace.blood`). VM results are noted
-where the engine refuses host-effect tests (`host effects require native execution`).
+where the engine refuses host-effect tests (`host effects require native execution`),
+which includes every test that records events.
 
 | Module | Package | Tests (native) | VM | Lint | Deliberately left out (see README) |
 | --- | --- | --- | --- | --- | --- |
-| Lock | `artery.lock` | 10 | 10 | 0 | Redis/SQL drivers, IoC provider |
-| Cache | `artery.cache` | 39 | 0 (39 refused: `Shared`/`Mutex`) | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
-| Rate limiter | `artery.limiter` | 37 | 37 | 0 | Redis/SQL stores, HTTP middleware, IoC |
-| Session | `artery.session` | 47 | 47 | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
-| HTTP | `artery.http` | 35 | 35 | 0 | kernel/server runtime, body parsers/uploads, signed cookies, Lucid, IoC |
-| Hash | `artery.hash` | 27 | 5 (22 refused: host crypto) | 0 | bcrypt driver, argon2 v16 generation, IoC |
-| Encryption | `artery.encryption` | 16 | 3 (13 refused: host crypto) | 0 | CBC/AES-SIV, message builder expiry, IoC |
-| Context | `artery.context` | 35 | 33 (2 refused: `provide`) | 0 | IoC provider, config singleton, HTTP middleware |
-| Config | `artery.config` | 46 | 46 | 0 | HTTP routes/admin, vault resolvers, SQL stores |
-| Flags | `artery.flags` | 62 | 62 | 0 | stats module, storage/queues, HTTP/dashboard |
-| Authorization | `artery.authz` | 57 | 57 | 0 | HTTP middleware/admin, SQL/Redis stores, Cerbos transport |
-| Filter | `artery.filter` | 59 | 59 | 0 | Lucid/ORM integration, HTTP binding, UI |
-| Events & diagnostics | `artery.diagnostics` | 27 | 27 | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
-| Resilience | `artery.resilience` | 43 | 43 | 0 | Redis/SQL circuit stores, async cancellation, IoC |
-| Telescope | `artery.telescope` | 37 | 37 | 0 | HTTP/SSE server, watchers, non-memory stores, UI |
-| Telescope server | `artery.telescope.server` | 19 | 19 | 0 | network transports, SQL/Redis persistence, UI |
-| Durable workflows | `artery.durable` | 42 | 42 | 0 | external scheduler/queue drivers, IoC |
-| Crypto | `artery.crypto` | 51 | 51 | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
-| AuthKit | `artery.authkit` | 64 | 64 | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
-| Media | `artery.media` | 38 | 38 | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
-| Payments | `artery.payments` | 62 | 62 | 0 | vendor drivers (HTTP), persistence, IoC |
-| CMS | `artery.cms` | 39 | 39 | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
-| Collaboration | `artery.collaboration` | 45 | 45 | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
-| Agent | `artery.agent` | 73 | 73 | 0 | provider SDKs (network), HTTP routes, UI |
-| Sail | `artery.sail` | 26 | 26 | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| **Total** | **25 modules** | **1,036** | **960 + 76 refused** | **0** | |
+| Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
+| Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
+| Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
+| Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
+| HTTP | `artery.http` | 43 | 38, 5 refused | 0 | kernel/server runtime, body parsers/uploads, signed cookies, Lucid, IoC |
+| Inertia | `artery.inertia` | 27 | 26, 1 refused | 0 | SSR runtime, Vite, page types, browser helpers |
+| Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
+| Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
+| Context | `artery.context` | 39 | 33, 6 refused | 0 | IoC provider, config singleton, HTTP middleware |
+| Config | `artery.config` | 50 | 46, 4 refused | 0 | HTTP routes/admin, vault resolvers, SQL stores |
+| Flags | `artery.flags` | 65 | 62, 3 refused | 0 | stats module, storage/queues, HTTP/dashboard |
+| Authorization | `artery.authz` | 62 | 57, 5 refused | 0 | HTTP middleware/admin, SQL/Redis stores, Cerbos transport |
+| Filter | `artery.filter` | 63 | 59, 4 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
+| Events & diagnostics | `artery.diagnostics` | 32 | 28, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
+| Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
+| Telescope | `artery.telescope` | 41 | 37, 4 refused | 0 | HTTP/SSE server, watchers, non-memory stores, UI |
+| Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
+| Durable workflows | `artery.durable` | 48 | 42, 6 refused | 0 | external scheduler/queue drivers, IoC |
+| Crypto | `artery.crypto` | 55 | 51, 4 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
+| AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
+| Media | `artery.media` | 42 | 38, 4 refused | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
+| Payments | `artery.payments` | 70 | 62, 8 refused | 0 | vendor drivers (HTTP), persistence, IoC |
+| CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
+| Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
+| Agent | `artery.agent` | 77 | 73, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
+| Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
+| **Total** | **26 modules** | **1,173** | **991, 182 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
@@ -126,7 +127,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 25 built-in modules.
+is, the event bus, and a reference page for each of the 26 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md

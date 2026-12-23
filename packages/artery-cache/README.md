@@ -131,6 +131,26 @@ pub fn Manager.invalidate_tag(m: Manager, tag: str, now_ms: u64) -> u64
 pub fn Manager.prune(m: Manager, now_ms: u64) -> u64
 ```
 
+## Events
+
+Published through `artery.diagnostics.Events` (channel `artery:cache:<event>`). Functions that
+publish declare `needs { artery.diagnostics.Events }`; provide `Events.Silent` to ignore them.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `hit` | `get`, `get_bytes`, `mget`, `get_or_set` or `pull` found a live entry | `key` |
+| `miss` | the same reads found nothing, or an expired entry | `key` |
+| `set` | a value was stored | `key`, `ttl_ms` if it expires |
+| `forget` | a live key was removed by `delete`, `delete_many`, `pull`, `delete_by_tag`, `clear` or a TTL of 0 | `key` |
+| `evict` | an entry was dropped to fit `max_items`, or found expired | `key`, `reason` (`capacity` or `expired`) |
+
+`key` is the physical key (`<prefix>:<key>`); values are never published, and keys should not
+be built from secrets. Bulk operations publish one event per key. Events go out after the
+store lock is released, so a subscriber may use the cache. `has` and `missing` are not reads:
+they publish only `evict`, when they drop an expired entry. `clear` takes no clock, so it
+publishes `forget` for expired entries too, without a timestamp. `get` on bytes that are not
+UTF-8 is still a `hit`, although it returns `None`.
+
 ## Behaviour notes
 
 - **Time is explicit.** Every time-dependent operation takes `now_ms: u64`;
@@ -226,7 +246,7 @@ text or raw bytes only.
 - **Cache orchestration:** bus, cross-instance invalidation, grace periods,
   stale-while-revalidate, soft/hard factory timeouts, factory locks and
   stampede protection, two-tier get/set handlers, async operations/promises,
-  `getOrSetForever`, `disconnect`, `getRemainingTtl`, events/emitter, tracing
+  `getOrSetForever`, `disconnect`, `getRemainingTtl`, the BentoCache emitter (see "Events" for what is published), tracing
   channels, logging, circuit breakers, error classes other than `BadConfig`.
 - **AdonisJS integration:** IoC container provider, config helpers
   (`defineConfig`, `config/cache.ts`), commands, REPL bindings, Edge helpers,
@@ -241,7 +261,7 @@ From the workspace root with Blood on `PATH`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood test packages/artery-cache        # 39 tests, native
+blood test packages/artery-cache        # 43 tests, native
 blood check                             # ok
 blood lint packages/artery-cache        # 0 findings
 ```

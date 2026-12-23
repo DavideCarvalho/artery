@@ -225,6 +225,35 @@ priv fn finalize_metrics(mut metrics: RunMetrics, started_at_ms: u64, now_ms: u6
     metrics
 }
 
+fn failure_reason(err: AgentError) -> str {
+    match err {
+        .MaxStepsExceeded => "max_steps",
+        .BudgetExceeded => "budget",
+        .StructuredOutput => "structured_output",
+        .Model => "model",
+        _ => "error"
+    }
+}
+
+fn publish_tool_denied(tool: str, reason: str, run_id: str, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("agent", "tool_denied", .Some(now_ms)) { => [
+        artery.diagnostics.text("tool", tool),
+        artery.diagnostics.text("reason", reason),
+        artery.diagnostics.text("run_id", run_id),
+    ] }
+}
+
+fn publish_completed(run_id: str, metrics: RunMetrics, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("agent", "run_completed", .Some(now_ms)) { => [
+        artery.diagnostics.text("run_id", run_id),
+        artery.diagnostics.uint("steps", metrics.steps),
+        artery.diagnostics.uint("model_calls", metrics.model_calls),
+        artery.diagnostics.uint("tool_calls", metrics.tool_calls),
+        artery.diagnostics.uint("input_tokens", metrics.input_tokens),
+        artery.diagnostics.uint("output_tokens", metrics.output_tokens),
+    ] }
+}
+
 /// Run a deterministic agent loop until the model produces a final answer, an action parks on
 /// confirmation, or a budget is exhausted.
 ///
@@ -240,7 +269,37 @@ pub fn run_agent<M: ModelProvider>(
     config: LoopConfig,
     policy: Policy,
     now_ms: u64,
-) -> AgentRunResult fails { AgentError } {
+) -> AgentRunResult needs { artery.diagnostics.Events } fails { AgentError } {
+    artery.diagnostics.emit("agent", "run_started", .Some(now_ms)) { => [
+        artery.diagnostics.text("run_id", config.run_id),
+        artery.diagnostics.text("actor_id", config.actor_id),
+        artery.diagnostics.uint("max_steps", policy.budgets.max_steps),
+        artery.diagnostics.uint("max_tool_calls", policy.budgets.max_tool_calls),
+        artery.diagnostics.uint("max_tokens", policy.budgets.max_tokens),
+    ] }
+    try {
+        run_steps(mut model, registry, exec, mut proposals, user_text, config, policy, now_ms)?
+    } catch {
+        e => {
+            artery.diagnostics.emit("agent", "run_failed", .Some(now_ms)) { => [
+                artery.diagnostics.text("run_id", config.run_id),
+                artery.diagnostics.text("reason", failure_reason(e)),
+            ] }
+            fail e
+        }
+    }
+}
+
+fn run_steps<M: ModelProvider>(
+    mut model: M,
+    registry: ToolRegistry,
+    exec: (ToolRequest) -> Result<str, str>,
+    mut proposals: ProposalBook,
+    user_text: str,
+    config: LoopConfig,
+    policy: Policy,
+    now_ms: u64,
+) -> AgentRunResult needs { artery.diagnostics.Events } fails { AgentError } {
     let metrics = RunMetrics {
         steps: 0,
         model_calls: 0,
@@ -277,6 +336,7 @@ pub fn run_agent<M: ModelProvider>(
             match config.structured_output.clone() {
                 .None => {
                     messages.push(Message.assistant(answer))
+                    publish_completed(config.run_id, metrics, now_ms)
                     return AgentRunResult {
                         status: .Completed,
                         text: answer,
@@ -355,6 +415,7 @@ pub fn run_agent<M: ModelProvider>(
                         tool_calls: .Some([call]),
                         tool_results: .Some([result]),
                     })
+                    publish_completed(config.run_id, metrics, now_ms)
                     return AgentRunResult {
                         status: .Completed,
                         text: answer,
@@ -376,6 +437,7 @@ pub fn run_agent<M: ModelProvider>(
         for index in 0..calls.len() {
             let call = calls[index].clone()
             if awaiting.is_some() {
+                publish_tool_denied(call.name, "awaiting_approval", config.run_id, now_ms)
                 metrics.tool_calls += 1
                 metrics.tool_errors += 1
                 results.push(ToolResult {
@@ -391,6 +453,7 @@ pub fn run_agent<M: ModelProvider>(
             if policy.budgets.max_tool_calls > 0
                 && metrics.tool_calls >= policy.budgets.max_tool_calls
             {
+                publish_tool_denied(call.name, "budget", config.run_id, now_ms)
                 fail AgentError.BudgetExceeded
             }
             metrics.tool_calls += 1
@@ -415,6 +478,7 @@ pub fn run_agent<M: ModelProvider>(
                         continue
                     }
                     if !policy.allows_tool(def, config.actor_roles) {
+                        publish_tool_denied(call.name, "policy", config.run_id, now_ms)
                         metrics.denied_calls += 1
                         metrics.tool_errors += 1
                         results.push(ToolResult {
@@ -466,7 +530,8 @@ pub fn run_agent<M: ModelProvider>(
                         }
                         continue
                     }
-                    match registry.call(call.name, call.arguments, exec) {
+                    let origin = CallOrigin { now_ms: .Some(now_ms), key: "run_id", id: config.run_id.clone() }
+                    match registry.call_from(call.name, call.arguments, exec, origin) {
                         .Ok(output) => {
                             results.push(ToolResult {
                                 tool_call_id: call.id.clone(),

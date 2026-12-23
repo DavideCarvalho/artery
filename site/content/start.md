@@ -1,7 +1,7 @@
 # Getting started
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
-25 modules built in — cache, locks, rate limits, sessions, HTTP, feature flags,
+26 modules built in — cache, locks, rate limits, sessions, HTTP, feature flags,
 authorization, durable workflows, payments, media, CMS, collaboration, agents
 and more — all written in Blood and all sharing one event bus where every action
 emits an event anyone can read.
@@ -44,7 +44,8 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   25 packages in total
+  ...                   26 packages in total
+examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies
 PORTING.md            Blood 0.0.19 rules and pitfalls used while building Artery
 ```

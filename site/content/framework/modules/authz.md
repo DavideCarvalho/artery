@@ -229,6 +229,22 @@ pub fn AuthzService.revoke_subject_permission(mut s, user: SubjectRef, permissio
 pub fn AuthzService.revoke_permission_from_subject(mut s, user: SubjectRef, permission: str) // alias
 ```
 
+## Events
+
+The checks, mutations and cache drops below need `artery.diagnostics.Events`.
+Events are published under `authz`:
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `decided` | `check` (so also `can`, `cannot`, `authorize`) or `authorize_roles` reached a verdict | `permission` or `roles`, `allowed`, `reason`, `source`, `tenant`, `subject_kind`, `subject_id` |
+| `denied` | `authorize` failed with `Forbidden`, or `authorize_roles` returned `Denied`; follows `decided` | same as `decided` |
+| `cache_hit` | One of those decisions read the built-in cache and never went to the store; precedes `decided` | `permission` or `roles`, `tenant`, `reads` |
+| `cache_invalidated` | `PermissionCache.clear` or `invalidate` dropped at least one entry, directly or through a service mutation | `scope` (`all` or `subject`), `entries`; for `subject` also `subject_kind`, `subject_id`, `tenant` |
+
+The subject fields are absent for anonymous callers. Claims, the `resource`
+string and provider messages are never published. `has_role`, `has_any_role`
+and the `effective_*` readers are queries and publish nothing.
+
 ## Behaviour
 
 - Decision precedence mirrors the TS gate:
@@ -294,7 +310,7 @@ pub fn AuthzService.revoke_permission_from_subject(mut s, user: SubjectRef, perm
 
 ## Tests
 
-57 tests across `matcher_tests.blood` (9), `store_tests.blood` (14),
+62 tests across `events_tests.blood` (5), `matcher_tests.blood` (9), `store_tests.blood` (14),
 `service_tests.blood` (27) and `provider_tests.blood` (7), covering the matcher
 matrix and wildcards, store CRUD/tenant/source/isolation, direct vs role
 grants, `role_grants`, super-admin, revoke, effective roles/permissions,
@@ -310,4 +326,4 @@ blood lint packages/artery-authz
 
 ## Module layout
 
-Package `artery-authz` (implementation in `cache.blood`, `matcher.blood`, `provider.blood`, `service.blood`, `store.blood`, `types.blood`; tests in `matcher_tests.blood`, `provider_tests.blood`, `service_tests.blood`, `store_tests.blood`).
+Package `artery-authz` (implementation in `cache.blood`, `matcher.blood`, `provider.blood`, `service.blood`, `store.blood`, `types.blood`; tests in `events_tests.blood`, `matcher_tests.blood`, `provider_tests.blood`, `service_tests.blood`, `store_tests.blood`).

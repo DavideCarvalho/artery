@@ -257,6 +257,25 @@ scan_with(rules: Vec<GuardrailRule>, ctx: ScanContext, segments: Vec<Segment>, m
   issues carry a `$.path` and a human message; arguments must parse as JSON
   before validation.
 
+## Events
+
+Published through `artery.diagnostics.Events` under the module name `agent`. Functions that emit
+declare `needs { artery.diagnostics.Events }`; `Events.Silent` drops everything.
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `run_started` | `run_agent` was called. | `run_id`, `actor_id`, `max_steps`, `max_tool_calls`, `max_tokens` |
+| `tool_called` | A call passed validation and the callback ran, from a run, a proposal or the registry. | `tool`, `ok`, then `run_id` or `proposal_id` (none for a direct registry call) |
+| `tool_denied` | A call was blocked: `policy`, `budget`, `awaiting_approval` (skipped behind a parked action) or `not_approved` (executing an unapproved proposal). | `tool`, `reason`, then `run_id` or `proposal_id` |
+| `proposal_pending` | `ProposalBook.create` parked an action. | `proposal_id`, `tool`, `actor_id`, `expires_at_ms` |
+| `proposal_decided` | `approve` or `reject` succeeded. | `proposal_id`, `tool`, `decision`, `decided_by` |
+| `run_completed` | The run produced a final answer. | `run_id`, `steps`, `model_calls`, `tool_calls`, `input_tokens`, `output_tokens` |
+| `run_failed` | `run_agent` failed. | `run_id`, `reason` (`max_steps`, `budget`, `structured_output`, `model`, `error`) |
+
+Prompts, answers, tool arguments, results, tool errors and rejection reasons are never published.
+A run that pauses for confirmation ends with `proposal_pending`, not `run_completed`. Calls to
+unknown or disabled tools and calls with invalid arguments publish nothing.
+
 ## Deliberately left out
 
 **Ported**: message/tool types and JSON round-tripping, schema validation, tool
@@ -269,8 +288,8 @@ redaction, overlap resolution, rule scanning).
 
 **Omitted** (out of scope for this pure core): real LLM provider clients, MCP,
 async/streaming/SSE transports, durable checkpointing, authz middleware
-integration, dashboard/React UI, AdonisJS IoC provider, Telescope/diagnostics
-emission, Lucid/Redis storage drivers, custom/async detector registries, FFI
+integration, dashboard/React UI, AdonisJS IoC provider, Telescope,
+Lucid/Redis storage drivers, custom/async detector registries, FFI
 and external packages.
 
 ## Tests
@@ -280,9 +299,9 @@ blood test packages/artery-agent
 blood test --engine vm packages/artery-agent
 ```
 
-The suite is pure (no `dbg`, no host services) and currently has 73 tests passing
-on both native and VM engines.
+The suite has 77 tests on the native engine. The 4 in `events_tests.blood` record events, which
+the VM engine refuses; the other 73 pass on both engines.
 
 ## Module layout
 
-Package `artery-agent` (implementation in `governance.blood`, `guardrails.blood`, `history.blood`, `registry.blood`, `runner.blood`, `schema.blood`, `structured.blood`, `types.blood`; tests in `governance_tests.blood`, `guardrails_tests.blood`, `history_tests.blood`, `registry_tests.blood`, `runner_tests.blood`, `schema_tests.blood`, `structured_tests.blood`, `types_tests.blood`).
+Package `artery-agent` (implementation in `governance.blood`, `guardrails.blood`, `history.blood`, `registry.blood`, `runner.blood`, `schema.blood`, `structured.blood`, `types.blood`; tests in `events_tests.blood`, `governance_tests.blood`, `guardrails_tests.blood`, `history_tests.blood`, `registry_tests.blood`, `runner_tests.blood`, `schema_tests.blood`, `structured_tests.blood`, `types_tests.blood`).

@@ -61,10 +61,10 @@ pub fn ArgonVariant.parse(id: str) -> Option<ArgonVariant>
 pub fn ArgonConfig.default() -> ArgonConfig
 pub fn ArgonHasher.new(config: ArgonConfig) -> ArgonHasher fails { HashError }
 pub fn ArgonHasher.default() -> ArgonHasher
-pub fn ArgonHasher.make(h: ArgonHasher, password: str, salt: [u8]) -> str fails { HashError }
-pub fn ArgonHasher.make_random(h: ArgonHasher, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno }
-pub fn ArgonHasher.verify(h: ArgonHasher, text: str, password: str) -> bool
-pub fn ArgonHasher.needs_rehash(h: ArgonHasher, text: str) -> bool
+pub fn ArgonHasher.make(h: ArgonHasher, password: str, salt: [u8]) -> str needs { artery.diagnostics.Events } fails { HashError }
+pub fn ArgonHasher.make_random(h: ArgonHasher, password: str) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { HashError, std.os.Errno }
+pub fn ArgonHasher.verify(h: ArgonHasher, text: str, password: str) -> bool needs { artery.diagnostics.Events }
+pub fn ArgonHasher.needs_rehash(h: ArgonHasher, text: str) -> bool needs { artery.diagnostics.Events }
 pub fn ArgonHasher.is_valid(h: ArgonHasher, text: str) -> bool
 pub fn ArgonHasher.is_valid_hash(h: ArgonHasher, text: str) -> bool
 
@@ -73,27 +73,27 @@ pub fn scrypt_derive(password: [u8], salt: [u8], n: u64, r: u64, p: u64, dk_len:
 pub fn ScryptConfig.default() -> ScryptConfig
 pub fn ScryptHasher.new(config: ScryptConfig) -> ScryptHasher fails { HashError }
 pub fn ScryptHasher.default() -> ScryptHasher
-pub fn ScryptHasher.make(h: ScryptHasher, password: str, salt: [u8]) -> str fails { HashError }
-pub fn ScryptHasher.make_random(h: ScryptHasher, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno }
-pub fn ScryptHasher.verify(h: ScryptHasher, text: str, password: str) -> bool
-pub fn ScryptHasher.needs_rehash(h: ScryptHasher, text: str) -> bool
+pub fn ScryptHasher.make(h: ScryptHasher, password: str, salt: [u8]) -> str needs { artery.diagnostics.Events } fails { HashError }
+pub fn ScryptHasher.make_random(h: ScryptHasher, password: str) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { HashError, std.os.Errno }
+pub fn ScryptHasher.verify(h: ScryptHasher, text: str, password: str) -> bool needs { artery.diagnostics.Events }
+pub fn ScryptHasher.needs_rehash(h: ScryptHasher, text: str) -> bool needs { artery.diagnostics.Events }
 pub fn ScryptHasher.is_valid(h: ScryptHasher, text: str) -> bool
 pub fn ScryptHasher.is_valid_hash(h: ScryptHasher, text: str) -> bool
 
 // Fake + union
 pub fn FakeHasher.new() -> FakeHasher
-pub fn FakeHasher.make(h: FakeHasher, password: str, salt: [u8]) -> str
-pub fn FakeHasher.make_random(h: FakeHasher, password: str) -> str
-pub fn FakeHasher.verify(h: FakeHasher, text: str, password: str) -> bool
+pub fn FakeHasher.make(h: FakeHasher, password: str, salt: [u8]) -> str needs { artery.diagnostics.Events }
+pub fn FakeHasher.make_random(h: FakeHasher, password: str) -> str needs { artery.diagnostics.Events }
+pub fn FakeHasher.verify(h: FakeHasher, text: str, password: str) -> bool needs { artery.diagnostics.Events }
 pub fn FakeHasher.needs_rehash(h: FakeHasher, text: str) -> bool
 pub fn FakeHasher.is_valid(h: FakeHasher, text: str) -> bool
 pub fn Hasher.fake() -> Hasher
 pub fn Hasher.argon2(config: ArgonConfig) -> Hasher fails { HashError }
 pub fn Hasher.scrypt(config: ScryptConfig) -> Hasher fails { HashError }
-pub fn Hasher.make(h: Hasher, password: str, salt: [u8]) -> str fails { HashError }
-pub fn Hasher.make_random(h: Hasher, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno }
-pub fn Hasher.verify(h: Hasher, text: str, password: str) -> bool
-pub fn Hasher.needs_rehash(h: Hasher, text: str) -> bool
+pub fn Hasher.make(h: Hasher, password: str, salt: [u8]) -> str needs { artery.diagnostics.Events } fails { HashError }
+pub fn Hasher.make_random(h: Hasher, password: str) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { HashError, std.os.Errno }
+pub fn Hasher.verify(h: Hasher, text: str, password: str) -> bool needs { artery.diagnostics.Events }
+pub fn Hasher.needs_rehash(h: Hasher, text: str) -> bool needs { artery.diagnostics.Events }
 pub fn Hasher.is_valid(h: Hasher, text: str) -> bool
 pub fn Hasher.is_valid_hash(h: Hasher, text: str) -> bool
 
@@ -102,11 +102,11 @@ pub fn Hash.new(hasher: Hasher) -> Hash
 pub fn Hash.hasher(h: Hash) -> Hasher
 pub fn Hash.is_valid(h: Hash, text: str) -> bool
 pub fn Hash.is_valid_hash(h: Hash, text: str) -> bool
-pub fn Hash.make(h: Hash, password: str, salt: [u8]) -> str fails { HashError }
-pub fn Hash.make_random(h: Hash, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno }
-pub fn Hash.verify(h: Hash, text: str, password: str) -> bool
-pub fn Hash.needs_rehash(h: Hash, text: str) -> bool
-pub fn Hash.verify_and_rehash(h: Hash, text: str, password: str, salt: [u8]) -> VerifyResult fails { HashError }
+pub fn Hash.make(h: Hash, password: str, salt: [u8]) -> str needs { artery.diagnostics.Events } fails { HashError }
+pub fn Hash.make_random(h: Hash, password: str) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { HashError, std.os.Errno }
+pub fn Hash.verify(h: Hash, text: str, password: str) -> bool needs { artery.diagnostics.Events }
+pub fn Hash.needs_rehash(h: Hash, text: str) -> bool needs { artery.diagnostics.Events }
+pub fn Hash.verify_and_rehash(h: Hash, text: str, password: str, salt: [u8]) -> VerifyResult needs { artery.diagnostics.Events } fails { HashError }
 
 // Manager
 pub fn HashManager.new() -> HashManager
@@ -119,11 +119,11 @@ pub fn HashManager.default_name(m: HashManager) -> Option<str>
 pub fn HashManager.has(m: HashManager, name: str) -> bool
 pub fn HashManager.use(m: HashManager, name: Option<str>) -> Hash fails { HashError }
 pub fn HashManager.is_valid(m: HashManager, text: str) -> bool fails { HashError }
-pub fn HashManager.make(m: HashManager, password: str, salt: [u8]) -> str fails { HashError }
-pub fn HashManager.make_random(m: HashManager, password: str) -> str needs { std.sys.Random } fails { HashError, std.os.Errno }
-pub fn HashManager.verify(m: HashManager, text: str, password: str) -> bool fails { HashError }
-pub fn HashManager.needs_rehash(m: HashManager, text: str) -> bool fails { HashError }
-pub fn HashManager.verify_and_rehash(m: HashManager, text: str, password: str, salt: [u8]) -> VerifyResult fails { HashError }
+pub fn HashManager.make(m: HashManager, password: str, salt: [u8]) -> str needs { artery.diagnostics.Events } fails { HashError }
+pub fn HashManager.make_random(m: HashManager, password: str) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { HashError, std.os.Errno }
+pub fn HashManager.verify(m: HashManager, text: str, password: str) -> bool needs { artery.diagnostics.Events } fails { HashError }
+pub fn HashManager.needs_rehash(m: HashManager, text: str) -> bool needs { artery.diagnostics.Events } fails { HashError }
+pub fn HashManager.verify_and_rehash(m: HashManager, text: str, password: str, salt: [u8]) -> VerifyResult needs { artery.diagnostics.Events } fails { HashError }
 ```
 
 ## Algorithms and parameters
@@ -177,10 +177,26 @@ pub fn HashManager.verify_and_rehash(m: HashManager, text: str, password: str, s
 - No Argon2 version-16 hash generation (only detection/verification policy).
 - No pepper/secret or associated-data configuration (Argon2 secret/AAD are
   always empty).
-- No asynchronous APIs, IoC container binding, `defineConfig`, Emitter events,
+- No asynchronous APIs, IoC container binding, `defineConfig`
   or Adonis service provider; configure drivers and the manager explicitly.
 - `FakeHasher` has no `fails` or `needs { std.sys.Random }` row because it can
   never fail and draws no randomness.
+
+## Events
+
+Published through `artery.diagnostics.Events` under the lib name `hash`. Functions
+that emit declare `needs { artery.diagnostics.Events }`; provide `Events.Silent`
+to drop them. No payload carries a password, salt, hash or PHC string.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `hashed` | `make` / `make_random` produced a hash (also the rehash in `verify_and_rehash`). | `algorithm` |
+| `verified` | `verify` finished. A malformed hash and a wrong password publish the same event. | `algorithm`, `valid` |
+| `rehash_needed` | `needs_rehash` returned `true` (also inside `verify_and_rehash`). | `algorithm` |
+
+`algorithm` is the configured driver (`argon2id`, `argon2i`, `argon2d`, `scrypt`,
+`fake`), not the one named in the stored hash. `scrypt_derive` and the PHC helpers
+publish nothing. These functions take no clock, so events carry no time.
 
 ## Tests
 
@@ -190,6 +206,6 @@ blood test --engine vm packages/artery-hash
 blood lint packages/artery-hash
 ```
 
-27 tests pass natively (0 refused). Under `--engine vm`, tests touching
+32 tests pass natively (0 refused). Under `--engine vm`, tests touching
 `std.crypto`, randomness or host effects are refused by the VM engine
 (`host effects require native execution`); the remaining pure tests pass.

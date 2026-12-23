@@ -1,0 +1,144 @@
+namespace artery.collaboration
+
+/// Every event recorded so far as `name key=value ...`, so a test pins the whole payload.
+fn event_lines() -> Vec<str> needs { artery.diagnostics.EventLog } {
+    let lines: Vec<str> = []
+    for ev in artery.diagnostics.EventLog.drain() {
+        assert ev.lib == "collaboration"
+        let line = ev.event.clone()
+        if ev.payload is .Map(fields) {
+            for field in fields {
+                let value: str = match field.value {
+                    .Text(text) => text.clone()
+                    .Uint(n) => "$n"
+                    .Int(n) => "$n"
+                    .Bool(b) => if b { "true" } else { "false" }
+                    _ => "?"
+                }
+                std.text.push(mut line, " ${field.key}=$value")
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+fn ev_generic_save<S: CollaborationStorage>(mut s: S, doc_name: str, state: str) -> StoredDocument fails { CollabError } {
+    s.save_document(doc_name, state, .None, 1)?
+}
+
+test "refused tokens publish one auth_denied with the reason" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let token = issue_token("ana", "docs/1", "s3cret", 1_000_000, 60)?
+        assert verify_token(token, "s3cret", "docs/1", 1_000_000).is_some()
+        assert event_lines().is_empty()
+        assert verify_token(token, "s3cret", "docs/2", 1_000_000).is_none()
+        assert verify_token(token, "other", "docs/1", 1_000_000).is_none()
+        assert verify_token(token, "s3cret", "docs/1", 9_000_000).is_none()
+        assert verify_token_with_scope(token, "s3cret", "docs/1", TokenScope.new("comment"), 1_000_000).is_none()
+        assert verify_token_with_scope("junk", "s3cret", "docs/1", TokenScope.new("comment"), 1_000_000).is_none()
+        assert event_lines() == [
+            "auth_denied document=docs/2 source=token reason=wrong_document",
+            "auth_denied document=docs/1 source=token reason=bad_signature",
+            "auth_denied document=docs/1 source=token reason=expired",
+            "auth_denied document=docs/1 source=token reason=missing_scope",
+            "auth_denied document=docs/1 source=token reason=malformed",
+        ]
+    }
+}
+
+test "refusing rules publish auth_denied and granting rules stay quiet" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let policy = AccessPolicy.new()
+        let ctx = ConnectionContext { user_id: "ana", user: .None }
+        assert policy.authorize(ctx, "docs/1") == Permission.none()
+        policy.add_rule(AccessRule.deny("docs/secret"))
+        policy.add_rule(AccessRule.allow("docs/void", Permission.none()))
+        policy.add_rule(AccessRule.allow("docs/:id", Permission.read_only()))
+        assert policy.authorize(ctx, "docs/secret") == Permission.none()
+        assert policy.authorize(ctx, "docs/void") == Permission.none()
+        assert policy.authorize(ctx, "docs/1").can_read
+        assert event_lines() == [
+            "auth_denied document=docs/1 source=rule reason=no_matching_rule user_id=ana",
+            "auth_denied document=docs/secret source=rule reason=rule_denied user_id=ana",
+            "auth_denied document=docs/void source=rule reason=no_permission user_id=ana",
+        ]
+    }
+}
+
+test "saves, conflicts and restores are published without the document state" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let s = InMemoryStorage.new()
+        let _ = s.save_document("docs/1", "secret text", .None, 10)?
+        let conflict = try { s.save_document("docs/1", "x", .Some(7), 20)?; false } catch { CollabError.RevisionConflict { .. } => true, _ => ? }
+        assert conflict
+        let invalid = try { s.save_document("/bad", "x", .None, 20)?; false } catch { CollabError.InvalidDocumentName => true, _ => ? }
+        assert invalid
+        assert event_lines() == [
+            "document_saved document=docs/1 revision=1 size=11",
+            "revision_conflict document=docs/1 expected=7 actual=1",
+        ]
+        let version = s.create_version("docs/1", .Some("ana"), .Some("v1"), 30)?
+        let _ = s.save_document("docs/1", "", .Some(1), 40)?
+        let _ = event_lines()
+        let restored = s.restore_version("docs/1", version.id, .Some("bia"), 50)?
+        assert restored.state == "secret text"
+        assert event_lines() == [
+            "document_saved document=docs/1 revision=3 size=11",
+            "version_restored document=docs/1 version_id=${version.id} revision=3 restored_by=bia",
+        ]
+        let missing = try { s.restore_version("docs/1", "nope", .None, 60)?; false } catch { CollabError.VersionNotFound => true, _ => ? }
+        assert missing
+        assert event_lines().is_empty()
+    }
+}
+
+test "code generic over the storage trait stays silent" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let s = InMemoryStorage.new()
+        assert ev_generic_save(mut s, "docs/1", "x")?.revision == 1
+        assert event_lines().is_empty()
+    }
+}
+
+test "a new comment thread is published without its text" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let s = CommentService.new()
+        let anchor = CommentAnchor.text_range(0, 4, "quoted words")
+        let created = s.create("docs/1", "text", anchor, "private remark", "ana", .Some("Ana"), 10)?
+        assert event_lines() == ["comment_created document=docs/1 comment_id=${created.id} space=text user_id=ana anchor=text-range"]
+        let _ = s.reply("docs/1", created.id, "bia", .None, "reply", 20)?
+        let empty = try { s.create("docs/1", "text", anchor, " ", "ana", .None, 10)?; false } catch { CollabError.EmptyBody => true, _ => ? }
+        assert empty
+        assert event_lines().is_empty()
+    }
+}
+
+test "presence publishes joins, refreshes, departures and timeouts" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let s = PresenceService.with_limits(100, 10)
+        let _ = s.join("docs/1", PresenceMember.new("c1", "ana", 0), 0)?
+        let _ = s.join("docs/1", PresenceMember.new("c1", "ana", 10), 10)?
+        assert s.heartbeat("docs/1", "c1", 20)
+        assert s.leave("docs/1", "c1")
+        assert !s.leave("docs/1", "c1")
+        assert event_lines() == [
+            "presence_joined document=docs/1 connection_id=c1 user_id=ana refreshed=false",
+            "presence_joined document=docs/1 connection_id=c1 user_id=ana refreshed=true",
+            "presence_expired document=docs/1 connection_id=c1 user_id=ana reason=left",
+        ]
+        for id in ["a", "b", "c"] {
+            let _ = s.join("docs/1", PresenceMember.new(id, "u", 0), 0)?
+        }
+        let _ = event_lines()
+        assert !s.touch("docs/1", "a", 500)
+        assert s.update_state("docs/1", "b", "{}", 500)?.is_none()
+        assert s.prune("docs/1", 500) == 1
+        assert s.prune("docs/1", 500) == 0
+        assert event_lines() == [
+            "presence_expired document=docs/1 connection_id=a user_id=u reason=expired",
+            "presence_expired document=docs/1 connection_id=b user_id=u reason=expired",
+            "presence_expired document=docs/1 connection_id=c user_id=u reason=expired",
+        ]
+    }
+}

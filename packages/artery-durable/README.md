@@ -4,7 +4,7 @@ A deterministic, in-process port of the core durable-workflow engine from
 [`@adonis-agora/durable`](../../../adonis/adonis-durable/packages/adonis/src)
 to Blood 0.0.19.
 
-The package is self-contained (only `std`) and synchronous. Time is never read
+The package is self-contained (only `std` and `artery.diagnostics`) and synchronous. Time is never read
 from a clock, timers never sleep, and no threads/IO are used: callers pass an
 explicit `now_ms: i64` to every time-dependent operation and drive progress with
 `tick(now_ms)` plus `run`/`resume`.
@@ -13,7 +13,7 @@ explicit `now_ms: i64` to every time-dependent operation and drive progress with
 
 - `package.blood` — package manifest (`artery.durable` `0.1.0`)
 - `durable.blood` — implementation (`namespace artery.durable`)
-- `durable_tests.blood` — 42 tests
+- `durable_tests.blood` — 48 tests
 - `README.md` — this file
 
 ## Source mapping
@@ -244,6 +244,29 @@ IoC provider, OpenTelemetry/Telescope/diagnostics bridges, event triggers and
 fan-out subscribers, child workflows/entities/webhooks, the ESLint plugin and
 Python/JS SDKs.
 
+## Events
+
+Published with lib `durable` through the `Events` service of `artery.diagnostics`.
+`Engine.start`, `start_with_key`, `run`, `resume`, `signal` and `cancel` declare
+`needs { artery.diagnostics.Events }`. The `Workflow` trait and `WorkflowCtx` do
+not: the engine publishes a turn's steps when the workflow body returns.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `run_started` | A run was created, or a turn resumed it | `run`, `workflow`, `resumed` |
+| `step_completed` | A step ran and its result was recorded (not on replay) | `run`, `workflow`, `step`, `attempt` |
+| `step_failed` | A step ran and failed | `run`, `workflow`, `step`, `attempt`, `will_retry` |
+| `run_waiting` | A run parked | `run`, `workflow`, `reason` (`signal`, `timer`, `retry`), `step`, `wake_at` (absent for signals) |
+| `signal_received` | A signal reached a run that was waiting for it | `run`, `workflow`, `signal` |
+| `run_completed` | A run finished | `run`, `workflow` |
+| `run_failed` | A run failed or was cancelled | `run`, `workflow`, `reason`, `cancelled` |
+
+Inputs, outputs, signal payloads and error messages are never published;
+`reason` on `run_failed` is the error variant. Reusing an idempotency key
+creates nothing and publishes nothing, and the first turn of a new run adds no
+second `run_started`. Buffered, duplicate and stale signals are not published.
+The history in `Engine.events` is unchanged.
+
 ## Tests
 
 From the workspace root:
@@ -256,7 +279,7 @@ blood check
 blood lint packages/artery-durable
 ```
 
-The suite has 42 tests covering store create/load/versioned save, CAS
+The suite has 48 tests covering store create/load/versioned save, CAS
 conflicts, idempotency keys, list/filter, delete/prune, JSON round-trip,
 duration parsing, backoff caps/jitter, linear workflows, replay memoization
 across suspensions, same-name steps, non-determinism, deterministic

@@ -10,7 +10,7 @@ stack-information core of Adonis Sail (`@adonisjs/sail`).
 - Blood package files:
   - `package.blood` — package `artery.sail` (`version: "0.1.0"`).
   - `sail.blood` — implementation (`namespace artery.sail`).
-  - `sail_tests.blood` — sibling tests (26 tests).
+  - `sail_tests.blood` — sibling tests (29 tests).
   - `README.md` — this file.
 
 ## What is ported
@@ -168,6 +168,24 @@ effects and are intentionally not implemented:
 
 Everything is in-memory and deterministic: file contents are passed in as
 strings and returned as strings.
+
+## Events
+
+Published with lib `sail` through the `Events` service of `artery.diagnostics`.
+`generate_compose_file`, `generate_app_compose_file`, `resolve_host_ports`,
+`resolve_host_ports_avoiding`, `allocate_free_port` and
+`resolve_port_from_files` declare `needs { artery.diagnostics.Events }`.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `compose_generated` | A compose file was generated | `services`, `app` (whether it has an app service) |
+| `port_resolved` | A host port was assigned | `port`, `preferred`, `collided`, `env_var` (absent for `allocate_free_port`) |
+
+Images, commands and environment values are never published. `collided` says the
+preferred port was in the occupied list; only `resolve_host_ports_avoiding` and
+`allocate_free_port` check one. `build_stack_info` describes a stack without
+assigning ports, so it publishes nothing. `config_merged` from the catalog is
+not published: nothing here merges environment files into the environment.
 
 ## Tests
 

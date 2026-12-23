@@ -212,6 +212,20 @@ references (only when `validate_ruleset_with_metrics` supplies the external list
 optional `options.metrics`); experiment control/confidence; and flag declarations against the
 flag's variants. Messages and paths follow the TS format.
 
+## Events
+
+`evaluate` and `evaluate_with` need `artery.diagnostics.Events`. Each call
+publishes exactly one event under `flags`:
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `evaluated` | A variant was served (including off variants) | `key`, `variant`, `reason`, `ruleset_version` |
+| `error` | The evaluation fell back to the code default | `key`, `code`, `message`, `ruleset_version` |
+
+Prerequisite flags resolved on the way publish nothing of their own. The served
+value, the targeting key and the context are never published. `changed` is not
+emitted: this package holds no ruleset store, so it never sees a rule change.
+
 ## Design choices
 
 - **`BUCKET_COUNT` is 10 000** (see above).
@@ -248,4 +262,4 @@ and serialize it/its results with plain `std.json` is included.
 
 ## Module layout
 
-Package `artery-flags` (implementation in `bucket.blood`, `evaluate.blood`, `regex.blood`, `ruleset.blood`, `validate.blood`, `value.blood`; tests in `bucket_tests.blood`, `evaluate_tests.blood`, `json_tests.blood`, `regex_tests.blood`, `validate_tests.blood`).
+Package `artery-flags` (implementation in `bucket.blood`, `evaluate.blood`, `regex.blood`, `ruleset.blood`, `validate.blood`, `value.blood`; tests in `bucket_tests.blood`, `evaluate_tests.blood`, `events_tests.blood`, `json_tests.blood`, `regex_tests.blood`, `validate_tests.blood`).

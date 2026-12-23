@@ -1,0 +1,164 @@
+namespace artery.payments
+
+/// Every event recorded so far as `name key=value ...`, so a test pins the whole payload.
+fn event_lines() -> Vec<str> needs { artery.diagnostics.EventLog } {
+    let lines: Vec<str> = []
+    for ev in artery.diagnostics.EventLog.drain() {
+        assert ev.lib == "payments"
+        let line = ev.event.clone()
+        if ev.payload is .Map(fields) {
+            for field in fields {
+                let value: str = match field.value {
+                    .Text(text) => text.clone()
+                    .Uint(n) => "$n"
+                    .Int(n) => "$n"
+                    .Bool(b) => if b { "true" } else { "false" }
+                    _ => "?"
+                }
+                std.text.push(mut line, " ${field.key}=$value")
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+const EV_NOW: u64 = 1_700_000_000_000u64
+
+fn ev_customer() -> CreateCustomerInput {
+    CreateCustomerInput { email: .Some("ana@example.com"), name: .Some("Ana"), ..CreateCustomerInput.new() }
+}
+
+fn ev_managed_request(customer_id: str) -> SubscriptionRequest {
+    SubscriptionRequest { managed: .Some(true), ..SubscriptionRequest.new(customer_id, "pro", Money.new(1990i64, "brl")) }
+}
+
+test "a charge is published once and its idempotent replay stays quiet" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let m = PaymentsManager.new(MemoryDriver.new("memory"))
+        let c = m.create_customer(ev_customer(), EV_NOW)?
+        assert event_lines().is_empty()
+        let options = ChargeOptions { idempotency_key: .Some("k1"), description: .Some("private note"), ..ChargeOptions.new() }
+        let _ = m.charge(c.id, Money.new(5000i64, "brl"), options, EV_NOW)?
+        assert event_lines() == ["charged payment_id=pi_1 provider=memory amount=5000 currency=brl status=paid customer_id=cus_1"]
+        let _ = m.charge(c.id, Money.new(5000i64, "brl"), options, EV_NOW + 1u64)?
+        assert event_lines().is_empty()
+        let _ = m.refund("pi_1", .None, .None, EV_NOW + 2u64)?
+        assert event_lines().len() == 1u64
+        let _ = m.charge(c.id, Money.new(5000i64, "brl"), options, EV_NOW + 3u64)?
+        assert event_lines().is_empty()
+    }
+}
+
+test "a declined charge is published and refused input is not" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let d = MemoryDriver.new("memory")
+        d.fail_next_charge = true
+        let m = PaymentsManager.new(d)
+        let c = m.create_customer(ev_customer(), EV_NOW)?
+        let _ = m.charge(c.id, Money.new(700i64, "usd"), ChargeOptions.new(), EV_NOW)?
+        assert event_lines() == ["charge_failed payment_id=pi_1 provider=memory amount=700 currency=usd status=failed customer_id=cus_1"]
+        let refused = try { m.charge(c.id, Money.new(0i64, "usd"), ChargeOptions.new(), EV_NOW)?; false } catch { PaymentError.InvalidAmount => true, _ => ? }
+        assert refused
+        assert event_lines().is_empty()
+    }
+}
+
+test "two providers that number payments alike both publish their charge" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let m = PaymentsManager.new(MemoryDriver.new("alpha"))
+        m.register("beta", MemoryDriver.new("beta"))
+        m.route("pix", "beta")
+        let c = m.create_customer(ev_customer(), EV_NOW)?
+        let _ = m.charge(c.id, Money.new(100i64, "brl"), ChargeOptions.new(), EV_NOW)?
+        let _ = m.charge(c.id, Money.new(200i64, "brl"), ChargeOptions { method: .Some("pix"), ..ChargeOptions.new() }, EV_NOW)?
+        let lines = event_lines()
+        assert lines.len() == 2u64
+        assert lines[1].starts_with("charged payment_id=pi_1 provider=beta amount=200")
+    }
+}
+
+test "refunds are published once per refund" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let m = PaymentsManager.new(MemoryDriver.new("memory"))
+        let c = m.create_customer(ev_customer(), EV_NOW)?
+        let pay = m.charge(c.id, Money.new(1000i64, "brl"), ChargeOptions.new(), EV_NOW)?
+        let _ = event_lines()
+        let _ = m.refund(pay.id, .Some(Money.new(300i64, "brl")), .Some("r1"), EV_NOW)?
+        let _ = m.refund(pay.id, .Some(Money.new(300i64, "brl")), .Some("r1"), EV_NOW)?
+        assert event_lines() == ["refunded refund_id=re_1 payment_id=pi_1 provider=memory amount=300 currency=brl status=succeeded"]
+        let over = try { m.refund(pay.id, .Some(Money.new(9000i64, "brl")), .None, EV_NOW)?; false } catch { PaymentError.RefundExceedsPayment => true, _ => ? }
+        assert over
+        assert event_lines().is_empty()
+    }
+}
+
+test "a managed subscription publishes its charges, renewals and past due attempts" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let m = PaymentsManager.new(MemoryDriver.new("memory"))
+        let sub = m.create_subscription(ev_managed_request("cus_1"), EV_NOW)?
+        assert event_lines() == ["charged payment_id=pi_1 provider=memory amount=1990 currency=brl status=paid customer_id=cus_1 subscription_id=msub_1"]
+        let due = sub.current_period_end_ms ?? 0u64
+        let _ = m.renew_due(due, 10u64)
+        let next = m.store.subscriptions[0].current_period_end_ms ?? 0u64
+        assert event_lines() == [
+            "charged payment_id=pi_2 provider=memory amount=1990 currency=brl status=paid customer_id=cus_1 subscription_id=msub_1",
+            "renewed subscription_id=msub_1 provider=memory payment_id=pi_2 amount=1990 currency=brl period_end_ms=$next",
+        ]
+        m.drivers[0].driver.fail_next_charge = true
+        let _ = m.renew_due(next, 10u64)
+        let retry = next + 3_600_000u64
+        assert event_lines() == [
+            "charge_failed payment_id=pi_3 provider=memory amount=1990 currency=brl status=failed customer_id=cus_1 subscription_id=msub_1",
+            "past_due subscription_id=msub_1 provider=memory payment_id=pi_3 amount=1990 currency=brl next_attempt_at_ms=$retry failure_count=1",
+        ]
+        let _ = m.renew_due(next, 10u64)
+        assert event_lines().is_empty()
+    }
+}
+
+test "a declined opening charge is published although the subscription is refused" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let d = MemoryDriver.new("memory")
+        d.fail_charges = true
+        let m = PaymentsManager.new(d)
+        let declined = try { m.create_subscription(ev_managed_request("cus_1"), EV_NOW)?; false } catch { PaymentError.Declined => true, _ => ? }
+        assert declined
+        assert event_lines() == ["charge_failed payment_id=pi_1 provider=memory amount=1990 currency=brl status=failed customer_id=cus_1 subscription_id=msub_1"]
+    }
+}
+
+test "cancellations are published when requested and when the period closes" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let m = PaymentsManager.new(MemoryDriver.new("memory"))
+        let first = m.create_subscription(ev_managed_request("cus_1"), EV_NOW)?
+        let _ = event_lines()
+        let _ = m.cancel(first.id, true, EV_NOW)?
+        let _ = m.cancel(first.id, true, EV_NOW)?
+        assert event_lines() == ["canceled subscription_id=msub_1 provider=memory status=active at_period_end=true"]
+        let _ = m.renew_due(first.current_period_end_ms ?? 0u64, 10u64)
+        assert event_lines() == ["canceled subscription_id=msub_1 provider=memory status=canceled at_period_end=true"]
+        let _ = m.cancel(first.id, false, EV_NOW)?
+        assert event_lines().is_empty()
+        let gateway = m.create_subscription(SubscriptionRequest.new("cus_1", "pro", Money.new(1990i64, "brl")), EV_NOW)?
+        let _ = m.cancel(gateway.id, false, EV_NOW)?
+        assert event_lines() == ["canceled subscription_id=${gateway.id} provider=memory status=canceled at_period_end=false"]
+    }
+}
+
+test "syncing a payment publishes only a change of outcome" {
+    provide { artery.diagnostics.Events.Recorded() } {
+        let m = PaymentsManager.new(MemoryDriver.new("memory"))
+        let c = m.create_customer(ev_customer(), EV_NOW)?
+        let _ = m.charge(c.id, Money.new(100i64, "brl"), ChargeOptions.new(), EV_NOW)?
+        let _ = event_lines()
+        let _ = m.sync_payment("pi_1", .None)
+        assert event_lines().is_empty()
+        m.store.payments[0].status = .Pending
+        let _ = m.sync_payment("pi_1", .None)
+        assert event_lines().len() == 1u64
+        m.store = BillingStore.new()
+        let _ = m.sync_payment("pi_1", .None)
+        assert event_lines().is_empty()
+    }
+}

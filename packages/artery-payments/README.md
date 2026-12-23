@@ -20,7 +20,7 @@ beyond `std` (time formatting, crypto HMAC-SHA256, hex/base64 encoding).
 | `driver.blood` | `PaymentsDriver` trait, `DriverCapabilities`, deterministic `MemoryDriver` fake gateway. |
 | `managed.blood` | Managed subscription create/renew/cancel/resume/update/extend/payment-method flow and metered billing. |
 | `manager.blood` | Generic `PaymentsManager<D>` with driver registry, method routing, config, store mirroring and lifecycle facade. |
-| `*_tests.blood` | Sibling tests: `money_tests.blood`, `webhook_tests.blood`, `lifecycle_tests.blood`, `manager_tests.blood`, `store_tests.blood` (62 tests total). |
+| `*_tests.blood` | Sibling tests: `money_tests.blood`, `webhook_tests.blood`, `lifecycle_tests.blood`, `manager_tests.blood`, `store_tests.blood`, `events_tests.blood` (70 tests total). |
 
 ## Quick start
 
@@ -258,6 +258,27 @@ mirrors `verifyStandardWebhookSignature` and the Standard Webhooks scheme:
 Test vectors in `webhook_tests.blood` are independently derived (Python HMAC) for base64 and raw
 keys, rotated signature lists, tampering, tolerance boundaries and malformed headers.
 
+## Events
+
+Published through `artery.diagnostics.Events` under the module name `payments`. Functions that emit
+declare `needs { artery.diagnostics.Events }`; `Events.Silent` drops everything.
+
+| Event | When it fires | Fields |
+| --- | --- | --- |
+| `charged` | The driver answered `Paid` in `charge`, a managed first charge or a renewal, or `sync_payment` found a stored payment newly paid. A replay of a payment the store already holds as paid is silent. | `payment_id`, `provider`, `amount`, `currency`, `status`, `customer_id?`, `subscription_id?` |
+| `charge_failed` | The driver answered `Failed` in the same places, including a declined first charge that makes `create_subscription` fail `Declined`. | same as `charged` |
+| `refunded` | `refund` got a refund the store did not have yet, unless its status is `failed`. | `refund_id`, `payment_id`, `provider`, `amount`, `currency`, `status` |
+| `renewed` | `renew_due` opened a new period. | `subscription_id`, `provider`, `payment_id`, `amount`, `currency`, `period_end_ms` |
+| `past_due` | Each declined renewal attempt in `renew_due`; `failure_count` is 1 on entering grace. | `subscription_id`, `provider`, `payment_id`, `amount`, `currency`, `next_attempt_at_ms`, `failure_count` |
+| `canceled` | `cancel` was accepted, and again when `renew_due` closes a scheduled cancellation. `status` tells them apart (`active` while scheduled). Repeating a cancellation is silent. | `subscription_id`, `provider`, `status`, `at_period_end` |
+
+`payment_id` is the gateway id and `amount` is in minor units. Emission happens in
+`PaymentsManager`; calling the functions of `managed.blood` or a driver directly publishes nothing.
+A payment that is still `Pending` or `Authorized` publishes nothing until it settles, and
+`sync_payment` stays silent for a payment the store has never seen. A rejected webhook is not
+published: verification is a driver (trait) method or a pure function, and neither can carry the
+`Events` service.
+
 ## TypeScript -> Blood mapping
 
 | TypeScript (`@adonis-agora/payments`) | Blood |
@@ -295,7 +316,7 @@ Notable adaptations:
   itself is included); application event hooks.
 - Dashboard/React UI, consoles and metrics views.
 - Lucid/SQL billing stores and migrations; only the in-memory `BillingStore`.
-- Telescope / diagnostics instrumentation.
+- Telescope instrumentation.
 - Adonis IoC provider/container wiring and configuration loader.
 - Fractional `f64` decimal helpers (`toDecimal` / `fromDecimal` style conversions); use the integer
   `format_decimal` / `parse_decimal` functions instead.
@@ -311,6 +332,6 @@ blood lint packages/artery-payments
 blood check
 ```
 
-In this package: 62 tests across five test files, 0 lint findings, `blood check` ok
+In this package: 70 tests across six test files, 0 lint findings, `blood check` ok
 (see the package delivery notes for isolated-workspace verification when a sibling package blocks
 workspace-wide commands).

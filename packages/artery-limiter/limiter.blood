@@ -178,6 +178,38 @@ priv fn MemoryStore.live(mut s: MemoryStore, full_key: str, now_ms: u64) -> Opti
     s.entries.get_cloned(full_key)
 }
 
+/// Publish the outcome of an operation on `key`. `limiter` is the name in the
+/// manager, or `None` when the store is used directly.
+priv fn emit_key(event: str, limiter: Option<str>, key: str, response: LimiterResponse, now_ms: u64) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("limiter", event, .Some(now_ms)) { =>
+        let fields = [
+            artery.diagnostics.text("key", key),
+            artery.diagnostics.uint("limit", response.limit),
+            artery.diagnostics.uint("remaining", response.remaining),
+            artery.diagnostics.uint("consumed", response.consumed),
+            artery.diagnostics.uint("available_in", response.available_in),
+        ]
+        if limiter is .Some(name) {
+            fields.push(artery.diagnostics.text("limiter", name))
+        }
+        fields
+    }
+}
+
+/// Publish a reset. `key` is `None` when the whole limiter was cleared.
+priv fn emit_reset(limiter: Option<str>, key: Option<str>, now_ms: Option<u64>) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("limiter", "reset", now_ms) { =>
+        let fields: Vec<artery.diagnostics.Field> = []
+        if key is .Some(k) {
+            fields.push(artery.diagnostics.text("key", k))
+        }
+        if limiter is .Some(name) {
+            fields.push(artery.diagnostics.text("limiter", name))
+        }
+        fields
+    }
+}
+
 /// Consume `points` (0 defaults to 1) for `key`. Within the window the consumed
 /// count grows and `remaining` shrinks. Once the count would exceed `requests`,
 /// the first overflow blocks the key for `block_duration_ms` (when configured,
@@ -187,7 +219,17 @@ pub fn MemoryStore.consume(
     key: str,
     points: u64,
     now_ms: u64,
-) -> Result<LimiterResponse, RateLimitExceeded> {
+) -> Result<LimiterResponse, RateLimitExceeded> needs { artery.diagnostics.Events } {
+    s.consume_as(.None, key, points, now_ms)
+}
+
+priv fn MemoryStore.consume_as(
+    mut s: MemoryStore,
+    limiter: Option<str>,
+    key: str,
+    points: u64,
+    now_ms: u64,
+) -> Result<LimiterResponse, RateLimitExceeded> needs { artery.diagnostics.Events } {
     let amount = normalize_points(points)
     let full_key = s.key_for(key)
     let limit = s.config.requests
@@ -208,17 +250,23 @@ pub fn MemoryStore.consume(
         }
         let response = build_response(s.config, final_entry.consumed, final_entry.expires_at, now_ms)
         s.entries.insert(full_key, final_entry)
+        emit_key("blocked", limiter, key, response, now_ms)
         .Err(RateLimitExceeded { response })
     } else {
         let response = build_response(s.config, next.consumed, next.expires_at, now_ms)
         s.entries.insert(full_key, next)
+        emit_key("allowed", limiter, key, response, now_ms)
         .Ok(response)
     }
 }
 
 /// Increment the consumed count without checking the limit (rate-limiter-flexible
 /// `penalty`). Never fails and never triggers blocking.
-pub fn MemoryStore.increment(mut s: MemoryStore, key: str, points: u64, now_ms: u64) -> LimiterResponse {
+pub fn MemoryStore.increment(mut s: MemoryStore, key: str, points: u64, now_ms: u64) -> LimiterResponse needs { artery.diagnostics.Events } {
+    s.increment_as(.None, key, points, now_ms)
+}
+
+priv fn MemoryStore.increment_as(mut s: MemoryStore, limiter: Option<str>, key: str, points: u64, now_ms: u64) -> LimiterResponse needs { artery.diagnostics.Events } {
     let amount = normalize_points(points)
     let full_key = s.key_for(key)
     let next: Entry = match s.live(full_key, now_ms) {
@@ -227,6 +275,7 @@ pub fn MemoryStore.increment(mut s: MemoryStore, key: str, points: u64, now_ms: 
     }
     let response = build_response(s.config, next.consumed, next.expires_at, now_ms)
     s.entries.insert(full_key, next)
+    emit_key("penalized", limiter, key, response, now_ms)
     response
 }
 
@@ -272,34 +321,51 @@ pub fn MemoryStore.get(s: MemoryStore, key: str, now_ms: u64) -> Option<LimiterR
 
 /// Delete `key`. Returns `true` only when a live entry existed; expired entries are
 /// dropped and reported as `false`.
-pub fn MemoryStore.delete(mut s: MemoryStore, key: str, now_ms: u64) -> bool {
+pub fn MemoryStore.delete(mut s: MemoryStore, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
+    s.delete_as(.None, key, now_ms)
+}
+
+priv fn MemoryStore.delete_as(mut s: MemoryStore, limiter: Option<str>, key: str, now_ms: u64) -> bool needs { artery.diagnostics.Events } {
     let full_key = s.key_for(key)
     let alive = match s.entries.get_view(full_key) {
         .Some(entry) => is_live(entry, now_ms)
         .None => false
     }
     let _ = s.entries.remove(full_key)
+    if alive {
+        emit_reset(limiter, .Some(key.clone()), .Some(now_ms))
+    }
     alive
 }
 
 /// Clear every key kept by the store (TypeScript `clear()`).
-pub fn MemoryStore.reset(mut s: MemoryStore) {
+pub fn MemoryStore.reset(mut s: MemoryStore) needs { artery.diagnostics.Events } {
+    s.reset_as(.None)
+}
+
+priv fn MemoryStore.reset_as(mut s: MemoryStore, limiter: Option<str>) needs { artery.diagnostics.Events } {
     s.entries.clear()
+    emit_reset(limiter, .None, .None)
 }
 
 /// Alias of `reset`, matching the TypeScript store method name.
-pub fn MemoryStore.clear(mut s: MemoryStore) {
+pub fn MemoryStore.clear(mut s: MemoryStore) needs { artery.diagnostics.Events } {
     s.reset()
 }
 
 /// Block `key` for `duration_ms` (`duration_ms == 0` never expires). The stored
 /// consumed count becomes `requests + 1`, so the key reads as blocked.
-pub fn MemoryStore.block(mut s: MemoryStore, key: str, duration_ms: u64, now_ms: u64) -> LimiterResponse {
+pub fn MemoryStore.block(mut s: MemoryStore, key: str, duration_ms: u64, now_ms: u64) -> LimiterResponse needs { artery.diagnostics.Events } {
+    s.block_as(.None, key, duration_ms, now_ms)
+}
+
+priv fn MemoryStore.block_as(mut s: MemoryStore, limiter: Option<str>, key: str, duration_ms: u64, now_ms: u64) -> LimiterResponse needs { artery.diagnostics.Events } {
     let consumed = s.config.requests + 1
     let entry = Entry { consumed, expires_at: expiry_after(now_ms, duration_ms) }
     let full_key = s.key_for(key)
     let response = build_response(s.config, entry.consumed, entry.expires_at, now_ms)
     s.entries.insert(full_key, entry)
+    emit_key("blocked", limiter, key, response, now_ms)
     response
 }
 
@@ -360,10 +426,11 @@ pub fn MemoryStore.attempt<T>(
     points: u64,
     now_ms: u64,
     f: () -> T,
-) -> Option<T> {
+) -> Option<T> needs { artery.diagnostics.Events } {
     match s.get(key, now_ms) {
         .Some(response) => {
             if response.consumed > response.limit {
+                emit_key("blocked", .None, key, response, now_ms)
                 return .None
             }
         }
@@ -385,10 +452,11 @@ pub fn MemoryStore.penalize<T>(
     points: u64,
     now_ms: u64,
     f: () -> Option<T>,
-) -> PenalizeOutcome<T> {
+) -> PenalizeOutcome<T> needs { artery.diagnostics.Events } {
     match s.get(key, now_ms) {
         .Some(response) => {
             if response.remaining == 0 {
+                emit_key("blocked", .None, key, response, now_ms)
                 return .Exhausted(response)
             }
         }
@@ -505,13 +573,13 @@ pub fn LimiterManager.consume(
     key: str,
     points: u64,
     now_ms: u64,
-) -> Result<LimiterResponse, LimiterError> {
+) -> Result<LimiterResponse, LimiterError> needs { artery.diagnostics.Events } {
     match m.take_store(name) {
         .Err(err) => .Err(err)
         .Ok(taken) => {
             let resolved = taken.0
             let store = taken.1
-            let outcome = store.consume(key, points, now_ms)
+            let outcome = store.consume_as(.Some(resolved.clone()), key, points, now_ms)
             m.limiters.insert(resolved, store)
             match outcome {
                 .Ok(response) => .Ok(response)
@@ -542,13 +610,13 @@ pub fn LimiterManager.increment(
     key: str,
     points: u64,
     now_ms: u64,
-) -> Result<LimiterResponse, LimiterError> {
+) -> Result<LimiterResponse, LimiterError> needs { artery.diagnostics.Events } {
     match m.take_store(name) {
         .Err(err) => .Err(err)
         .Ok(taken) => {
             let resolved = taken.0
             let store = taken.1
-            let response = store.increment(key, points, now_ms)
+            let response = store.increment_as(.Some(resolved.clone()), key, points, now_ms)
             m.limiters.insert(resolved, store)
             .Ok(response)
         }
@@ -580,13 +648,13 @@ pub fn LimiterManager.block(
     key: str,
     duration_ms: u64,
     now_ms: u64,
-) -> Result<LimiterResponse, LimiterError> {
+) -> Result<LimiterResponse, LimiterError> needs { artery.diagnostics.Events } {
     match m.take_store(name) {
         .Err(err) => .Err(err)
         .Ok(taken) => {
             let resolved = taken.0
             let store = taken.1
-            let response = store.block(key, duration_ms, now_ms)
+            let response = store.block_as(.Some(resolved.clone()), key, duration_ms, now_ms)
             m.limiters.insert(resolved, store)
             .Ok(response)
         }
@@ -618,13 +686,13 @@ pub fn LimiterManager.delete(
     name: Option<str>,
     key: str,
     now_ms: u64,
-) -> Result<bool, LimiterError> {
+) -> Result<bool, LimiterError> needs { artery.diagnostics.Events } {
     match m.take_store(name) {
         .Err(err) => .Err(err)
         .Ok(taken) => {
             let resolved = taken.0
             let store = taken.1
-            let removed = store.delete(key, now_ms)
+            let removed = store.delete_as(.Some(resolved.clone()), key, now_ms)
             m.limiters.insert(resolved, store)
             .Ok(removed)
         }
@@ -678,13 +746,13 @@ pub fn LimiterManager.is_blocked(
 
 /// Reset keys without dropping limiter configuration: `Some(name)` clears one
 /// limiter, `None` clears every configured limiter (TypeScript `clear()`).
-pub fn LimiterManager.reset(mut m: LimiterManager, name: Option<str>) -> () fails { LimiterError } {
+pub fn LimiterManager.reset(mut m: LimiterManager, name: Option<str>) -> () needs { artery.diagnostics.Events } fails { LimiterError } {
     match name {
         .Some(chosen) => {
             let resolved = m.resolve(.Some(chosen.clone()))?
             match m.limiters.remove(resolved.clone()) {
                 .Some(store) => {
-                    store.reset()
+                    store.reset_as(.Some(resolved.clone()))
                     m.limiters.insert(resolved, store)
                 }
                 .None => fail LimiterError.UnknownLimiter { name: resolved }
@@ -695,7 +763,7 @@ pub fn LimiterManager.reset(mut m: LimiterManager, name: Option<str>) -> () fail
             for n in configured {
                 match m.limiters.remove(n.clone()) {
                     .Some(store) => {
-                        store.reset()
+                        store.reset_as(.Some(n.clone()))
                         m.limiters.insert(n.clone(), store)
                     }
                     .None => {}
@@ -706,13 +774,13 @@ pub fn LimiterManager.reset(mut m: LimiterManager, name: Option<str>) -> () fail
 }
 
 /// Clear every configured limiter, keeping the limiters registered.
-pub fn LimiterManager.clear(mut m: LimiterManager) {
+pub fn LimiterManager.clear(mut m: LimiterManager) needs { artery.diagnostics.Events } {
     let configured = m.limiters.keys()
     for n in configured {
         match m.limiters.remove(n.clone()) {
             .Some(taken) => {
                 let store = taken
-                store.reset()
+                store.reset_as(.Some(n.clone()))
                 m.limiters.insert(n.clone(), store)
             }
             .None => {}
@@ -767,7 +835,7 @@ pub fn MultiLimiter.consume_all(
     mut ml: MultiLimiter,
     mut manager: LimiterManager,
     now_ms: u64,
-) -> Result<Vec<LimiterResponse>, LimiterError> {
+) -> Result<Vec<LimiterResponse>, LimiterError> needs { artery.diagnostics.Events } {
     let responses: Vec<LimiterResponse> = []
     for spec in ml.entries {
         match manager.consume(spec.name, spec.key, 1, now_ms) {
@@ -789,7 +857,7 @@ pub fn MultiLimiter.consume(
     mut ml: MultiLimiter,
     mut manager: LimiterManager,
     now_ms: u64,
-) -> Result<LimiterResponse, LimiterError> {
+) -> Result<LimiterResponse, LimiterError> needs { artery.diagnostics.Events } {
     let responses = ml.consume_all(mut manager, now_ms)?
     let tightest = responses[0]
     for response in responses {
@@ -820,7 +888,7 @@ pub fn MultiLimiter.increment(
     mut manager: LimiterManager,
     points: u64,
     now_ms: u64,
-) -> Result<Vec<LimiterResponse>, LimiterError> {
+) -> Result<Vec<LimiterResponse>, LimiterError> needs { artery.diagnostics.Events } {
     let responses: Vec<LimiterResponse> = []
     for spec in ml.entries {
         match manager.increment(spec.name, spec.key, points, now_ms) {
@@ -868,7 +936,7 @@ pub fn MultiLimiter.delete(
     mut ml: MultiLimiter,
     mut manager: LimiterManager,
     now_ms: u64,
-) -> Result<Vec<bool>, LimiterError> {
+) -> Result<Vec<bool>, LimiterError> needs { artery.diagnostics.Events } {
     let removed: Vec<bool> = []
     for spec in ml.entries {
         match manager.delete(spec.name, spec.key, now_ms) {
@@ -886,7 +954,7 @@ pub fn MultiLimiter.attempt<T>(
     mut manager: LimiterManager,
     now_ms: u64,
     f: () -> T,
-) -> Result<Option<T>, LimiterError> {
+) -> Result<Option<T>, LimiterError> needs { artery.diagnostics.Events } {
     match ml.consume(mut manager, now_ms) {
         .Ok(_) => .Ok(.Some(f()))
         .Err(err) => match err {

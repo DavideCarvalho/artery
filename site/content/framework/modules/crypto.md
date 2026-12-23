@@ -177,7 +177,7 @@ pub fn CryptoServer.grant(mut s, capability) / clear_capabilities(mut s) / set_a
 pub fn CryptoServer.create_key(mut s, name, key_type, now_ms) -> KeyView fails { CryptoError }
 pub fn CryptoServer.create_key_full(mut s, name, key_type, options: KeyOptions, now_ms)
   -> KeyView fails { CryptoError }
-pub fn CryptoServer.rotate_key(mut s, name, now_ms) -> KeyView fails { CryptoError }
+pub fn CryptoServer.rotate_key(mut s, name, now_ms) -> KeyView needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.update_key_policy(mut s, name, policy, now_ms) -> KeyView fails { CryptoError }
 pub fn CryptoServer.delete_key(mut s, name, now_ms) -> DeleteResult fails { CryptoError }
 pub fn CryptoServer.get_key(mut s, name, now_ms) -> KeyView fails { CryptoError }
@@ -188,22 +188,22 @@ pub fn CryptoServer.export_key(mut s, name, version: Option<u64>, now_ms)
 pub fn CryptoServer.public_key(mut s, name, now_ms) -> PublicKeyResult fails { CryptoError }
 pub fn CryptoServer.jwks(mut s, name, now_ms) -> Vec<PublicKeyResult> fails { CryptoError }
 pub fn CryptoServer.encrypt(mut s, key, plaintext, aad, context, now_ms)
-  -> EncryptResult fails { CryptoError }
+  -> EncryptResult needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.encrypt_with_nonce(mut s, key, plaintext, aad, nonce: [u8; 12], context, now_ms)
-  -> EncryptResult fails { CryptoError }
+  -> EncryptResult needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.decrypt(mut s, key, ciphertext, aad, context, now_ms)
-  -> DecryptResult fails { CryptoError }
+  -> DecryptResult needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.rewrap(mut s, key, ciphertext, to_key: Option<str>, aad,
   to_aad: Option<str>, context, now_ms) -> RewrapResult fails { CryptoError }
 pub fn CryptoServer.generate_data_key(mut s, key, aad, include_plaintext: bool, context, now_ms)
   -> DataKeyResult fails { CryptoError }
-pub fn CryptoServer.sign(mut s, key, message, now_ms) -> SignResult fails { CryptoError }
+pub fn CryptoServer.sign(mut s, key, message, now_ms) -> SignResult needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.sign_with_encoding(mut s, key, message, encoding, now_ms)
-  -> SignResult fails { CryptoError }
+  -> SignResult needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.verify(mut s, key, message, signature, now_ms)
-  -> VerifyResult fails { CryptoError }
+  -> VerifyResult needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.verify_with_encoding(mut s, key, message, encoding, now_ms, signature)
-  -> VerifyResult fails { CryptoError }
+  -> VerifyResult needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.hmac(mut s, key, message, now_ms) -> HmacResult fails { CryptoError }
 pub fn CryptoServer.hmac_with_encoding(mut s, key, message, encoding, now_ms)
   -> HmacResult fails { CryptoError }
@@ -216,9 +216,9 @@ pub struct Envelope { pub key: str, pub max_age_sec: u64, pub clock_skew_sec: u6
   pub aad: Option<str> }
 pub fn Envelope.new(key) / with_aad(key, aad) / with_limits(key, max_age_sec, clock_skew_sec, aad)
 pub fn Envelope.seal(e, mut server, body_json, now_ms, extra_aad: Option<str>)
-  -> str fails { CryptoError }
+  -> str needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn Envelope.open(e, mut server, ciphertext, now_ms, extra_aad: Option<str>)
-  -> str fails { CryptoError }
+  -> str needs { artery.diagnostics.Events } fails { CryptoError }
 ```
 
 ## Algorithms and wire formats (actual implementation)
@@ -269,6 +269,28 @@ Nothing here is simulated or stubbed: unsupported post-quantum types fail explic
   age ≤ `max_age_sec` and future skew ≤ `clock_skew_sec` using the caller's `now_ms`,
   checks the embedded `aad` matches the expected value, and returns the raw JSON `body`.
 
+## Events
+
+Published through `artery.diagnostics.Events` under the lib name `crypto`. Functions
+that emit declare `needs { artery.diagnostics.Events }`; provide `Events.Silent`
+to drop them. No payload carries messages, AAD, audit context,
+ciphertexts, signatures or key material.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `encrypted` | `encrypt` / `encrypt_with_nonce` succeeded (also inside `Envelope.seal`). | `partition`, `key`, `algorithm`, `version` |
+| `decrypted` | `decrypt` succeeded (also inside `Envelope.open`). | `partition`, `key`, `algorithm`, `version` |
+| `signed` | `sign` / `sign_with_encoding` succeeded. | `partition`, `key`, `algorithm`, `version` |
+| `verified` | `verify` / `verify_with_encoding` reached a verdict. | `partition`, `key`, `algorithm`, `valid` |
+| `key_rotated` | `rotate_key` made a new version the latest. | `partition`, `key`, `algorithm`, `version` (the new one) |
+| `envelope_rejected` | `Envelope.open` failed. | `partition`, `key`, `reason` |
+
+`algorithm` is the key type. `reason` is the returned error: `stale`, `malformed`
+or `invalid`; a failed decrypt is always `invalid`, whatever its cause. A stale
+envelope decrypts first, so it publishes `decrypted` and then `envelope_rejected`.
+`rewrap`, `generate_data_key`, `hmac`, the other key operations and denied or
+failed operations reach the audit trail only.
+
 ## Deliberately left out
 
 The following TypeScript `artery-crypto` pieces are intentionally **not** ported in this
@@ -279,7 +301,7 @@ wave (core library only):
 - Post-quantum algorithms: all 18 PQ key types are known in the catalogue and rejected
   with `UnsupportedKeyType`; no ML-KEM/ML-DSA/SLH-DSA implementation is present.
 - At-rest keyring/KMS encryption (`CRYPTO_KEYRING_KEY`, material codecs), SEAL partition
-  provisioning, batch APIs, `cryptoFetch`, diagnostics emission, console/CLI commands,
+  provisioning, batch APIs, `cryptoFetch`, console/CLI commands,
   and Lucid/Redis-backed key stores (only `MemoryStore` is provided).
 - The AdonisJS IoC container/provider wiring and HTTP request middleware; use
   `CryptoServer` directly with an explicit actor/capabilities/seed and `now_ms`.

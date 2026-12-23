@@ -1,6 +1,6 @@
 # artery.session
 
-A self-contained Blood 0.0.19 port of the session core from [`@adonisjs/session`](https://github.com/adonisjs/session) (v7 / current TypeScript source).
+A Blood 0.0.19 port of the session core from [`@adonisjs/session`](https://github.com/adonisjs/session) (v7 / current TypeScript source).
 
 It implements the values store, the flash lifecycle (`__flash__` bucket), the `Session` object, a synchronous `MemoryStore`, the `SessionManager`, and the cookie/payload codecs. It is synchronous and pure: every time-sensitive operation takes an explicit `now_ms: u64`; nothing reads the wall clock.
 
@@ -252,6 +252,24 @@ pub fn SessionManager.store_view(s: SessionManager) -> MemoryStore
 
 `load`/`load_readonly` return `.None` for missing or expired sessions. `load_readonly` keeps the `__flash__` bucket inside values and refuses mutations with `NotMutable`; committing it is a no-op (`.None`). `load_or_create` reuses the supplied id when no live session exists.
 
+## Events
+
+Published through `artery.diagnostics.Events` (channel `artery:session:<event>`). Functions that
+publish declare `needs { artery.diagnostics.Events }`; provide `Events.Silent` to ignore them.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `created` | `create`, `create_with_id`, or `load_or_create` falling back to a new session | `cookie` |
+| `loaded` | `load`, `load_readonly` or `load_or_create` found a live session | `cookie`, `readonly` |
+| `rotated` | `save` stored the session under a new id | `cookie` |
+| `destroyed` | `destroy` or `save` removed a stored session | `cookie`, `reason` (`destroy`, `discarded`, `empty`) |
+| `invalid` | `load`, `load_readonly` or `load_or_create` found no usable session | `cookie`, `readonly` |
+
+`cookie` is the configured cookie **name**. Session ids and session data are never published.
+Regenerating an id publishes nothing until `save`. Collection reads (`get_data`, `tagged`)
+and direct `MemoryStore` use publish nothing. `destroy` takes no clock, so its event has no
+timestamp.
+
 ## Flash lifecycle
 
 The port follows the real AdonisJS `values_store.ts` / `session.ts` behaviour rather than an `age()` method (that method does not exist in this version of the source):
@@ -306,4 +324,4 @@ blood check
 blood lint packages/artery-session
 ```
 
-47 tests cover values store methods (get/has/set/unset/pull/increment/decrement/update/merge/clear/from_json, nested keys, errors), the full flash lifecycle (next-request-only visibility, reflash variants, flash_all/except/only/map, falsy filter, aging/discard on commit), session state flags and readonly/uninitiated errors, regenerate/migrate/discard, TTL and explicit-`now` expiry, `update_expiry`, touch-on-unchanged, record and cookie codecs (round-trip, expiry, malformed inputs), `MemoryStore` operations, and `SessionManager` round-trip and tagging.
+52 tests cover events (native engine only), values store methods (get/has/set/unset/pull/increment/decrement/update/merge/clear/from_json, nested keys, errors), the full flash lifecycle (next-request-only visibility, reflash variants, flash_all/except/only/map, falsy filter, aging/discard on commit), session state flags and readonly/uninitiated errors, regenerate/migrate/discard, TTL and explicit-`now` expiry, `update_expiry`, touch-on-unchanged, record and cookie codecs (round-trip, expiry, malformed inputs), `MemoryStore` operations, and `SessionManager` round-trip and tagging.

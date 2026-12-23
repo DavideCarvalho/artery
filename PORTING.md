@@ -44,11 +44,8 @@ semantics** faithfully, do not invent a different behaviour.
    covering the main behaviours of the TS original, and a `README.md` mapping
    the TS API to Blood and listing what is intentionally omitted (HTTP
    controllers, Lucid/Redis drivers, React, dashboards, DI providers, …).
-3. **Do not touch files outside your package folder** (`packages/<your-pkg>/`).
-   Never edit `workspace.blood` or another package. Avoid cross-package `deps`
-   in wave 1: keep each package self-contained. Optional integrations (e.g.
-   diagnostics emission from resilience) are fine as injected callback fields or
-   explicit parameters.
+3. **The only cross-package dependency is `artery.diagnostics`** (see "Events"
+   below). Keep each package otherwise self-contained.
 4. **No FFI, no external packages, no `dbg(...)` in library code.** Only `std`.
 5. **Tests**: `test "..." { assert ... }` in `*_tests.blood`, sibling of the
    implementation files. Cover happy paths, error paths, edge cases, and at
@@ -62,6 +59,30 @@ semantics** faithfully, do not invent a different behaviour.
 8. **Strings are owned** (`str` is a buffer value): returning a field of a
    borrowed parameter needs `.clone()`, or return `view str` when lifetime is
    obvious. `Vec.push` takes ownership (`push(x)` / `push(x.clone())`).
+
+## Events
+
+Every module publishes what it does through the `Events` service of
+`artery.diagnostics`. `packages/artery-lock` is the reference.
+
+- `package.blood` gets `deps: [Dep { name: "artery.diagnostics" }]`.
+- A function that emits, and every function that calls it, declares
+  `needs { artery.diagnostics.Events }` (after the return type, before `fails`).
+  Do not add it to functions that never emit. Never `provide` inside a module.
+- Emit at the point where the outcome is known, once per outcome:
+  `artery.diagnostics.emit("lock", "conflict", .Some(now_ms)) { => [artery.diagnostics.text("name", key)] }`.
+  The field closure only runs when someone listens, so build payloads inside it.
+- Pass `.Some(now_ms)` when the function has a clock and `.None` when it does
+  not. Do not add a clock parameter just for events.
+- Fields: `text`, `uint`, `flag`, or a `Field` with any `Payload`.
+- **Never put secrets in a payload**: no passwords, tokens, session ids, key
+  material, plaintext, secret config values or full request/response bodies.
+- Emit from the public operation, not from a trait method, so custom stores
+  and drivers do not have to know about events.
+- Event names come from `site/content/events-catalog.json`.
+- Tests that do not look at events run under
+  `provide { artery.diagnostics.Events.Silent }`. Event tests use
+  `Events.Recorded()` and `EventLog.drain()`, which need the native engine.
 
 ## Blood 0.0.19 cheat sheet (verified)
 

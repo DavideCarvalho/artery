@@ -3,7 +3,7 @@
 Synchronous Blood port of the pure core of `@adonisjs/http-server`: routing,
 request/response value objects, headers, query strings, cookies, redirects,
 status helpers and a function-based middleware pipeline. The package is
-self-contained, uses only `std`, and contains no sockets, event loop, async,
+uses only `std` and `artery.diagnostics`, and contains no sockets, event loop, async,
 IoC container or wall-clock dependency.
 
 ## Files
@@ -12,7 +12,7 @@ IoC container or wall-clock dependency.
 | --- | --- |
 | `package.blood` | Package `artery.http` `0.1.0` |
 | `http.blood` | `namespace artery.http` — complete implementation |
-| `http_tests.blood` | 35 tests (native and VM engines) |
+| `http_tests.blood` | 39 tests (event tests need the native engine) |
 | `README.md` | API map, behaviour notes and omissions |
 
 ## Public API
@@ -116,6 +116,43 @@ IoC container or wall-clock dependency.
   `fn(mut HttpContext) -> Option<HttpResponse>`. Returning `Some(response)`
   short-circuits the pipeline. Middleware order is global tags, then group
   layers (outer to inner), then route tags.
+
+## Handlers that use other modules
+
+A handler stored on a route is a plain function pointer, so it cannot reach your
+cache or call a module that publishes events. Name the route and answer it with
+`Router.dispatch_with` instead:
+
+```blood
+router.add(Route.get("/orders/:id", by_name).as("orders.show"))
+router.commit()?
+
+let result = router.dispatch_with(request) { ctx => match ctx.route_name() {
+    "orders.show" => show_order(mut cache, ctx, now_ms)
+    _ => HttpResponse.new().not_found("")
+} }
+```
+
+The closure can use every service and value of its caller. Matching, middleware,
+404 and 405 work as in `dispatch`.
+
+## Events
+
+Published through `artery.diagnostics.Events` (channel `artery:http:<event>`). Functions that
+publish declare `needs { artery.diagnostics.Events }`; provide `Events.Silent` to ignore them.
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `request` | `Router.dispatch` or `dispatch_with` received a request | `method` |
+| `matched` | a route matched | `method`, `route` (route key), `params` (names, comma separated), `name` if the route has one |
+| `unmatched` | no route matched (404 or 405) | `method`, `status`; `path` on 404, `allowed` on 405 |
+| `response` | a response was produced, by the handler, a middleware or the router | `method`, `status` |
+
+Param values are never published, since a path segment can be a credential such as a reset
+token. On 405 the path is left out for the same reason. The 404 `path` has no query string.
+Only `Router.dispatch` and `dispatch_with` publish; `Router.match` is a pure lookup. Events have no timestamp or
+duration because `dispatch` takes no clock. There is no `error` event: handlers return an
+`HttpResponse` and cannot fail.
 
 ## Behaviour notes
 
