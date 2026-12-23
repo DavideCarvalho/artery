@@ -1,0 +1,353 @@
+/// One connection: a socket, plain or under TLS, with one deadline for everything done on it.
+namespace artery.mail.smtp
+
+/// Why the connection is of no more use.
+@derive(Copy, Eq, Show)
+enum Lost { Timeout, Closed, Network, Tls, Certificate, Protocol }
+
+fn Lost.name(lost: Lost) -> str {
+    match lost {
+        .Timeout => "timeout"
+        .Closed => "closed"
+        .Network => "network"
+        .Tls => "tls"
+        .Certificate => "certificate"
+        .Protocol => "protocol"
+    }
+}
+
+enum Transport {
+    Clear { fd: std.os.Fd }
+    Secure { stream: tls.io.Stream }
+    /// Closed, or lost by a failed handshake.
+    Gone
+}
+
+struct Link {
+    transport: Transport
+    poll: std.sys.Poller
+    events: Vec<std.sys.PollEvent> = []
+    /// Received and not yet read as lines.
+    rx: std.bytes.Bytes
+    /// On the monotonic clock, in nanoseconds.
+    deadline: u64
+}
+
+/// The longest line taken from a server; RFC 5321 allows 512.
+const MOST_LINE_BYTES: u64 = 2048
+
+fn link_to(host: str, port: u16, loopback_only: bool, deadline: u64) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Lost } {
+    let addresses: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => fail Lost.Network }
+    let fd = connect_any(addresses, port, loopback_only, deadline)?
+    let poll: std.sys.Poller = try { watch(fd)? } catch {
+        lost => {
+            std.sys.Net.close(move fd) ?? ()
+            fail lost
+        }
+    }
+    Link { transport: .Clear { fd }, poll, rx: std.bytes.Bytes.new(), deadline }
+}
+
+fn connect_any(addresses: Vec<str>, port: u16, loopback_only: bool, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { Lost } {
+    let why = Lost.Network
+    for text in addresses {
+        let parsed: Option<std.sys.SocketAddr> = try { Option.Some(std.sys.SocketAddr.parse_ip(text, port)?) } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        let .Some(address) = parsed else { continue }
+        // `localhost` is a name, and a name can be made to resolve anywhere.
+        if loopback_only && !(text == "::1" || text.starts_with("127.")) { continue }
+        let left = left_ns(deadline)?
+        let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        match (try std.sys.Net.connect(address, .Some(timeout))) {
+            .Ok(fd) => return fd
+            .Err(error) => { why = if error.kind is .TimedOut { Lost.Timeout } else { Lost.Network } }
+        }
+    }
+    fail why
+}
+
+fn watch(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { Lost } {
+    let poll: std.sys.Poller = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => fail Lost.Network,
+    }
+    let armed: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if armed.is_err() {
+        std.sys.Poll.close(mut poll) ?? ()
+        fail Lost.Network
+    }
+    poll
+}
+
+fn left_ns(deadline: u64) -> u64 needs { std.sys.Clock } fails { Lost } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail Lost.Timeout }
+    deadline - now
+}
+
+/// Wait until the socket is ready, or fail at the deadline.
+fn wait(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, writing: bool, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let want: std.sys.Interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    try { std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1 }, want)? } catch { std.sys.IoError { .. } => fail Lost.Network }
+    loop {
+        let left = left_ns(deadline)?
+        events.clear()
+        match (try std.sys.Poll.wait(mut poll, mut events, .Some(left))) {
+            .Ok(ready) => if ready > 0 { return }
+            .Err(error) => if !is_interrupted(error) { fail Lost.Network }
+        }
+    }
+}
+
+/// Start TLS. Whatever arrived before it and was not read is an attack or a broken server, and
+/// none of it may be taken for something said under TLS.
+fn Link.secure(mut link: Link, config: tls.ClientConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Lost } {
+    if !link.rx.is_empty() { fail Lost.Protocol }
+    let seed = random_seed()?
+    let transport = move link.transport
+    match transport {
+        .Clear { fd } => {
+            let hs = tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())
+            match (try handshake(move hs, mut link.poll, mut link.events, link.deadline)) {
+                .Ok(stream) => { link.transport = .Secure { stream } }
+                // The handshake closed the socket.
+                .Err(lost) => {
+                    link.transport = .Gone
+                    fail lost
+                }
+            }
+        }
+        .Secure { stream } => {
+            link.transport = .Secure { stream }
+            fail Lost.Protocol
+        }
+        .Gone => {
+            link.transport = .Gone
+            fail Lost.Closed
+        }
+    }
+}
+
+fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { Lost } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail Lost.Network }
+    if bytes.len() != 32 { fail Lost.Network }
+    tls.array32(bytes.view_of())
+}
+
+fn handshake(move initial: tls.io.Handshake, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, deadline: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    loop (hs: tls.io.Handshake = initial) {
+        if std.sys.Clock.now() >= deadline {
+            hs.close()
+            fail Lost.Timeout
+        }
+        let progress: tls.io.Drive = try { hs.advance()? } catch { error => fail tls_lost(error) }
+        match progress {
+            .Open { stream } => break stream
+            .Waiting { hs: next } => {
+                let waited: Result<(), Lost> = try wait(next.borrow_fd(), mut poll, mut events, next.wants_write(), deadline)
+                if waited is .Err(lost) {
+                    next.close()
+                    fail lost
+                }
+                continue(next)
+            }
+        }
+    }
+}
+
+fn tls_lost(error: tls.Error) -> Lost {
+    match error {
+        .Cert { .. } => .Certificate
+        .Io { .. } => .Network
+        .Truncated { .. } => .Closed
+        .Alert { .. } => .Tls
+        .Protocol { .. } => .Tls
+    }
+}
+
+/// The next line, without its line break.
+fn Link.line(mut link: Link) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let scanned: u64 = 0
+    loop {
+        while scanned < link.rx.len() {
+            if link.rx.view_of()[scanned] == '\n' {
+                let line = printable(link.rx.view_range(0, scanned))
+                link.rx.consume(scanned + 1)
+                return line
+            }
+            scanned += 1
+        }
+        if scanned > MOST_LINE_BYTES { fail Lost.Protocol }
+        link.receive()?
+    }
+}
+
+/// A server's line holds a code and keywords. Other bytes are of no interest and not kept.
+fn printable(line: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..line.len {
+        let c = line[i]
+        if c == '\r' { continue }
+        out.push_byte(if c >= 32 && c < 127 { c } else { '?' })
+    }
+    out.to_str() ?? ""
+}
+
+/// Append at least one byte to `rx`.
+fn Link.receive(mut link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    // Checked here too: a server that never stops talking never makes the socket wait.
+    let _ = left_ns(link.deadline)?
+    let transport = move link.transport
+    match transport {
+        .Clear { fd } => {
+            let got: Result<(), Lost> = try receive_clear(fd, mut link.poll, mut link.events, mut link.rx, link.deadline)
+            link.transport = .Clear { fd }
+            got?
+        }
+        .Secure { stream } => {
+            let got: Result<(), Lost> = try receive_tls(mut stream, mut link.poll, mut link.events, mut link.rx, link.deadline)
+            link.transport = .Secure { stream }
+            got?
+        }
+        .Gone => {
+            link.transport = .Gone
+            fail Lost.Closed
+        }
+    }
+}
+
+fn receive_clear(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut into: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    loop {
+        wait(fd.borrow(), mut poll, mut events, false, deadline)?
+        match (try std.sys.Net.recv_upto(fd, mut into, 4096)) {
+            .Ok(n) => {
+                if n == 0 { fail Lost.Closed }
+                return
+            }
+            .Err(error) => if !is_retry(error) { fail Lost.Network }
+        }
+    }
+}
+
+fn is_retry(error: std.sys.IoError) -> bool {
+    error.kind is .WouldBlock || is_interrupted(error)
+}
+
+/// A signal arrived during the call.
+fn is_interrupted(error: std.sys.IoError) -> bool {
+    match error.kind {
+        .Other { code } => code == std.os.EINTR
+        _ => false
+    }
+}
+
+fn receive_tls(mut stream: tls.io.Stream, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut into: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    loop {
+        let _ = left_ns(deadline)?
+        let current = move stream
+        let (next, flow) = current.read(mut into)
+        stream = next
+        match flow {
+            .Moved { .. } => return
+            .Ended => fail Lost.Closed
+            .Failed { error } => fail tls_lost(error)
+            .Blocked => wait(stream.borrow_fd(), mut poll, mut events, stream.wants_write(), deadline)?
+        }
+    }
+}
+
+/// Send every byte of `data`.
+fn Link.send(mut link: Link, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let _ = left_ns(link.deadline)?
+    let transport = move link.transport
+    match transport {
+        .Clear { fd } => {
+            let sent: Result<(), Lost> = try send_clear(fd, mut link.poll, mut link.events, data, link.deadline)
+            link.transport = .Clear { fd }
+            sent?
+        }
+        .Secure { stream } => {
+            let sent: Result<(), Lost> = try send_tls(mut stream, mut link.poll, mut link.events, data, link.deadline)
+            link.transport = .Secure { stream }
+            sent?
+        }
+        .Gone => {
+            link.transport = .Gone
+            fail Lost.Closed
+        }
+    }
+}
+
+fn send_clear(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, data: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    let sent: Result<(), Lost> = try send_from(fd, mut poll, mut events, tx, deadline)
+    // It may hold the password.
+    tx.zeroize()
+    sent?
+}
+
+fn send_from(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, tx: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let at: u64 = 0
+    while at < tx.len() {
+        wait(fd.borrow(), mut poll, mut events, true, deadline)?
+        match (try std.sys.Net.send_from(fd, tx, at)) {
+            .Ok(n) => {
+                if n == 0 { fail Lost.Closed }
+                at += n
+            }
+            .Err(error) => if !is_retry(error) { fail Lost.Network }
+        }
+    }
+}
+
+fn send_tls(mut stream: tls.io.Stream, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, data: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let at: u64 = 0
+    while at < data.len || stream.wants_write() {
+        wait(stream.borrow_fd(), mut poll, mut events, true, deadline)?
+        if stream.wants_write() {
+            if stream.flush() is .Failed { error } { fail tls_lost(error) }
+            continue
+        }
+        // One record at a time, so that a slow server holds back what is not yet encrypted.
+        let end: u64 = if data.len - at > 16_384 { at + 16_384 } else { data.len }
+        let current = move stream
+        let (next, flow) = current.write(data[at..end])
+        stream = next
+        match flow {
+            .Moved { n } => {
+                if n == 0 { fail Lost.Closed }
+                at += n
+            }
+            .Blocked => ()
+            .Ended => fail Lost.Closed
+            .Failed { error } => fail tls_lost(error)
+        }
+    }
+}
+
+fn Link.close(move link: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { transport, poll, events: _, rx: _, deadline: _ } = move link
+    std.sys.Poll.close(mut poll) ?? ()
+    match transport {
+        .Clear { fd } => std.sys.Net.close(move fd) ?? ()
+        // Sends `close_notify` if the socket takes it at once, and waits for nothing.
+        .Secure { stream } => {
+            let _ = stream.shutdown_write().close()
+        }
+        .Gone => ()
+    }
+}

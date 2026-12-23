@@ -104,6 +104,8 @@ packages/
   artery-chat/               artery.chat                the server of useChat: streaming chat with approvals
   artery-chat-sql/           artery.chat.sql            chats in a database
   artery-sail/               artery.sail                local envs, ports, compose
+  artery-mail/               artery.mail                the Mailer service: memory and terminal layers
+  artery-mail-smtp/          artery.mail.smtp           sends mail over SMTP, tried only against a fake
 examples/blog/               a blog API: a controller, its docs, ORM, tokens, cache and traces
 examples/live/               a chat over WebSocket and server-sent events
 examples/chat/               a chat page with useChat, streamed, with approvals
@@ -193,6 +195,8 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
+| Mail | `artery.mail` | 4 | 2, 2 refused | 0 | attachments, templates |
+| SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, attachments, pooling |
 | **Total** | **50 modules** | **1,963** | **1,349, 614 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and

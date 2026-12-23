@@ -1,0 +1,228 @@
+/// Against `testing/fake_smtp.py`, which `testing/run.py` starts. Without it these do nothing.
+namespace artery.mail.smtp
+
+fn fake() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("ARTERY_SMTP_FAKE")
+}
+
+fn authority(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let data: Vec<u8> = std.sys.Fs.read("$dir/$name.pem")?
+    std.bytes.to_str(data.view_of())?.clone()
+}
+
+const PASSWORD: str = "s3cret pass=word+/ \u{e9}"
+
+fn server(port: u16, act: str, ca: str) -> Config {
+    let config = Config.new("localhost", "app@example.test").with_login("app@example.test", PASSWORD)
+    config.port = port
+    config.security = if port == 18702 || port == 18705 {
+        Security.Plain
+    } else if port == 18701 || port == 18703 || port == 18704 {
+        Security.StartTls
+    } else {
+        Security.Tls
+    }
+    if !act.is_empty() { config.hello_name = act.clone() }
+    config.ca_pem = ca.clone()
+    config.timeout_ms = 2_000
+    config
+}
+
+fn note(subject: str, to: str) -> artery.mail.Message {
+    artery.mail.Message { to: [artery.mail.Address.new(to)], subject: subject.clone(), text: "Hi." }
+}
+
+/// Send one message, and answer what came of it: `ok`, `rejected 550`, `unavailable` or `invalid x`.
+fn outcome(config: Config, message: artery.mail.Message) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    provide { Smtp(config) } {
+        let sent: Result<str, artery.mail.MailError> = try artery.mail.Mailer.send(message)
+        match sent {
+            .Ok(id) => if id.starts_with("<") && id.ends_with("@example.test>") { "ok" } else { id }
+            .Err(.Rejected { code }) => "rejected $code"
+            .Err(.Unavailable) => "unavailable"
+            .Err(.Invalid { field }) => "invalid $field"
+        }
+    }
+}
+
+fn expect_outcome(config: Config, message: artery.mail.Message, wanted: str, logged: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stderr()
+    let started = std.sys.Clock.now()
+    let got = outcome(config, message)
+    let log = std.sys.Stdio.Capture.stderr_text()?
+    // No message may take much longer than its limit, whatever the server does.
+    assert std.sys.Clock.now() - started < 4_000_000_000
+    assert got == wanted
+    assert log.contains(logged)
+    // What goes to the log names no address and no password.
+    assert !log.contains("ana@") && !log.contains("s3cret") && !log.contains("app@")
+}
+
+test "live: messages of every shape arrive" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture } {
+        let .Some(dir) = fake() else { assert fake().is_none(); return }
+        let ca = authority(dir, "ca")?
+
+        let body = ".starts with a point\n..two\n.\nlink: https://app.test/reset?token=${"a".repeat(200)}&x=1\ntrailing space \ntab\t\n=3D is not decoded\nlast"
+        assert outcome(server(18700, "", ca), artery.mail.Message { text: body, ..note("Plain", "ana@example.test") }) == "ok"
+
+        let full = artery.mail.Message {
+            from: .Some(artery.mail.Address { email: "ola@example.test", name: "Equipe S\u{e3}o Jo\u{e3}o" }),
+            to: [artery.mail.Address { email: "joao@example.test", name: "Jo\u{e3}o \"Jota\" Silva, Jr. \\ <x>" }, artery.mail.Address.new("b@example.test")],
+            cc: [artery.mail.Address.new("c@example.test")],
+            bcc: [artery.mail.Address.new("hidden@example.test"), artery.mail.Address.new("b@example.test")],
+            reply_to: .Some(artery.mail.Address.new("reply@example.test")),
+            subject: "A\u{e7}\u{e3}o: confirme o seu e-mail \u{1f4ec} \u{2014} a subject long enough to be folded over several lines \u{e9} \u{e9} \u{e9} \u{e9} \u{e9} \u{e9} \u{e9} \u{e9} \u{e9} \u{e9}",
+            text: "Ol\u{e1}, Jo\u{e3}o!\r\nUm\rDois\n--=_artery_ is not a boundary",
+            html: .Some("<p>Ol\u{e1}, <a href=\"https://app.test/?a=1&amp;b=2\">Jo\u{e3}o</a></p>\n.hidden"),
+        }
+        assert outcome(server(18701, "", ca), full) == "ok"
+
+        let japanese = artery.mail.Message {
+            to: [artery.mail.Address.new("ana@example.test")],
+            subject: "Japanese",
+            html: .Some("<p>${"\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{4e16}\u{754c}".repeat(200)}</p>"),
+        }
+        assert outcome(server(18700, "", ca), japanese) == "ok"
+
+        let big = server(18701, "", ca)
+        big.timeout_ms = 20_000
+        assert outcome(big, artery.mail.Message { text: "${"0123456789".repeat(10)}\n".repeat(8000), ..note("Big", "ana@example.test") }) == "ok"
+
+        assert outcome(server(18703, "", ca), note("Login only", "ana@example.test")) == "ok"
+        assert outcome(server(18702, "", ""), note("Loopback", "ana@example.test")) == "ok"
+        assert Config.check_connection(server(18701, "", ca)).is_none()
+        assert Config.check_connection(server(18701, "reject.auth", ca)) == .Some("stage=auth reason=refused code=535")
+    }
+}
+
+test "live: TLS is never given up and a certificate must be right" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture } {
+        let .Some(dir) = fake() else { assert fake().is_none(); return }
+        let ca = authority(dir, "ca")?
+        let mail = note("never", "ana@example.test")
+        expect_outcome(server(18704, "", ca), mail, "unavailable", "stage=tls reason=protocol")?
+        let stripped = server(18705, "", ca)
+        stripped.security = .StartTls
+        expect_outcome(stripped, mail, "unavailable", "stage=starttls reason=not_offered")?
+        // Implicit TLS to a server that talks in the clear.
+        let clear = server(18705, "", ca)
+        clear.security = .Tls
+        expect_outcome(clear, mail, "unavailable", "stage=tls")?
+        for port in [18712u16, 18713, 18714] {
+            expect_outcome(server(port, "", ca), mail, "unavailable", "stage=tls reason=certificate")?
+        }
+        // The system's authorities do not know the test one.
+        expect_outcome(server(18700, "", ""), mail, "unavailable", "stage=tls reason=certificate")?
+        expect_outcome(server(18715, "", ca), mail, "unavailable", "stage=tls")?
+    }
+}
+
+test "live: refusals, and nothing sent to only some recipients" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture } {
+        let .Some(dir) = fake() else { assert fake().is_none(); return }
+        let ca = authority(dir, "ca")?
+        let mail = note("never", "ana@example.test")
+        expect_outcome(server(18701, "reject.auth", ca), mail, "rejected 535", "stage=auth")?
+        let wrong = server(18700, "", ca).with_login("app@example.test", "s3cret wrong")
+        expect_outcome(wrong, mail, "rejected 535", "stage=auth")?
+        expect_outcome(server(18700, "noauth", ca), mail, "unavailable", "stage=auth reason=not_offered")?
+        expect_outcome(server(18700, "reject.mail", ca), mail, "rejected 553", "stage=sender")?
+        let some = artery.mail.Message { cc: [artery.mail.Address.new("nobody@example.test")], ..note("never", "ana@example.test") }
+        expect_outcome(server(18700, "all-or-none", ca), some, "rejected 550", "stage=recipient")?
+        let busy = artery.mail.Message { cc: [artery.mail.Address.new("later@example.test")], ..note("never", "ana@example.test") }
+        expect_outcome(server(18700, "all-or-none", ca), busy, "unavailable", "code=450 maybe_sent=false")?
+        expect_outcome(server(18700, "reject.dot", ca), mail, "rejected 554", "maybe_sent=false")?
+        expect_outcome(server(18700, "tempfail.dot", ca), mail, "unavailable", "code=451 maybe_sent=false")?
+        let greeted = server(18716, "", "")
+        greeted.security = .Plain
+        expect_outcome(greeted, mail, "rejected 554", "stage=greeting")?
+    }
+}
+
+test "live: a connection that ends at each step" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture } {
+        let .Some(dir) = fake() else { assert fake().is_none(); return }
+        let ca = authority(dir, "ca")?
+        for port in [18700u16, 18701, 18702] {
+            let stages = [("close.ehlo", "hello"), ("close.auth", "auth"), ("close.mail", "sender"), ("close.rcpt", "recipient"), ("close.data", "data")]
+            for (act, stage) in stages {
+                expect_outcome(server(port, act, ca), note("never", "ana@example.test"), "unavailable", "stage=$stage reason=closed code=0 maybe_sent=false")?
+            }
+        }
+        let huge = artery.mail.Message { text: "${"0123456789".repeat(10)}\n".repeat(60000), ..note("never", "ana@example.test") }
+        for port in [18700u16, 18702] {
+            expect_outcome(server(port, "close.body", ca), huge, "unavailable", "maybe_sent=false")?
+            expect_outcome(server(port, "slow.read", ca), huge, "unavailable", "stage=body reason=timeout code=0 maybe_sent=false")?
+        }
+    }
+}
+
+test "live: an answer lost after the message means maybe sent, and after the answer it is sent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture } {
+        let .Some(dir) = fake() else { assert fake().is_none(); return }
+        let ca = authority(dir, "ca")?
+        expect_outcome(server(18700, "close.dot", ca), note("close.dot", "ana@example.test"), "unavailable", "stage=answer reason=closed code=0 maybe_sent=true")?
+        expect_outcome(server(18701, "hang.dot", ca), note("hang.dot", "ana@example.test"), "unavailable", "stage=answer reason=timeout code=0 maybe_sent=true")?
+        expect_outcome(server(18702, "garbage.dot", ca), note("garbage.dot", "ana@example.test"), "unavailable", "stage=answer reason=protocol code=0 maybe_sent=true")?
+        expect_outcome(server(18700, "close.quit", ca), note("close.quit", "ana@example.test"), "ok", "")?
+        expect_outcome(server(18701, "hang.quit", ca), note("hang.quit", "ana@example.test"), "ok", "")?
+        // A reply nobody asked for is not taken as the answer to the next command.
+        expect_outcome(server(18702, "noise", ca), note("never", "ana@example.test"), "unavailable", "stage=recipient reason=protocol")?
+    }
+}
+
+test "live: servers that say nothing, everything or nonsense" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture } {
+        let .Some(dir) = fake() else { assert fake().is_none(); return }
+        let ca = authority(dir, "ca")?
+        let mail = note("never", "ana@example.test")
+        for (port, reason) in [(18706u16, "timeout"), (18707, "protocol"), (18708, "protocol"), (18709, "closed"), (18710, "protocol"), (18711, "timeout"), (18719, "network")] {
+            let plain = server(port, "", "")
+            plain.security = .Plain
+            expect_outcome(plain, mail, "unavailable", "reason=$reason")?
+            expect_outcome(server(port, "", ca), mail, "unavailable", "stage=")?
+        }
+        // What can be refused without a server is refused without one.
+        let off = server(18719, "", ca)
+        assert outcome(off, note("x", "not an address")) == "invalid to"
+        assert outcome(off, note("x\r\nBcc: e@f", "ana@example.test")) == "invalid subject"
+        assert outcome(off, note("x", "a:b@example.test")) == "invalid to"
+        off.max_recipients = 0
+        assert outcome(off, note("x", "ana@example.test")) == "invalid recipients"
+        off.max_recipients = 5
+        off.max_message_bytes = 100
+        assert outcome(off, note("x", "ana@example.test")) == "invalid size"
+        off.host = "not a host"
+        assert outcome(off, note("x", "ana@example.test")) == "invalid config"
+    }
+}
+
+fn send_from_threads(sent: std.sync.Atomic<u64>)
+    needs { std.tasks.Tasks, artery.mail.Mailer } {
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for n in 0..24 {
+            threads.push_linear(fork {
+                let message = artery.mail.Message { text: "body $n", ..note("Thread $n", "t$n@example.test") }
+                let result: Result<str, artery.mail.MailError> = try artery.mail.Mailer.send(message)
+                if result.is_ok() { let _ = sent.fetch_add(1, .Relaxed) }
+            })
+        }
+        for t in move threads { t.join_ok() }
+    }
+}
+
+test "live: many threads share one mailer" {
+    provide { std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture } {
+        let .Some(dir) = fake() else { assert fake().is_none(); return }
+        let config = server(18701, "", authority(dir, "ca")?)
+        config.timeout_ms = 30_000
+        let sent = std.sync.Atomic.new<u64>(0)
+        provide { Smtp(config) } { send_from_threads(sent) }
+        assert sent.load(.Relaxed) == 24
+    }
+}
