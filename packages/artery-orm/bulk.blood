@@ -1,0 +1,79 @@
+namespace artery.orm
+
+/// Fails unless the query only filters: `UPDATE` and `DELETE` have no portable order,
+/// limit or offset, and dropping them would touch more rows than asked.
+priv fn bulk_check<T>(q: Select<T>) -> () fails { sql.Error } {
+    if !q.orders.is_empty() || q.take.is_some() || q.skip != 0 {
+        fail sql.Error.Usage
+    }
+}
+
+priv fn bulk_announce<T: sql.Table>(event: str, now_ms: i64, count: u64) -> () needs { artery.diagnostics.Events } {
+    let table: str = sql.Table.table_name<T>()
+    artery.diagnostics.emit("orm", event, .Some(now_ms.to_u64())) { =>
+        [artery.diagnostics.text("table", table), artery.diagnostics.uint("count", count)]
+    }
+}
+
+/// The column an assignment such as `"name" = ?` writes, in lower case.
+priv fn assigned_column(set: sql.Query) -> str fails { sql.Error } {
+    let (text, _params) = set.build(.Sqlite)?
+    let parts = text.split("=")
+    let target = std.text.ascii_lower_str(parts[0].clone())
+    target.replace("\"", "").replace("`", "").trim().clone()
+}
+
+/// Applies `sets`, such as `sql.assign(User.c().name, "x")`, to every matching row with one
+/// statement, and returns how many changed. Soft deleted rows are left alone unless the
+/// query asks for them, and `updated_at` is set. `before_save` does not run and no row is
+/// validated. Fails with `sql.Error.Usage` for no assignments, an assignment to the
+/// `updated_at` column, or a query with an order, limit or offset. A query with no filter
+/// updates the whole table. Emits `orm.bulk_updated`.
+pub fn Select.update_all<T: sql.Table + Model>(q: Select<T>, sets: Vec<sql.Query>) -> u64
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    bulk_check(q)?
+    let updated: str = Model.updated_at_column<T>()
+    let written: Vec<sql.Query> = []
+    for set in sets {
+        if set.is_empty() {
+            continue
+        }
+        if !updated.is_empty() && assigned_column(set)? == std.text.ascii_lower_str(updated) {
+            fail sql.Error.Usage
+        }
+        written.push(set.clone())
+    }
+    if written.is_empty() {
+        fail sql.Error.Usage
+    }
+    let now = now_ms()
+    if !updated.is_empty() {
+        written.push(sql"${sql.ident(updated)} = $now")
+    }
+    let table: sql.Query = sql.Table.table<T>()
+    let changed = sql"UPDATE $table SET ${sql.join_queries(written.view_of(), ", ")} ${select_where(q)}".exec()?.to_u64()
+    bulk_announce<T>("bulk_updated", now, changed)
+    changed
+}
+
+/// Deletes every matching row with one statement and returns how many. With soft deletes it
+/// marks the rows that are still live, so rows already deleted keep their time and are not
+/// counted; otherwise it removes them. `before_delete` does not run. Fails with
+/// `sql.Error.Usage` for a query with an order, limit or offset. A query with no filter
+/// deletes the whole table. Emits `orm.bulk_deleted`.
+pub fn Select.delete_all<T: sql.Table + Model>(q: Select<T>) -> u64
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    bulk_check(q)?
+    let now = now_ms()
+    let deleted: str = Model.deleted_at_column<T>()
+    let table: sql.Query = sql.Table.table<T>()
+    let statement = if deleted.is_empty() {
+        sql"DELETE FROM $table ${select_where(q)}"
+    } else {
+        let live: Select<T> = q.clone().where(sql.is_null(sql.ident(deleted)))
+        sql"UPDATE $table SET ${sql.ident(deleted)} = $now ${select_where(live)}"
+    }
+    let changed = statement.exec()?.to_u64()
+    bulk_announce<T>("bulk_deleted", now, changed)
+    changed
+}

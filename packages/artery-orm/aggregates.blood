@@ -1,0 +1,183 @@
+namespace artery.orm
+
+/// The one column `pluck` selects, under a fixed name.
+@derive(Copy)
+priv struct AggCell<R> {
+    value: R
+}
+
+impl<R: sql.FromVal> sql.Row for AggCell<R> {
+    fn columns() -> Vec<str> { ["value"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> AggCell<R> fails { sql.Error } {
+        AggCell { value: sql.FromVal.from_val(r.vals[map[0].to_u64()].clone())? }
+    }
+}
+
+/// Fails with `sql.Error.Usage` unless `T` has this column.
+priv fn check_column<T: sql.Row>(column: str) -> () fails { sql.Error } {
+    let columns: Vec<str> = sql.Row.columns<T>()
+    if !columns.contains(column.clone()) {
+        fail sql.Error.Usage
+    }
+}
+
+/// Keeps rows that match at least one of `filters`, in parentheses apart from the other
+/// conditions. With nothing to match (no filters, or only empty ones) no row matches, so
+/// an empty list never widens an `update_all` or `delete_all`.
+pub fn Select.where_any<T>(move q: Select<T>, filters: Vec<sql.Query>) -> Select<T> {
+    let any = sql.or_all(filters.view_of())
+    if any.is_empty() {
+        q.where(sql"1 = 0")
+    } else {
+        q.where(any)
+    }
+}
+
+/// Whether any row matches. Ignores limit and offset, as `count` does.
+pub fn Select.exists<T: sql.Table + Model>(q: Select<T>) -> bool needs { sql.Db } fails { sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let found: Option<i64> = sql"SELECT 1 FROM $table ${select_where(q)} LIMIT 1".scalar_opt<i64>()?
+    found.is_some()
+}
+
+/// The SQL type to read a sum or average as, so PostgreSQL does not answer `numeric`.
+/// Fails with `sql.Error.Usage` for a column that is missing or does not hold numbers.
+priv fn number_type<T: sql.Table>(column: str) -> str fails { sql.Error } {
+    let defs: Vec<sql.ColumnDef> = sql.Table.column_defs<T>()
+    for def in defs {
+        if def.name == column {
+            let declared = std.text.ascii_lower_str(def.sql_type)
+            if declared == "text" || declared == "blob" || declared == "boolean" {
+                fail sql.Error.Usage
+            }
+            return if declared.contains("int") { "BIGINT" } else { "DOUBLE PRECISION" }
+        }
+    }
+    fail sql.Error.Usage
+}
+
+/// The total of a number column over the matching rows, NULLs left out. `None` when there
+/// is nothing to add. Read an integer column as `i64` and any other as `f64`. Ignores limit
+/// and offset.
+pub fn Select.sum<T: sql.Table + Model, R: sql.FromVal>(q: Select<T>, column: str) -> Option<R>
+    needs { sql.Db } fails { sql.Error } {
+    let kind: str = number_type<T>(column)?
+    let table: sql.Query = sql.Table.table<T>()
+    let total = if kind == "BIGINT" {
+        sql"CAST(SUM(${sql.ident(column)}) AS BIGINT)"
+    } else {
+        sql"CAST(SUM(${sql.ident(column)}) AS DOUBLE PRECISION)"
+    }
+    sql"SELECT $total FROM $table ${select_where(q)}".scalar_opt<R>()?
+}
+
+/// The mean of a number column over the matching rows, NULLs left out. `None` when there
+/// is nothing to average. Ignores limit and offset.
+pub fn Select.avg<T: sql.Table + Model>(q: Select<T>, column: str) -> Option<f64> needs { sql.Db } fails { sql.Error } {
+    let _kind: str = number_type<T>(column)?
+    let table: sql.Query = sql.Table.table<T>()
+    sql"SELECT CAST(AVG(${sql.ident(column)}) AS DOUBLE PRECISION) FROM $table ${select_where(q)}".scalar_opt<f64>()?
+}
+
+/// The smallest value of `column`, NULLs left out. `None` when there is none. Ignores
+/// limit and offset.
+pub fn Select.min<T: sql.Table + sql.Row + Model, R: sql.FromVal>(q: Select<T>, column: str) -> Option<R>
+    needs { sql.Db } fails { sql.Error } {
+    check_column<T>(column)?
+    let table: sql.Query = sql.Table.table<T>()
+    sql"SELECT MIN(${sql.ident(column)}) FROM $table ${select_where(q)}".scalar_opt<R>()?
+}
+
+/// The largest value of `column`, NULLs left out. `None` when there is none. Ignores
+/// limit and offset.
+pub fn Select.max<T: sql.Table + sql.Row + Model, R: sql.FromVal>(q: Select<T>, column: str) -> Option<R>
+    needs { sql.Db } fails { sql.Error } {
+    check_column<T>(column)?
+    let table: sql.Query = sql.Table.table<T>()
+    sql"SELECT MAX(${sql.ident(column)}) FROM $table ${select_where(q)}".scalar_opt<R>()?
+}
+
+/// One column of the matching rows, in the query's order, limit and offset. Use
+/// `Option<..>` for a column that can be NULL.
+pub fn Select.pluck<T: sql.Table + sql.Row + Model, R: sql.FromVal>(q: Select<T>, column: str) -> Vec<R>
+    needs { sql.Db } fails { sql.Error } {
+    check_column<T>(column)?
+    let table: sql.Query = sql.Table.table<T>()
+    let selected = sql"SELECT ${sql.ident(column)} AS ${sql.ident("value")} FROM $table ${select_where(q)} ${sql.order_by(q.orders.view_of())}"
+    let paged = match q.take {
+        .Some(take) => sql"$selected LIMIT $take OFFSET ${q.skip}"
+        .None if q.skip > 0 => sql"$selected LIMIT ${std.i64.MAX} OFFSET ${q.skip}"
+        .None => selected
+    }
+    let cells: Vec<AggCell<R>> = paged.query_as<AggCell<R>>()?
+    let values: Vec<R> = []
+    while (try cells.pop()).ok() is .Some(cell) {
+        values.push(cell.value)
+    }
+    values.reverse()
+    values
+}
+
+/// Like `first`, failing with `sql.Error.NotFound` when nothing matches.
+pub fn Select.first_or_fail<T: sql.Table + sql.Row + Model>(q: Select<T>) -> T needs { sql.Db } fails { sql.Error } {
+    let found: Option<T> = q.first()?
+    match found {
+        .Some(row) => row
+        .None => fail sql.Error.NotFound
+    }
+}
+
+/// The first row by primary key whose `column` equals `value`; a NULL value looks for
+/// NULL. Fails with `sql.Error.Usage` for a column the model does not have.
+pub fn find_by<T: sql.Table + sql.Row + Model, V: sql.ToVal>(column: str, value: V) -> Option<T>
+    needs { sql.Db } fails { sql.Error } {
+    check_column<T>(column)?
+    let wanted: sql.Val = sql.ToVal.to_val(value)?
+    let filter = if wanted.is_null() {
+        sql.is_null(sql.ident(column))
+    } else {
+        sql.eq(sql.ident(column), wanted)
+    }
+    let pk: str = sql.Table.pk_column<T>()
+    query<T>().where(filter).order_by(sql"${sql.ident(pk)} ASC").first()?
+}
+
+/// Integers and text in descending order; other keys stay where they are.
+priv fn key_descending(a: sql.Val, b: sql.Val) -> std.Ordering {
+    match (a, b) {
+        (.Int(x), .Int(y)) => y.cmp(x)
+        (.Text(x), .Text(y)) => y.cmp(x)
+        _ => .Equal
+    }
+}
+
+/// The rows with these primary keys, by descending key. Missing and repeated keys add
+/// nothing. Runs one query per 500 keys; with text keys on PostgreSQL the order between
+/// those batches is byte order, not the column's collation.
+pub fn find_many<T: sql.Table + sql.Row + Model + std.Clone, K: sql.ToVal>(keys: [K]) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    let wanted: Vec<sql.Val> = []
+    for key in keys {
+        wanted.push(sql.ToVal.to_val(key)?)
+    }
+    wanted.sort_by { a, b => key_descending(a, b) }
+    let pk: str = sql.Table.pk_column<T>()
+    let rows: Vec<T> = []
+    let from: u64 = 0
+    while from < wanted.len() {
+        let part: Vec<sql.Val> = []
+        while from < wanted.len() && part.len() < KEYS_PER_QUERY {
+            // Equal keys sit together, so one look back drops repeats across batches too.
+            if from == 0 || wanted[from] != wanted[from - 1] {
+                part.push(wanted[from].clone())
+            }
+            from += 1
+        }
+        if !part.is_empty() {
+            let found: Vec<T> = query<T>().where(sql.in_list(sql.ident(pk), part.view_of())).order_by(sql"${sql.ident(pk)} DESC").all()?
+            for row in found {
+                rows.push(row.clone())
+            }
+        }
+    }
+    rows
+}

@@ -1,0 +1,120 @@
+# blog
+
+A small blog API: users, posts, comments and tags in a SQLite file, with
+`artery.orm` at the centre.
+
+```sh
+export BLOG_TOKEN=pat_$(openssl rand -hex 24) BLOG_GUEST_TOKEN=pat_$(openssl rand -hex 24)
+blood build artery.examples.blog.main -o blog && ./blog
+```
+
+The first start creates `blog.db`, two users (Ada and Gus) and six posts.
+`BLOG_TOKEN` is Ada's personal access token and `BLOG_GUEST_TOKEN`, which is
+optional, is Gus's. Only their hashes are stored, and each start replaces them with
+what the environment says. `DATABASE` (default `blog.db`) and `PORT` (default
+`3333`) can be set too.
+
+## Try it
+
+```sh
+ada="Authorization: Bearer $BLOG_TOKEN" gus="Authorization: Bearer $BLOG_GUEST_TOKEN"
+curl 'localhost:3333/posts?tag=artery'
+```
+
+```json
+{"data":[{"slug":"demo-post-6","title":"Demo post 6","author":"Ada","tags":["artery"],"comments":0},{"slug":"demo-post-4","title":"Demo post 4","author":"Ada","tags":["artery"],"comments":0},{"slug":"demo-post-2","title":"Demo post 2","author":"Ada","tags":["artery"],"comments":0}],"page":1,"last_page":1,"total":3}
+```
+
+```sh
+curl -H "$ada" -d '{"title":"Hello, Blood!","body":"First words.","tags":["blood","news"]}' localhost:3333/posts
+curl localhost:3333/posts/hello-blood
+curl -H "$gus" -d '{"body":"Good one."}' localhost:3333/posts/hello-blood/comments
+curl -H "$ada" -X PUT -d '{"title":"Hello again","body":"Edited.","tags":["news"]}' localhost:3333/posts/hello-blood
+```
+
+The last one answers with the new title under the old slug:
+
+```json
+{"slug":"hello-blood","title":"Hello again","body":"Edited.","published":true,"author":"Ada","tags":["news"],"comments":[{"author":"Gus","body":"Good one."}],"created_at":1798024905662,"updated_at":1798024905694}
+```
+
+```sh
+curl -i -H "$gus" -X DELETE localhost:3333/posts/hello-blood   # 403, it is Ada's
+curl -i -H "$ada" -X DELETE localhost:3333/posts/hello-blood   # 204, soft deleted
+curl -H "$ada" -X POST localhost:3333/posts/hello-blood/restore
+curl -si localhost:3333/posts | grep -i -e x-cache -e x-trace-id
+```
+
+Every answer has an `x-trace-id`. `/traces/<id>` lists what the modules did for
+that request. For a `POST /posts`:
+
+```sh
+curl -H "$ada" localhost:3333/traces/<id>
+```
+
+```json
+["context:bound","http:request","http:matched","orm:created","orm:attached","cache:forget","http:response","context:released"]
+```
+
+## Routes
+
+| Route | Token | What it does |
+| --- | --- | --- |
+| `GET /health` | no | `ok` |
+| `GET /posts?page=1&tag=blood` | no | Published posts, five a page, with author, tags and comment count |
+| `GET /posts/:slug` | drafts only | One post with its comments |
+| `POST /posts` | yes | `{title, body, tags?, published?}` |
+| `PUT /posts/:slug` | author | Same body; replaces the tags too |
+| `DELETE /posts/:slug` | author | Soft delete |
+| `POST /posts/:slug/restore` | author | Brings it back |
+| `POST /posts/:slug/comments` | yes | `{body}`, three a minute for each user |
+| `GET /traces/:id` | yes | What one request did |
+
+Errors are `{"error": "..."}`: 400 unreadable input, 401 no or wrong token, 403
+somebody else's post, 404, 405, 409 the slug is taken (soft deleted posts keep
+theirs), 422 refused by a model's `before_save`, 429 with `retry-after`, and 500
+with the cause on stderr only.
+
+## What to read
+
+| File | What is in it |
+| --- | --- |
+| `models.blood` | Models, hooks, relations, migrations, seeder and factory |
+| `handlers.blood` | Queries, pagination, eager loading, the `Atomic` block |
+| `main.blood` | Settings, routes, cache, rate limit, errors and the server |
+
+## Modules
+
+- `artery.orm`: models with `before_save` hooks, soft delete, timestamps,
+  `has_many`, `belongs_to` and `many_to_many`, pagination, schema helpers, a
+  seeder and a factory. The list takes six queries whatever the page holds.
+- `artery.authkit`: personal access tokens.
+- `artery.cache`: the list of posts, dropped by tag on every write.
+- `artery.limiter`: comments.
+- `artery.app`: Telescope, for the traces.
+- `artery.http`, `artery.server` and `artery.context`: routes, the server and one
+  trace for each request.
+
+## Changing a model
+
+`create_table` builds its SQL from the struct, and `sql.migrate` refuses a
+migration whose SQL changed. On an existing database, adding a field to `Post`
+stops the server at startup. Before you do, write the old `CREATE TABLE` out as a
+plain `sql.Migration` and add the change as a new one. While trying things out,
+delete `blog.db` instead.
+
+## Tests
+
+```sh
+blood test examples/blog   # in-memory SQLite, native engine
+examples/blog/try.sh       # a real server over HTTP, from the workspace root
+```
+
+## What it leaves out
+
+It is an example, not something to run in production. It answers one request at a
+time and has no TLS. Tokens never expire, there is no sign-up or login by
+password, and anyone with a token may read any trace. The cache, the rate limit
+and the traces live in memory and are lost on restart. Posts, comments and tokens
+have no foreign keys, because `sql.Table` does not declare them; only the pivot
+table does.

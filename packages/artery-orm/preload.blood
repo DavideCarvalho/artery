@@ -1,0 +1,483 @@
+namespace artery.orm
+
+/// A query that brings relations along with its rows. `Select.preload` starts one.
+///
+/// ```blood
+/// let posts = query<Post>()
+///     .preload(Post.author())
+///     .preload_where(Post.comments(), query<Comment>().preload(Comment.author()))
+///     .paginate(1, 20)?
+/// for post in posts.rows {
+///     let author = Post.author().of(post)?
+/// }
+/// ```
+///
+/// Each relation costs one query per 500 rows (two through a middle table), at every
+/// level, however many rows there are.
+pub struct Preloading<T> {
+    priv select: Select<T>
+    priv plans: Vec<PreloadPlan>
+}
+
+/// A row with the relations that were preloaded for it.
+pub struct Fetched<T> {
+    pub row: T
+    priv related: Map<str, Vec<FetchedNode>>
+    priv counts: Map<str, u64>
+}
+
+/// A relation from `P` to `R` that `preload` accepts. Every relation of this package is one.
+pub trait Relation<P, R> {
+    /// How to load the related rows that `narrowed` selects.
+    fn preload_plan(relation: Self, narrowed: Preloading<R>) -> PreloadPlan
+    /// Names this relation among those of `P`.
+    fn preload_key(relation: Self) -> str
+}
+
+/// A related row before its type is known again.
+priv struct FetchedNode {
+    values: Vec<sql.Val>
+    related: Map<str, Vec<FetchedNode>>
+    counts: Map<str, u64>
+}
+
+/// One relation to load, as plain data: the types are only needed again when it is read.
+pub struct PreloadPlan {
+    priv key: str
+    priv counting: bool
+    /// The column of the parent that holds the key.
+    priv parent_column: str
+    /// The table between both, if there is one.
+    priv link: Option<ThroughLink>
+    priv table: str
+    priv columns: Vec<str>
+    /// The column of the related table that is matched.
+    priv column: str
+    priv selected: sql.Query
+    priv filters: Vec<sql.Query>
+    priv orders: Vec<sql.Query>
+    /// The related rows as a table named `orm_rel`, to count them.
+    priv source: sql.Query
+    priv limited: bool
+    priv plans: Vec<PreloadPlan>
+}
+
+priv fn plan_of<R: sql.Table + sql.Row + Model>(
+    key: str,
+    parent_column: str,
+    link: Option<ThroughLink>,
+    column: str,
+    narrowed: Preloading<R>,
+) -> PreloadPlan {
+    PreloadPlan {
+        key: key.clone()
+        counting: false
+        parent_column: parent_column.clone()
+        link: link.clone()
+        table: sql.Table.table_name<R>()
+        columns: sql.Row.columns<R>()
+        column: column.clone()
+        selected: sql.Table.cols<R>()
+        filters: select_filters(narrowed.select)
+        orders: narrowed.select.orders.clone()
+        source: selection<R>(narrowed.select)
+        limited: narrowed.select.take.is_some() || narrowed.select.skip != 0
+        plans: narrowed.plans.clone()
+    }
+}
+
+impl<P, C: sql.Table + sql.Row + Model> Relation<P, C> for HasMany<P, C> {
+    fn preload_plan(relation: HasMany<P, C>, narrowed: Preloading<C>) -> PreloadPlan {
+        plan_of<C>(Relation.preload_key(relation), relation.local_key, .None, relation.foreign_key, narrowed)
+    }
+    fn preload_key(relation: HasMany<P, C>) -> str {
+        "HasMany:${sql.Table.table_name<C>()}:${relation.foreign_key}"
+    }
+}
+
+impl<P, C: sql.Table + sql.Row + Model> Relation<P, C> for HasOne<P, C> {
+    fn preload_plan(relation: HasOne<P, C>, narrowed: Preloading<C>) -> PreloadPlan {
+        // The same row `HasOne.load` picks.
+        let pk: str = sql.Table.pk_column<C>()
+        let latest = Preloading { select: narrowed.select.clone().order_by(sql.desc(sql.ident(pk))), plans: narrowed.plans.clone() }
+        plan_of<C>(Relation.preload_key(relation), relation.local_key, .None, relation.foreign_key, latest)
+    }
+    fn preload_key(relation: HasOne<P, C>) -> str {
+        "HasOne:${sql.Table.table_name<C>()}:${relation.foreign_key}"
+    }
+}
+
+impl<C, P: sql.Table + sql.Row + Model> Relation<C, P> for BelongsTo<C, P> {
+    fn preload_plan(relation: BelongsTo<C, P>, narrowed: Preloading<P>) -> PreloadPlan {
+        plan_of<P>(Relation.preload_key(relation), relation.foreign_key, .None, relation.owner_key, narrowed)
+    }
+    fn preload_key(relation: BelongsTo<C, P>) -> str {
+        "BelongsTo:${sql.Table.table_name<P>()}:${relation.foreign_key}"
+    }
+}
+
+impl<L, R: sql.Table + sql.Row + Model> Relation<L, R> for ManyToMany<L, R> {
+    fn preload_plan(relation: ManyToMany<L, R>, narrowed: Preloading<R>) -> PreloadPlan {
+        let link = ThroughLink {
+            table: relation.pivot.clone()
+            parent_column: relation.left_fk.clone()
+            link_column: relation.right_fk.clone()
+            live_column: ""
+            target_column: relation.right_key.clone()
+        }
+        plan_of<R>(Relation.preload_key(relation), relation.left_key, .Some(link), relation.right_key, narrowed)
+    }
+    fn preload_key(relation: ManyToMany<L, R>) -> str {
+        "ManyToMany:${sql.Table.table_name<R>()}:${relation.pivot}:${relation.left_fk}:${relation.right_fk}"
+    }
+}
+
+impl<P, C: sql.Table + sql.Row + Model> Relation<P, C> for HasManyThrough<P, C> {
+    fn preload_plan(relation: HasManyThrough<P, C>, narrowed: Preloading<C>) -> PreloadPlan {
+        let link = ThroughLink {
+            table: relation.through_table.clone()
+            parent_column: relation.first_key.clone()
+            link_column: relation.through_key.clone()
+            live_column: relation.through_deleted.clone()
+            target_column: relation.second_key.clone()
+        }
+        plan_of<C>(Relation.preload_key(relation), relation.local_key, .Some(link), relation.second_key, narrowed)
+    }
+    fn preload_key(relation: HasManyThrough<P, C>) -> str {
+        "HasManyThrough:${sql.Table.table_name<C>()}:${relation.through_table}:${relation.first_key}:${relation.second_key}"
+    }
+}
+
+/// What `preload_where` accepts: a query of the related rows, with relations of its own
+/// or without.
+pub trait Narrowing<R> {
+    fn as_preloading(narrowed: Self) -> Preloading<R>
+}
+
+impl<R> Narrowing<R> for Select<R> {
+    fn as_preloading(narrowed: Select<R>) -> Preloading<R> { Preloading { select: narrowed.clone(), plans: [] } }
+}
+
+impl<R> Narrowing<R> for Preloading<R> {
+    fn as_preloading(narrowed: Preloading<R>) -> Preloading<R> { narrowed.clone() }
+}
+
+/// Brings every row of a relation along. Read it with `of` of the
+/// same relation: `Post.author().of(post)?`.
+pub fn Select.preload<T: Model, R: sql.Table + sql.Row + Model, L: Relation<T, R>>(move q: Select<T>, relation: L) -> Preloading<T> {
+    Preloading<T> { select: q, plans: [] }.preload(relation)
+}
+
+/// Brings along what `narrowed` selects, in its order and with the relations it preloads
+/// itself. A limit would apply to all parents together, so running the query then fails
+/// with `sql.Error.Usage`.
+pub fn Select.preload_where<T: Model, R: sql.Table + sql.Row + Model, L: Relation<T, R>, N: Narrowing<R>>(
+    move q: Select<T>,
+    relation: L,
+    narrowed: N,
+) -> Preloading<T> {
+    Preloading<T> { select: q, plans: [] }.preload_where(relation, narrowed)
+}
+
+/// Brings along how many related rows each row has. Read it with
+/// `count_of` of the same relation.
+pub fn Select.preload_count<T: Model, R: sql.Table + sql.Row + Model, L: Relation<T, R>>(move q: Select<T>, relation: L) -> Preloading<T> {
+    Preloading<T> { select: q, plans: [] }.preload_count(relation)
+}
+
+/// Like `Select.preload`. Preloading a relation again replaces the earlier choice.
+pub fn Preloading.preload<T: Model, R: sql.Table + sql.Row + Model, L: Relation<T, R>>(move q: Preloading<T>, relation: L) -> Preloading<T> {
+    let every: Preloading<R> = Preloading { select: query<R>(), plans: [] }
+    q.plans.push(Relation.preload_plan(relation, every))
+    q
+}
+
+pub fn Preloading.preload_where<T: Model, R: sql.Table + sql.Row + Model, L: Relation<T, R>, N: Narrowing<R>>(
+    move q: Preloading<T>,
+    relation: L,
+    narrowed: N,
+) -> Preloading<T> {
+    let some: Preloading<R> = Narrowing.as_preloading(narrowed)
+    q.plans.push(Relation.preload_plan(relation, some))
+    q
+}
+
+pub fn Preloading.preload_count<T: Model, R: sql.Table + sql.Row + Model, L: Relation<T, R>>(move q: Preloading<T>, relation: L) -> Preloading<T> {
+    let every: Preloading<R> = Preloading { select: query<R>(), plans: [] }
+    let plan = Relation.preload_plan(relation, every)
+    plan.counting = true
+    q.plans.push(plan)
+    q
+}
+
+pub fn Preloading.where<T>(move q: Preloading<T>, move filter: sql.Query) -> Preloading<T> {
+    q.select.filters.push(filter)
+    q
+}
+
+pub fn Preloading.order_by<T>(move q: Preloading<T>, move order: sql.Query) -> Preloading<T> {
+    q.select.orders.push(order)
+    q
+}
+
+pub fn Preloading.all<T: sql.Table + sql.Row + sql.Params + Model + std.Clone>(q: Preloading<T>) -> Vec<Fetched<T>>
+    needs { sql.Db } fails { sql.Error } {
+    q.load_for(q.select.all()?)?
+}
+
+pub fn Preloading.first<T: sql.Table + sql.Row + sql.Params + Model + std.Clone>(q: Preloading<T>) -> Option<Fetched<T>>
+    needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<Fetched<T>> = q.load_for(q.select.clone().limit(1).all()?)?
+    try rows.pop()
+}
+
+/// Like `Select.paginate`. Relations are loaded for the rows of the page only.
+pub fn Preloading.paginate<T: sql.Table + sql.Row + sql.Params + Model + std.Clone>(q: Preloading<T>, page: u64, per_page: u64) -> Page<Fetched<T>>
+    needs { sql.Db } fails { sql.Error } {
+    let found: Page<T> = q.select.paginate(page, per_page)?
+    let rows: Vec<Fetched<T>> = q.load_for(found.rows)?
+    Page {
+        rows,
+        total: found.total,
+        per_page: found.per_page,
+        page: found.page,
+        last_page: found.last_page,
+        first_item: found.first_item,
+        last_item: found.last_item,
+        has_more: found.has_more,
+        has_previous: found.has_previous,
+    }
+}
+
+/// Loads the relations for rows you already have. The query's own conditions do not
+/// apply to them.
+pub fn Preloading.load_for<T: sql.Row + sql.Params + std.Clone>(q: Preloading<T>, rows: Vec<T>) -> Vec<Fetched<T>>
+    needs { sql.Db } fails { sql.Error } {
+    let nodes: Vec<FetchedNode> = []
+    for row in rows {
+        nodes.push(FetchedNode { values: sql.Params.encode_params(row)?, related: Map.new(), counts: Map.new() })
+    }
+    fill_nodes(mut nodes, sql.Row.columns<T>(), q.plans)?
+    let out: Vec<Fetched<T>> = []
+    for i in 0..rows.len() {
+        out.push(Fetched { row: rows[i].clone(), related: nodes[i].related.clone(), counts: nodes[i].counts.clone() })
+    }
+    out
+}
+
+/// The row `preload` brought for `row`, with its own relations, or `None` when there is
+/// none. Fails with `sql.Error.Usage` when this relation was not preloaded.
+pub fn BelongsTo.of<C, P: sql.Table + sql.Row + Model>(relation: BelongsTo<C, P>, row: Fetched<C>) -> Option<Fetched<P>> fails { sql.Error } {
+    first_fetched<P>(row.nodes(Relation.preload_key(relation))?)?
+}
+
+/// The row `preload` brought for `row`, with its own relations, or `None` when there is
+/// none. Fails with `sql.Error.Usage` when this relation was not preloaded.
+pub fn HasOne.of<P, C: sql.Table + sql.Row + Model>(relation: HasOne<P, C>, row: Fetched<P>) -> Option<Fetched<C>> fails { sql.Error } {
+    first_fetched<C>(row.nodes(Relation.preload_key(relation))?)?
+}
+
+/// The rows `preload` brought for `row`, each with its own relations. Fails with
+/// `sql.Error.Usage` when this relation was not preloaded.
+pub fn HasMany.of<P, C: sql.Table + sql.Row + Model>(relation: HasMany<P, C>, row: Fetched<P>) -> Vec<Fetched<C>> fails { sql.Error } {
+    every_fetched<C>(row.nodes(Relation.preload_key(relation))?)?
+}
+
+/// What `preload_count` counted for `row`. Fails with `sql.Error.Usage` without it.
+pub fn HasMany.count_of<P, C: sql.Table + sql.Row + Model>(relation: HasMany<P, C>, row: Fetched<P>) -> u64 fails { sql.Error } {
+    row.counted(Relation.preload_key(relation))?
+}
+
+/// The rows `preload` brought for `row`, each with its own relations. Fails with
+/// `sql.Error.Usage` when this relation was not preloaded.
+pub fn ManyToMany.of<L, R: sql.Table + sql.Row + Model>(relation: ManyToMany<L, R>, row: Fetched<L>) -> Vec<Fetched<R>> fails { sql.Error } {
+    every_fetched<R>(row.nodes(Relation.preload_key(relation))?)?
+}
+
+/// What `preload_count` counted for `row`. Fails with `sql.Error.Usage` without it.
+pub fn ManyToMany.count_of<L, R: sql.Table + sql.Row + Model>(relation: ManyToMany<L, R>, row: Fetched<L>) -> u64 fails { sql.Error } {
+    row.counted(Relation.preload_key(relation))?
+}
+
+/// The rows `preload` brought for `row`, each with its own relations. Fails with
+/// `sql.Error.Usage` when this relation was not preloaded.
+pub fn HasManyThrough.of<P, C: sql.Table + sql.Row + Model>(relation: HasManyThrough<P, C>, row: Fetched<P>) -> Vec<Fetched<C>> fails { sql.Error } {
+    every_fetched<C>(row.nodes(Relation.preload_key(relation))?)?
+}
+
+/// What `preload_count` counted for `row`. Fails with `sql.Error.Usage` without it.
+pub fn HasManyThrough.count_of<P, C: sql.Table + sql.Row + Model>(relation: HasManyThrough<P, C>, row: Fetched<P>) -> u64 fails { sql.Error } {
+    row.counted(Relation.preload_key(relation))?
+}
+
+priv fn first_fetched<R: sql.Row>(nodes: Vec<FetchedNode>) -> Option<Fetched<R>> fails { sql.Error } {
+    if nodes.is_empty() { .None } else { .Some(fetched_from<R>(nodes[0])?) }
+}
+
+priv fn every_fetched<R: sql.Row>(nodes: Vec<FetchedNode>) -> Vec<Fetched<R>> fails { sql.Error } {
+    let out: Vec<Fetched<R>> = []
+    for node in nodes {
+        out.push(fetched_from<R>(node)?)
+    }
+    out
+}
+
+priv fn Fetched.counted<T>(f: Fetched<T>, key: str) -> u64 fails { sql.Error } {
+    let found: Option<u64> = f.counts.get_cloned(key)
+    match found {
+        .Some(n) => n
+        .None => fail sql.Error.Usage
+    }
+}
+
+priv fn Fetched.nodes<T>(f: Fetched<T>, key: str) -> Vec<FetchedNode> fails { sql.Error } {
+    let found: Option<Vec<FetchedNode>> = f.related.get_cloned(key)
+    match found {
+        .Some(nodes) => nodes
+        .None => fail sql.Error.Usage
+    }
+}
+
+priv fn fetched_from<R: sql.Row>(node: FetchedNode) -> Fetched<R> fails { sql.Error } {
+    // The columns were selected in the model's own order.
+    let positions: Vec<u32> = []
+    for i in 0..node.values.len() {
+        positions.push(i.to_u32())
+    }
+    let row: R = sql.Row.from_indexed<R>(sql.Record { vals: node.values.clone() }, positions.view_of())?
+    Fetched { row, related: node.related.clone(), counts: node.counts.clone() }
+}
+
+/// Runs every plan for `nodes`, whose values follow `columns`, and hangs the results on them.
+priv fn fill_nodes(mut nodes: Vec<FetchedNode>, columns: Vec<str>, plans: Vec<PreloadPlan>) -> () needs { sql.Db } fails { sql.Error } {
+    for plan in plans {
+        if plan.limited {
+            fail sql.Error.Usage
+        }
+        let at = position_of(columns, plan.parent_column)?
+        let seen: Set<str> = Set.new()
+        let keys: Vec<sql.Val> = []
+        for node in nodes {
+            if key_text(node.values[at]) is .Some(text) {
+                if seen.insert(text.clone()) {
+                    keys.push(node.values[at].clone())
+                }
+            }
+        }
+        if plan.counting {
+            let counts = plan.count_related(keys)?
+            for node in mut nodes {
+                let text = key_text(node.values[at]) ?? ""
+                let _ = node.counts.insert(plan.key.clone(), counts.get_cloned(text) ?? 0)
+            }
+        } else {
+            let groups = plan.load_related(keys)?
+            for node in mut nodes {
+                let text = key_text(node.values[at]) ?? ""
+                let _ = node.related.insert(plan.key.clone(), groups.get_cloned(text) ?? [])
+            }
+        }
+    }
+}
+
+priv fn position_of(columns: Vec<str>, column: str) -> u64 fails { sql.Error } {
+    for i in 0..columns.len() {
+        if columns[i] == column {
+            return i
+        }
+    }
+    fail sql.Error.Usage
+}
+
+/// The related rows of each parent key, with their own relations.
+priv fn PreloadPlan.load_related(plan: PreloadPlan, keys: Vec<sql.Val>) -> Map<str, Vec<FetchedNode>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<str, Vec<FetchedNode>> = Map.new()
+    let at = position_of(plan.columns, plan.column)?
+    for part in key_chunks(keys) {
+        // Which parents each value of `column` leads to. Without a link, the value itself.
+        let owners: Map<str, Vec<str>> = Map.new()
+        let reached = sql.in_list(qualified(plan.table, plan.column), part.view_of())
+        if plan.link is .Some(link) {
+            owners = link_owners(link, part)?
+            if owners.is_empty() {
+                continue
+            }
+            reached = sql"${qualified(plan.table, plan.column)} IN (SELECT ${qualified(link.table, link.link_column)} FROM ${sql.ident(link.table)} ${link_filter(link, part)})"
+        }
+        let filters = plan.filters.clone()
+        filters.push(reached)
+        let statement = sql"SELECT ${plan.selected} FROM ${sql.ident(plan.table)} ${sql.where_all(filters.view_of())} ${sql.order_by(plan.orders.view_of())}"
+        let children: Vec<FetchedNode> = []
+        for record in raw_records(statement)? {
+            children.push(FetchedNode { values: record.vals.clone(), related: Map.new(), counts: Map.new() })
+        }
+        fill_nodes(mut children, plan.columns, plan.plans)?
+        for child in children {
+            if key_text(child.values[at]) is .Some(text) {
+                let parents: Vec<str> = if plan.link.is_some() { owners.get_cloned(text) ?? [] } else { [text.clone()] }
+                for parent in parents {
+                    let group = groups.remove(parent) ?? []
+                    group.push(child.clone())
+                    let _ = groups.insert(parent.clone(), group)
+                }
+            }
+        }
+    }
+    groups
+}
+
+priv fn PreloadPlan.count_related(plan: PreloadPlan, keys: Vec<sql.Val>) -> Map<str, u64> needs { sql.Db } fails { sql.Error } {
+    let counts: Map<str, u64> = Map.new()
+    for part in key_chunks(keys) {
+        let statement = match plan.link {
+            .None => {
+                let key = qualified("orm_rel", plan.column)
+                let listed = sql.in_list(qualified("orm_rel", plan.column), part.view_of())
+                sql"SELECT $key AS orm_key, COUNT(*) AS orm_value FROM ${plan.source} WHERE $listed GROUP BY $key"
+            }
+            .Some(link) => {
+                let key = qualified(link.table, link.parent_column)
+                let joined = sql"${qualified(link.table, link.link_column)} = ${qualified("orm_rel", plan.column)}"
+                sql"SELECT $key AS orm_key, COUNT(*) AS orm_value FROM ${sql.ident(link.table)}, ${plan.source} ${link_filter(link, part)} AND $joined GROUP BY $key"
+            }
+        }
+        add_counts(mut counts, statement)?
+    }
+    counts
+}
+
+/// `WHERE` the link belongs to one of `keys` and is live.
+priv fn link_filter(link: ThroughLink, keys: Vec<sql.Val>) -> sql.Query {
+    let filters: Vec<sql.Query> = [sql.in_list(qualified(link.table, link.parent_column), keys.view_of())]
+    if !link.live_column.is_empty() {
+        filters.push(sql.is_null(qualified(link.table, link.live_column)))
+    }
+    sql.where_all(filters.view_of())
+}
+
+/// The parents that each linked value belongs to.
+priv fn link_owners(link: ThroughLink, keys: Vec<sql.Val>) -> Map<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let owners: Map<str, Vec<str>> = Map.new()
+    let parent_col = qualified(link.table, link.parent_column)
+    let link_col = qualified(link.table, link.link_column)
+    let pairs: Vec<ThroughPair> = sql"SELECT $parent_col AS orm_key, $link_col AS orm_value FROM ${sql.ident(link.table)} ${link_filter(link, keys)}".query_as<ThroughPair>()?
+    for pair in pairs {
+        if key_text(pair.value) is .Some(target) {
+            if key_text(pair.key) is .Some(parent) {
+                let parents = owners.remove(target) ?? []
+                parents.push(parent.clone())
+                let _ = owners.insert(target.clone(), parents)
+            }
+        }
+    }
+    owners
+}
+
+/// Runs a query whose row type is not known here.
+priv fn raw_records(statement: sql.Query) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let (text, params) = statement.build(sql.Db.dialect())?
+    match sql.Db.run(.Auto, .Query, text, params.view_of(), 0)? {
+        .Rows { rows } => rows.items.clone()
+        .Exec { .. } => fail sql.Error.Internal
+    }
+}

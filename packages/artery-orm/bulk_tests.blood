@@ -1,0 +1,121 @@
+namespace artery.orm
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "bulk_items")
+struct BkItem {
+    id: i64 = 0
+    name: str
+    updated_at: i64 = 0
+    deleted_at: Option<i64> = .None
+}
+
+impl Model for BkItem {
+    fn updated_at_column() -> str { "updated_at" }
+    fn deleted_at_column() -> str { "deleted_at" }
+    fn before_save(mut _row: BkItem, _ctx: SaveContext) -> () fails { Rejected } {
+        if _row.name == "hooked" {
+            fail Rejected { reason: "no" }
+        }
+    }
+    fn before_delete(row: BkItem) -> () fails { Rejected } {
+        if row.name == "keep" {
+            fail Rejected { reason: "kept" }
+        }
+    }
+}
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "bulk_plain")
+struct BkPlain {
+    id: i64 = 0
+    name: str
+}
+
+impl Model for BkPlain {}
+
+fn bk_seed() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    sql.exec_script(BkItem.create_table_sql(.Sqlite))?
+    sql.exec_script(BkPlain.create_table_sql(.Sqlite))?
+    for name in ["a", "keep", "c"] {
+        let _ = create(BkItem { name: name.clone() })?
+        let _ = create(BkPlain { name: name.clone() })?
+    }
+    let _ = sql.exec("UPDATE bulk_items SET updated_at = 1, deleted_at = CASE WHEN id = 3 THEN 7 END", [])?
+}
+
+fn bk_row(id: i64) -> BkItem needs { sql.Db } fails { sql.Error } {
+    query<BkItem>().with_trashed().where(sql.eq(BkItem.c().id, id)).first_or_fail()?
+}
+
+test "update all changes live rows, stamps them and runs no hook" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        bk_seed()?
+        assert query<BkItem>().update_all([sql.assign(BkItem.c().name, "hooked")])? == 2
+        assert bk_row(1)?.name == "hooked"
+        assert bk_row(1)?.updated_at == now_ms()
+        assert bk_row(3)?.name == "c"
+        assert bk_row(3)?.updated_at == 1
+        assert query<BkItem>().only_trashed().update_all([sql.assign(BkItem.c().name, "t")])? == 1
+        assert query<BkItem>().with_trashed().update_all([sql.assign(BkItem.c().name, "w")])? == 3
+        assert query<BkItem>().where(sql.eq(BkItem.c().id, 99i64)).update_all([sql.assign(BkItem.c().name, "z")])? == 0
+        assert query<BkPlain>().where_any([]).update_all([sql.assign(BkPlain.c().name, "z")])? == 0
+        assert query<BkPlain>().update_all([sql"name = name || '!'"])? == 3
+    }
+}
+
+test "delete all marks live rows once and removes rows without soft deletes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        bk_seed()?
+        assert query<BkItem>().only_trashed().delete_all()? == 0
+        assert query<BkItem>().with_trashed().delete_all()? == 2
+        assert bk_row(2)?.deleted_at == Option<i64>.Some(now_ms())
+        assert bk_row(2)?.updated_at == 1
+        assert bk_row(3)?.deleted_at == Option<i64>.Some(7)
+        assert query<BkItem>().delete_all()? == 0
+        assert query<BkItem>().with_trashed().count()? == 3
+
+        assert query<BkPlain>().where(sql.eq(BkPlain.c().name, "a")).delete_all()? == 1
+        assert query<BkPlain>().delete_all()? == 2
+        assert query<BkPlain>().delete_all()? == 0
+    }
+}
+
+test "bulk writes refuse what they cannot honour and change nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        bk_seed()?
+        let narrowed = [
+            query<BkItem>().limit(1),
+            query<BkItem>().offset(1),
+            query<BkItem>().order_by(sql.asc(BkItem.c().id)),
+        ]
+        for q in narrowed {
+            let updated: Option<u64> = try q.clone().update_all([sql.assign(BkItem.c().name, "z")])
+            let deleted: Option<u64> = try q.clone().delete_all()
+            assert updated.is_none() && deleted.is_none()
+        }
+        let empty: Option<u64> = try query<BkItem>().update_all([])
+        let blank: Option<u64> = try query<BkItem>().update_all([sql.frag("")])
+        let stamp: Option<u64> = try query<BkItem>().update_all([sql.assign(BkItem.c().updated_at, 5i64)])
+        let raw_stamp: Option<u64> = try query<BkItem>().update_all([sql"UPDATED_AT = 5"])
+        assert empty.is_none() && blank.is_none() && stamp.is_none() && raw_stamp.is_none()
+        assert query<BkItem>().count()? == 2
+        assert query<BkItem>().where(sql.eq(BkItem.c().name, "z")).count()? == 0
+        assert bk_row(1)?.updated_at == 1
+    }
+}
+
+test "bulk writes are announced with a count" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        bk_seed()?
+        let _ = artery.diagnostics.EventLog.drain()
+        let _ = query<BkItem>().update_all([sql.assign(BkItem.c().name, "secret")])?
+        let _ = query<BkItem>().delete_all()?
+        let seen: Vec<str> = []
+        for ev in artery.diagnostics.EventLog.drain() {
+            assert ev.lib == "orm"
+            assert ev.payload == artery.diagnostics.Payload.Map([artery.diagnostics.text("table", "bulk_items"), artery.diagnostics.uint("count", 2)])
+            seen.push(ev.event.clone())
+        }
+        assert seen == ["bulk_updated", "bulk_deleted"]
+    }
+}

@@ -1,16 +1,20 @@
 # Artery
 
-**Artery is the framework for [Blood](https://blood-lang.org).** Built in, not
-bolted on: 29 modules — cache, locks, rate limits, sessions, HTTP, Inertia, feature
-flags, authorization, configuration, resilience, durable workflows, payments,
-media, CMS, collaboration, agents, Sail and the Telescope observability stack —
-all written natively in Blood and all sharing one event bus.
+**Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
+An ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
+feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
+30 modules, written in Blood, released together and made to work together.
 
-Events are not an add-on package and not something you opt into. Every
-module emits an event for what it does on `artery:<module>:<event>` (and `:start` /
-`:end` / `:error` for spans), and **anyone who wants to can read them**:
-Diagnostics, Telescope, an audit log, a metrics exporter or a test double are
-all just `Handler`s on the same bus.
+```blood
+let posts = artery.orm.query<Post>()
+    .preload(Post.author())
+    .preload_count(Post.comments())
+    .paginate(1, 20)?
+```
+
+Use one module by itself, or let [`artery.app`](packages/artery-app) link them with one
+configuration. Each one publishes an event for what it does, so logs, metrics, audit
+trails and tests read the same stream.
 
 This repository is a monorepo: the framework packages live in `packages/` and
 the landing page + documentation site live in `site/`.
@@ -31,7 +35,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.2.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.3.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see
@@ -51,6 +55,7 @@ packages/
   artery-session/            artery.session             session store, flash, cookies
   artery-server/             artery.server              serves the router over HTTP
   artery-config-sql/         artery.config.sql          config versions in a database
+  artery-orm/                artery.orm                 models, relations and transactions on SQL
   artery-http/               artery.http                router, request/response, middleware
   artery-inertia/            artery.inertia             Inertia.js pages, partial reloads, deferred props
   artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
@@ -73,6 +78,7 @@ packages/
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
   artery-agent/              artery.agent               tool registry, loop, governance
   artery-sail/               artery.sail                local envs, ports, compose
+examples/blog/               a blog API: ORM, tokens, cache, rate limit and traces
 examples/config-server/      a configuration service over HTTP and SQLite
 examples/tour/               the code shown on the landing page
 site/                        landing page + framework docs (zero dependencies)
@@ -136,8 +142,9 @@ which includes every test that records events.
 | Agent | `artery.agent` | 77 | 73, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 7 | 1, 6 refused | 0 | TLS, HTTP/2, WebSockets, streaming, parallel requests |
+| ORM | `artery.orm` | 94 | 6, 88 refused | 0 | pivot extras, grouped counts, row locks, down migrations, PostgreSQL untested |
 | Config in SQL | `artery.config.sql` | 8 | 0, 8 refused | 0 | MySQL, tenant keys, PostgreSQL untested |
-| **Total** | **29 modules** | **1,224** | **1000, 224 refused** | **0** | |
+| **Total** | **30 modules** | **1,318** | **1006, 312 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
@@ -146,7 +153,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 29 built-in modules.
+is, the event bus, and a reference page for each of the 30 built-in modules.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md

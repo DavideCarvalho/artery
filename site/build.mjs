@@ -13,8 +13,8 @@ const CONTENT = join(ROOT, 'content')
 
 const SITE = {
   name: 'Artery',
-  title: 'Artery: the framework for the Blood programming language',
-  description: 'Artery is a batteries-included framework for the Blood programming language: HTTP, cache, locks, auth, durable workflows, payments and an event bus, built in.',
+  title: 'Artery: the batteries-included framework for Blood',
+  description: 'Artery is a batteries-included framework for the Blood programming language: ORM, HTTP server, auth, payments, cache, durable workflows and more, built in.',
   github: 'https://github.com/anomalyco/blood',
   discord: 'https://discord.gg/blood-lang',
   repo: 'https://github.com/DavideCarvalho/artery',
@@ -50,9 +50,9 @@ function addPage(section, p) {
 }
 {
   const items = [
-    { slug: 'framework', title: 'What is Artery?', seoTitle: 'What is Artery? The framework for Blood', description: `How Artery, the framework for the Blood programming language, is put together: ${modules.length} built-in modules, one event bus and deterministic cores with explicit inputs.`, blurb: 'The framework for Blood: what ships built in, and the three rules it follows.', file: 'content/framework/index.md' },
+    { slug: 'framework', title: 'What is Artery?', seoTitle: 'What is Artery? The framework for Blood', description: `How Artery, the framework for the Blood programming language, is put together: ${modules.length} built-in modules, one configuration that links them and one version for all.`, blurb: 'The framework for Blood: what ships built in, and the three rules it follows.', file: 'content/framework/index.md' },
     { slug: 'events', title: 'Events', seoTitle: 'Event bus for Blood: channels, handlers and spans', description: 'The Artery event bus for Blood: event envelopes, typed handlers, subscriptions, spans, recording and replay, plus the channel catalog for every module.', blurb: 'Everything Artery does emits an event. Anyone who wants to can read them.', file: 'content/framework/events.md' },
-    { slug: 'modules', title: 'All built-in modules', seoTitle: `All ${modules.length} built-in modules for Blood`, description: `Reference index of the ${modules.length} modules built into Artery for Blood: cache, locks, rate limits, sessions, HTTP, auth, crypto, durable workflows, payments and more.`, blurb: 'Every module, its namespace, and what it does.', file: 'content/framework/modules.md' },
+    { slug: 'modules', title: 'All built-in modules', seoTitle: `All ${modules.length} built-in modules for Blood`, description: `Reference index of the ${modules.length} modules built into Artery for Blood: ORM, server, cache, locks, rate limits, sessions, HTTP, auth, crypto, durable workflows, payments and more.`, blurb: 'Every module, its namespace, and what it does.', file: 'content/framework/modules.md' },
   ]
   const modPages = modules.map((m) =>
     addPage('Framework', {
@@ -739,7 +739,7 @@ function footer(prefix, isDocs) {
     <img src="${prefix}assets/img/drop.svg" alt="" width="22" height="22">
     <span>Artery</span>
     <span class="footer-dot">&middot;</span>
-    <span class="footer-muted">the framework for <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood</a> &mdash; built in, not bolted on. Every action emits an event on <code>artery:&lt;module&gt;:&lt;event&gt;</code>; anyone can read them.</span>
+    <span class="footer-muted">the framework for <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood</a> &mdash; batteries included.</span>
   </div>
   <div class="footer-links">
     <a href="${SITE.repo}" target="_blank" rel="noopener">Artery source</a>

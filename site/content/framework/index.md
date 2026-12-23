@@ -1,57 +1,57 @@
 # What is Artery?
 
-Artery is **the framework for Blood** — built in, not bolted on. It follows
-Blood's "batteries included" rule: events, configuration, feature flags, authorization, caching, locks, rate
-limits, sessions, HTTP, durable workflows, payments, media, CMS, collaboration,
-agents and local environments are **part of the framework** — not a menu of
-third-party packages you assemble and version separately.
+Artery is **the batteries-included framework for Blood**. An app needs a database layer,
+a server, login, permissions, payments, a cache, background work and a way to see what
+is going on. In Artery those are parts of one framework, not a list of packages to
+choose, connect and update one by one.
 
-Everything is written in Blood, ships in the same workspace, and shares one
-vocabulary: the event bus.
-
-## Three rules
-
-1. **Events are the core, not a plugin.** Every module publishes typed events
-   for everything it does — a cache hit, a lock taken, a route matched, a
-   policy decision, a workflow step persisted, a charge settled. Emitting is a
-   line in the module's own code path, not an instrumentation layer you switch
-   on later.
-2. **Anyone who wants to can read them.** There is no privileged observer.
-   Diagnostics, Telescope, your audit log, a metrics collector and a test
-   double are all just subscribers on the same bus, with the same event shape
-   and the same filters.
-3. **Deterministic cores, explicit inputs.** The modules are synchronous
-   in-process cores with no hidden I/O. Time arrives as `now_ms: u64`,
-   randomness comes from the caller, and anything host-shaped is a service you
-   `provide` — so tests can replace the clock and replay the same events every
-   time.
-
-## How the pieces fit
-
-{{FRAMEWORK_DIAGRAM}}
-
-The **bus** carries every event. The **modules** are Artery's built-in
-features; groups are shown for navigation only, all of them ship together.
-**Readers** subscribe to the bus: the built-in diagnostics and Telescope
-collect, sample, redact and alert, and so can your own code, with a `Handler` or
-a layer of your own.
+Everything is written in Blood, lives in one repository and is released under one
+version number.
 
 ## What ships built in
 
 {{MODULE_GROUPS}}
 
-Each module page is the reference for what Artery gives you: the public API,
-behaviour notes, the test coverage, and an honest list of what is deliberately
-left out (network transports, dashboards, external database stores, vendor SDKs
-and other host-specific parts). Everything on these pages is written in Blood
-and ships with the workspace; nothing needs to be wired up or versioned on its
-own.
+Each module page is the reference: the public API, how it behaves, how it is tested, and
+an honest list of what is left out.
 
-## Start with events
+## They work together
 
-If you only read one page of the documentation, read
-[Events](/docs/events/). It explains the wire format, how to subscribe, how to
-record and replay, and lists every event each module publishes.
+[App](/docs/modules/app/) links the modules through one configuration:
 
-Or go straight to the modules — [Lock](/docs/modules/lock/) is the smallest
-complete module and a good first read.
+- An agent sees and calls only the tools its user has permission for.
+- Payments go through a retry and circuit breaker policy, always with the same
+  idempotency key.
+- Feature flags and config are cached, and secrets never enter the cache.
+- Whatever a request does, in any module, is recorded under one trace.
+
+You can also use a single module by itself, without the rest.
+
+## Three rules
+
+1. **Batteries included.** If most apps need it, it belongs in the framework. What a
+   module does not do yet is written on its page.
+2. **Deterministic cores, explicit inputs.** Time, randomness and the network are
+   arguments or services you `provide`, so a test can replace them and get the same
+   result every time.
+3. **Nothing happens in silence.** Every module [publishes an event](/docs/events/) for
+   what it does: a cache hit, a denied permission, a charge. Logs, metrics, audit trails
+   and tests read the same stream. When nobody
+   listens, the event is never built.
+
+## How the pieces fit
+
+{{FRAMEWORK_DIAGRAM}}
+
+The **modules** are Artery's features, grouped here only to find them. The **bus**
+carries what they publish.
+**Readers** subscribe to the bus: the built-in diagnostics and Telescope
+collect, sample, redact and alert, and so can your own code, with a `Handler` or
+a layer of your own.
+
+## Where to go next
+
+- [Getting started](/docs/start/): install it and run a first test.
+- [ORM](/docs/modules/orm/): models, relations and transactions.
+- [App](/docs/modules/app/): the configuration that links the modules.
+- [Events](/docs/events/): how to read what they publish.

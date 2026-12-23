@@ -41,5 +41,5 @@ const stops = [...events].map(([title, list]) => {
   const id = title.toLowerCase().replace(/[^a-z]+/g, '-')
   return { id, title, module: list[0].lib, code: blocks.get(title), events: list }
 })
-writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, reader: blocks.get('reader') }, null, 2) + '\n')
+writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
 console.log(`tour: ${stops.map((s) => `${s.title} (${s.events.length})`).join(', ')}`)

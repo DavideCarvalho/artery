@@ -1,5 +1,3 @@
-> **After 0.2.0.** On `main`, and in the next version.
-
 ## Install
 
 It is not part of the `artery` package, so that programs without a server or a

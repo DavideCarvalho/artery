@@ -1,0 +1,99 @@
+namespace artery.orm
+
+// A search is a query, so it follows the soft delete rule: a soft deleted row does
+// not match unless the search says `with_trashed()`. When such a row holds a unique
+// value, creating fails with `sql.Error.UniqueViolation`. To bring it back, search
+// with `with_trashed()` in `update_or_create` and clear the column in `change`.
+//
+// Races: another writer may insert the row between the search and the insert. With a
+// unique constraint on what is searched, the insert fails, the search runs again and
+// its row is used. Without that constraint two rows can be created. A failed insert
+// is undone on its own, so an enclosing transaction stays usable.
+//
+// The closures run outside any transaction opened here. Wrap the call in
+// `provide { artery.orm.Atomic() }` to keep the search and the write together.
+
+/// The first row the search finds, or what `make` builds. Writes nothing and runs
+/// no hook.
+pub fn first_or_new<T: sql.Table + sql.Row + Model>(
+    search: Select<T>,
+    make: || -> T from { make } fails E,
+) -> T needs { sql.Db } fails { sql.Error, E } {
+    let found: Option<T> = search.first()?
+    match found {
+        .Some(row) => row
+        .None => make()?
+    }
+}
+
+/// The first row the search finds, left as it is, or the one `make` builds, created.
+pub fn first_or_create<T: sql.Table + sql.Row + sql.Params + Model>(
+    search: Select<T>,
+    make: || -> T from { make } fails E,
+) -> T needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected, E } {
+    let found: Option<T> = search.first()?
+    match found {
+        .Some(row) => row
+        .None => {
+            let made: Upserted<T> = insert_or_find<T>(search, make()?)?
+            let Upserted { row, created: _ } = move made
+            row
+        }
+    }
+}
+
+/// Applies `change` to the first row the search finds and saves what it altered
+/// (see `save_changes`), or creates what `make` builds. `change` is not applied to a
+/// created row, so `make` returns it complete.
+pub fn update_or_create<T: sql.Table + sql.Row + sql.Params + Model + std.Clone>(
+    search: Select<T>,
+    make: || -> T from { make } fails E,
+    change: |mut T| -> () from { change } fails E,
+) -> T needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected, E } {
+    let found: Option<T> = search.first()?
+    let present: Upserted<T> = match found {
+        .Some(row) => Upserted { row, created: false }
+        .None => insert_or_find<T>(search, make()?)?
+    }
+    if present.created {
+        present.row.clone()
+    } else {
+        let next: T = present.row.clone()
+        change(mut next)?
+        save_changes(present.row.clone(), next)?
+    }
+}
+
+/// A row and whether this call created it.
+@derive(Copy)
+priv struct Upserted<T> {
+    row: T
+    created: bool
+}
+
+/// Creates `row`; on a unique violation returns what the search now finds.
+priv fn insert_or_find<T: sql.Table + sql.Row + sql.Params + Model>(search: Select<T>, move row: T) -> Upserted<T>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    try {
+        Upserted { row: create_alone(row)?, created: true }
+    } catch {
+        sql.Error.UniqueViolation => {
+            let found: Option<T> = search.first()?
+            match found {
+                .Some(winner) => Upserted { row: winner, created: false }
+                // The violation was about something the search does not look for.
+                .None => fail sql.Error.UniqueViolation
+            }
+        }
+        _ => ?
+    }
+}
+
+/// `create` in its own savepoint: PostgreSQL refuses further statements in a
+/// transaction after a failed one.
+priv fn create_alone<T: sql.Table + sql.Row + sql.Params + Model>(move row: T) -> T
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    provide { Atomic() } {
+        create(row)?
+    }
+}

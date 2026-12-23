@@ -1,0 +1,163 @@
+namespace artery.orm
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "up_tags")
+struct UpTag {
+    id: i64 = 0
+    name: str
+    code: str = ""
+    uses: i64 = 0
+    deleted_at: Option<i64> = .None
+}
+
+impl Model for UpTag {
+    fn deleted_at_column() -> str { "deleted_at" }
+    fn before_save(mut row: UpTag, _ctx: SaveContext) -> () fails { Rejected } {
+        if row.name.is_empty() {
+            fail Rejected { reason: "no name" }
+        }
+    }
+}
+
+fn up_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(UpTag.create_table_sql(.Sqlite))?
+    sql.exec_script("CREATE UNIQUE INDEX up_tags_name ON up_tags(name); CREATE UNIQUE INDEX up_tags_code ON up_tags(code) WHERE code <> '';")?
+}
+
+fn up_named(name: str) -> Select<UpTag> {
+    query<UpTag>().where(sql.eq(sql.ident("name"), name.clone()))
+}
+
+/// Another writer inserting between the search and the insert.
+fn up_rival(name: str, uses: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO up_tags (name, code, uses) VALUES (${name.clone()}, '', $uses)".exec()?
+}
+
+test "first or new writes nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        up_tables()?
+        let tag = first_or_new(up_named("a"), { => UpTag { name: "a" } })?
+        assert tag.id == 0
+        assert query<UpTag>().count()? == 0
+        up_rival("a", 4)?
+        assert first_or_new(up_named("a"), { => UpTag { name: "a" } })?.uses == 4
+    }
+}
+
+test "first or create creates once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        up_tables()?
+        let made = first_or_create(up_named("a"), { => UpTag { name: "a", uses: 1 } })?
+        let found = first_or_create(up_named("a"), { => UpTag { name: "a", uses: 2 } })?
+        assert found == made
+        assert query<UpTag>().count()? == 1
+        assert artery.diagnostics.EventLog.drain().len() == 1
+    }
+}
+
+test "first or create takes the row that won the race" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        up_tables()?
+        let tag = first_or_create(up_named("a"), { =>
+            up_rival("a", 7)?
+            UpTag { name: "a", uses: 1 }
+        })?
+        assert tag.uses == 7
+        assert query<UpTag>().count()? == 1
+        assert artery.diagnostics.EventLog.drain().is_empty()
+    }
+}
+
+test "first or create survives the race inside a transaction" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        up_tables()?
+        provide { Atomic() } {
+            let _ = create(UpTag { name: "before" })?
+            let tag = first_or_create(up_named("a"), { =>
+                up_rival("a", 7)?
+                UpTag { name: "a" }
+            })?
+            assert tag.uses == 7
+            let _ = create(UpTag { name: "after" })?
+        }
+        assert query<UpTag>().count()? == 3
+        assert artery.diagnostics.EventLog.drain().len() == 2
+    }
+}
+
+test "a violation the search does not explain is reported" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        up_tables()?
+        let _ = create(UpTag { name: "a", code: "x" })?
+        let unique = try {
+            let _ = first_or_create(up_named("b"), { => UpTag { name: "b", code: "x" } })?
+            false
+        } catch {
+            sql.Error.UniqueViolation => true
+            _ => ?
+        }
+        assert unique
+        let refused = try {
+            let _ = first_or_create(up_named(""), { => UpTag { name: "" } })?
+            false
+        } catch {
+            Rejected { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert query<UpTag>().count()? == 1
+    }
+}
+
+test "update or create changes a found row and completes a new one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        up_tables()?
+        let made = update_or_create(up_named("a"), { => UpTag { name: "a", uses: 1 } }, { mut tag => tag.uses += 10 })?
+        assert made.uses == 1
+        let changed = update_or_create(up_named("a"), { => UpTag { name: "a", uses: 1 } }, { mut tag => tag.uses += 10 })?
+        assert changed.uses == 11
+        assert changed.id == made.id
+        assert find<UpTag, i64>(made.id)?.uses == 11
+    }
+}
+
+test "update or create changes the row that won the race" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        up_tables()?
+        let tag = update_or_create(
+            up_named("a"),
+            { =>
+                up_rival("a", 5)?
+                UpTag { name: "a" }
+            },
+            { mut tag => tag.uses += 1 },
+        )?
+        assert tag.uses == 6
+        assert query<UpTag>().count()? == 1
+    }
+}
+
+test "a soft deleted match is skipped unless the search asks for it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        up_tables()?
+        let old = create(UpTag { name: "a", uses: 3 })?
+        delete(old.clone())?
+        let unique = try {
+            let _ = first_or_create(up_named("a"), { => UpTag { name: "a" } })?
+            false
+        } catch {
+            sql.Error.UniqueViolation => true
+            _ => ?
+        }
+        assert unique
+        assert first_or_create(up_named("a").with_trashed(), { => UpTag { name: "a" } })?.deleted_at.is_some()
+        let back = update_or_create(
+            up_named("a").with_trashed(),
+            { => UpTag { name: "a" } },
+            { mut tag => tag.deleted_at = .None },
+        )?
+        assert back.id == old.id
+        assert back.deleted_at.is_none()
+        assert query<UpTag>().count()? == 1
+    }
+}

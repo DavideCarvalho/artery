@@ -1,7 +1,7 @@
 # Artery modules
 
-Everything below ships **inside Artery**: no extra dependencies, no separate
-versioning, no glue packages. Each module is a self-contained Blood package
+This is what "batteries included" means here. Everything below is part of Artery: one
+version, tested together, no glue packages to look for. Each module is a self-contained Blood package
 with a synchronous core, explicit `now_ms` clocks, in-memory stores you can
 swap through a trait, and events on the shared [bus](/docs/events/).
 
@@ -31,4 +31,4 @@ Each module page follows the same structure:
 | **Traits for pluggable stores** | A contract (`Store`, `Disk`, `Driver`, `Repository`) plus an in-memory implementation; swap the implementation, keep the logic. |
 | **Typed errors** | Each module has one error enum with `fail`-compatible variants and `?` propagation. |
 | **Events built in** | Modules publish what they do on `artery:<module>:<event>`, through a service you [provide](/docs/events/). |
-| **Honest omissions** | Network transports, ORM/Redis/Lucid stores, React dashboards and vendor drivers are documented as left out rather than stubbed. |
+| **Honest omissions** | Redis and database stores of most modules, dashboards and vendor drivers are documented as left out rather than stubbed. |

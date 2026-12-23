@@ -1,0 +1,214 @@
+namespace artery.orm
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "mm_users")
+struct MmUser {
+    id: i64 = 0
+    name: str
+}
+
+impl Model for MmUser {}
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "mm_roles")
+struct MmRole {
+    @sql.Table(pk: true)
+    slug: str
+    deleted_at: Option<i64> = .None
+}
+
+impl Model for MmRole {
+    fn deleted_at_column() -> str { "deleted_at" }
+}
+
+fn MmUser.roles() -> ManyToMany<MmUser, MmRole> { many_to_many("mm_role_user", "user_id", "role_slug") }
+
+fn mm_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(MmUser.create_table_sql(.Sqlite))?
+    sql.exec_script(MmRole.create_table_sql(.Sqlite))?
+    sql.exec_script("CREATE TABLE mm_role_user (id INTEGER PRIMARY KEY, user_id INTEGER, role_slug TEXT, UNIQUE (user_id, role_slug), CHECK (role_slug <> 'forbidden'))")?
+}
+
+fn mm_role(slug: str) -> MmRole
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    create(MmRole { slug: slug.clone() })?
+}
+
+fn mm_links() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<MmLink> = sql"SELECT id, user_id, role_slug FROM mm_role_user ORDER BY user_id, role_slug".query_as<MmLink>()?
+    let out: Vec<str> = []
+    for row in rows {
+        out.push("${row.id}:${row.user_id}:${row.role_slug}")
+    }
+    out
+}
+
+@derive(sql.Row)
+struct MmLink {
+    id: i64
+    user_id: i64
+    role_slug: str
+}
+
+fn mm_attach_then_fail(tx_id: u64, user: MmUser) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let added: u64 = mm_attach_in(tx_id, user)?
+    assert added == 1
+    fail sql.Error.Usage
+}
+
+fn mm_attach_in(tx_id: u64, user: MmUser) -> u64
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    provide { sql.InTx(tx_id) } {
+        MmUser.roles().attach(user, ["admin"])?
+    }
+}
+
+test "many to many attaches, detaches and loads" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        mm_tables()?
+        let ana = create(MmUser { name: "ana" })?
+        let bob = create(MmUser { name: "bob" })?
+        let cy = create(MmUser { name: "cy" })?
+        let admin = mm_role("admin")?
+        let editor = mm_role("editor")?
+        let old = mm_role("old")?
+        assert MmUser.roles().attach(ana.clone(), ["admin", "editor", "old", "admin"])? == 3
+        assert MmUser.roles().attach(ana.clone(), ["admin"])? == 0
+        assert MmUser.roles().attach(bob.clone(), ["editor"])? == 1
+        sql"INSERT INTO mm_role_user (user_id, role_slug) VALUES (NULL, 'admin'), (${bob.id}, NULL)".exec()?
+        delete(old)?
+        let users = query<MmUser>().all()?
+        provide { sql.QueryBudget(10) } {
+            let roles = MmUser.roles().load_where(users.view_of(), query<MmRole>().order_by(sql.desc(MmRole.c().slug)))?
+            assert sql.QueryBudgetCtrl.used() == 2
+            assert roles.of(ana.clone())? == [editor.clone(), admin.clone()]
+            assert roles.of(bob.clone())? == [editor.clone()]
+            assert roles.of(cy.clone())?.is_empty()
+        }
+        assert MmUser.roles().query_for(ana.clone())?.count()? == 2
+        let empty: Vec<str> = []
+        assert MmUser.roles().detach(ana.clone(), empty.view_of())? == 0
+        assert MmUser.roles().detach(ana.clone(), ["editor", "missing"])? == 1
+        assert MmUser.roles().load(users.view_of())?.of(ana.clone())? == [admin.clone()]
+        assert MmUser.roles().detach_all(ana.clone())? == 2
+        assert MmUser.roles().load(users.view_of())?.of(ana.clone())?.is_empty()
+        assert MmUser.roles().query_for(bob)?.count()? == 1
+    }
+}
+
+test "many to many sync touches only what differs, or nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        mm_tables()?
+        let ana = create(MmUser { name: "ana" })?
+        assert MmUser.roles().sync(ana.clone(), ["a", "b"])? == Synced { attached: 2, detached: 0 }
+        assert mm_links()? == ["1:1:a", "2:1:b"]
+        assert MmUser.roles().sync(ana.clone(), ["b", "c", "c"])? == Synced { attached: 1, detached: 1 }
+        assert mm_links()? == ["2:1:b", "3:1:c"]
+        assert MmUser.roles().sync(ana.clone(), ["c", "b"])? == Synced { attached: 0, detached: 0 }
+        let failed: Option<Synced> = try MmUser.roles().sync(ana.clone(), ["d", "forbidden"])
+        assert failed.is_none()
+        assert mm_links()? == ["2:1:b", "3:1:c"]
+        let empty: Vec<str> = []
+        assert MmUser.roles().sync(ana, empty.view_of())? == Synced { attached: 0, detached: 2 }
+        assert mm_links()?.is_empty()
+    }
+}
+
+test "many to many joins the transaction of the caller" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        mm_tables()?
+        let ana = create(MmUser { name: "ana" })?
+        let rolled: Option<()> = try sql.tx_write(|mut tx| -> () { mm_attach_then_fail(tx.id(), ana.clone())? })
+        assert rolled.is_none()
+        assert mm_links()?.is_empty()
+    }
+}
+
+test "many to many announces only the pivot table and counts" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        mm_tables()?
+        let ana = create(MmUser { name: "ana" })?
+        let _ = artery.diagnostics.EventLog.drain()
+        let _ = MmUser.roles().attach(ana.clone(), ["a", "b"])?
+        let _ = MmUser.roles().attach(ana.clone(), ["a"])?
+        let _ = MmUser.roles().sync(ana, ["c"])?
+        let events = artery.diagnostics.EventLog.drain()
+        assert events.len() == 3
+        assert events[0].event == "attached"
+        assert events[1].event == "attached"
+        assert events[2].event == "detached"
+        assert events[2].payload == artery.diagnostics.Payload.Map([
+            artery.diagnostics.text("table", "mm_role_user"),
+            artery.diagnostics.uint("count", 2),
+        ])
+    }
+}
+
+test "many to many batches more than 500 rows and keys" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        mm_tables()?
+        let slugs: Vec<str> = []
+        for i in 0..1100 {
+            slugs.push("r$i")
+            let _ = mm_role("r$i")?
+        }
+        let boss = create(MmUser { name: "boss" })?
+        assert MmUser.roles().attach(boss.clone(), slugs.view_of())? == 1100
+        for i in 0..501 {
+            let user = create(MmUser { name: "u$i" })?
+            let _ = MmUser.roles().attach(user, ["r0"])?
+        }
+        let users = query<MmUser>().all()?
+        provide { sql.QueryBudget(10) } {
+            let none: Vec<MmUser> = []
+            assert MmUser.roles().load(none.view_of())?.rows().is_empty()
+            assert sql.QueryBudgetCtrl.used() == 0
+            let roles = MmUser.roles().load(users.view_of())?
+            assert sql.QueryBudgetCtrl.used() == 4
+            assert roles.of(boss.clone())?.len() == 1100
+            assert roles.rows().len() == 1601
+        }
+        assert MmUser.roles().detach(boss.clone(), slugs.view_of())? == 1100
+        assert MmUser.roles().query_for(boss)?.count()? == 0
+    }
+}
+
+fn MmRole.users() -> ManyToMany<MmRole, MmUser> { many_to_many("mm_role_user", "role_slug", "user_id") }
+
+test "sync handles more keys than one statement and a text key on the left" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        mm_tables()?
+        let admin = mm_role("admin")?
+        let first: Vec<i64> = []
+        let second: Vec<i64> = []
+        for i in 1..=1100 {
+            first.push(i.to_i64())
+            second.push(i.to_i64() + 600)
+        }
+        assert MmRole.users().sync(admin, first.view_of())? == Synced { attached: 1100, detached: 0 }
+        assert MmRole.users().sync(admin, second.view_of())? == Synced { attached: 600, detached: 600 }
+        assert MmRole.users().sync(admin, second.view_of())? == Synced { attached: 0, detached: 0 }
+        let user = create(MmUser { id: 700, name: "ana" })?
+        let users = MmRole.users().load([admin.clone()])?
+        assert users.of(admin)? == [user]
+    }
+}
+
+test "unlinking is announced only when something was linked" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Recorded() } {
+        mm_tables()?
+        let ana = create(MmUser { name: "ana" })?
+        assert MmUser.roles().attach(ana, ["admin", "editor"])? == 2
+        let _ = artery.diagnostics.EventLog.drain()
+        assert MmUser.roles().detach(ana, ["admin"])? == 1
+        assert MmUser.roles().detach(ana, ["admin"])? == 0
+        assert MmUser.roles().detach_all(ana)? == 1
+        assert MmUser.roles().detach_all(ana)? == 0
+        let events = artery.diagnostics.EventLog.drain()
+        assert events.len() == 2
+        for ev in events {
+            assert ev.event == "detached"
+        }
+    }
+}

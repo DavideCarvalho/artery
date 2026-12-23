@@ -1,7 +1,21 @@
 // The landing page. `tour` holds real code from examples/tour and the events
 // that running it produced (see sync-tour.mjs).
-const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.2.0 --name artery.lock --path packages/artery-lock'
+const ADD = 'blood pkg add github:DavideCarvalho/artery@v0.3.0 --name artery.lock --path packages/artery-lock'
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
+
+// What an app needs, and the modules that are the answer.
+const NEEDS = [
+  ['A database', ['orm', 'config-sql']],
+  ['A server', ['server', 'http', 'inertia']],
+  ['Login', ['authkit', 'session', 'hash']],
+  ['Permissions', ['authz']],
+  ['Payments', ['payments']],
+  ['Speed', ['cache', 'limiter', 'lock']],
+  ['Long-running work', ['durable', 'resilience']],
+  ['Files and content', ['media', 'cms', 'collaboration']],
+  ['Safe releases', ['flags', 'config']],
+  ['Answers at 3 a.m.', ['telescope', 'events']],
+]
 
 export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   const tabs = tour.stops
@@ -28,9 +42,12 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       .join('')}</ul></section>`)
     .join('\n')
 
+  const byId = new Map(modules.map((m) => [m.id, m]))
+  const needs = NEEDS.map(([need, ids]) => `<li><strong>${esc(need)}</strong><span>${ids.map((id) => `<a href="docs/modules/${id}/">${esc(byId.get(id).title)}</a>`).join('')}</span></li>`).join('')
+
   const film = video
     ? `<section class="film" id="film" aria-labelledby="film-title">
-  <h2 id="film-title">2027, <em>the year of the blood</em></h2>
+  <h2 id="film-title">Batteries <em>included.</em></h2>
   <video controls playsinline preload="none" width="1920" height="1080" poster="assets/video/poster.jpg" aria-label="Artery launch film, ${video.seconds} seconds">
     <source src="assets/video/artery-launch.mp4" type="video/mp4">
     <a href="assets/video/artery-launch.mp4">Download the film</a>
@@ -43,8 +60,8 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   <div class="hero-inner">
     <div class="hero-copy">
       <h1 class="hero-h1" id="hero-title"><span class="hero-title"><span class="hero-title-text" data-text="ARTERY">Artery</span></span>
-      <span class="hero-tagline">the <em>framework</em> for Blood. Every action <span class="uline">emits an event</span>.</span></h1>
-      <p class="hero-lead">HTTP, auth, cache, payments, durable workflows and the rest of ${modules.length} modules, in one workspace. Each one publishes what it does, so your logs, metrics and audit trail read the same stream.</p>
+      <span class="hero-tagline">the <em>framework</em> for Blood. <span class="uline">Batteries included</span>.</span></h1>
+      <p class="hero-lead">An ORM, an HTTP server, auth, payments, cache, durable workflows and the rest of ${modules.length} modules. Written together, tested together, and they already know how to work with each other.</p>
       <div class="hero-cta">
         <a class="btn btn-red" href="docs/start/">Get started</a>
         <a class="btn btn-ghost" href="#modules">See the modules</a>
@@ -63,6 +80,51 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   </div>
 </section>
 
+<section class="needs" id="needs" aria-labelledby="needs-title">
+  <div class="wrap needs-grid">
+    <div class="lead-in">
+      <h2 id="needs-title">What does your app need? <em>It's in there.</em></h2>
+      <p>No afternoon spent comparing packages, and no glue between them. One framework, one version number, one place to look things up.</p>
+      <a class="more" href="#modules">All ${modules.length} modules</a>
+    </div>
+    <ul class="needs-list">${needs}</ul>
+  </div>
+</section>
+
+<section class="reader data" id="orm" aria-labelledby="orm-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="orm-title">Your data, <em>as plain structs.</em></h2>
+      <p>The ORM turns a struct into a model. The compiler checks the columns you filter by, and no query runs behind your back.</p>
+      <dl>
+        <div><dt>Relations without N+1</dt><dd>Ask with <code>preload</code>, at as many levels as you need. The posts of 20 users, or 500, are one query.</dd></div>
+        <div><dt>All or nothing</dt><dd>Put <code>provide { Atomic() }</code> around the work. A failure undoes the rows, and their events are never sent.</dd></div>
+        <div><dt>The rest of the job</dt><dd>Migrations, soft deletes, hooks, pagination, factories and seeders.</dd></div>
+      </dl>
+      <a class="more" href="docs/modules/orm/">ORM reference</a>
+    </div>
+    ${codeBlock(tour.model, 'blood')}
+  </div>
+</section>
+
+${film}
+
+<section class="reader" id="together" aria-labelledby="together-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="together-title">They already <em>know each other.</em></h2>
+      <p>One configuration links the modules. You say how; they do the talking.</p>
+      <dl>
+        <div><dt>Agents and permissions</dt><dd>An agent sees and calls only the tools its user is allowed to use.</dd></div>
+        <div><dt>Payments and resilience</dt><dd>When the gateway does not answer, the charge is repeated with the same idempotency key.</dd></div>
+        <div><dt>Everything and Telescope</dt><dd>What a request does, in any module, is recorded under one trace.</dd></div>
+      </dl>
+      <a class="more" href="docs/modules/app/">App reference</a>
+    </div>
+    ${codeBlock(tour.together, 'blood')}
+  </div>
+</section>
+
 <section class="tour" id="tour" aria-labelledby="tour-title">
   <div class="wrap">
     <div class="lead-in">
@@ -77,8 +139,8 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
 <section class="reader" id="readers" aria-labelledby="reader-title">
   <div class="wrap reader-grid">
     <div class="lead-in">
-      <h2 id="reader-title">Anyone <em>can read them.</em></h2>
-      <p>A reader is a layer you provide around your program. This one counts denied requests and passes every event on, so the next reader gets them too.</p>
+      <h2 id="reader-title">Nothing happens <em>in silence.</em></h2>
+      <p>Every module publishes what it does, and anyone can read it. A reader is a layer you provide around your program. This one counts denied requests and passes every event on, so the next reader gets them too.</p>
       <dl>
         <div><dt>Nobody listening?</dt><dd>Then the payload is never built. A program that provides no reader stays silent.</dd></div>
         <div><dt>In tests</dt><dd><code>Events.Recorded()</code> keeps the events, so a test can assert on what happened inside.</dd></div>
@@ -90,13 +152,11 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   </div>
 </section>
 
-${film}
-
 <section class="shelves" id="modules" aria-labelledby="modules-title">
   <div class="wrap">
     <div class="lead-in">
       <h2 id="modules-title">${modules.length} modules, <em>built in.</em></h2>
-      <p>They ship together and are tested together. Time and randomness are arguments, so the same inputs always give the same result.</p>
+      <p>One repository, one version, tested together. Use all of them or only one. What a module does not do yet is written on its page.</p>
     </div>
     <div class="shelf-grid">${catalog}</div>
   </div>

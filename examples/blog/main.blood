@@ -1,0 +1,279 @@
+/// A small blog API on Artery, with its ORM over a SQLite file. See README.md.
+namespace artery.examples.blog
+
+/// What the environment says.
+struct Settings {
+    port: u16
+    database: str
+    token: str
+    guest_token: Option<str>
+}
+
+/// Why the server did not start.
+struct Refused {
+    message: str
+}
+
+fn read_settings() -> Settings needs { std.sys.Env } fails { Refused } {
+    let token = std.sys.Env.var("BLOG_TOKEN") ?? ""
+    if !artery.authkit.is_valid_pat_format(token) {
+        fail Refused { message: "set BLOG_TOKEN to pat_ and at least 16 letters or digits: the author sends it as a bearer token" }
+    }
+    let guest = std.sys.Env.var("BLOG_GUEST_TOKEN") ?? ""
+    if !guest.is_empty() && (!artery.authkit.is_valid_pat_format(guest) || guest == token) {
+        fail Refused { message: "BLOG_GUEST_TOKEN must look like BLOG_TOKEN and differ from it" }
+    }
+    let port = try { std.num.parse_u64(std.sys.Env.var("PORT") ?? "3333")? } catch {
+        _ => fail Refused { message: "PORT is not a number" }
+    }
+    if port > 65_535 {
+        fail Refused { message: "PORT is too large" }
+    }
+    let guest_token: Option<str> = if guest.is_empty() { .None } else { .Some(guest.clone()) }
+    Settings { port: port.to_u16(), database: std.sys.Env.var("DATABASE") ?? "blog.db", token, guest_token }
+}
+
+fn routes() -> artery.http.Router {
+    let router = artery.http.Router.new()
+    router.add(artery.http.Route.get("/health", artery.http.by_name).as("health"))
+    router.add(artery.http.Route.get("/posts", artery.http.by_name).as("posts.index"))
+    router.add(artery.http.Route.post("/posts", artery.http.by_name).as("posts.store"))
+    router.add(artery.http.Route.get("/posts/:slug", artery.http.by_name).as("posts.show"))
+    router.add(artery.http.Route.put("/posts/:slug", artery.http.by_name).as("posts.update"))
+    router.add(artery.http.Route.delete("/posts/:slug", artery.http.by_name).as("posts.destroy"))
+    router.add(artery.http.Route.post("/posts/:slug/restore", artery.http.by_name).as("posts.restore"))
+    router.add(artery.http.Route.post("/posts/:slug/comments", artery.http.by_name).as("comments.store"))
+    router.add(artery.http.Route.get("/traces/:id", artery.http.by_name).as("traces.show"))
+    let committed = try router.commit()
+    assert committed.is_ok()
+    router
+}
+
+@derive(std.Json)
+struct Problem {
+    error: str
+}
+
+fn problem(status: u16, message: str) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(status).json(Problem { error: message.clone() })
+}
+
+/// Tell the operator what broke, and the caller only that something did.
+fn broken(cause: str) -> artery.http.HttpResponse needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blog: $cause")
+    problem(500, "something went wrong")
+}
+
+/// Three comments a minute for each user.
+fn comment_limiter() -> std.sync.Mutex<artery.limiter.MemoryStore> {
+    std.sync.Mutex.new(artery.limiter.MemoryStore.new(artery.limiter.Config { requests: 3, duration_ms: 60_000 }))
+}
+
+fn show_list(cache: view artery.cache.Cache, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Refusal } {
+    let page = try { std.num.parse_u64(ctx.request.qs().get_str("page") ?? "1")? } catch {
+        _ => fail Refusal.Malformed { reason: "page is not a number" }
+    }
+    let tag: Option<str> = ctx.request.qs().get_str("tag")
+    let only: Option<str> = match tag { .Some(name) => .Some(slug_of(name)), .None => .None }
+    // "No tag" and "a tag nothing has" are different lists, so they need different keys.
+    let key: str = match only { .Some(name) => "page=$page&tag=$name", .None => "page=$page" }
+    let now = now_ms()
+    if cache.get(key, now) is .Some(body) {
+        return artery.http.HttpResponse.new().header("x-cache", "hit").json_raw(body)
+    }
+    let body: str = std.json.encode(list_posts(page, only)?)
+    let _ = cache.set(key, body, .Some(LIST_CACHE_MS), [LIST_TAG], now)
+    artery.http.HttpResponse.new().header("x-cache", "miss").json_raw(body)
+}
+
+fn show_post(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Refusal } {
+    let viewer = viewer_of(ctx.request)?
+    let post = visible(artery.orm.query<Post>(), ctx.param_or("slug", ""), viewer)?
+    artery.http.HttpResponse.new().json(detail_of(post)?)
+}
+
+fn store_post(cache: view artery.cache.Cache, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.orm.Rejected, Refusal } {
+    let user = authenticate(ctx.request)?
+    let input = body_of<PostInput>(ctx.request)?
+    let post = create_post(user, input)?
+    let _ = cache.delete_by_tag(LIST_TAG, now_ms())
+    artery.http.HttpResponse.new()
+        .status(201)
+        .header("location", "/posts/${post.slug}")
+        .json(detail_of(post)?)
+}
+
+fn change_post(cache: view artery.cache.Cache, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.orm.Rejected, Refusal } {
+    let user = authenticate(ctx.request)?
+    let post = visible(artery.orm.query<Post>(), ctx.param_or("slug", ""), .Some(user.id))?
+    own(post, user)?
+    let input = body_of<PostInput>(ctx.request)?
+    let saved = update_post(post, input)?
+    let _ = cache.delete_by_tag(LIST_TAG, now_ms())
+    artery.http.HttpResponse.new().json(detail_of(saved)?)
+}
+
+fn destroy_post(cache: view artery.cache.Cache, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.orm.Rejected, Refusal } {
+    let user = authenticate(ctx.request)?
+    let post = visible(artery.orm.query<Post>(), ctx.param_or("slug", ""), .Some(user.id))?
+    own(post, user)?
+    artery.orm.delete(post)?
+    let _ = cache.delete_by_tag(LIST_TAG, now_ms())
+    artery.http.HttpResponse.new().no_content()
+}
+
+fn restore_post(cache: view artery.cache.Cache, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Refusal } {
+    let user = authenticate(ctx.request)?
+    let deleted = artery.orm.query<Post>().only_trashed()
+    let post = visible(deleted, ctx.param_or("slug", ""), .Some(user.id))?
+    own(post, user)?
+    let restored = artery.orm.restore(post)?
+    let _ = cache.delete_by_tag(LIST_TAG, now_ms())
+    artery.http.HttpResponse.new().json(detail_of(restored)?)
+}
+
+fn store_comment(
+    cache: view artery.cache.Cache,
+    limiter: std.sync.Mutex<artery.limiter.MemoryStore>,
+    ctx: artery.http.HttpContext,
+) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.orm.Rejected, Refusal } {
+    let user = authenticate(ctx.request)?
+    let now = now_ms()
+    // By user, not by address: artery.server does not know the caller's address.
+    let allowed = limiter.with { mut store => store.consume("user:${user.id}", 1, now) }
+    if allowed is .Err(over) {
+        fail Refusal.TooMany { retry_after: over.response.available_in }
+    }
+    let post = visible(artery.orm.query<Post>(), ctx.param_or("slug", ""), .Some(user.id))?
+    let input = body_of<CommentInput>(ctx.request)?
+    let comment = artery.orm.create(Comment { post_id: post.id, user_id: user.id, body: input.body.clone() })?
+    let _ = cache.delete_by_tag(LIST_TAG, now)
+    artery.http.HttpResponse.new()
+        .status(201)
+        .json(CommentView { author: user.name.clone(), body: comment.body.clone() })
+}
+
+/// What Telescope saw of one request.
+fn show_trace(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, artery.telescope.Recorder, artery.diagnostics.Events } fails { sql.Error, Refusal } {
+    let _ = authenticate(ctx.request)?
+    let seen: Vec<str> = []
+    for entry in artery.telescope.Recorder.by_trace(ctx.param_or("id", "")) {
+        seen.push(entry.family_hash.clone() ?? "")
+    }
+    artery.http.HttpResponse.new().json(seen)
+}
+
+fn handle(
+    cache: view artery.cache.Cache,
+    limiter: std.sync.Mutex<artery.limiter.MemoryStore>,
+    ctx: artery.http.HttpContext,
+) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
+    try {
+        match ctx.route_name() {
+            "health" => artery.http.HttpResponse.new().ok("ok")
+            "posts.index" => show_list(cache, ctx)?
+            "posts.show" => show_post(ctx)?
+            "posts.store" => store_post(cache, ctx)?
+            "posts.update" => change_post(cache, ctx)?
+            "posts.destroy" => destroy_post(cache, ctx)?
+            "posts.restore" => restore_post(cache, ctx)?
+            "comments.store" => store_comment(cache, limiter, ctx)?
+            "traces.show" => show_trace(ctx)?
+            _ => problem(404, "no such route")
+        }
+    } catch {
+        Refusal.Malformed { reason } => problem(400, reason)
+        Refusal.Unauthenticated => problem(401, "send your token as a bearer token").header("www-authenticate", "Bearer")
+        Refusal.Forbidden => problem(403, "this post is somebody else's")
+        Refusal.Missing => problem(404, "no such post")
+        Refusal.TooMany { retry_after } => problem(429, "too many comments, wait a moment").header("retry-after", "$retry_after")
+        artery.orm.Rejected { reason } => problem(422, reason)
+        sql.Error.UniqueViolation => problem(409, "a post with this title already exists, or did before it was deleted")
+        e => broken("the database failed: ${e}")
+    }
+}
+
+layer BlogSite: artery.server.Site
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
+    let router: artery.http.Router = routes()
+    let cache: artery.cache.Cache = artery.cache.Cache.new()
+    let limiter: std.sync.Mutex<artery.limiter.MemoryStore> = comment_limiter()
+    defer artery.cache.Cache.release(move cache)
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let context = artery.server.context_of(request, std.sys.Clock.now())
+        let trace_id = context.trace_id.clone()
+        let result = provide { artery.context.Scope.With(context) } {
+            router.dispatch_with(request) { ctx => handle(cache, limiter, ctx) }
+        }
+        // The router's own 404 and 405 are plain text.
+        let response = if result.matched {
+            result.response.clone()
+        } else {
+            let why = if result.status == 405 { "this route does not take that method" } else { "no such route" }
+            result.response.clone().json(Problem { error: why })
+        }
+        response.header("x-trace-id", trace_id)
+    }
+}
+
+/// Serve until told to stop. Answers what went wrong, if anything did.
+fn serve(settings: Settings) -> Option<str> needs { sql.Db, std.sys.Host, artery.diagnostics.Events } {
+    provide {
+        artery.app.App.Standalone(artery.app.AppConfig {}),
+        BlogSite,
+    } {
+        try {
+            artery.server.serve(settings.port, artery.server.Options {}, { port =>
+                std.sys.Stdio.eprintln("blog: http://127.0.0.1:$port, stored in ${settings.database}")
+            })?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some("could not serve on port ${settings.port}: $kind")
+        }
+    }
+}
+
+fn run() -> () needs { std.sys.Host } fails { Refused, sql.Error, artery.orm.Rejected } {
+    let settings = read_settings()?
+    provide {
+        artery.diagnostics.Events.Silent,
+        sql.sqlite.Open(settings.database, sql.sqlite.OpenOptions {}),
+    } {
+        let _ = sql.migrate(migrations()?)?
+        seed()?
+        install_tokens(settings.token, settings.guest_token)?
+        if serve(settings) is .Some(message) {
+            fail Refused { message: message.clone() }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        run()?
+        0
+    } catch {
+        Refused { message } => {
+            std.sys.Stdio.eprintln("blog: $message")
+            2
+        }
+        artery.orm.Rejected { reason } => {
+            std.sys.Stdio.eprintln("blog: the demo data was refused: $reason")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("blog: the database failed at startup: ${e}")
+            1
+        }
+    }
+}
