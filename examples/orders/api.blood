@@ -1,0 +1,125 @@
+/// The API: it starts, signals and reads runs. It executes nothing.
+namespace artery.examples.orders
+
+@derive(Copy, artery.validate.Input)
+struct NewOrder {
+    @artery.validate.Input(min: 1) order: u64
+}
+
+@derive(Copy, artery.validate.Input)
+struct OrderId {
+    order: u64
+}
+
+@derive(artery.validate.Input)
+struct Approval {
+    by: str
+}
+
+@derive(std.Json)
+struct Placed {
+    run: str
+}
+
+@derive(std.Json)
+struct Order {
+    status: str
+    result: str
+    charges: u64
+    charge_ran: u64
+    pack_ran: u64
+}
+
+@derive(artery.controller.Controller)
+service Orders {
+    @artery.controller.post(path: "/orders", status: 201)
+    fn place(body: NewOrder) -> Placed fails { artery.controller.Failure }
+
+    @artery.controller.post(path: "/orders/:order/approve", status: 204)
+    fn approve(params: OrderId, body: Approval) -> () fails { artery.controller.Failure }
+
+    @artery.controller.get(path: "/orders/:order")
+    fn show(params: OrderId) -> Order fails { artery.controller.Failure }
+}
+
+layer OrdersLive: Orders needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    fn place(body: NewOrder) -> Placed fails { artery.controller.Failure } {
+        done(move (try place_order(body.order)))?
+    }
+
+    fn approve(params: OrderId, body: Approval) -> () fails { artery.controller.Failure } {
+        // Here the caller says who they are. A real API would authenticate them.
+        if !(done(move (try may_approve(body.by)))?) {
+            fail artery.controller.Failure.Forbidden { message: "not allowed" }
+        }
+        let run = found(params.order)?
+        done(move (try send_approval(run, body.by)))?
+    }
+
+    fn show(params: OrderId) -> Order fails { artery.controller.Failure } {
+        let run = found(params.order)?
+        done(move (try order_of(params.order, run)))?
+    }
+}
+
+/// A failure of the database is a 500 that says nothing about it.
+fn done<T>(move result: Option<T>) -> T fails { artery.controller.Failure } {
+    result ?? fail artery.controller.Failure.Broken
+}
+
+fn may_approve(who: str) -> bool needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let authz = artery.authz.sql.SqlAuthz.new()
+    try {
+        let _ = authz.authorize(.Some(artery.authz.SubjectRef.user(who)), "orders.approve", artery.authz.CheckOptions {})?
+        true
+    } catch {
+        artery.authz.Forbidden { .. } => false
+        _ => ?
+    }
+}
+
+/// Once for each order number, however many times it is asked for.
+fn place_order(order: u64) -> Placed needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let store = artery.durable.sql.SqlStore.new()
+    Placed { run: store.start_with_key<u64>("fulfil", order, artery.durable.sql.now_ms(), "order-$order")? }
+}
+
+fn found(order: u64) -> str needs { sql.Db } fails { artery.controller.Failure } {
+    let run = artery.controller.or_broken { => try sql"SELECT id FROM durable_runs WHERE idempotency_key = ${"order-$order"}".scalar_opt<str>() }?
+    run ?? fail artery.controller.Failure.NotFound { message: "there is no such order" }
+}
+
+fn send_approval(run: str, who: str) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
+    let _ = artery.durable.sql.SqlStore.new().signal<str>(run, "approve", who, artery.durable.sql.now_ms())?
+}
+
+fn order_of(order: u64, id: str) -> Order
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
+    let .Some(run) = artery.durable.sql.SqlStore.new().get_run(id)? else {
+        fail artery.durable.WorkflowError.NotFound { what: "run '$id'" }
+    }
+    let charges = sql"SELECT COUNT(*) FROM charges WHERE order_id = $order".scalar<u64>()?
+    let charge_ran = sql"SELECT COUNT(*) FROM work WHERE order_id = $order AND step = 'charge'".scalar<u64>()?
+    let pack_ran = sql"SELECT COUNT(*) FROM work WHERE order_id = $order AND step = 'pack'".scalar<u64>()?
+    Order { status: name_of(run.status), result: run.output_json.clone(), charges, charge_ran, pack_ran }
+}
+
+fn routes() -> artery.http.Router {
+    let router = artery.http.Router.new()
+    let added = try artery.controller.add_to(mut router, [Orders.endpoints()])
+    let committed = try router.commit()
+    assert added.is_ok() && committed.is_ok()
+    router
+}
+
+layer Shop: artery.server.Site needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let router: artery.http.Router = routes()
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        provide { OrdersLive } {
+            router.dispatch_with(request) { ctx => Orders.handle(ctx) ?? artery.controller.not_found() }.response.clone()
+        }
+    }
+}

@@ -1,0 +1,277 @@
+namespace artery.durable.sql
+
+fn config(name: str) -> Worker {
+    Worker { name: name.clone(), until_idle: true }
+}
+
+/// Two steps. `halt` sends SIGTERM during the first, as a deploy would.
+fn two_steps(mut ctx: artery.durable.WorkflowCtx, input: u64, halt: bool) -> u64
+    needs { sql.Db, std.sys.Signals.TestControl } fails { artery.durable.WorkflowError } {
+    let run = ctx.run_id.clone()
+    let a = ctx.step<u64, artery.durable.WorkflowError>("first", { =>
+        ran("$run first")
+        if halt { std.sys.Signals.Test.inject(.Term) }
+        input + 1
+    })?
+    ctx.step<u64, artery.durable.WorkflowError>("second", { =>
+        ran("$run second")
+        a + 1
+    })?
+}
+
+fn ran(what: str) needs { sql.Db } {
+    let noted: Option<i64> = try sql"INSERT INTO ran (what) VALUES ($what)".exec()
+    assert noted == .Some(1)
+}
+
+fn times(what: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM ran WHERE what = $what".scalar<u64>()?
+}
+
+fn prepare_ran() needs { sql.Db } fails { sql.Error } {
+    prepare_db()?
+    let _ = sql"CREATE TABLE ran (what TEXT NOT NULL)".exec()?
+}
+
+fn perform(claim: Claim, halt: bool) -> artery.durable.RunResult
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, std.sys.Signals.TestControl, Stop }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    SqlStore.new().work_claim<u64, u64>(claim, { mut ctx, n => try two_steps(mut ctx, n, halt) })?
+}
+
+fn status_text(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT status FROM durable_runs WHERE id = $id".scalar<str>()?
+}
+
+fn held_by(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT lease_owner FROM durable_runs WHERE id = $id".scalar<str>()?
+}
+
+test "a role comes from a setting and a mistyped one is refused" {
+    assert Role.parse(.None)? == .Standalone
+    assert Role.parse(.Some(""))? == .Standalone
+    assert Role.parse(.Some("Standalone"))? == .Standalone
+    assert Role.parse(.Some(" api "))? == .Api
+    assert Role.parse(.Some("WORKER"))? == .Worker
+    let refused: Option<Role> = try Role.parse(.Some("wroker"))
+    assert refused == .None
+}
+
+test "a stop can be requested by the program" {
+    provide { Stop.Manual } {
+        assert !Stop.requested()
+        Stop.request()
+        assert Stop.requested()
+    }
+}
+
+test "claims can be restricted to workflows, oldest first" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Test } {
+            prepare_db()?
+            let store = SqlStore.new()
+            let a = store.start<u64>("mail", 1, 10)?
+            let b = store.start<u64>("bill", 2, 20)?
+            let c = store.start<u64>("mail", 3, 30)?
+            let d = store.start<u64>("ship", 4, 40)?
+            let e = store.start<u64>("bill", 5, 50)?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let first = store.claim_due_for("w", ["bill", "mail", "bill"], 3, 60_000)?
+            assert first.len() == 3 && first[0].run_id == a && first[1].run_id == b && first[2].run_id == c
+            let rest = store.claim_due_for("w", ["bill", "mail"], 3, 60_000)?
+            assert rest.len() == 1 && rest[0].run_id == e
+            assert store.claim_due_for("w", ["none"], 3, 60_000)?.is_empty()
+            let other = store.claim_due_for("w", [], 3, 60_000)?
+            assert other.len() == 1 && other[0].run_id == d
+            assert store.renew_claim(other[0])?
+            assert store.release(other[0])?
+            assert !store.renew_claim(other[0])?
+        }
+    }
+}
+
+test "a worker executes what is due of its own workflows" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Test, std.sys.Signals.Test } {
+            prepare_ran()?
+            let store = SqlStore.new()
+            for i in 0..12 { let _ = store.start<u64>(if i % 3 == 0 { "other" } else { "two" }, i, now_ms())? }
+            provide { Stop.Manual } {
+                let settings = Worker { name: "w", workflows: ["two"], until_idle: true }
+                let done = store.work(settings, { claim => try perform(claim, false) })
+                assert done.claimed == 8 && done.executed == 8 && done.errors == 0
+            }
+            assert sql"SELECT COUNT(*) FROM durable_runs WHERE status = 'completed'".scalar<u64>()? == 8
+            assert sql"SELECT COUNT(*) FROM durable_runs WHERE status = 'pending'".scalar<u64>()? == 4
+            assert sql"SELECT COUNT(*) FROM ran".scalar<u64>()? == 16
+        }
+    }
+}
+
+test "a stop finishes the step, gives the rest back and another worker goes on at once" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Test, std.sys.Signals.Test } {
+            prepare_ran()?
+            let store = SqlStore.new()
+            let a = store.start<u64>("two", 1, now_ms())?
+            let b = store.start<u64>("two", 2, now_ms())?
+            let c = store.start<u64>("two", 3, now_ms())?
+            provide { Stop.OnSignals } {
+                let done = store.work(Worker { name: "old" }, { claim => try perform(claim, true) })
+                assert done.claimed == 3 && done.executed == 1 && done.released == 2
+            }
+            assert status_text(a)? == "running" && status_text(b)? == "pending" && status_text(c)? == "pending"
+            assert held_by(a)? == "" && held_by(b)? == "" && held_by(c)? == ""
+            assert times("$a first")? == 1 && times("$a second")? == 0
+            // No time passes: nothing waits for a lease.
+            provide { Stop.Manual } {
+                let done = store.work(config("new"), { claim => try perform(claim, false) })
+                assert done.executed == 3
+            }
+            for id in [a, b, c] {
+                assert status_text(id)? == "completed"
+                assert times("$id first")? == 1 && times("$id second")? == 1
+            }
+        }
+    }
+}
+
+test "a run whose claims commit nothing is given up and can be resumed" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Test, std.sys.Signals.Test } {
+            prepare_ran()?
+            let store = SqlStore.new()
+            let id = store.start<u64>("two", 1, now_ms())?
+            provide { Stop.Manual } {
+                let settings = Worker { name: "w", max_attempts: 3, until_idle: true }
+                // Three workers die holding it: their handler never answers.
+                for _ in 0..3 {
+                    let done = store.work(settings, { _ => .None })
+                    assert done.claimed == 1 && done.failed == 1
+                    past_lease()
+                }
+                let done = store.work(settings, { _ => .None })
+                assert done.given_up == 1 && done.failed == 0
+                assert status_text(id)? == "failed"
+                past_lease()
+                assert store.work(settings, { _ => .None }).claimed == 0
+                let result = store.resume_with<u64, u64>(id, { mut ctx, n => try two_steps(mut ctx, n, false) })?
+                assert result.status == .Completed
+            }
+            let events = store.events(id)?
+            assert events.any { event => event.kind == .RunFailed && event.detail == "given up: 3 claims in a row committed nothing" }
+        }
+    }
+}
+
+test "committed progress starts the count of claims again" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Test, std.sys.Signals.Test } {
+            prepare_db()?
+            let store = SqlStore.new()
+            let id = store.start<u64>("approval", 1, now_ms())?
+            for _ in 0..2 {
+                assert store.claim_due("dead", 1, 30_000)?.len() == 1
+                past_lease()
+            }
+            assert sql"SELECT stalls FROM durable_runs WHERE id = $id".scalar<u64>()? == 2
+            let claims = store.claim_due("w", 1, 30_000)?
+            let workflow = ApprovalWf { executed: [] }
+            let result = store.run_claimed<u64, u64, ApprovalWf>(claims[0], mut workflow)?
+            assert result.status == .Waiting
+            assert sql"SELECT stalls FROM durable_runs WHERE id = $id".scalar<u64>()? == 0
+        }
+    }
+}
+
+fn job(name: str) -> () needs { sql.Db, std.sys.Signals.TestControl } fails { sql.Error } {
+    ran(name)
+    if name == "slow" && times("slow")? == 3 { std.sys.Signals.Test.inject(.Int) }
+    if name == "broken" { fail sql.Error.Internal }
+}
+
+test "jobs run every so often and a failing one stops nothing" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Test, std.sys.Signals.Test } {
+            prepare_ran()?
+            provide { Stop.OnSignals } {
+                let settings = Worker {
+                    name: "w"
+                    poll_ms: 10_000
+                    jobs: [Job { name: "fast", every_ms: 1000 }, Job { name: "slow", every_ms: 5000 }, Job { name: "broken", every_ms: 60_000 }]
+                }
+                let done = SqlStore.new().work_with_jobs(settings, { _ => .None }, { name => try job(name) })
+                assert done.errors == 1 && done.jobs == times("fast")? + 4
+            }
+            assert times("slow")? == 3 && times("broken")? == 1
+            assert times("fast")? >= 10 && times("fast")? <= 12
+        }
+    }
+}
+
+/// A database that refuses its first `refused` transactions.
+layer Away(refused: u64): sql.Db needs { sql.Db } {
+    let begun: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if begun.fetch_add(1, .SeqCst) < refused { fail sql.Error.Connection }
+        sql.Db.begin(mode)?
+    }
+    fn commit(id: u64) fails { sql.Error } { sql.Db.commit(id)? }
+    fn rollback(id: u64) fails { sql.Error } { sql.Db.rollback(id)? }
+    fn run_savepoint(scope: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(scope, op, seq)? }
+}
+
+test "a database that is away does not end the worker" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Test, std.sys.Signals.Test } {
+            prepare_ran()?
+            let id = SqlStore.new().start<u64>("two", 1, now_ms())?
+            provide { Stop.OnSignals } {
+                provide { Away(6) } {
+                    // Ends by the signal the run sends, after the claims that failed.
+                    let done = SqlStore.new().work(Worker { name: "w" }, { claim => try perform(claim, true) })
+                    assert done.errors == 6 && done.executed == 1
+                }
+            }
+            assert times("$id first")? == 1
+        }
+    }
+}
+
+test "a database of 0.7.0 is upgraded, also with migrations of others after it" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Test } {
+            // The released text of 0.7.0 must not change.
+            assert sql.Migration.checksum(first_migration(1, .Sqlite).up) == "892428b5a6d3a2b845715c3b38e26754cf70dce5b2a292ddc3ffd669aa5456f0"
+            assert sql.Migration.checksum(first_migration(1, .Postgres).up) == "892428b5a6d3a2b845715c3b38e26754cf70dce5b2a292ddc3ffd669aa5456f0"
+            let dialect = sql.Db.dialect()
+            let other = sql.Migration { version: 2, name: "other", up: "CREATE TABLE other (id BIGINT)" }
+            assert sql.migrate([first_migration(1, dialect), other.clone()])? == 2
+            let _ = sql"INSERT INTO durable_runs (id, ordinal, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, due_at, event_count, signal_count, pruning) VALUES ('run-1', 1, 'three', 'pending', '4', '', '', '', 1, 1, NULL, 0, 1, NULL, 0, '', NULL, 1, 0, 0, 0)".exec()?
+            let _ = sql"UPDATE durable_counters SET value = 1 WHERE name = 'run'".exec()?
+            assert sql.migrate([first_migration(1, dialect), other.clone(), upgrade_migration(3)])? == 1
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let store = SqlStore.new()
+            let claims = store.claim_due_for("w", ["three"], 5, 60_000)?
+            assert claims.len() == 1
+            let workflow = three_wf()
+            assert store.run_claimed<u64, u64, ThreeWf>(claims[0], mut workflow)?.status == .Completed
+        }
+    }
+}
+
+test "a new database takes both migrations" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let dialect = sql.Db.dialect()
+        let all = migrations(3, dialect)
+        assert all.len().to_i64() == MIGRATION_COUNT
+        assert sql.migrate(all)? == 2
+    }
+}

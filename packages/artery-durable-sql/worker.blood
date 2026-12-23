@@ -1,0 +1,210 @@
+namespace artery.durable.sql
+
+// The loop of a worker.
+
+/// Something to do every so often, in the worker's loop.
+pub struct Job {
+    pub name: str
+    pub every_ms: u64
+}
+
+/// Settings of `work`.
+pub struct Worker {
+    /// Written on the runs this worker holds.
+    pub name: str
+    /// The workflows this worker executes. Empty: every workflow of the database.
+    pub workflows: Vec<str> = []
+    /// Runs claimed at once. They execute one after another.
+    pub limit: u64 = 5
+    /// How long a claim lasts, renewed each time progress is saved. It must exceed the
+    /// longest step.
+    pub lease_ms: i64 = DEFAULT_LEASE_MS
+    /// How long to wait when nothing is due.
+    pub poll_ms: u64 = 500
+    /// A run claimed this many times in a row with nothing committed, as one that kills
+    /// its worker, is marked `failed` the next time. `resume` tries it again.
+    pub max_attempts: u32 = 10
+    /// Each is run at the start and then every `every_ms`, between runs.
+    pub jobs: Vec<Job> = []
+    /// Return once nothing is due, or when the database fails, in place of waiting.
+    pub until_idle: bool = false
+}
+
+/// What a worker did before it returned.
+@derive(Copy, Eq, Show)
+pub struct Worked {
+    pub claimed: u64
+    /// Claims whose handler answered a result.
+    pub executed: u64
+    /// Claims whose handler answered `.None`.
+    pub failed: u64
+    /// Claimed and given back without executing, because of a stop.
+    pub released: u64
+    pub given_up: u64
+    /// Jobs run, the failed ones included.
+    pub jobs: u64
+    /// Operations of the worker itself that failed.
+    pub errors: u64
+}
+
+const MAX_BACKOFF_MS: u64 = 5_000
+
+/// Claim due runs and hand each to `handle`, until `Stop` is requested.
+///
+/// `handle` chooses by `claim.workflow` and executes with `work_claim`. It answers the
+/// result, or `.None` when it failed: `{ claim => try dispatch(store, claim) }`. Such a
+/// run stays held until its lease ends and is then handed out again.
+///
+/// Nothing ends the loop but a stop: a database that fails is tried again, after longer
+/// waits up to 5 seconds. Failures are published as events of `durable`.
+pub fn SqlStore.work(s: SqlStore, config: Worker, handle: Claim -> Option<artery.durable.RunResult>) -> Worked
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop } {
+    s.work_with_jobs(config, handle, { _ => .Some(()) })
+}
+
+/// `work`, running `config.jobs` too. `job` gets the name of the one that is due and
+/// answers `.None` when it failed: `{ name => try run_job(name) }`.
+pub fn SqlStore.work_with_jobs(
+    s: SqlStore,
+    config: Worker,
+    handle: Claim -> Option<artery.durable.RunResult>,
+    job: str -> Option<()>,
+) -> Worked
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop } {
+    let done = Worked { claimed: 0, executed: 0, failed: 0, released: 0, given_up: 0, jobs: 0, errors: 0 }
+    let due: Vec<i64> = []
+    for _ in 0..config.jobs.len() {
+        due.push(now_ms())
+    }
+    let backoff = config.poll_ms
+    while !Stop.requested() {
+        run_jobs(config, mut due, mut done, job)
+        match take_due(s, config) {
+            .None => {
+                report(config.name, "claim", "")
+                done.errors += 1
+                if config.until_idle { break }
+                pause(backoff)
+                backoff = if backoff * 2 > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { backoff * 2 + 1 }
+            }
+            .Some(claims) => {
+                backoff = config.poll_ms
+                if claims.is_empty() {
+                    if config.until_idle { break }
+                    pause(idle_ms(config, due))
+                }
+                for i in 0..claims.len() {
+                    done.claimed += 1
+                    let claim = claims[i].claim
+                    if Stop.requested() {
+                        let back: Option<bool> = try s.release(claim)
+                        if back is .Some(_) {
+                            done.released += 1
+                        } else {
+                            report(config.name, "release", claim.run_id)
+                            done.errors += 1
+                        }
+                        continue
+                    }
+                    // Its lease began when the batch was claimed.
+                    if i > 0 {
+                        let held: Option<bool> = try renew(claim)
+                        if held is .None {
+                            report(config.name, "renew", claim.run_id)
+                            done.errors += 1
+                        }
+                        if !(held ?? false) { continue }
+                    }
+                    if claims[i].stalls > config.max_attempts {
+                        let gone: Option<()> = try give_up(claim, config.max_attempts)
+                        if gone is .Some(_) {
+                            done.given_up += 1
+                        } else {
+                            report(config.name, "give_up", claim.run_id)
+                            done.errors += 1
+                        }
+                        continue
+                    }
+                    if handle(claim).is_some() {
+                        done.executed += 1
+                    } else {
+                        report(config.name, "run", claim.run_id)
+                        done.failed += 1
+                    }
+                    if !Stop.requested() { run_jobs(config, mut due, mut done, job) }
+                }
+            }
+        }
+    }
+    done
+}
+
+/// `.None` when the database failed.
+fn take_due(s: SqlStore, config: Worker) -> Option<Vec<Taking>>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    try claim_where(config.name, config.workflows, config.limit, config.lease_ms)
+}
+
+fn run_jobs(config: Worker, mut due: Vec<i64>, mut done: Worked, job: str -> Option<()>)
+    needs { std.sys.Clock, artery.diagnostics.Events } {
+    for i in 0..config.jobs.len() {
+        if now_ms() < due[i] { continue }
+        done.jobs += 1
+        if job(config.jobs[i].name).is_none() {
+            report(config.name, "job", config.jobs[i].name)
+            done.errors += 1
+        }
+        due[i] = now_ms() + config.jobs[i].every_ms.to_i64()
+    }
+}
+
+/// The poll interval, or less when a job is due sooner.
+fn idle_ms(config: Worker, due: [i64]) -> u64 needs { std.sys.Clock } {
+    let now = now_ms()
+    let wait = config.poll_ms
+    for at in due {
+        let left: u64 = if at > now { (at - now).to_u64() } else { 0 }
+        if left < wait { wait = left }
+    }
+    if wait == 0 { 1 } else { wait }
+}
+
+fn report(worker: str, what: str, subject: str) needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("durable", "worker_error", .None) { =>
+        [
+            artery.diagnostics.text("worker", worker)
+            artery.diagnostics.text("operation", what)
+            artery.diagnostics.text("subject", subject)
+        ]
+    }
+}
+
+/// Mark a run that commits nothing as `failed`, so that it is not handed out again.
+fn give_up(claim: Claim, attempts: u32)
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let now = now_ms()
+    provide { artery.orm.Atomic() } {
+        let _ = lock_claimed(claim)?
+        let loaded = load(claim.run_id)?
+        let run = loaded.engine.store.load(claim.run_id)?
+        let failed = run.clone()
+        failed.status = .Failed
+        failed.error = "given up: $attempts claims in a row committed nothing"
+        failed.updated_at = now
+        failed.wake_at = .None
+        let _ = loaded.engine.store.save(failed, run.version)?
+        loaded.engine.store.push_event(artery.durable.EngineEvent {
+            run_id: claim.run_id.clone()
+            kind: .RunFailed
+            step: ""
+            detail: failed.error.clone()
+            at_ms: now
+        })
+        let held = Held { fence: claim.fence + 1, lease_owner: "", lease_until: .None, event_count: loaded.held.event_count, signal_count: loaded.held.signal_count }
+        save(mut loaded, claim.run_id, held, false)?
+    }
+    artery.diagnostics.emit("durable", "run_given_up", .Some(now.to_u64())) { =>
+        [artery.diagnostics.text("run_id", claim.run_id), artery.diagnostics.text("workflow", claim.workflow)]
+    }
+}
