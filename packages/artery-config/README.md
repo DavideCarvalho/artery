@@ -112,6 +112,7 @@ pub fn MemoryStore.delete(mut store: MemoryStore, scope: ConfigScope, key: str, 
 pub fn MemoryStore.rollback(mut store: MemoryStore, scope: ConfigScope, to_version: u64, context: WriteContext) -> WriteResult fails { ConfigError }
 pub fn MemoryStore.record_reveal(mut store: MemoryStore, scope: ConfigScope, key: str, version: u64, actor: str, now: str)
 pub fn MemoryStore.list_audit(store: MemoryStore, scope: ConfigScope) -> Vec<ConfigAuditRecord>
+pub fn MemoryStore.restore(mut store: MemoryStore, scope: ConfigScope, move versions: Vec<ConfigDocument>, audit: Vec<ConfigAuditRecord>)
 pub fn MemoryStore.resolve(store: MemoryStore, scope: ConfigScope, can_read_secrets: bool) -> Option<ResolvedConfig>
 pub fn ResolvedConfig.get(config: ResolvedConfig, key: str) -> Option<ConfigValue>
 pub fn ResolvedConfig.nested(config: ResolvedConfig) -> ConfigValue fails { ConfigError }
@@ -132,6 +133,7 @@ from `adonis-config/packages/adonis/src/dev_tools.ts`. It is the package's only 
 ```blood
 config_tools() -> artery.mcp.Toolset
 call_config_tool(store: MemoryStore, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+requested_scope(request: artery.mcp.ToolRequest) -> Option<ConfigScope>
 ```
 
 | Tool | Arguments besides `app`, `environment`, `label` |
@@ -151,7 +153,8 @@ call_config_tool(store: MemoryStore, request: artery.mcp.ToolRequest) -> Result<
   before calling, and filter `config_list_scopes`.
 - Nothing is revealed, so no event is published.
 - Not ported: `config_get_version`, the `updatedBy` filter, sorting, and the write tools
-  (`set_entry`, `unset_entry`, `rollback`). Only `MemoryStore` is covered, not the SQL stores.
+  (`set_entry`, `unset_entry`, `rollback`). The tools read a `MemoryStore`; for the SQL store, pass them
+  `SqlStore.snapshot(request)` of `artery.config.sql`, which copies in what one request reads.
 
 ## Other stores
 

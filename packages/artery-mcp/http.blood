@@ -1,0 +1,208 @@
+namespace artery.mcp
+
+// The rules of the Streamable HTTP transport, over plain strings: the route reads them
+// from its request and writes back the reply. Nothing here streams, so every answer is
+// one JSON body.
+
+priv const HEADER_MISMATCH: i32 = -32020
+
+/// What a route read from a request to the MCP endpoint. A header that was not sent is
+/// `.None`.
+pub struct McpHttpRequest {
+    /// The HTTP method, in capitals.
+    pub method: str
+    pub body: str = ""
+    pub origin: Option<str> = .None
+    pub accept: Option<str> = .None
+    pub content_type: Option<str> = .None
+    /// `MCP-Protocol-Version`
+    pub protocol_version: Option<str> = .None
+    /// `Mcp-Method`
+    pub mcp_method: Option<str> = .None
+    /// `Mcp-Name`
+    pub mcp_name: Option<str> = .None
+}
+
+/// What to answer. An empty `content_type` or `allow` means that header is not sent.
+@derive(Eq, Show)
+pub struct McpHttpReply {
+    pub status: u16
+    pub body: str = ""
+    pub content_type: str = ""
+    pub allow: str = ""
+}
+
+/// Whether a request with this `Origin` header may go on. No header is fine: a client that
+/// is not a browser sends none. A browser's has to be in `allowed`, compared as written
+/// apart from case, which is what stops a page on another site, DNS rebinding included.
+pub fn is_allowed_origin(origin: Option<str>, allowed: Vec<str>) -> bool {
+    let .Some(sent) = origin else { return true }
+    for one in allowed {
+        if one.eq_ignore_ascii_case(sent) {
+            return true
+        }
+    }
+    false
+}
+
+/// Answer one HTTP request to the MCP endpoint. The host has authenticated `caller`.
+/// `allowed_origins` are the web origins that may call, such as `https://app.example.com`.
+pub fn McpServer.handle_http(
+    this: McpServer,
+    request: McpHttpRequest,
+    allowed_origins: Vec<str>,
+    caller: Caller,
+    exec: (ToolRequest) -> Result<str, ToolFailure>,
+) -> McpHttpReply needs { artery.diagnostics.Events, std.sys.Clock } {
+    if !is_allowed_origin(request.origin, allowed_origins) {
+        return refused(403, jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("origin not allowed"))
+    }
+    // No event stream and no session, so there is nothing to `GET` or `DELETE`.
+    if request.method != "POST" {
+        return McpHttpReply { status: 405, allow: "POST" }
+    }
+    if !is_json_type(request.content_type) {
+        return refused(415, jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("send application/json"))
+    }
+    if !accepts_json(request.accept) {
+        return refused(406, jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("this server answers application/json"))
+    }
+    if request.body.len() > this.config.max_body_bytes {
+        return refused(413, jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("request body is too large"))
+    }
+    let options = jsonrpc.Options {
+        max_payload_bytes: this.config.max_body_bytes,
+        max_batch_len: this.config.max_batch_len,
+    }
+    let parsed: Option<jsonrpc.Incoming> = try {
+        .Some(jsonrpc.parse_incoming_bytes_with(request.body, options)?)
+    } catch {
+        jsonrpc.Error { .. } => .None
+    }
+    let version = header_value(request.protocol_version)
+    // A header that is neither absent nor a handshake revision announces the per-request rules.
+    let announced = if version is .Some(v) { !is_handshake_version(v) } else { false }
+    let status: u16 = match parsed {
+        .None => 400
+        .Some(incoming) => match incoming {
+            .Batch { .. } => {
+                if announced {
+                    return refused(400, jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("send one message per request"))
+                }
+                200
+            }
+            .Single { item } => match item {
+                .Invalid { .. } => 400
+                .Notification { .. } => {
+                    if version is .Some(v) && !is_supported_protocol_version(v) {
+                        return refused(400, jsonrpc.Id.Null, unsupported_version(v))
+                    }
+                    200
+                }
+                .Request { request: call } => {
+                    let params = params_of(call.params)
+                    if announced || is_per_request(params) || call.method == "server/discover" {
+                        if check_http_request(request, call.method, params) is .Some(error) {
+                            return refused(400, call.id, error)
+                        }
+                        let known = call.method == "server/discover" || call.method == "tools/list" || call.method == "tools/call"
+                        if call.id.is_null() { 400 } else if known { 200 } else { 404 }
+                    } else {
+                        200
+                    }
+                }
+            }
+        }
+    }
+    match this.handle(request.body, caller, exec) {
+        .Some(body) => McpHttpReply { status, body: body.clone(), content_type: "application/json" }
+        .None => McpHttpReply { status: 202 }
+    }
+}
+
+/// What a per-request call is refused for before it runs: metadata, then headers that do
+/// not say what the body says, then a revision this server does not have.
+priv fn check_http_request(request: McpHttpRequest, method: str, params: std.json.Value) -> Option<jsonrpc.RpcError> {
+    if !params.is_object() {
+        return .Some(jsonrpc.RpcError.invalid_params("params must be an object"))
+    }
+    let named = meta_version(params) ?? ""
+    if named.is_empty() {
+        return .Some(jsonrpc.RpcError.invalid_params("params._meta must name the protocol version"))
+    }
+    let version = header_value(request.protocol_version) ?? ""
+    if version != named {
+        return .Some(mismatch("MCP-Protocol-Version"))
+    }
+    if (header_value(request.mcp_method) ?? "") != method {
+        return .Some(mismatch("Mcp-Method"))
+    }
+    if method == "tools/call" && string_param(params, "name") is .Some(name) {
+        let sent = decoded_header(header_value(request.mcp_name) ?? "")
+        if (sent ?? "") != name {
+            return .Some(mismatch("Mcp-Name"))
+        }
+    }
+    try {
+        check_request_meta(params)?
+        .None
+    } catch {
+        jsonrpc.RpcError { code, message, data } => .Some(jsonrpc.RpcError { code, message, data })
+    }
+}
+
+priv fn mismatch(header: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError { code: HEADER_MISMATCH, message: "Header mismatch: $header is missing or does not match the body", data: .None }
+}
+
+priv fn refused(status: u16, id: jsonrpc.Id, error: jsonrpc.RpcError) -> McpHttpReply {
+    McpHttpReply { status, body: error_reply(id, error), content_type: "application/json" }
+}
+
+priv fn header_value(value: Option<str>) -> Option<str> {
+    let .Some(text) = value else { return .None }
+    .Some(text.trim().clone())
+}
+
+/// The value of an `Mcp-Name` header, which may be `=?base64?..?=`. `.None` for one that
+/// does not decode, or holds a character a header may not.
+priv fn decoded_header(value: str) -> Option<str> {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b != 9 && (b < 32 || b > 126) {
+            return .None
+        }
+    }
+    if !value.starts_with("=?base64?") || !value.ends_with("?=") || value.len() < 11 {
+        return .Some(value.clone())
+    }
+    let encoded = value[9..value.len() - 2]
+    try {
+        let bytes = std.enc.base64_decode_vec(encoded, std.enc.Base64.Standard)?
+        .Some(std.bytes.to_str(bytes)?.clone())
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn media_type(part: str) -> str {
+    let fields = part.split(";")
+    if fields.is_empty() { "" } else { std.text.lower(fields[0].trim()) }
+}
+
+priv fn is_json_type(content_type: Option<str>) -> bool {
+    let .Some(value) = content_type else { return false }
+    media_type(value) == "application/json"
+}
+
+/// No `Accept` header takes anything.
+priv fn accepts_json(accept: Option<str>) -> bool {
+    let .Some(value) = accept else { return true }
+    for part in value.split(",") {
+        let kind = media_type(part)
+        if kind == "application/json" || kind == "application/*" || kind == "*/*" {
+            return true
+        }
+    }
+    false
+}

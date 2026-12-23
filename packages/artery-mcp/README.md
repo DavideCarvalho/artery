@@ -13,7 +13,8 @@ Depends on `artery.diagnostics` and Blood's `jsonrpc`.
 | `json_schema.blood` | `Schema.to_json_schema`, the standard form |
 | `registry.blood` | `ToolKind`, `ToolDef`, `ToolRequest`, `ToolRegistry`, `ToolError` |
 | `toolset.blood` | `Toolset`, `ToolFailure` |
-| `server.blood` | `McpServer`, `McpServerInfo`, `McpConfig`, `Caller` |
+| `server.blood` | `McpServer`, `McpServerInfo`, `McpConfig`, `Caller`, the protocol revisions |
+| `http.blood` | `McpServer.handle_http`, `McpHttpRequest`, `McpHttpReply`, `is_allowed_origin` |
 | `json.blood` | `parse_json_opt` |
 
 ## Offering tools from a library
@@ -70,40 +71,108 @@ It needs `artery.diagnostics.Events` and `std.sys.Clock` (to time calls).
 
 ### From an HTTP route
 
-This package does not depend on `artery.http`. A route does the transport's part:
+This package does not depend on `artery.http`. `handle_http` applies the rules of the
+Streamable HTTP transport to plain strings, so a route only copies them in and the reply
+out. This is the route of `examples/config-server`:
 
-1. Authenticate the request and build the `Caller`. This server trusts what it is given.
-2. Check the `Origin` header against your allowed origins and answer 403 otherwise. MCP requires
-   it against DNS rebinding.
-3. If there is an `MCP-Protocol-Version` header and
-   `artery.mcp.is_supported_protocol_version` rejects it, answer 400.
-4. For `POST`, pass the body to `handle`. `.Some(json)` is a 200 with
-   `Content-Type: application/json`; `.None` is a 202 with no body.
-5. Answer `GET` and `DELETE` with 405: there is no event stream and no session.
+```blood
+/// The MCP endpoint: the request's strings in, the reply's out.
+fn serve_mcp(
+    settings: Settings,
+    mcp: artery.mcp.McpServer,
+    store: artery.config.sql.SqlStore,
+    request: artery.http.HttpRequest,
+) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events } {
+    let call = artery.mcp.McpHttpRequest {
+        method: request.method(),
+        body: request.raw() ?? "",
+        origin: request.header("origin"),
+        accept: request.header("accept"),
+        content_type: request.header("content-type"),
+        protocol_version: request.header("mcp-protocol-version"),
+        mcp_method: request.header("mcp-method"),
+        mcp_name: request.header("mcp-name"),
+    }
+    let caller = artery.mcp.Caller { id: "api", roles: [artery.config.CONFIG_READ.clone()] }
+    let reply = mcp.handle_http(call, settings.origins, caller, { asked => config_tool(store, asked) })
+    let response = artery.http.HttpResponse.new().status(reply.status)
+    if !reply.allow.is_empty() {
+        response = response.header("allow", reply.allow)
+    }
+    if reply.content_type.is_empty() {
+        response
+    } else {
+        response.header("content-type", reply.content_type).send(reply.body)
+    }
+}
+```
+
+Register it for every method (`artery.http.Route.any("/mcp", ..)`). Before it, the route:
+
+1. Refuses a browser origin it does not know with `artery.mcp.is_allowed_origin`, so such a
+   page is told nothing, not even that it lacks a token. `handle_http` checks it again.
+2. Authenticates and answers 401 itself. This server trusts the `Caller` it is given.
+
+Serve HTTP on this machine only, or behind a proxy with TLS. `handle_http` answers:
+
+| Case | Status |
+| --- | --- |
+| A reply | 200 |
+| A notification | 202, no body |
+| Not JSON, not JSON-RPC, a header that does not match, a missing `_meta` field, an unknown revision | 400 |
+| An `Origin` not allowed | 403 |
+| An unknown method, in a 2026-07-28 request | 404 |
+| Any method but `POST` | 405 with `Allow: POST` |
+| `Accept` without `application/json` | 406 |
+| A body over `max_body_bytes` | 413 |
+| `Content-Type` other than `application/json` | 415 |
+
+The checks of `Content-Type`, `Accept` and size are this server's own, not the specification's.
 
 ## Protocol
 
-Versions **2025-11-25**, **2025-06-18**, **2025-03-26** and **2024-11-05**. `initialize` echoes
-the client's version when it is one of these and offers 2025-11-25 otherwise.
+| Revision | How a client opens |
+| --- | --- |
+| **2026-07-28** | No handshake: each request names the revision in `params._meta` |
+| **2025-11-25**, **2025-06-18**, **2025-03-26**, **2024-11-05** | `initialize` |
 
-The current MCP revision, **2026-07-28**, is **not** supported. It drops `initialize` for
-per-request metadata and `server/discover`. This server answers `server/discover` with "method
-not found", which lets a client that speaks both eras fall back.
+Both are served at once, and no session is kept. A request whose `params._meta` holds
+`io.modelcontextprotocol/protocolVersion` follows 2026-07-28; any other follows the
+handshake rules. `initialize` echoes the client's version when it is a handshake one and
+offers 2025-11-25 otherwise.
 
-Implemented: `initialize`, `notifications/initialized` (and every notification, ignored), `ping`,
-`tools/list`, `tools/call`. Only the `tools` capability is declared, without `listChanged`.
-No session is kept, so a request is not refused for arriving before `initialize`.
+**2026-07-28** serves `server/discover`, `tools/list` and `tools/call`. Each request needs
+the version and `io.modelcontextprotocol/clientCapabilities` in `_meta`. Each result has
+`resultType` and the server's info; discovery and the tool list also have `ttlMs: 0` and
+`cacheScope: "private"`. Over HTTP, `MCP-Protocol-Version`, `Mcp-Method` and, for a call,
+`Mcp-Name` must repeat what the body says.
+
+**The handshake revisions** serve `initialize`, `ping`, `tools/list`, `tools/call`, and
+ignore notifications. A request is not refused for arriving before `initialize`.
 
 | Case | Answer |
 | --- | --- |
 | Not JSON | `-32700` |
 | Not a request, `id: null`, empty or oversized batch, oversized body | `-32600` |
-| Unknown method | `-32601` |
-| Unknown tool, bad `params`, bad cursor | `-32602` |
+| Unknown method (`initialize` and `ping` too, in 2026-07-28) | `-32601` |
+| Unknown tool, bad `params` or `_meta`, bad cursor | `-32602` |
+| A header that does not match the body | `-32020` |
+| A revision not served | `-32022`, with `supported` and `requested` |
 | Arguments that fail the schema, `ToolFailure`, oversized output | a result with `isError: true` |
 
-A result is one text block holding what the tool returned. `structuredContent` and
-`outputSchema` are not sent.
+A result is one text block holding what the tool returned. Only the `tools` capability is
+declared, without `listChanged`.
+
+### Not supported
+
+- Event streams: `subscriptions/listen`, progress and log notifications, `GET`, resuming.
+- Sessions (`Mcp-Session-Id`), which the handshake revisions make optional.
+- The stdio transport, and the HTTP+SSE transport of 2024-11-05.
+- Resources, prompts, completion, tasks, extensions, input requests from the server.
+- `structuredContent`, `outputSchema` and `x-mcp-header`.
+- MCP's OAuth authorization. The host authenticates however it likes.
+- Rate limiting, which MCP requires of servers: do it in the route.
 
 ## Who may call what
 
@@ -127,7 +196,7 @@ the confirmation is the client's job. They are annotated `destructiveHint: true`
 | `allow_actions` | false | |
 
 A batch can therefore answer with up to `max_batch_len` results of `max_output_bytes` each.
-There is no rate limiting or timeout here; MCP asks servers to rate limit, so do it in the route.
+There is no rate limiting or timeout here.
 
 ## Events
 

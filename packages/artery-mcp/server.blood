@@ -1,18 +1,39 @@
 namespace artery.mcp
 
-// A transport-free MCP server for the tools capability, over JSON-RPC 2.0. It speaks the
-// protocol revisions that open with `initialize`, and keeps no session.
+// A transport-free MCP server for the tools capability, over JSON-RPC 2.0. It keeps no
+// session and serves both eras of the protocol at once, telling them apart per message:
+// one that names its revision in `params._meta` is answered by the rules of 2026-07-28,
+// any other by those of the revisions that open with `initialize`.
 
-/// The newest revision this server speaks, offered when a client asks for one it does not.
-pub const LATEST_PROTOCOL_VERSION: str = "2025-11-25"
+/// The newest revision this server speaks. Each request names it in `params._meta`.
+pub const LATEST_PROTOCOL_VERSION: str = "2026-07-28"
 
-/// Whether this server speaks `version`. An HTTP route answers 400 to an
-/// `MCP-Protocol-Version` header that fails this.
+/// The newest revision that opens with `initialize`, offered when a client asks
+/// `initialize` for one this server does not have.
+pub const LATEST_HANDSHAKE_PROTOCOL_VERSION: str = "2025-11-25"
+
+/// The `params._meta` key a 2026-07-28 request names its revision in.
+priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+priv const SERVER_INFO_KEY: str = "io.modelcontextprotocol/serverInfo"
+priv const UNSUPPORTED_VERSION: i32 = -32022
+
+/// Whether this server speaks `version`, in either era.
 pub fn is_supported_protocol_version(version: str) -> bool {
-    version == LATEST_PROTOCOL_VERSION
+    version == LATEST_PROTOCOL_VERSION || is_handshake_version(version)
+}
+
+/// Whether `version` is a revision that opens with `initialize`.
+pub fn is_handshake_version(version: str) -> bool {
+    version == LATEST_HANDSHAKE_PROTOCOL_VERSION
         || version == "2025-06-18"
         || version == "2025-03-26"
         || version == "2024-11-05"
+}
+
+/// Every revision this server speaks, newest first.
+pub fn supported_protocol_versions() -> Vec<str> {
+    [LATEST_PROTOCOL_VERSION.clone(), LATEST_HANDSHAKE_PROTOCOL_VERSION.clone(), "2025-06-18", "2025-03-26", "2024-11-05"]
 }
 
 /// How the server introduces itself. An empty `title` or `instructions` is left out.
@@ -110,7 +131,13 @@ pub fn McpServer.handle(
             .Batch { items } => {
                 let replies: Vec<str> = []
                 for item in items {
-                    if this.answer(item, caller, exec) is .Some(reply) {
+                    // Since 2026-07-28 a request travels alone.
+                    let answered = if item is .Request { request } && is_per_request(params_of(request.params)) {
+                        Option.Some(error_reply(request.id, jsonrpc.RpcError.invalid_request_msg("this revision has no batches")))
+                    } else {
+                        this.answer(item, caller, exec)
+                    }
+                    if answered is .Some(reply) {
                         replies.push(reply.clone())
                     }
                 }
@@ -138,20 +165,23 @@ fn McpServer.answer(
             if request.id.is_null() {
                 return .Some(error_reply(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request()))
             }
-            let params: std.json.Value = match request.params {
-                .Some(raw) => parse_json_opt(raw) ?? std.json.Value.Null
-                .None => empty_object()
-            }
+            let params = params_of(request.params)
             let reply = try {
                 if !params.is_object() {
                     fail jsonrpc.RpcError.invalid_params("params must be an object")
                 }
-                let result: str = match request.method {
-                    "initialize" => this.initialize(params)?
-                    "ping" => "{}"
-                    "tools/list" => this.list_tools(params, caller)?
-                    "tools/call" => this.call_tool(request.id, params, caller, exec)?
-                    _ => fail jsonrpc.RpcError.method_not_found()
+                let result: str = if is_per_request(params) {
+                    this.answer_per_request(request.method, request.id, params, caller, exec)?
+                } else {
+                    match request.method {
+                        "initialize" => this.initialize(params)?
+                        "ping" => "{}"
+                        "tools/list" => this.list_tools(params, caller, false)?
+                        "tools/call" => this.call_tool(request.id, params, caller, exec, false)?
+                        // It only exists since 2026-07-28, so this request is missing its metadata.
+                        "server/discover" => fail jsonrpc.RpcError.invalid_params("params._meta must name the protocol version")
+                        _ => fail jsonrpc.RpcError.method_not_found()
+                    }
                 }
                 result_reply(request.id, result)
             } catch {
@@ -162,27 +192,130 @@ fn McpServer.answer(
     }
 }
 
+/// A request of revision 2026-07-28 or later, which carries everything it needs.
+fn McpServer.answer_per_request(
+    this: McpServer,
+    method: str,
+    id: jsonrpc.Id,
+    params: std.json.Value,
+    caller: Caller,
+    exec: (ToolRequest) -> Result<str, ToolFailure>,
+) -> str needs { artery.diagnostics.Events, std.sys.Clock } fails { jsonrpc.RpcError } {
+    check_request_meta(params)?
+    match method {
+        "server/discover" => this.discover()
+        "tools/list" => this.list_tools(params, caller, true)?
+        "tools/call" => this.call_tool(id, params, caller, exec, true)?
+        _ => fail jsonrpc.RpcError.method_not_found()
+    }
+}
+
+/// The revision `params._meta` names, when it names one.
+priv fn meta_version(params: std.json.Value) -> Option<str> {
+    let .Some(meta) = params.get_view("_meta") else { return .None }
+    let .Some(value) = meta.get_view(VERSION_KEY) else { return .None }
+    // Anything but a string is a version nobody speaks.
+    .Some(value.as_str() ?? "")
+}
+
+/// Whether a request with these params follows the per-request rules. A handshake revision
+/// named there is still served by the handshake rules.
+priv fn is_per_request(params: std.json.Value) -> bool {
+    if meta_version(params) is .Some(version) {
+        !is_handshake_version(version)
+    } else {
+        false
+    }
+}
+
+/// What `params._meta` must hold: a revision served per request, and the client's
+/// capabilities.
+priv fn check_request_meta(params: std.json.Value) -> () fails { jsonrpc.RpcError } {
+    let version = meta_version(params) ?? ""
+    if version.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("params._meta must name the protocol version")
+    }
+    if version != LATEST_PROTOCOL_VERSION {
+        fail unsupported_version(version)
+    }
+    let declared = if params.get_view("_meta") is .Some(meta) && meta.get_view(CAPABILITIES_KEY) is .Some(capabilities) {
+        capabilities.is_object()
+    } else {
+        false
+    }
+    if !declared {
+        fail jsonrpc.RpcError.invalid_params("params._meta must hold the client capabilities")
+    }
+}
+
+priv fn unsupported_version(requested: str) -> jsonrpc.RpcError {
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field("supported", supported_protocol_versions())
+        w.field_str("requested", requested)
+    })
+    jsonrpc.RpcError { code: UNSUPPORTED_VERSION, message: "Unsupported protocol version", data: .Some(w.finish()) }
+}
+
+/// The fields every per-request result carries.
+priv fn McpServer.write_result_meta(this: McpServer, mut w: std.json.Writer) {
+    w.field_str("resultType", "complete")
+    w.key("_meta")
+    w.object({ w =>
+        w.key(SERVER_INFO_KEY)
+        this.write_server_info(mut w)
+    })
+}
+
+priv fn McpServer.write_server_info(this: McpServer, mut w: std.json.Writer) {
+    w.object({ w =>
+        w.field_str("name", this.info.name)
+        w.field_str("version", this.info.version)
+        if !this.info.title.is_empty() {
+            w.field_str("title", this.info.title)
+        }
+    })
+}
+
+/// Lists differ per caller, and a change should show at once.
+priv fn write_cache_hints(mut w: std.json.Writer) {
+    w.field_u64("ttlMs", 0)
+    w.field_str("cacheScope", "private")
+}
+
+priv fn write_capabilities(mut w: std.json.Writer) {
+    w.key("capabilities")
+    w.object({ w =>
+        w.key("tools")
+        w.object({ _ => })
+    })
+}
+
+fn McpServer.discover(this: McpServer) -> str {
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        this.write_result_meta(mut w)
+        w.field("supportedVersions", supported_protocol_versions())
+        write_capabilities(mut w)
+        if !this.info.instructions.is_empty() {
+            w.field_str("instructions", this.info.instructions)
+        }
+        write_cache_hints(mut w)
+    })
+    w.finish()
+}
+
 fn McpServer.initialize(this: McpServer, params: std.json.Value) -> str fails { jsonrpc.RpcError } {
     let .Some(asked) = string_param(params, "protocolVersion") else {
         fail jsonrpc.RpcError.invalid_params("protocolVersion is required")
     }
-    let version = if is_supported_protocol_version(asked) { asked } else { LATEST_PROTOCOL_VERSION.clone() }
+    let version = if is_handshake_version(asked) { asked } else { LATEST_HANDSHAKE_PROTOCOL_VERSION.clone() }
     let w = std.json.Writer.new()
     w.object({ w =>
         w.field_str("protocolVersion", version)
-        w.key("capabilities")
-        w.object({ w =>
-            w.key("tools")
-            w.object({ _ => })
-        })
+        write_capabilities(mut w)
         w.key("serverInfo")
-        w.object({ w =>
-            w.field_str("name", this.info.name)
-            w.field_str("version", this.info.version)
-            if !this.info.title.is_empty() {
-                w.field_str("title", this.info.title)
-            }
-        })
+        this.write_server_info(mut w)
         if !this.info.instructions.is_empty() {
             w.field_str("instructions", this.info.instructions)
         }
@@ -208,7 +341,7 @@ fn McpServer.serves(this: McpServer, def: ToolDef, caller: Caller) -> bool {
     false
 }
 
-fn McpServer.list_tools(this: McpServer, params: std.json.Value, caller: Caller) -> str fails { jsonrpc.RpcError } {
+fn McpServer.list_tools(this: McpServer, params: std.json.Value, caller: Caller, per_request: bool) -> str fails { jsonrpc.RpcError } {
     let visible: Vec<ToolDef> = []
     for def in this.tools {
         if this.serves(def, caller) {
@@ -223,6 +356,10 @@ fn McpServer.list_tools(this: McpServer, params: std.json.Value, caller: Caller)
     let end = if visible.len() - start > size { start + size } else { visible.len() }
     let w = std.json.Writer.new()
     w.object({ w =>
+        if per_request {
+            this.write_result_meta(mut w)
+            write_cache_hints(mut w)
+        }
         w.key("tools")
         w.array({ w =>
             for i in start..end {
@@ -272,6 +409,7 @@ fn McpServer.call_tool(
     params: std.json.Value,
     caller: Caller,
     exec: (ToolRequest) -> Result<str, ToolFailure>,
+    per_request: bool,
 ) -> str needs { artery.diagnostics.Events, std.sys.Clock } fails { jsonrpc.RpcError } {
     let .Some(name) = string_param(params, "name") else {
         fail jsonrpc.RpcError.invalid_params("name is required")
@@ -292,7 +430,7 @@ fn McpServer.call_tool(
         // The summary repeats property names the caller sent, so it is held to the output limit.
         let summary = "Invalid input for tool \"$name\": ${issues_summary(issues)}"
         let fits = summary.len() <= this.config.max_output_bytes
-        return text_result(if fits { summary } else { "Invalid input." }, true)
+        return this.text_result(if fits { summary } else { "Invalid input." }, true, per_request)
     }
     let request_id: str = match id {
         .Int { value } => "$value"
@@ -313,17 +451,20 @@ fn McpServer.call_tool(
         artery.diagnostics.uint("duration_ms", elapsed_ms),
     ] }
     if !fits {
-        return text_result("The output of \"$name\" is over the ${this.config.max_output_bytes} byte limit. Ask for less.", true)
+        return this.text_result("The output of \"$name\" is over the ${this.config.max_output_bytes} byte limit. Ask for less.", true, per_request)
     }
     match outcome {
-        .Ok(output) => text_result(output, false)
-        .Err(failure) => text_result(failure.message, true)
+        .Ok(output) => this.text_result(output, false, per_request)
+        .Err(failure) => this.text_result(failure.message, true, per_request)
     }
 }
 
-priv fn text_result(text: str, is_error: bool) -> str {
+priv fn McpServer.text_result(this: McpServer, text: str, is_error: bool, per_request: bool) -> str {
     let w = std.json.Writer.new()
     w.object({ w =>
+        if per_request {
+            this.write_result_meta(mut w)
+        }
         w.key("content")
         w.array({ w =>
             w.object({ w =>
@@ -334,6 +475,14 @@ priv fn text_result(text: str, is_error: bool) -> str {
         w.field_bool("isError", is_error)
     })
     w.finish()
+}
+
+/// The `params` of a request. Ones that are not JSON come out as `Null`.
+priv fn params_of(raw: Option<str>) -> std.json.Value {
+    match raw {
+        .Some(text) => parse_json_opt(text) ?? std.json.Value.Null
+        .None => empty_object()
+    }
 }
 
 priv fn empty_object() -> std.json.Value {

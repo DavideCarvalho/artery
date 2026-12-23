@@ -7,6 +7,8 @@ struct Settings {
     port: u16
     database: str
     token: str
+    /// Web origins whose pages may call `/mcp`. None by default.
+    origins: Vec<str>
     encryption: artery.encryption.Encryption
 }
 
@@ -31,7 +33,13 @@ fn read_settings() -> Settings needs { std.sys.Env } fails { Refused } {
     if port > 65_535 {
         fail Refused { message: "PORT is too large" }
     }
-    Settings { port: port.to_u16(), database: std.sys.Env.var("DATABASE") ?? "config.db", token, encryption }
+    let origins: Vec<str> = []
+    for origin in (std.sys.Env.var("ARTERY_ORIGINS") ?? "").split(",") {
+        if !origin.trim().is_empty() {
+            origins.push(origin.trim().clone())
+        }
+    }
+    Settings { port: port.to_u16(), database: std.sys.Env.var("DATABASE") ?? "config.db", token, origins, encryption }
 }
 
 fn routes() -> artery.http.Router {
@@ -40,6 +48,8 @@ fn routes() -> artery.http.Router {
     router.add(artery.http.Route.get("/config/:app/:environment", artery.http.by_name).as("config.show"))
     router.add(artery.http.Route.put("/config/:app/:environment/:key", artery.http.by_name).as("config.put"))
     router.add(artery.http.Route.get("/traces/:id", artery.http.by_name).as("traces.show"))
+    // Every method, so the MCP rules say what `GET` and `DELETE` get.
+    router.add(artery.http.Route.any("/mcp", artery.http.by_name).as("mcp"))
     let committed = try router.commit()
     assert committed.is_ok()
     router
@@ -95,22 +105,100 @@ fn show_trace(id: str) -> artery.http.HttpResponse needs { artery.telescope.Reco
     artery.http.HttpResponse.new().json(seen)
 }
 
+/// The server of `/mcp`: the config tools and nothing else.
+fn mcp_server() -> artery.mcp.McpServer fails { artery.mcp.ToolError } {
+    let info = artery.mcp.McpServerInfo {
+        name: "config-server",
+        version: "0.3.0",
+        instructions: "Read-only view of the stored configuration. Secret values are masked.",
+    }
+    artery.mcp.McpServer.new(info, [artery.config.config_tools()])?
+}
+
+/// How often `/mcp` may be called in a minute. There is one token, so everybody shares it.
+fn mcp_limiter() -> std.sync.Mutex<artery.limiter.MemoryStore> {
+    std.sync.Mutex.new(artery.limiter.MemoryStore.new(artery.limiter.Config { requests: 120, duration_ms: 60_000 }))
+}
+
+/// Answer a config tool from the database, without saying what broke.
+fn config_tool(store: artery.config.sql.SqlStore, request: artery.mcp.ToolRequest) -> Result<str, artery.mcp.ToolFailure>
+    needs { sql.Db, std.sys.Stdio, artery.diagnostics.Events } {
+    try {
+        artery.config.call_config_tool(store.snapshot(request)?, request)
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("config-server: ${request.name} could not read the database")
+            .Err(artery.mcp.ToolFailure.new("the configuration could not be read"))
+        }
+    }
+}
+
+/// The MCP endpoint: the request's strings in, the reply's out.
+fn serve_mcp(
+    settings: Settings,
+    mcp: artery.mcp.McpServer,
+    store: artery.config.sql.SqlStore,
+    request: artery.http.HttpRequest,
+) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events } {
+    let call = artery.mcp.McpHttpRequest {
+        method: request.method(),
+        body: request.raw() ?? "",
+        origin: request.header("origin"),
+        accept: request.header("accept"),
+        content_type: request.header("content-type"),
+        protocol_version: request.header("mcp-protocol-version"),
+        mcp_method: request.header("mcp-method"),
+        mcp_name: request.header("mcp-name"),
+    }
+    let caller = artery.mcp.Caller { id: "api", roles: [artery.config.CONFIG_READ.clone()] }
+    let reply = mcp.handle_http(call, settings.origins, caller, { asked => config_tool(store, asked) })
+    let response = artery.http.HttpResponse.new().status(reply.status)
+    if !reply.allow.is_empty() {
+        response = response.header("allow", reply.allow)
+    }
+    if reply.content_type.is_empty() {
+        response
+    } else {
+        response.header("content-type", reply.content_type).send(reply.body)
+    }
+}
+
 /// Tell the operator what broke, and the caller only that something did.
 fn broken(cause: str) -> artery.http.HttpResponse needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("config-server: $cause")
     problem(500, "the configuration could not be read or written")
 }
 
-fn handle(settings: Settings, store: artery.config.sql.SqlStore, ctx: artery.http.HttpContext, now: str) -> artery.http.HttpResponse
-    needs { sql.Db, std.sys.Random, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
+fn handle(
+    settings: Settings,
+    mcp: artery.mcp.McpServer,
+    limiter: std.sync.Mutex<artery.limiter.MemoryStore>,
+    store: artery.config.sql.SqlStore,
+    ctx: artery.http.HttpContext,
+    now: str,
+) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
     if ctx.route_name() == "health" {
         return artery.http.HttpResponse.new().ok("ok")
     }
+    // Before the token, so a page on another origin learns nothing at all.
+    if ctx.route_name() == "mcp" && !artery.mcp.is_allowed_origin(ctx.request.header("origin"), settings.origins) {
+        return problem(403, "this origin may not call")
+    }
     if !allowed(ctx.request, settings.token) {
-        return problem(401, "send the token as a bearer token")
+        return problem(401, "send the token as a bearer token").header("www-authenticate", "Bearer")
     }
     try {
         match ctx.route_name() {
+            "mcp" => {
+                let now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+                let allowed = limiter.with { mut calls => calls.consume("mcp", 1, now_ms) }
+                if allowed is .Err(over) {
+                    return problem(429, "too many calls, wait a moment").header("retry-after", "${over.response.available_in}")
+                }
+                serve_mcp(settings, mcp, store, ctx.request)
+            }
             "config.show" => show_config(store, ctx)?
             "config.put" => put_config(store, ctx, now)?
             "traces.show" => show_trace(ctx.param_or("id", ""))
@@ -142,8 +230,9 @@ fn open_store(settings: Settings) -> artery.config.sql.SqlStore {
     artery.config.sql.SqlStore.new(settings.encryption)
 }
 
-layer ConfigSite(settings: Settings): artery.server.Site
+layer ConfigSite(settings: Settings, mcp: artery.mcp.McpServer): artery.server.Site
     needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, artery.telescope.Recorder, artery.diagnostics.Events } {
+    let limiter: std.sync.Mutex<artery.limiter.MemoryStore> = mcp_limiter()
     let router: artery.http.Router = routes()
     let store: artery.config.sql.SqlStore = open_store(settings)
 
@@ -152,18 +241,18 @@ layer ConfigSite(settings: Settings): artery.server.Site
         let context = artery.server.context_of(request, std.sys.Clock.now())
         let trace_id = context.trace_id.clone()
         let result = provide { artery.context.Scope.With(context) } {
-            router.dispatch_with(request) { ctx => handle(settings, store, ctx, now) }
+            router.dispatch_with(request) { ctx => handle(settings, mcp, limiter, store, ctx, now) }
         }
         result.response.header("x-trace-id", trace_id)
     }
 }
 
 /// Serve until told to stop. Answers what went wrong, if anything did.
-fn serve(settings: Settings) -> Option<str> needs { sql.Db, std.sys.Host } {
+fn serve(settings: Settings, mcp: artery.mcp.McpServer) -> Option<str> needs { sql.Db, std.sys.Host } {
     provide {
         artery.diagnostics.Events.Silent,
         artery.app.App.Standalone(artery.app.AppConfig {}),
-        ConfigSite(settings),
+        ConfigSite(settings, mcp),
     } {
         try {
             artery.server.serve(settings.port, artery.server.Options {}, { port =>
@@ -176,11 +265,11 @@ fn serve(settings: Settings) -> Option<str> needs { sql.Db, std.sys.Host } {
     }
 }
 
-fn run() -> () needs { std.sys.Host } fails { Refused, sql.Error } {
+fn run() -> () needs { std.sys.Host } fails { Refused, sql.Error, artery.mcp.ToolError } {
     let settings = read_settings()?
     provide { sql.sqlite.Open(settings.database, sql.sqlite.OpenOptions {}) } {
         let _ = sql.migrate(artery.config.sql.migrations())?
-        if serve(settings) is .Some(message) {
+        if serve(settings, mcp_server()?) is .Some(message) {
             fail Refused { message: message.clone() }
         }
     }
