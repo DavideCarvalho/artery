@@ -86,7 +86,7 @@ Linux is what it was tested on.
 
 ### `.env`
 
-`artery dev` reads `.env` in the app's folder and gives the variables to the app. `new` writes
+`artery dev` and `artery db:*` read `.env` in the app's folder and give the variables to the app. `new` writes
 `.env.example` to copy from, and a `.gitignore` that leaves `.env` out of Git.
 
 ```sh
@@ -100,7 +100,7 @@ One variable a line. What the environment already has wins over the file, so
 `PORT=5000 artery dev` uses 5000. In double quotes `\n`, `\"` and `\\` are read as in a shell;
 `$OTHER` is not expanded. A line that is not `KEY=value` is named by its number and left out.
 
-**Only `artery dev` reads `.env`.** The built program, `blood run` and `blood test` do not. On a
+**Only `artery dev` and `artery db:*` read `.env`.** The built program, `blood run` and `blood test` do not. On a
 server, give the program its variables from what starts it: `Environment=` or `EnvironmentFile=`
 in a systemd unit, `--env` or `env_file` for a container.
 
@@ -136,7 +136,7 @@ which fails when table and model differ and says what to write.
 
 The migrations are the app's code, so `artery db:*` builds the app and runs `blood run
 <app>.main -- db:status`; the exit status is the app's. The same works on a built program:
-`./shop db:migrate`. They use the variables the app reads (`DATABASE`, ...). The app migrates
+`./shop db:migrate`. They use the variables the app reads (`DATABASE`, ...), from `.env` too. The app migrates
 when it starts; `MIGRATE=no` turns that off. `db:fresh` refuses when `APP_ENV=production`,
 `PUBLIC=yes` or `ORIGIN` is not `http://localhost...`.
 

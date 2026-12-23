@@ -172,7 +172,7 @@ which includes every test that records events.
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
 | Telescope | `artery.telescope` | 58 | 46, 12 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
-| Telescope dashboard | `artery.telescope.ui` | 16 | 2, 14 refused | 0 | the caller's address, charts over time, several processes in one view |
+| Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Background jobs | `artery.queue` | 11 | 11 | 0 | batches, chains, rate limits |
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
@@ -191,7 +191,7 @@ which includes every test that records events.
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 28 | 3, 25 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
-| ORM | `artery.orm` | 106 | 11, 95 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
+| ORM | `artery.orm` | 107 | 11, 96 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
@@ -206,13 +206,13 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
-| Command line | `artery.cli` | 20 | 10, 10 refused | 0 | other databases, removing what it wrote |
+| Command line | `artery.cli` | 30 | 17, 13 refused | 0 | other databases, removing what it wrote |
 | Mail | `artery.mail` | 2 | 1, 1 refused | 0 | attachments, templates |
 | Mail in the terminal | `artery.mail.terminal` | 2 | 1, 1 refused | 0 | attachments |
 | SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, attachments, pooling |
 | Login | `artery.login` | 15 | 2, 13 refused | 0 | e-mail change, second factor, pages |
 | Login in SQL | `artery.login.sql` | 4 | 0, 4 refused | 0 | MySQL |
-| **Total** | **58 modules** | **2,056** | **1,399, 657 refused** | **0** | |
+| **Total** | **58 modules** | **2,085** | **1,411, 674 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
