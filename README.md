@@ -142,7 +142,7 @@ which includes every test that records events.
 | Payments | `artery.payments` | 75 | 66, 9 refused | 0 | vendor drivers (HTTP), persistence, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
-| GraphQL | `artery.graphql` | 84 | 0 | 0 | subscriptions, interfaces and unions from derives, uploads |
+| GraphQL | `artery.graphql` | 86 | 0 | 0 | subscriptions, interfaces and unions from derives, uploads |
 | MCP | `artery.mcp` | 28 | 26, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 14 | 14 | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 52 | 48, 4 refused | 0 | provider SDKs (network), HTTP routes, UI |

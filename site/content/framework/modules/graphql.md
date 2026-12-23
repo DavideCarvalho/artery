@@ -72,6 +72,20 @@ what the client may hear where you know it.
 `authorized: true` needs a `Viewer` with an `id`, and `roles: "editor, admin"` one of the roles.
 A failed field is `null`, and its error names every place it was for.
 
+## Playground
+
+`playground("/graphql")` is a page with GraphiQL: an editor that completes from your schema,
+its documentation, variables and headers. Answer `GET` with it where you want one:
+
+```blood
+artery.http.HttpResponse.new()
+    .header("content-type", "text/html; charset=utf-8")
+    .send(artery.graphql.playground("/graphql"))
+```
+
+It is seldom for production. The page loads GraphiQL from jsDelivr in fixed versions and
+checks each file against its hash, so it needs the network.
+
 ## Limits
 
 A query is refused before anything runs when it is too deep (20) or too costly (10,000). A
@@ -162,4 +176,4 @@ blood lint packages/artery-graphql
 
 ## Module layout
 
-Package `artery-graphql` (implementation in `api.blood`, `ast.blood`, `coerce.blood`, `derive.blood`, `errors.blood`, `execute.blood`, `introspection.blood`, `lexer.blood`, `meta.blood`, `overlap.blood`, `parser.blood`, `schema.blood`, `schema_validate.blood`, `sdl.blood`, `types.blood`, `validate.blood`; tests in `attack_tests.blood`, `coerce_tests.blood`, `derive_tests.blood`, `errors_tests.blood`, `execute_tests.blood`, `fixtures_tests.blood`, `fuzz_tests.blood`, `introspection_tests.blood`, `parser_tests.blood`, `readme_tests.blood`, `schema_tests.blood`, `sdl_tests.blood`, `validate_tests.blood`).
+Package `artery-graphql` (implementation in `api.blood`, `ast.blood`, `coerce.blood`, `derive.blood`, `errors.blood`, `execute.blood`, `introspection.blood`, `lexer.blood`, `meta.blood`, `overlap.blood`, `parser.blood`, `playground.blood`, `schema.blood`, `schema_validate.blood`, `sdl.blood`, `types.blood`, `validate.blood`; tests in `attack_tests.blood`, `coerce_tests.blood`, `derive_tests.blood`, `errors_tests.blood`, `execute_tests.blood`, `fixtures_tests.blood`, `fuzz_tests.blood`, `introspection_tests.blood`, `parser_tests.blood`, `playground_tests.blood`, `readme_tests.blood`, `schema_tests.blood`, `sdl_tests.blood`, `validate_tests.blood`).

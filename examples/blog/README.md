@@ -52,6 +52,9 @@ The same posts answer to GraphQL. The schema comes from the types and operations
 curl -d '{"query":"{ posts(tag: \"blood\") { total data { title author { name } comments { body } } } }"}' localhost:3333/graphql
 ```
 
+Open http://localhost:3333/graphql in a browser for a playground. To write, put
+`{"Authorization": "Bearer pat_..."}` in its headers.
+
 Every answer has an `x-trace-id`. `/traces/<id>` lists what the modules did for
 that request. For a `POST /posts`:
 
@@ -75,6 +78,7 @@ curl -H "$ada" localhost:3333/traces/<id>
 | `DELETE /posts/:slug` | author | Soft delete |
 | `POST /posts/:slug/restore` | author | Brings it back |
 | `POST /posts/:slug/comments` | yes | `{body}`, three a minute for each user |
+| `GET /graphql` | no | A playground for it |
 | `POST /graphql` | to write, and for drafts | The posts as a GraphQL API |
 | `GET /traces/:id` | yes | What one request did |
 
