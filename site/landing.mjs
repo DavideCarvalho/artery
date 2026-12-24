@@ -18,7 +18,7 @@ artery make:crud Post title:str body:str published:bool
 
 artery make:migration add_slug_to_posts slug:str
 artery db:migrate
-# ran 5 add_slug_to_posts
+# ran 7 add_slug_to_posts
 
 artery make:notification CommentAdded post_id:i64 author:str
 # the bell, the e-mail and the job
