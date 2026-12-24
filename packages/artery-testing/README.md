@@ -31,6 +31,7 @@ layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Random,
     let table: artery.http.RouteTable = routes(documentation())
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse { asked(table, docs, request) }
+    fn say(text: str) { let _ = dbg(text) }
 }
 ```
 
@@ -72,13 +73,13 @@ first visit's HTML or from the JSON of a visit.
 `blood test` shows only that a failure happened, so the check prints why first:
 
 ```
-vendor/artery-testing/client.blood:242: POST /posts
+support_tests.blood:15: POST /posts
   expected status 200, got 201
   status: 201
   body: {"id":1,"title":"Hi","body":"There","created_at":0}
 ```
 
-(It prints with `dbg`, which names its own file and line, not your test's.)
+(It prints with the `say` of your `TestApp`, so the file and line are those of `say`, not your test's.)
 
 ## Not covered
 

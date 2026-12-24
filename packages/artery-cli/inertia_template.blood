@@ -376,24 +376,33 @@ fn to_second_step(move response: artery.http.HttpResponse) -> artery.http.HttpRe
             text: r#"namespace starter
 
 test "a note is written, read, changed and deleted" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        assert ask("POST", "/notes", "{\"title\":\" Milk \"}", "")?.0 == 303
-        let (status, page, _) = ask("GET", "/notes", "", "")?
-        assert status == 200 && page.contains("\"title\":\"Milk\"")
-        assert ask("PUT", "/notes/1", "{\"title\":\"Bread\"}", "")?.0 == 303
-        assert ask("GET", "/notes/1", "", "")?.1.contains("Bread")
-        assert ask("DELETE", "/notes/1", "", "")?.0 == 303
-        let (missing, why, _) = ask("GET", "/notes/1", "", "")?
-        assert missing == 404 && why.contains("note not found")
+        let client = artery.testing.Client.new()
+        client.post("/notes", NewNote { title: " Milk " })?.redirects_to("/notes")?
+        client.get("/notes")?.page()?.component("Notes/Index")?.prop("notes.0.title", "Milk")?
+        client.put("/notes/1", NewNote { title: "Bread" })?.status(303)?
+        client.get("/notes/1")?.page()?.prop("note.title", "Bread")?
+        client.delete("/notes/1")?.status(303)?
+        // A test ends with `()`, so the last check is bound to `_`.
+        let _ = client.get("/notes/1")?.status(404)?
     }
 }
 
 test "a note without a title is refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        let (status, why, _) = ask("POST", "/notes", "{}", "")?
-        assert status == 422 && why.contains("title")
+        let client = artery.testing.Client.new()
+        let _ = client.send("POST", "/notes", "{}")?.status(422)?.contains("title")?
+    }
+}
+
+test "a page knows who is signed in" {
+    provide { sql.sqlite.Memory, Testing } {
+        let _ = artery.orm.migrate(migrations(.Sqlite))?
+        let client = artery.testing.Client.new()
+        client.as_user("ana@example.com")?
+        let _ = client.get("/notes")?.page()?.prop("user", "ana@example.com")?
     }
 }
 "#
@@ -2431,6 +2440,74 @@ fn files() -> artery.server.Folder { artery.server.Folder.at("/", "public").immu
 "#
         },
         TemplateFile {
+            path: "support_tests.blood"
+            text: r##"namespace starter
+
+// What `artery.testing.Client` asks: the app's own routes, on the database a test provides.
+
+/// A test provides a database and this.
+bundle Testing = { std.sys.Clock.Test, std.sys.Random.Live, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent, TestApp, TestAccounts }
+
+layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let docs: artery.Docs = documentation()
+    let table: artery.http.RouteTable = routes(documentation())
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse { asked(table, docs, hashing, request) }
+    fn say(text: str) { let _ = dbg(text) }
+}
+
+/// `client.as_user("ana@example.com")?`: an account that signed up and confirmed, then signed in.
+layer TestAccounts: artery.testing.SignIn needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn cookie_for(email: str) -> str { session_for(email, hashing) }
+}
+
+fn test_accounts() -> artery.login.Config { artery.login.Config.new("http://localhost:3333") }
+
+/// As `server.blood` answers, with its e-mails put in the queue.
+fn asked(table: artery.http.RouteTable, docs: artery.Docs, hashing: std.sync.Semaphore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(test_accounts(), hashing) } {
+            let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            // A test that queues sees an e-mail that could not be queued as a failure.
+            if (try queue_mail()).is_err() { response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }
+        }
+    }
+}
+
+fn session_for(email: str, hashing: std.sync.Semaphore) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let config = test_accounts()
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(config, hashing) } {
+            let password = "a password for tests"
+            let known: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.sign_in(email, password, "", "")
+            if known is .Ok(session) { return "${test_accounts().cookie_name()}=${session.token}" }
+            let made: Result<(), artery.login.LoginError> = try artery.login.Login.sign_up(email, password, "")
+            let sent = artery.mail.Outbox.sent()
+            if made.is_err() || sent.is_empty() { return "" }
+            let confirmed: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.confirm(token_in(sent[sent.len() - 1].text), password, "")
+            match confirmed {
+                .Ok(session) => "${test_accounts().cookie_name()}=${session.token}"
+                .Err(_) => ""
+            }
+        }
+    }
+}
+
+/// The token of the link in an e-mail.
+fn token_in(text: str) -> str {
+    let start: u64 = text.find("#token=") ?? 0
+    let rest: str = text[start + 7..text.len()].clone()
+    let end: u64 = rest.find("\n") ?? rest.len()
+    rest[0..end].clone()
+}
+"##
+        },
+        TemplateFile {
             path: "tsconfig.json"
             text: r#"{
   "compilerOptions": {
@@ -2833,24 +2910,33 @@ fn to_second_step(move response: artery.http.HttpResponse) -> artery.http.HttpRe
             text: r#"namespace starter
 
 test "a note is written, read, changed and deleted" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        assert ask("POST", "/notes", "{\"title\":\" Milk \"}", "")?.0 == 303
-        let (status, page, _) = ask("GET", "/notes", "", "")?
-        assert status == 200 && page.contains("\"title\":\"Milk\"")
-        assert ask("PUT", "/notes/1", "{\"title\":\"Bread\"}", "")?.0 == 303
-        assert ask("GET", "/notes/1", "", "")?.1.contains("Bread")
-        assert ask("DELETE", "/notes/1", "", "")?.0 == 303
-        let (missing, why, _) = ask("GET", "/notes/1", "", "")?
-        assert missing == 404 && why.contains("note not found")
+        let client = artery.testing.Client.new()
+        client.post("/notes", NewNote { title: " Milk " })?.redirects_to("/notes")?
+        client.get("/notes")?.page()?.component("Notes/Index")?.prop("notes.0.title", "Milk")?
+        client.put("/notes/1", NewNote { title: "Bread" })?.status(303)?
+        client.get("/notes/1")?.page()?.prop("note.title", "Bread")?
+        client.delete("/notes/1")?.status(303)?
+        // A test ends with `()`, so the last check is bound to `_`.
+        let _ = client.get("/notes/1")?.status(404)?
     }
 }
 
 test "a note without a title is refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        let (status, why, _) = ask("POST", "/notes", "{}", "")?
-        assert status == 422 && why.contains("title")
+        let client = artery.testing.Client.new()
+        let _ = client.send("POST", "/notes", "{}")?.status(422)?.contains("title")?
+    }
+}
+
+test "a page knows who is signed in" {
+    provide { sql.sqlite.Memory, Testing } {
+        let _ = artery.orm.migrate(migrations(.Sqlite))?
+        let client = artery.testing.Client.new()
+        client.as_user("ana@example.com")?
+        let _ = client.get("/notes")?.page()?.prop("user", "ana@example.com")?
     }
 }
 "#
@@ -4886,6 +4972,74 @@ fn policy() -> artery.web.Web { artery.web.Web.new() }
 /// The files of `public/`.
 fn files() -> artery.server.Folder { artery.server.Folder.at("/", "public").immutable("build/assets") }
 "#
+        },
+        TemplateFile {
+            path: "support_tests.blood"
+            text: r##"namespace starter
+
+// What `artery.testing.Client` asks: the app's own routes, on the database a test provides.
+
+/// A test provides a database and this.
+bundle Testing = { std.sys.Clock.Test, std.sys.Random.Live, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent, TestApp, TestAccounts }
+
+layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let docs: artery.Docs = documentation()
+    let table: artery.http.RouteTable = routes(documentation())
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse { asked(table, docs, hashing, request) }
+    fn say(text: str) { let _ = dbg(text) }
+}
+
+/// `client.as_user("ana@example.com")?`: an account that signed up and confirmed, then signed in.
+layer TestAccounts: artery.testing.SignIn needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn cookie_for(email: str) -> str { session_for(email, hashing) }
+}
+
+fn test_accounts() -> artery.login.Config { artery.login.Config.new("http://localhost:3333") }
+
+/// As `server.blood` answers, with its e-mails put in the queue.
+fn asked(table: artery.http.RouteTable, docs: artery.Docs, hashing: std.sync.Semaphore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(test_accounts(), hashing) } {
+            let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            // A test that queues sees an e-mail that could not be queued as a failure.
+            if (try queue_mail()).is_err() { response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }
+        }
+    }
+}
+
+fn session_for(email: str, hashing: std.sync.Semaphore) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let config = test_accounts()
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(config, hashing) } {
+            let password = "a password for tests"
+            let known: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.sign_in(email, password, "", "")
+            if known is .Ok(session) { return "${test_accounts().cookie_name()}=${session.token}" }
+            let made: Result<(), artery.login.LoginError> = try artery.login.Login.sign_up(email, password, "")
+            let sent = artery.mail.Outbox.sent()
+            if made.is_err() || sent.is_empty() { return "" }
+            let confirmed: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.confirm(token_in(sent[sent.len() - 1].text), password, "")
+            match confirmed {
+                .Ok(session) => "${test_accounts().cookie_name()}=${session.token}"
+                .Err(_) => ""
+            }
+        }
+    }
+}
+
+/// The token of the link in an e-mail.
+fn token_in(text: str) -> str {
+    let start: u64 = text.find("#token=") ?? 0
+    let rest: str = text[start + 7..text.len()].clone()
+    let end: u64 = rest.find("\n") ?? rest.len()
+    rest[0..end].clone()
+}
+"##
         },
         TemplateFile {
             path: "tsconfig.json"
@@ -5296,24 +5450,33 @@ fn to_second_step(move response: artery.http.HttpResponse) -> artery.http.HttpRe
             text: r#"namespace starter
 
 test "a note is written, read, changed and deleted" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        assert ask("POST", "/notes", "{\"title\":\" Milk \"}", "")?.0 == 303
-        let (status, page, _) = ask("GET", "/notes", "", "")?
-        assert status == 200 && page.contains("\"title\":\"Milk\"")
-        assert ask("PUT", "/notes/1", "{\"title\":\"Bread\"}", "")?.0 == 303
-        assert ask("GET", "/notes/1", "", "")?.1.contains("Bread")
-        assert ask("DELETE", "/notes/1", "", "")?.0 == 303
-        let (missing, why, _) = ask("GET", "/notes/1", "", "")?
-        assert missing == 404 && why.contains("note not found")
+        let client = artery.testing.Client.new()
+        client.post("/notes", NewNote { title: " Milk " })?.redirects_to("/notes")?
+        client.get("/notes")?.page()?.component("Notes/Index")?.prop("notes.0.title", "Milk")?
+        client.put("/notes/1", NewNote { title: "Bread" })?.status(303)?
+        client.get("/notes/1")?.page()?.prop("note.title", "Bread")?
+        client.delete("/notes/1")?.status(303)?
+        // A test ends with `()`, so the last check is bound to `_`.
+        let _ = client.get("/notes/1")?.status(404)?
     }
 }
 
 test "a note without a title is refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        let (status, why, _) = ask("POST", "/notes", "{}", "")?
-        assert status == 422 && why.contains("title")
+        let client = artery.testing.Client.new()
+        let _ = client.send("POST", "/notes", "{}")?.status(422)?.contains("title")?
+    }
+}
+
+test "a page knows who is signed in" {
+    provide { sql.sqlite.Memory, Testing } {
+        let _ = artery.orm.migrate(migrations(.Sqlite))?
+        let client = artery.testing.Client.new()
+        client.as_user("ana@example.com")?
+        let _ = client.get("/notes")?.page()?.prop("user", "ana@example.com")?
     }
 }
 "#
@@ -7048,6 +7211,74 @@ fn files() -> artery.server.Folder { artery.server.Folder.at("/", "public").immu
 "#
         },
         TemplateFile {
+            path: "support_tests.blood"
+            text: r##"namespace starter
+
+// What `artery.testing.Client` asks: the app's own routes, on the database a test provides.
+
+/// A test provides a database and this.
+bundle Testing = { std.sys.Clock.Test, std.sys.Random.Live, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent, TestApp, TestAccounts }
+
+layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let docs: artery.Docs = documentation()
+    let table: artery.http.RouteTable = routes(documentation())
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse { asked(table, docs, hashing, request) }
+    fn say(text: str) { let _ = dbg(text) }
+}
+
+/// `client.as_user("ana@example.com")?`: an account that signed up and confirmed, then signed in.
+layer TestAccounts: artery.testing.SignIn needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn cookie_for(email: str) -> str { session_for(email, hashing) }
+}
+
+fn test_accounts() -> artery.login.Config { artery.login.Config.new("http://localhost:3333") }
+
+/// As `server.blood` answers, with its e-mails put in the queue.
+fn asked(table: artery.http.RouteTable, docs: artery.Docs, hashing: std.sync.Semaphore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(test_accounts(), hashing) } {
+            let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            // A test that queues sees an e-mail that could not be queued as a failure.
+            if (try queue_mail()).is_err() { response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }
+        }
+    }
+}
+
+fn session_for(email: str, hashing: std.sync.Semaphore) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let config = test_accounts()
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(config, hashing) } {
+            let password = "a password for tests"
+            let known: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.sign_in(email, password, "", "")
+            if known is .Ok(session) { return "${test_accounts().cookie_name()}=${session.token}" }
+            let made: Result<(), artery.login.LoginError> = try artery.login.Login.sign_up(email, password, "")
+            let sent = artery.mail.Outbox.sent()
+            if made.is_err() || sent.is_empty() { return "" }
+            let confirmed: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.confirm(token_in(sent[sent.len() - 1].text), password, "")
+            match confirmed {
+                .Ok(session) => "${test_accounts().cookie_name()}=${session.token}"
+                .Err(_) => ""
+            }
+        }
+    }
+}
+
+/// The token of the link in an e-mail.
+fn token_in(text: str) -> str {
+    let start: u64 = text.find("#token=") ?? 0
+    let rest: str = text[start + 7..text.len()].clone()
+    let end: u64 = rest.find("\n") ?? rest.len()
+    rest[0..end].clone()
+}
+"##
+        },
+        TemplateFile {
             path: "vite.config.js"
             text: r#"import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
@@ -7432,24 +7663,33 @@ fn to_second_step(move response: artery.http.HttpResponse) -> artery.http.HttpRe
             text: r#"namespace starter
 
 test "a note is written, read, changed and deleted" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        assert ask("POST", "/notes", "{\"title\":\" Milk \"}", "")?.0 == 303
-        let (status, page, _) = ask("GET", "/notes", "", "")?
-        assert status == 200 && page.contains("\"title\":\"Milk\"")
-        assert ask("PUT", "/notes/1", "{\"title\":\"Bread\"}", "")?.0 == 303
-        assert ask("GET", "/notes/1", "", "")?.1.contains("Bread")
-        assert ask("DELETE", "/notes/1", "", "")?.0 == 303
-        let (missing, why, _) = ask("GET", "/notes/1", "", "")?
-        assert missing == 404 && why.contains("note not found")
+        let client = artery.testing.Client.new()
+        client.post("/notes", NewNote { title: " Milk " })?.redirects_to("/notes")?
+        client.get("/notes")?.page()?.component("Notes/Index")?.prop("notes.0.title", "Milk")?
+        client.put("/notes/1", NewNote { title: "Bread" })?.status(303)?
+        client.get("/notes/1")?.page()?.prop("note.title", "Bread")?
+        client.delete("/notes/1")?.status(303)?
+        // A test ends with `()`, so the last check is bound to `_`.
+        let _ = client.get("/notes/1")?.status(404)?
     }
 }
 
 test "a note without a title is refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        let (status, why, _) = ask("POST", "/notes", "{}", "")?
-        assert status == 422 && why.contains("title")
+        let client = artery.testing.Client.new()
+        let _ = client.send("POST", "/notes", "{}")?.status(422)?.contains("title")?
+    }
+}
+
+test "a page knows who is signed in" {
+    provide { sql.sqlite.Memory, Testing } {
+        let _ = artery.orm.migrate(migrations(.Sqlite))?
+        let client = artery.testing.Client.new()
+        client.as_user("ana@example.com")?
+        let _ = client.get("/notes")?.page()?.prop("user", "ana@example.com")?
     }
 }
 "#
@@ -9182,6 +9422,74 @@ fn policy() -> artery.web.Web { artery.web.Web.new() }
 /// The files of `public/`.
 fn files() -> artery.server.Folder { artery.server.Folder.at("/", "public").immutable("build/assets") }
 "#
+        },
+        TemplateFile {
+            path: "support_tests.blood"
+            text: r##"namespace starter
+
+// What `artery.testing.Client` asks: the app's own routes, on the database a test provides.
+
+/// A test provides a database and this.
+bundle Testing = { std.sys.Clock.Test, std.sys.Random.Live, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent, TestApp, TestAccounts }
+
+layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let docs: artery.Docs = documentation()
+    let table: artery.http.RouteTable = routes(documentation())
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse { asked(table, docs, hashing, request) }
+    fn say(text: str) { let _ = dbg(text) }
+}
+
+/// `client.as_user("ana@example.com")?`: an account that signed up and confirmed, then signed in.
+layer TestAccounts: artery.testing.SignIn needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn cookie_for(email: str) -> str { session_for(email, hashing) }
+}
+
+fn test_accounts() -> artery.login.Config { artery.login.Config.new("http://localhost:3333") }
+
+/// As `server.blood` answers, with its e-mails put in the queue.
+fn asked(table: artery.http.RouteTable, docs: artery.Docs, hashing: std.sync.Semaphore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(test_accounts(), hashing) } {
+            let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            // A test that queues sees an e-mail that could not be queued as a failure.
+            if (try queue_mail()).is_err() { response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }
+        }
+    }
+}
+
+fn session_for(email: str, hashing: std.sync.Semaphore) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let config = test_accounts()
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(config, hashing) } {
+            let password = "a password for tests"
+            let known: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.sign_in(email, password, "", "")
+            if known is .Ok(session) { return "${test_accounts().cookie_name()}=${session.token}" }
+            let made: Result<(), artery.login.LoginError> = try artery.login.Login.sign_up(email, password, "")
+            let sent = artery.mail.Outbox.sent()
+            if made.is_err() || sent.is_empty() { return "" }
+            let confirmed: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.confirm(token_in(sent[sent.len() - 1].text), password, "")
+            match confirmed {
+                .Ok(session) => "${test_accounts().cookie_name()}=${session.token}"
+                .Err(_) => ""
+            }
+        }
+    }
+}
+
+/// The token of the link in an e-mail.
+fn token_in(text: str) -> str {
+    let start: u64 = text.find("#token=") ?? 0
+    let rest: str = text[start + 7..text.len()].clone()
+    let end: u64 = rest.find("\n") ?? rest.len()
+    rest[0..end].clone()
+}
+"##
         },
         TemplateFile {
             path: "vite.config.js"
@@ -9574,24 +9882,33 @@ fn to_second_step(move response: artery.http.HttpResponse) -> artery.http.HttpRe
             text: r#"namespace starter
 
 test "a note is written, read, changed and deleted" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        assert ask("POST", "/notes", "{\"title\":\" Milk \"}", "")?.0 == 303
-        let (status, page, _) = ask("GET", "/notes", "", "")?
-        assert status == 200 && page.contains("\"title\":\"Milk\"")
-        assert ask("PUT", "/notes/1", "{\"title\":\"Bread\"}", "")?.0 == 303
-        assert ask("GET", "/notes/1", "", "")?.1.contains("Bread")
-        assert ask("DELETE", "/notes/1", "", "")?.0 == 303
-        let (missing, why, _) = ask("GET", "/notes/1", "", "")?
-        assert missing == 404 && why.contains("note not found")
+        let client = artery.testing.Client.new()
+        client.post("/notes", NewNote { title: " Milk " })?.redirects_to("/notes")?
+        client.get("/notes")?.page()?.component("Notes/Index")?.prop("notes.0.title", "Milk")?
+        client.put("/notes/1", NewNote { title: "Bread" })?.status(303)?
+        client.get("/notes/1")?.page()?.prop("note.title", "Bread")?
+        client.delete("/notes/1")?.status(303)?
+        // A test ends with `()`, so the last check is bound to `_`.
+        let _ = client.get("/notes/1")?.status(404)?
     }
 }
 
 test "a note without a title is refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        let (status, why, _) = ask("POST", "/notes", "{}", "")?
-        assert status == 422 && why.contains("title")
+        let client = artery.testing.Client.new()
+        let _ = client.send("POST", "/notes", "{}")?.status(422)?.contains("title")?
+    }
+}
+
+test "a page knows who is signed in" {
+    provide { sql.sqlite.Memory, Testing } {
+        let _ = artery.orm.migrate(migrations(.Sqlite))?
+        let client = artery.testing.Client.new()
+        client.as_user("ana@example.com")?
+        let _ = client.get("/notes")?.page()?.prop("user", "ana@example.com")?
     }
 }
 "#
@@ -11324,6 +11641,74 @@ fn files() -> artery.server.Folder { artery.server.Folder.at("/", "public").immu
 "#
         },
         TemplateFile {
+            path: "support_tests.blood"
+            text: r##"namespace starter
+
+// What `artery.testing.Client` asks: the app's own routes, on the database a test provides.
+
+/// A test provides a database and this.
+bundle Testing = { std.sys.Clock.Test, std.sys.Random.Live, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent, TestApp, TestAccounts }
+
+layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let docs: artery.Docs = documentation()
+    let table: artery.http.RouteTable = routes(documentation())
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse { asked(table, docs, hashing, request) }
+    fn say(text: str) { let _ = dbg(text) }
+}
+
+/// `client.as_user("ana@example.com")?`: an account that signed up and confirmed, then signed in.
+layer TestAccounts: artery.testing.SignIn needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn cookie_for(email: str) -> str { session_for(email, hashing) }
+}
+
+fn test_accounts() -> artery.login.Config { artery.login.Config.new("http://localhost:3333") }
+
+/// As `server.blood` answers, with its e-mails put in the queue.
+fn asked(table: artery.http.RouteTable, docs: artery.Docs, hashing: std.sync.Semaphore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(test_accounts(), hashing) } {
+            let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            // A test that queues sees an e-mail that could not be queued as a failure.
+            if (try queue_mail()).is_err() { response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }
+        }
+    }
+}
+
+fn session_for(email: str, hashing: std.sync.Semaphore) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let config = test_accounts()
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(config, hashing) } {
+            let password = "a password for tests"
+            let known: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.sign_in(email, password, "", "")
+            if known is .Ok(session) { return "${test_accounts().cookie_name()}=${session.token}" }
+            let made: Result<(), artery.login.LoginError> = try artery.login.Login.sign_up(email, password, "")
+            let sent = artery.mail.Outbox.sent()
+            if made.is_err() || sent.is_empty() { return "" }
+            let confirmed: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.confirm(token_in(sent[sent.len() - 1].text), password, "")
+            match confirmed {
+                .Ok(session) => "${test_accounts().cookie_name()}=${session.token}"
+                .Err(_) => ""
+            }
+        }
+    }
+}
+
+/// The token of the link in an e-mail.
+fn token_in(text: str) -> str {
+    let start: u64 = text.find("#token=") ?? 0
+    let rest: str = text[start + 7..text.len()].clone()
+    let end: u64 = rest.find("\n") ?? rest.len()
+    rest[0..end].clone()
+}
+"##
+        },
+        TemplateFile {
             path: "vite.config.js"
             text: r#"import { svelte, vitePreprocess } from '@sveltejs/vite-plugin-svelte'
 import { defineConfig } from 'vite'
@@ -11708,24 +12093,33 @@ fn to_second_step(move response: artery.http.HttpResponse) -> artery.http.HttpRe
             text: r#"namespace starter
 
 test "a note is written, read, changed and deleted" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        assert ask("POST", "/notes", "{\"title\":\" Milk \"}", "")?.0 == 303
-        let (status, page, _) = ask("GET", "/notes", "", "")?
-        assert status == 200 && page.contains("\"title\":\"Milk\"")
-        assert ask("PUT", "/notes/1", "{\"title\":\"Bread\"}", "")?.0 == 303
-        assert ask("GET", "/notes/1", "", "")?.1.contains("Bread")
-        assert ask("DELETE", "/notes/1", "", "")?.0 == 303
-        let (missing, why, _) = ask("GET", "/notes/1", "", "")?
-        assert missing == 404 && why.contains("note not found")
+        let client = artery.testing.Client.new()
+        client.post("/notes", NewNote { title: " Milk " })?.redirects_to("/notes")?
+        client.get("/notes")?.page()?.component("Notes/Index")?.prop("notes.0.title", "Milk")?
+        client.put("/notes/1", NewNote { title: "Bread" })?.status(303)?
+        client.get("/notes/1")?.page()?.prop("note.title", "Bread")?
+        client.delete("/notes/1")?.status(303)?
+        // A test ends with `()`, so the last check is bound to `_`.
+        let _ = client.get("/notes/1")?.status(404)?
     }
 }
 
 test "a note without a title is refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        let (status, why, _) = ask("POST", "/notes", "{}", "")?
-        assert status == 422 && why.contains("title")
+        let client = artery.testing.Client.new()
+        let _ = client.send("POST", "/notes", "{}")?.status(422)?.contains("title")?
+    }
+}
+
+test "a page knows who is signed in" {
+    provide { sql.sqlite.Memory, Testing } {
+        let _ = artery.orm.migrate(migrations(.Sqlite))?
+        let client = artery.testing.Client.new()
+        client.as_user("ana@example.com")?
+        let _ = client.get("/notes")?.page()?.prop("user", "ana@example.com")?
     }
 }
 "#
@@ -13456,6 +13850,74 @@ fn policy() -> artery.web.Web { artery.web.Web.new() }
 /// The files of `public/`.
 fn files() -> artery.server.Folder { artery.server.Folder.at("/", "public").immutable("build/assets") }
 "#
+        },
+        TemplateFile {
+            path: "support_tests.blood"
+            text: r##"namespace starter
+
+// What `artery.testing.Client` asks: the app's own routes, on the database a test provides.
+
+/// A test provides a database and this.
+bundle Testing = { std.sys.Clock.Test, std.sys.Random.Live, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent, TestApp, TestAccounts }
+
+layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let docs: artery.Docs = documentation()
+    let table: artery.http.RouteTable = routes(documentation())
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse { asked(table, docs, hashing, request) }
+    fn say(text: str) { let _ = dbg(text) }
+}
+
+/// `client.as_user("ana@example.com")?`: an account that signed up and confirmed, then signed in.
+layer TestAccounts: artery.testing.SignIn needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn cookie_for(email: str) -> str { session_for(email, hashing) }
+}
+
+fn test_accounts() -> artery.login.Config { artery.login.Config.new("http://localhost:3333") }
+
+/// As `server.blood` answers, with its e-mails put in the queue.
+fn asked(table: artery.http.RouteTable, docs: artery.Docs, hashing: std.sync.Semaphore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(test_accounts(), hashing) } {
+            let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            // A test that queues sees an e-mail that could not be queued as a failure.
+            if (try queue_mail()).is_err() { response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }
+        }
+    }
+}
+
+fn session_for(email: str, hashing: std.sync.Semaphore) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let config = test_accounts()
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(config, hashing) } {
+            let password = "a password for tests"
+            let known: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.sign_in(email, password, "", "")
+            if known is .Ok(session) { return "${test_accounts().cookie_name()}=${session.token}" }
+            let made: Result<(), artery.login.LoginError> = try artery.login.Login.sign_up(email, password, "")
+            let sent = artery.mail.Outbox.sent()
+            if made.is_err() || sent.is_empty() { return "" }
+            let confirmed: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.confirm(token_in(sent[sent.len() - 1].text), password, "")
+            match confirmed {
+                .Ok(session) => "${test_accounts().cookie_name()}=${session.token}"
+                .Err(_) => ""
+            }
+        }
+    }
+}
+
+/// The token of the link in an e-mail.
+fn token_in(text: str) -> str {
+    let start: u64 = text.find("#token=") ?? 0
+    let rest: str = text[start + 7..text.len()].clone()
+    let end: u64 = rest.find("\n") ?? rest.len()
+    rest[0..end].clone()
+}
+"##
         },
         TemplateFile {
             path: "vite.config.js"

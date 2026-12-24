@@ -243,6 +243,14 @@ def inertia_changes(starter):
         ("        // artery:layers\n", "        PagesController,\n        // artery:layers\n"),
         ("            // artery:handlers\n", "            ?? Pages.handle(ctx)\n            // artery:handlers\n"),
     )
+    # Tests see pages as a browser does, without the files of a build.
+    change(
+        "support_tests.blood",
+        (
+            "{ response.status(500) } else { response }",
+            '{ response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }',
+        ),
+    )
     made["public/style.css"] = starter["public/style.css"] + (
         "textarea { font: inherit; padding: .5rem .75rem; }\n"
         "nav button { padding: .1rem .5rem; }\n"
