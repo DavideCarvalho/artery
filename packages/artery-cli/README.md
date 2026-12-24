@@ -45,6 +45,7 @@ sees them.
 | `artery make:model <Name> field:type ...` | `models/<name>.blood` and a migration |
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood`, which asks the app's routes with `artery.testing` (in an app without its `Testing` bundle, the controller alone). With `--inertia`, the pages too |
+| `artery make:crud <Name> field:type ... --full-text` | The same, with a [full-text index](../artery-orm/README.md#full-text-search) on the `str` and `text` fields, which the list searches. It needs Artery 0.19 |
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
 | `artery make:notification <Name> field:type ...` | `notifications/<name>.blood` and its test; the first one wires notifications into the app, see [artery.notify.sql](../artery-notify-sql/README.md) |
 | `artery make:teams` | Teams with roles and invitations by e-mail: tables, `controllers/teams.blood`, `teams/`, messages, and with `--inertia` the pages and a switcher in the menu; see [artery.teams](../artery-teams/README.md) |
@@ -65,6 +66,10 @@ In an app without pages the routes are `GET` and `POST /posts`, and `GET`, `PUT`
 /posts/:id`. The list is 20 to a page, newest first: `?page=2`, and `?q=` searches the `str` and
 `text` fields (see [artery.orm](../artery-orm/README.md#a-list-with-pages-and-search) for what
 that costs). `PUT` replaces the whole row: an `Option` left out becomes empty.
+
+`search` finds text inside words too, and reads every row. With `--full-text` the list uses
+`matching` instead: whole words, without accents, best first, from an index made by the
+migration. See [full-text search](../artery-orm/README.md#full-text-search).
 
 ### With pages
 

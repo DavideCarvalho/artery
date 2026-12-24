@@ -1,0 +1,247 @@
+namespace artery.orm
+
+// Searching a table that has a full-text index (`full_text` in its migration).
+//
+// What a person typed is cut into words here, and only letters and digits reach the
+// database, as values: nothing of it can be read as the syntax of a search.
+
+/// The most characters of a full-text search that count.
+pub const MAX_FULL_TEXT: u64 = 10_000
+
+/// The most characters of one word. A longer one is cut, and then matches as a beginning:
+/// no database indexes words of any length.
+priv const MAX_WORD: u64 = 80
+
+/// The most words that count towards the order on SQLite, where each is a query of its own.
+priv const RANKED_WORDS: u64 = 6
+
+/// One word to look for.
+struct Term {
+    text: str
+    /// Whether words that begin with it match too.
+    prefix: bool
+}
+
+/// What `matching` was asked for, until the query runs and the database is known.
+struct Matching {
+    terms: Vec<Term>
+    /// Where the order by relevance goes among the orderings of the query.
+    at: u64
+    /// Off for `after`, which needs the order of the key and nothing before it.
+    ranked: bool = true
+}
+
+/// Keeps the rows that have every word of `typed` in the columns of the table's full-text
+/// index, the best matches first and then the newest. The last word matches as a beginning,
+/// for a search as somebody types. An empty search keeps every row, in the order the query
+/// had; one with no letter or digit (`"--"`, an emoji) keeps none.
+///
+/// ```blood
+/// Post.query().matching(query.q).newest_page(query.page, 20)?
+/// ```
+///
+/// The table needs a migration with `full_text`, or the query fails. An `order_by` written
+/// before this weighs more than relevance. `after` and `for_each_chunk` go by primary key
+/// instead. It does not work inside `preload_where` or `where_has`: the query fails there.
+pub fn Select.matching<T: sql.Table + Model>(move q: Select<T>, typed: str) -> Select<T> {
+    if typed.trim().is_empty() {
+        return q
+    }
+    let terms = terms_of(typed)
+    if terms.is_empty() {
+        return q.where(sql"1 = 0")
+    }
+    // Asked twice, a row needs the words of both.
+    let at = q.orders.len()
+    let all: Vec<Term> = []
+    if q.matching is .Some(before) {
+        at = before.at
+        for term in before.terms { all.push(term.clone()) }
+    }
+    for term in terms { all.push(term.clone()) }
+    q.matching = .Some(Matching { terms: move all, at })
+    q
+}
+
+/// The search without the order by relevance.
+fn unranked<T>(q: Select<T>) -> Select<T> {
+    let out: Select<T> = q.clone()
+    if out.matching is .Some(found) {
+        let terms: Vec<Term> = []
+        for term in found.terms { terms.push(term.clone()) }
+        out.matching = .Some(Matching { terms: move terms, at: found.at, ranked: false })
+    }
+    out
+}
+
+/// Whether `c` is part of a word: a letter, a digit or an accent, and not punctuation, a
+/// symbol or an emoji.
+priv fn in_a_word(c: u32) -> bool {
+    if c < 128 {
+        return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    }
+    if c < 0xC0 { return c == 0xAA || c == 0xB5 || c == 0xBA }
+    !(c == 0xD7 || c == 0xF7
+        || (c >= 0x2000 && c <= 0x2BFF) || (c >= 0x2E00 && c <= 0x2E7F) || (c >= 0x3000 && c <= 0x303F)
+        || c == 0x1680 || c == 0x180E || c == 0xFEFF
+        || (c >= 0xD800 && c <= 0xF8FF) || (c >= 0xFE00 && c <= 0xFE6F) || (c >= 0xFF00 && c <= 0xFF0F)
+        || (c >= 0xFF1A && c <= 0xFF20) || (c >= 0xFF3B && c <= 0xFF40) || (c >= 0xFF5B && c <= 0xFF65)
+        || (c >= 0xFFF0 && c <= 0xFFFF) || (c >= 0x1F000 && c <= 0x1FFFF) || c >= 0xE0000)
+}
+
+priv fn combining(c: u32) -> bool { c >= 0x300 && c <= 0x36F }
+
+/// The words of what was typed, each once, the last one a beginning.
+fn terms_of(typed: str) -> Vec<Term> {
+    let out: Vec<Term> = []
+    let seen: Set<str> = Set.new()
+    let word = ""
+    let long: u64 = 0
+    let cut = false
+    let letters = false
+    let taken: u64 = 0
+    // The word met last, held back until it is known whether another follows.
+    let held: Option<Term> = .None
+    for c: u32 in typed.chars() {
+        if taken == MAX_FULL_TEXT { break }
+        taken += 1
+        if in_a_word(c) {
+            if long == MAX_WORD {
+                cut = true
+            } else if std.text.Char.check(c) is .Some(one) {
+                std.text.push_char(mut word, one)
+                long += 1
+                if !combining(c) { letters = true }
+            }
+            continue
+        }
+        if letters { hold(mut out, mut seen, mut held, Term { text: word.clone(), prefix: cut }) }
+        word = ""
+        long = 0
+        cut = false
+        letters = false
+    }
+    if letters { hold(mut out, mut seen, mut held, Term { text: word.clone(), prefix: cut }) }
+    if held is .Some(last) {
+        out.push(Term { text: last.text.clone(), prefix: true })
+    }
+    out
+}
+
+priv fn hold(mut out: Vec<Term>, mut seen: Set<str>, mut held: Option<Term>, move next: Term) {
+    if held is .Some(before) {
+        let mark = "${before.text}${if before.prefix { "*" } else { "" }}"
+        if seen.insert(mark) { out.push(before.clone()) }
+    }
+    held = .Some(move next)
+}
+
+/// `q` with the search written for the database in use: a condition, an order and, on SQLite,
+/// the table it reads from.
+fn resolved<T: sql.Table + Model>(q: Select<T>) -> Select<T> needs { sql.Db } fails { sql.Error } {
+    let out: Select<T> = q.clone()
+    let matching: Option<Matching> = out.matching
+    out.matching = .None
+    let .Some(found) = matching else { return out }
+    let table: str = sql.Table.table_name<T>()
+    let key: str = sql.Table.pk_column<T>()
+    let terms = found.terms.view_of()
+    let order: Vec<sql.Query> = []
+    match sql.Db.dialect() {
+        .Mysql => {
+            let every = ""
+            let some = ""
+            for term in terms {
+                let star = if term.prefix { "*" } else { "" }
+                every.push("+zq${term.text}$star ")
+                some.push("zq${term.text}$star ")
+            }
+            let all = sql"MATCH(${sql.ident(table)}.${sql.ident("artery_fts")}) AGAINST (${every.trim().clone()} IN BOOLEAN MODE)"
+            let first = sql"MATCH(${sql.ident(table)}.${sql.ident("artery_fts_first")}) AGAINST (${some.trim().clone()} IN BOOLEAN MODE)"
+            out.narrow = .Some(all.clone())
+            order.push(sql"($first * 4 + $all) DESC")
+        }
+        .Postgres => {
+            let language: str = pg_language(table)?
+            let asked = pg_query(terms, language, 0, terms.len())
+            out.narrow = .Some(sql"${sql.ident(table)}.${sql.ident("artery_fts")} @@ ($asked)")
+            order.push(sql"ts_rank(${sql.ident(table)}.${sql.ident("artery_fts")}, $asked) DESC")
+        }
+        _ => {
+            let words = ""
+            for term in terms {
+                words.push("\"${term.text}\"${if term.prefix { "*" } else { "" }} ")
+            }
+            let asked: str = words.trim().clone()
+            let index = sql.ident("${table}_fts")
+            let at = sql"${sql.ident(table)}.${sql.ident(key)}"
+            out.narrow = .Some(sql"$at IN (SELECT rowid FROM $index WHERE $index MATCH $asked)")
+            // A query driven by the matches, not by the table: `IN` reads every row there.
+            out.source = .Some(sql"(SELECT rowid AS artery_hit FROM $index WHERE $index MATCH $asked) AS artery_match CROSS JOIN ${sql.ident(table)} ON $at = artery_match.artery_hit")
+            // The SQLite of Blood has no `rank`: rows with more of the words in the first column.
+            let first = sql.ident("${table}_fts_first")
+            let scores: Vec<sql.Query> = []
+            for i in 0..std.num.min(terms.len(), RANKED_WORDS) {
+                let one: str = "\"${terms[i].text}\"${if terms[i].prefix { "*" } else { "" }}"
+                scores.push(sql"($at IN (SELECT rowid FROM $first WHERE $first MATCH $one))")
+            }
+            order.push(sql"(${sql.join_queries(scores.view_of(), " + ")}) DESC")
+        }
+    }
+    if !found.ranked { return out }
+    let created: str = Model.created_at_column<T>()
+    if !created.is_empty() {
+        order.push(sql"${sql.ident(table)}.${sql.ident(created)} DESC")
+    }
+    order.push(sql"${sql.ident(table)}.${sql.ident(key)} DESC")
+    let orders: Vec<sql.Query> = []
+    for i in 0..found.at {
+        orders.push(out.orders[i].clone())
+    }
+    for one in order { orders.push(one.clone()) }
+    for i in found.at..out.orders.len() {
+        orders.push(out.orders[i].clone())
+    }
+    out.orders = move orders
+    out
+}
+
+/// The language of the table's index. A table with none says `simple`, and the query then
+/// fails on the column that is not there.
+priv fn pg_language(table: str) -> str needs { sql.Db } fails { sql.Error } {
+    let found: Option<str> = sql"SELECT d.description FROM pg_attribute a JOIN pg_description d ON d.objoid = a.attrelid AND d.objsubid = a.attnum WHERE a.attrelid = to_regclass(${"\"$table\""}) AND a.attname = 'artery_fts'".scalar_opt<str>()?
+    let language: str = found ?? "simple"
+    if language != "simple" && known_language(language) { language } else { "" }
+}
+
+/// The `tsquery` of the words from `from` to `to`, halved so that thousands of them do not
+/// nest thousands deep.
+priv fn pg_query(terms: [Term], language: str, from: u64, to: u64) -> sql.Query {
+    if to - from > 1 {
+        let middle = from + (to - from) / 2
+        return sql"(${pg_query(terms, language, from, middle)} && ${pg_query(terms, language, middle, to)})"
+    }
+    let word: str = terms[from].text.clone()
+    let star = if terms[from].prefix { ":*" } else { "" }
+    // In quotes, so that no character of a word is read as an operator.
+    let plain = sql"to_tsquery('simple', ${"'${folded(word)}'$star"})"
+    if language.is_empty() {
+        return plain
+    }
+    let stemmer = sql.unsafe_raw("'$language'")
+    sql"(to_tsquery($stemmer, ${"'$word'$star"}) || $plain)"
+}
+
+/// `word` without accents, as the index of a PostgreSQL table has it.
+fn folded(word: str) -> str {
+    let out = ""
+    for c: u32 in word.chars() {
+        if combining(c) { continue }
+        push_code(mut out, plain_of(c))
+    }
+    out
+}
+
+priv fn push_code(mut out: str, c: u32) {
+    if std.text.Char.check(c) is .Some(one) { std.text.push_char(mut out, one) }
+}

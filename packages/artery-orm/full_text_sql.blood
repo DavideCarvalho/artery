@@ -1,0 +1,201 @@
+namespace artery.orm
+
+// The SQL that makes and removes a full-text index. Part of a `Migration`, so `sql.migrate`
+// keeps the checksum of what is written here: **not one byte of it may change** for a
+// database that ran it. That goes for the tables of letters too: they are inside the index
+// of a PostgreSQL table, and a search folds what was typed with the same ones.
+//
+// What each database gets, for a table `posts`:
+//
+// - SQLite: two FTS5 tables that read their text from `posts` (`posts_fts` with every column,
+//   `posts_fts_first` with the first, to rank by), kept by triggers, so that writes from
+//   anywhere are indexed.
+// - PostgreSQL: a stored `tsvector` column, `artery_fts`, and a GIN index on it.
+// - MySQL and MariaDB: two stored text columns, `artery_fts` and `artery_fts_first`, each
+//   with a `FULLTEXT` index.
+
+/// Accented Latin letters, and in the same places of `PLAIN` the letter without the accent.
+const ACCENTED: str = "ÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜÝàáâãäåçèéêëìíîïñòóôõöùúûüýÿĀāĂăĄąĆćĈĉĊċČčĎďĒēĔĕĖėĘęĚěĜĝĞğĠġĢģĤĥĨĩĪīĬĭĮįİĴĵĶķĹĺĻļĽľŃńŅņŇňŌōŎŏŐőŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽž"
+const PLAIN: str = "aaaaaaceeeeiiiinooooouuuuyaaaaaaceeeeiiiinooooouuuuyyaaaaaaccccccccddeeeeeeeeeegggggggghhiiiiiiiiijjkkllllllnnnnnnoooooorrrrrrssssssssttttuuuuuuuuuuuuwwyyyzzzzzz"
+
+/// What PostgreSQL would keep inside a word (`ana@x.dev` is one to it) and is a space here.
+const PUNCTUATION: str = "!\"#$$%&'()*+,-./:;<=>?@[\\]^_`{|}~¡«·»¿‐–—‘’“”•…"
+
+/// The configurations of PostgreSQL that stem words of one language.
+const LANGUAGES: [str; 22] = [
+    "arabic", "danish", "dutch", "english", "finnish", "french", "german", "greek", "hungarian",
+    "indonesian", "irish", "italian", "lithuanian", "nepali", "norwegian", "portuguese",
+    "romanian", "russian", "spanish", "swedish", "tamil", "turkish",
+]
+
+/// The most characters of one column that PostgreSQL indexes: a `tsvector` holds 1 MB, and a
+/// row over that could not be written at all.
+priv const PG_COLUMN_MAX: u64 = 100_000
+
+priv fn known_language(language: str) -> bool {
+    if language.is_empty() { return true }
+    for one in LANGUAGES {
+        if one == language { return true }
+    }
+    false
+}
+
+priv fn quoted_text(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+/// The punctuation as many spaces, for `translate`.
+priv fn spaces() -> str {
+    let out = ""
+    for _ in PUNCTUATION.chars() { out.push(" ") }
+    out
+}
+
+/// `translate(<value>, ..)`: lower case accented letters lose the accent, punctuation is a
+/// space, and combining marks (the accents of decomposed text) go.
+fn pg_folded(value: str) -> str {
+    let marks = ""
+    for code in 0x300u32..0x370u32 {
+        if std.text.Char.check(code) is .Some(one) { std.text.push_char(mut marks, one) }
+    }
+    "translate($value, ${quoted_text("$ACCENTED$PUNCTUATION$marks")}, ${quoted_text("$PLAIN${spaces()}")})"
+}
+
+/// The letter of an accented one, and any other as it is.
+fn plain_of(c: u32) -> u32 {
+    if c < 0xC0 { return c }
+    let at: u64 = 0
+    for accented: u32 in ACCENTED.chars() {
+        // `PLAIN` is ASCII, so a place among the letters is a byte of it.
+        if accented == c { return PLAIN.byte(at).to_u32() }
+        at += 1
+    }
+    c
+}
+
+/// The same text with its accents, for a configuration that stems by them.
+priv fn pg_spaced(value: str) -> str {
+    "translate($value, ${quoted_text(PUNCTUATION.clone())}, ${quoted_text(spaces())})"
+}
+
+priv fn pg_document(columns: [str], language: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0..columns.len() {
+        let weight = if i == 0 { "A" } else { "C" }
+        let text = "coalesce(left(\"${columns[i]}\", $PG_COLUMN_MAX), '')"
+        parts.push("setweight(to_tsvector('simple', ${pg_folded(text)}), '$weight')")
+        if !language.is_empty() {
+            parts.push("setweight(to_tsvector('$language', ${pg_spaced(text)}), '$weight')")
+        }
+    }
+    std.text.join(parts, " || ")
+}
+
+/// The words of a MySQL or MariaDB column, each with `zq` before it: InnoDB leaves out words
+/// of one or two letters and a list of common ones, and with the two letters there is no such
+/// word. The rest of the punctuation goes, so a word is the same thing on every database.
+priv fn mysql_words(value: str) -> str {
+    "CONCAT('zq', REGEXP_REPLACE($value, '[^\\\\p{L}\\\\p{N}\\\\p{M}]+', ' zq'))"
+}
+
+priv fn listed(columns: [str], prefix: str) -> str {
+    let out: Vec<str> = []
+    for column in columns { out.push("$prefix\"$column\"") }
+    std.text.join(out, ", ")
+}
+
+/// The statements that index `columns` of `table`, the rows already there included.
+fn full_text_up(table: str, columns: [str], language: str, key: str, dialect: sql.Dialect) -> Vec<str> fails { MigrationRefused } {
+    check_full_text(table, columns, language, key)?
+    if dialect is .Mysql {
+        let every: Vec<str> = []
+        for column in columns { every.push("`$column`") }
+        let all = "CONCAT_WS(' ', ${std.text.join(every, ", ")})"
+        let first = "coalesce(`${columns[0]}`, '')"
+        let kind = "LONGTEXT COLLATE utf8mb4_0900_ai_ci GENERATED ALWAYS AS"
+        return [
+            "ALTER TABLE `$table` ADD COLUMN `artery_fts` $kind (${mysql_words(all)}) STORED, ADD COLUMN `artery_fts_first` $kind (${mysql_words(first)}) STORED",
+            // InnoDB builds one full-text index at a time.
+            "ALTER TABLE `$table` ADD FULLTEXT INDEX `${table}_artery_fts` (`artery_fts`)",
+            "ALTER TABLE `$table` ADD FULLTEXT INDEX `${table}_artery_fts_first` (`artery_fts_first`)",
+        ]
+    }
+    if dialect is .Postgres {
+        let spoken = if language.is_empty() { "simple" } else { language.clone() }
+        return [
+            "ALTER TABLE \"$table\" ADD COLUMN \"artery_fts\" tsvector GENERATED ALWAYS AS (${pg_document(columns, language)}) STORED",
+            // A search reads the language from here.
+            "COMMENT ON COLUMN \"$table\".\"artery_fts\" IS '$spoken'",
+            "CREATE INDEX \"${table}_artery_fts\" ON \"$table\" USING gin (\"artery_fts\")",
+        ]
+    }
+    // Of the languages, SQLite stems English only.
+    let tokenize = if language == "english" { "porter unicode61 remove_diacritics 2" } else { "unicode61 remove_diacritics 2" }
+    let out = full_text_down(table, dialect)?
+    let tables: Vec<(str, Vec<str>)> = [("${table}_fts", owned(columns)), ("${table}_fts_first", [columns[0].clone()])]
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for (index, holds) in tables {
+        let names = listed(holds.view_of(), "")
+        let new_values = listed(holds.view_of(), "new.")
+        let old_values = listed(holds.view_of(), "old.")
+        out.push("CREATE VIRTUAL TABLE \"$index\" USING fts5($names, content='$table', content_rowid='$key', tokenize='$tokenize')")
+        // Not `'rebuild'`: the SQLite of Blood does not have it.
+        out.push("INSERT INTO \"$index\"(rowid, $names) SELECT \"$key\", $names FROM \"$table\"")
+        added.push("INSERT INTO \"$index\"(rowid, $names) VALUES (new.\"$key\", $new_values);")
+        removed.push("INSERT INTO \"$index\"(\"$index\", rowid, $names) VALUES ('delete', old.\"$key\", $old_values);")
+    }
+    let add = std.text.join(added, " ")
+    let remove = std.text.join(removed, " ")
+    let watched = listed(columns, "")
+    out.push("CREATE TRIGGER \"${table}_fts_ai\" AFTER INSERT ON \"$table\" BEGIN $add END")
+    out.push("CREATE TRIGGER \"${table}_fts_ad\" AFTER DELETE ON \"$table\" BEGIN $remove END")
+    out.push("CREATE TRIGGER \"${table}_fts_au\" AFTER UPDATE OF $watched, \"$key\" ON \"$table\" BEGIN $remove $add END")
+    out
+}
+
+/// The statements that remove the index of `table`.
+fn full_text_down(table: str, dialect: sql.Dialect) -> Vec<str> fails { MigrationRefused } {
+    check_name(table)?
+    if dialect is .Mysql {
+        return ["ALTER TABLE `$table` DROP COLUMN `artery_fts`, DROP COLUMN `artery_fts_first`"]
+    }
+    if dialect is .Postgres {
+        return ["ALTER TABLE \"$table\" DROP COLUMN \"artery_fts\""]
+    }
+    [
+        "DROP TRIGGER IF EXISTS \"${table}_fts_ai\"",
+        "DROP TRIGGER IF EXISTS \"${table}_fts_ad\"",
+        "DROP TRIGGER IF EXISTS \"${table}_fts_au\"",
+        "DROP TABLE IF EXISTS \"${table}_fts\"",
+        "DROP TABLE IF EXISTS \"${table}_fts_first\"",
+    ]
+}
+
+priv fn check_full_text(table: str, columns: [str], language: str, key: str) -> () fails { MigrationRefused } {
+    check_name(table)?
+    check_name(key)?
+    if columns.len() == 0 {
+        fail MigrationRefused { message: "the full-text index of `$table` needs a column" }
+    }
+    for i in 0..columns.len() {
+        check_name(columns[i])?
+        for before in 0..i {
+            if columns[before] == columns[i] {
+                fail MigrationRefused { message: "the full-text index of `$table` names `${columns[i]}` twice" }
+            }
+        }
+    }
+    if !known_language(language) {
+        fail MigrationRefused { message: "`$language` is not a language of a full-text index: leave it out, or say one such as `english` or `portuguese`" }
+    }
+    // `_artery_fts_first` goes after it, and MySQL keeps 64 characters of a name.
+    if table.len() > 46 {
+        fail MigrationRefused { message: "the name of `$table` is too long for a full-text index: 46 characters at most" }
+    }
+}
+
+priv fn check_name(name: str) -> () fails { MigrationRefused } {
+    let checked: Result<(), sql.Error> = try sql.validate_ident(name)
+    if checked is .Err(_) {
+        fail MigrationRefused { message: "`$name` is not a name a table or a column can have" }
+    }
+}
