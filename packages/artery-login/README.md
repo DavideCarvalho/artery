@@ -87,6 +87,31 @@ await fetch("/auth/confirm", { method: "POST", headers: { "content-type": "appli
 Confirming asks for the password. Without that, somebody could sign up with your address and a
 password of theirs, wait for you to click the link, and sign in.
 
+## Your own e-mails
+
+Each arrives as HTML and text. To send your words instead, rewrite the message before your
+mailer: it says what it is in `kind` and carries its link in `link`.
+
+| `kind` | Sent when | `link` |
+| --- | --- | --- |
+| `login.confirm` | somebody signs up | confirms the address |
+| `login.taken` | somebody signs up with an address that has an account | sets a new password |
+| `login.reset` | a password is forgotten | sets a new password |
+| `login.stranger` | the same, for an address with no account | your origin |
+| `login.changed` | a password was changed | your origin |
+
+```blood
+fn worded(message: artery.mail.Message) -> artery.mail.Message {
+    if message.kind != "login.confirm" { return message.clone() }
+    artery.mail.layout("Welcome to Shop", [
+        artery.mail.heading("One more step"),
+        artery.mail.button("Confirm my address", message.link),
+    ]).addressed_like(message)
+}
+```
+
+In the starter, call it in `jobs/send_email.blood`: `SendEmail { message: worded(message) }`.
+
 ## What it defends, and how
 
 - **Who has an account is not said.** Login, signup and forgot answer the same for a known and

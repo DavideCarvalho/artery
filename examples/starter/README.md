@@ -17,6 +17,7 @@ blood test
 | `migrations.blood` | The tables, in order |
 | `database.blood` | Which database, and how it is opened |
 | `jobs/` | Work done after the answer has gone |
+| `support_tests.blood` | What the route tests ask: see Tests |
 | `seeders.blood`, `seeders/` | Rows to start with |
 | `db_commands.blood` | The `db:*` commands |
 | `routes.blood` | The list of controllers |
@@ -55,9 +56,23 @@ or `OIDC_ISSUER`/`OIDC_CLIENT_ID`/`_SECRET` for a button on the sign in page: se
 The code is in `account.blood`, the pages in `account-pages/`. Without any of them the app looks as
 it did. Keep `AUTH_KEY`: whoever turned a second factor on needs it to sign in.
 
-E-mails are printed in the terminal. To send them, put `artery.mail.smtp.Smtp` in place of
+E-mails are printed in the terminal, and shown as they look at `/telescope/mail` (in
+development only; the copies are in `.mail/`). `artery make:email Welcome name:str` writes one
+in `emails/`. To send them, put `artery.mail.smtp.Smtp` in place of
 `artery.mail.terminal.Terminal` in `workers.blood`, add the package to `package.blood` as its
 README says, and add what it `needs` to the functions of `workers.blood`.
+
+## Tests
+
+A test asks the app's own routes, on a database of its own:
+
+```blood
+let client = artery.testing.Client.new()
+client.as_user("ana@example.com")?
+let _ = client.post("/notes", NewNote { title: "Hi" })?.status(201)?.has("title", "Hi")?
+```
+
+The checks and the client are in the README of `artery.testing`.
 
 ## Jobs
 

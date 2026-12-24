@@ -102,6 +102,20 @@ def check(seen):
     assert message.get_content_type() == 'text/html'
     assert lines_of(message) == '<p>' + 'こんにちは世界' * 200 + '</p>\n'
 
+    message, envelope, raw = one(seen, 'Files')
+    assert message.get_content_type() == 'multipart/mixed'
+    kinds = [part.get_content_type() for part in message.walk()]
+    assert kinds == ['multipart/mixed', 'multipart/alternative', 'text/plain', 'multipart/related', 'text/html',
+                     'image/png', 'application/octet-stream', 'text/plain'], kinds
+    attached = list(message.iter_attachments())
+    assert [a.get_filename() for a in attached] == [
+        'relatório de vendas 📈 ' + 'muito ' * 20 + 'longo.bin', 'a "quoted" name.txt'], attached
+    assert attached[0].get_content() == bytes(i % 256 for i in range(100000))
+    assert attached[1].get_payload(decode=True) == b'.\n..'
+    picture = [p for p in message.walk() if p.get_content_type() == 'image/png'][0]
+    assert picture['content-id'] == '<logo>' and picture.get_content_disposition() == 'inline'
+    assert picture.get_content() == b'\x89PNG'
+
     message, envelope, raw = one(seen, 'Big')
     assert lines_of(message) == ('0123456789' * 10 + '\n') * 8000
 

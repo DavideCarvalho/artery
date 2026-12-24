@@ -27,7 +27,7 @@ fn main() needs { std.sys.Stdio } {
 ```
 
 `Config.from` is shown as the sender of a message that has none. Links in an HTML body are listed
-whole. Characters that drive a terminal are replaced, since a body often holds what a stranger
+whole, and files by name, type and size. Characters that drive a terminal are replaced, since a body often holds what a stranger
 typed.
 
 ## Tests

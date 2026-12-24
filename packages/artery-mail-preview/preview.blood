@@ -1,0 +1,185 @@
+/// The last e-mails an app sent, on a page at `/telescope/mail`, for development. See README.md.
+namespace artery.mail.preview
+
+/// Where the page is.
+pub const PATH: str = "/telescope/mail"
+/// How many e-mails are kept; an older one is removed when another arrives.
+pub const KEPT: u64 = 50
+
+/// Sends as the `artery.mail.Mailer` around it does, and keeps a copy of each message in
+/// `folder`, which the page reads. With `""` it keeps nothing. **For development only**: the
+/// copies hold the links of the messages, which are secrets. A copy that cannot be written is
+/// no reason to fail a message that was sent.
+pub layer Kept(folder: str): artery.mail.Mailer needs { artery.mail.Mailer, std.sys.Fs, std.sys.Clock } {
+    fn send(message: artery.mail.Message) -> str fails { artery.mail.MailError } {
+        let id = artery.mail.Mailer.send(message)?
+        if !folder.is_empty() { let _kept: Result<(), std.sys.IoError> = try keep(folder, message) }
+        id
+    }
+}
+
+/// One message on disk.
+@derive(std.Json)
+struct Saved {
+    at: str
+    message: artery.mail.Message
+}
+
+fn keep(folder: str, message: artery.mail.Message) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Only its owner may look inside: the messages hold links that sign people in. It fails
+    // when the folder is there already, which is the usual case.
+    let _made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(folder, 448)
+    std.sys.Fs.make_dir_all(folder)?
+    let now = std.sys.Clock.wall()
+    let digits = "${now.ns}"
+    // Padded, so that the order of the names is the order of time.
+    let name = "${"0".repeat(20 - std.num.min<u64>(digits.len(), 20))}$digits"
+    let at = std.time.format_civil(std.time.at_offset(now, 0), "%Y-%m-%d %H:%M:%S UTC")
+    let saved = std.json.encode(Saved { at, message: message.clone() })
+    // Written beside and renamed, so that the page never reads half of one.
+    std.sys.Fs.write_atomic("$folder/$name.json", std.bytes.of_str(saved).view_of())?
+    let names = kept_names(folder)?
+    if names.len() > KEPT {
+        for i in KEPT..names.len() {
+            // Another thread may have removed it already.
+            let _gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove("$folder/${names[i]}.json")
+        }
+    }
+}
+
+/// The names kept, newest first.
+fn kept_names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.name.ends_with(".json") && is_id(entry.name[0..entry.name.len() - 5].clone()) {
+            names.push(entry.name[0..entry.name.len() - 5].clone())
+        }
+    }
+    names.sort_by { a, b => b.cmp(a) }
+    names
+}
+
+/// Digits only, so that an address bar can name no other file.
+fn is_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 20 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+fn read(folder: str, id: str) -> Option<Saved> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("$folder/$id.json")
+    let .Ok(bytes) = read else { return .None }
+    let text: Option<str> = try { std.bytes.to_str(bytes.view_of())?.clone() }
+    let .Some(found) = text else { return .None }
+    let saved: Option<Saved> = try { Option.Some(std.json.decode<Saved>(found)?) } catch { std.json.Bad { .. } => Option.None }
+    saved
+}
+
+/// The page, for a request under `/telescope/mail`; `None` for any other. It answers only the
+/// callers the dashboard lets in, so ask it before `artery.telescope.ui.watch_jobs`.
+pub fn answer(request: artery.http.HttpRequest, folder: str, dashboard: artery.telescope.ui.Config) -> Option<artery.http.HttpResponse>
+    needs { std.sys.Fs } {
+    let path = request.pathname()
+    if path != PATH && !path.starts_with("/telescope/mail/") { return .None }
+    if artery.telescope.ui.turned_away(request, dashboard) is .Some(refused) { return .Some(refused) }
+    if folder.is_empty() { return .Some(document(404, "E-mails", "<p>E-mails are not kept here: the preview is for development.</p>")) }
+    if path == PATH { return .Some(list(folder)) }
+    let id: str = path["/telescope/mail/".len()..path.len()].clone()
+    let found: Option<Saved> = if is_id(id) { read(folder, id) } else { .None }
+    let .Some(saved) = found else { return .Some(document(404, "Not found", "<p>No such e-mail.</p>")) }
+    let width: u64 = if request.input_str("width") == .Some("375") { 375 } else { 600 }
+    .Some(one(id, saved, width))
+}
+
+fn list(folder: str) -> artery.http.HttpResponse needs { std.sys.Fs } {
+    let names: Vec<str> = try { kept_names(folder)? } catch { std.sys.IoError { .. } => [] }
+    let rows = ""
+    for id in names {
+        if read(folder, id) is .Some(saved) {
+            let to: str = if saved.message.to.is_empty() { "" } else { saved.message.to[0].email.clone() }
+            rows.push("<tr><td>${esc(saved.at)}</td><td>${esc(to)}</td><td><a href=\"$PATH/$id\">${esc(saved.message.subject)}</a></td></tr>\n")
+        }
+    }
+    let body: str = if rows.is_empty() {
+        "<p>No e-mail yet. They appear here once sent: reload after the workers have run.</p>"
+    } else {
+        "<table><tr><th>When</th><th>To</th><th>Subject</th></tr>\n$rows</table>"
+    }
+    document(200, "E-mails", body)
+}
+
+fn one(id: str, saved: Saved, width: u64) -> artery.http.HttpResponse {
+    let message = saved.message
+    let body = "<p><a href=\"$PATH\">All e-mails</a></p>\n<dl>"
+    let recipients: Vec<str> = []
+    for to in message.to { recipients.push(to.email.clone()) }
+    body.push("<dt>Subject</dt><dd>${esc(message.subject)}</dd><dt>To</dt><dd>${esc(std.text.join(recipients, ", "))}</dd><dt>Sent</dt><dd>${esc(saved.at)}</dd>")
+    for file in message.attachments {
+        let what: str = if file.content_id.is_empty() { "Attached" } else { "Inline" }
+        body.push("<dt>$what</dt><dd>${esc(file.name)} (${esc(file.content_type)}, ${file.size()} bytes)</dd>")
+    }
+    // The frame may not open a page, so the link is offered here, where it is plainly a link.
+    if message.link.starts_with("http://") || message.link.starts_with("https://") {
+        body.push("<dt>Link</dt><dd><a href=\"${esc(message.link)}\" rel=\"noreferrer\">${esc(message.link)}</a></dd>")
+    }
+    body.push("</dl>\n")
+    if message.html is .Some(html) {
+        body.push("<p>Width: <a href=\"$PATH/$id?width=600\">600</a> | <a href=\"$PATH/$id?width=375\">375</a></p>\n")
+        // `sandbox` with nothing allowed: no script, no form, no window, and an origin of its
+        // own, so that the e-mail's HTML can do nothing to this page.
+        body.push("<iframe title=\"The HTML of the e-mail\" sandbox=\"\" width=\"$width\" srcdoc=\"${esc(with_pictures(html, message.attachments))}\"></iframe>\n")
+    }
+    body.push("<h2>Text</h2>\n<pre>${esc(message.text)}</pre>\n")
+    document(200, message.subject, body)
+}
+
+/// The inline pictures as `data:` addresses, which the frame may show.
+fn with_pictures(html: str, files: Vec<artery.mail.Attachment>) -> str {
+    let out = html.clone()
+    for file in files {
+        if !file.content_id.is_empty() {
+            out = out.replace("\"cid:${file.content_id}\"", "\"data:${file.content_type};base64,${file.base64}\"")
+        }
+    }
+    out
+}
+
+fn esc(text: str) -> str { artery.mail.escaped(text) }
+
+/// The page loads nothing from anywhere, so an e-mail cannot tell anybody it was looked at: its
+/// remote pictures stay empty here.
+fn document(status: u16, title: str, body: str) -> artery.http.HttpResponse {
+    let page = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>__TITLE__</title>
+<style>
+body { font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; padding: 16px; max-width: 900px; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #8884; overflow-wrap: anywhere; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; }
+dd { margin: 0; overflow-wrap: anywhere; }
+iframe { max-width: 100%; height: 640px; border: 1px solid #8886; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>__TITLE__</h1>
+__BODY__
+</body>
+</html>
+"#
+    artery.http.HttpResponse.new()
+        .status(status)
+        .header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .html(page.replace("__TITLE__", esc(title)).replace("__BODY__", body))
+}

@@ -118,6 +118,8 @@ packages/
   artery-mail/               artery.mail                the Mailer service, and a layer that keeps mail for tests
   artery-mail-terminal/      artery.mail.terminal       prints mail while you develop
   artery-mail-smtp/          artery.mail.smtp           sends mail over SMTP, tried only against a fake
+  artery-mail-preview/       artery.mail.preview        the last e-mails on a page, for development
+  artery-testing/            artery.testing             route tests: a client that asks your app
 examples/blog/               a blog API: a controller, its docs, ORM, tokens, cache and traces
 examples/live/               a chat over WebSocket and server-sent events
 examples/chat/               a chat page with useChat, streamed, with approvals
@@ -217,9 +219,9 @@ which includes every test that records events.
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
 | Command line | `artery.cli` | 30 | 17, 13 refused | 0 | other databases, removing what it wrote |
-| Mail | `artery.mail` | 2 | 1, 1 refused | 0 | attachments, templates |
-| Mail in the terminal | `artery.mail.terminal` | 2 | 1, 1 refused | 0 | attachments |
-| SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, attachments, pooling |
+| Mail | `artery.mail` | 2 | 1, 1 refused | 0 | — |
+| Mail in the terminal | `artery.mail.terminal` | 2 | 1, 1 refused | 0 | — |
+| SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
 | Login | `artery.login` | 15 | 2, 13 refused | 0 | e-mail change, second factor, pages |
 | Login in SQL | `artery.login.sql` | 4 | 0, 4 refused | 0 | MySQL |
 | **Total** | **58 modules** | **2,085** | **1,411, 674 refused** | **0** | |

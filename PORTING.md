@@ -174,6 +174,8 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
   read `blood guide testing`. Most ports should take `now_ms: u64` instead.
 - `blood test` type-checks only what a test reaches: an error in `main`'s path, or in a public
   function no test calls, shows up first in `blood build`. Build the program too.
+- A test that fails on `?` shows the type of the failure, not its fields. To say why, `dbg` it
+  before the `fail`. A `test` block whose last expression has a value is a type mismatch.
 - No `/* */` comments, only `//` and `///`. One statement per line. `;` optional
   but avoid.
 - Error type must be `Discard` (struct/enum of plain values is fine).

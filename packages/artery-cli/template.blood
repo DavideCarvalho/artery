@@ -23,6 +23,7 @@ fn template() -> Vec<TemplateFile> {
 *.db*
 *.sqlite*
 server
+.mail
 "#
         },
         TemplateFile {
@@ -61,6 +62,7 @@ server
 .env
 # The built program.
 starter
+.mail
 "#
         },
         TemplateFile {
@@ -125,6 +127,7 @@ blood test
 | `migrations.blood` | The tables, in order |
 | `database.blood` | Which database, and how it is opened |
 | `jobs/` | Work done after the answer has gone |
+| `support_tests.blood` | What the route tests ask: see Tests |
 | `seeders.blood`, `seeders/` | Rows to start with |
 | `db_commands.blood` | The `db:*` commands |
 | `routes.blood` | The list of controllers |
@@ -163,9 +166,23 @@ or `OIDC_ISSUER`/`OIDC_CLIENT_ID`/`_SECRET` for a button on the sign in page: se
 The code is in `account.blood`, the pages in `account-pages/`. Without any of them the app looks as
 it did. Keep `AUTH_KEY`: whoever turned a second factor on needs it to sign in.
 
-E-mails are printed in the terminal. To send them, put `artery.mail.smtp.Smtp` in place of
+E-mails are printed in the terminal, and shown as they look at `/telescope/mail` (in
+development only; the copies are in `.mail/`). `artery make:email Welcome name:str` writes one
+in `emails/`. To send them, put `artery.mail.smtp.Smtp` in place of
 `artery.mail.terminal.Terminal` in `workers.blood`, add the package to `package.blood` as its
 README says, and add what it `needs` to the functions of `workers.blood`.
+
+## Tests
+
+A test asks the app's own routes, on a database of its own:
+
+```blood
+let client = artery.testing.Client.new()
+client.as_user("ana@example.com")?
+let _ = client.post("/notes", NewNote { title: "Hi" })?.status(201)?.has("title", "Hi")?
+```
+
+The checks and the client are in the README of `artery.testing`.
 
 ## Jobs
 
@@ -579,7 +596,7 @@ fn account_answer(providers: artery.login.oauth.OAuth, ctx: artery.http.HttpCont
             path: "controllers/notes.blood"
             text: r#"namespace starter
 
-@derive(artery.Input)
+@derive(artery.Input, std.Json)
 struct NewNote {
     @artery.Input(trim: true, min: 1, max: 120) title: str
     @artery.Input(max: 10000) body: str = ""
@@ -708,7 +725,7 @@ fn work_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Sett
 
 fn attend_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
-    provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { trusted: true }) } { serve_jobs(seat, app) }
+    provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { trusted: true }) } { serve_jobs(seat, app, config) }
 }
 
 fn tables_made(database: str) -> bool needs { std.sys.Host } {
@@ -881,12 +898,13 @@ fn forget_old_email(job: ForgetOldEmail) -> () needs { sql.Db, std.sys.Clock } f
             text: r#"namespace starter
 
 test "somebody signs up, confirms with the link in the e-mail, and is signed in" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
+        let client = artery.testing.Client.new()
         let who = "{\"email\":\"ana@example.com\",\"password\":\"correct horse\"}"
-        assert ask("POST", "/auth/signup", who, "")?.0 == 202
+        client.send("POST", "/auth/signup", who)?.status(202)?
         // Not before the address is confirmed.
-        assert ask("POST", "/auth/login", who, "")?.0 == 401
+        client.send("POST", "/auth/login", who)?.status(401)?
 
         // The request only queued it: the workers send it.
         assert artery.mail.Outbox.sent().len() == 0
@@ -894,12 +912,20 @@ test "somebody signs up, confirms with the link in the e-mail, and is signed in"
         let sent = artery.mail.Outbox.sent()
         assert sent.len() == 1
         let token = token_in(sent[0].text)
-        let (confirmed, _, cookie) = ask("POST", "/auth/confirm", "{\"token\":\"$token\",\"password\":\"correct horse\"}", "")?
-        assert confirmed == 200
+        client.send("POST", "/auth/confirm", "{\"token\":\"$token\",\"password\":\"correct horse\"}")?.status(200)?
 
-        let session: str = (cookie ?? "").split(";")[0].clone()
-        assert ask("GET", "/auth/me", "", session)?.1.contains("ana@example.com")
-        assert ask("GET", "/auth/me", "", "")?.0 == 401
+        client.get("/auth/me")?.has("email", "ana@example.com")?
+        let stranger = artery.testing.Client.new()
+        let _ = stranger.get("/auth/me")?.status(401)?
+    }
+}
+
+test "a test can be somebody from its first line" {
+    provide { sql.sqlite.Memory, Testing } {
+        let _ = artery.orm.migrate(migrations(.Sqlite))?
+        let client = artery.testing.Client.new()
+        client.as_user("bo@example.com")?
+        let _ = client.get("/auth/me")?.has("email", "bo@example.com")?
     }
 }
 "#
@@ -970,6 +996,7 @@ fn greet(config: Settings) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("app        ${config.origin}")
     std.sys.Stdio.eprintln("api docs   ${config.origin}/docs")
     std.sys.Stdio.eprintln("telescope  ${config.origin}/telescope")
+    if !mail_folder(telescope(config)).is_empty() { std.sys.Stdio.eprintln("e-mails    ${config.origin}/telescope/mail") }
 }
 "#
         },
@@ -1027,24 +1054,25 @@ test "the table notes has what Note needs" {
             text: r#"namespace starter
 
 test "a note is written, read, changed and deleted" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        let (created, note, _) = ask("POST", "/notes", "{\"title\":\" Milk \"}", "")?
-        assert created == 201 && note.contains("\"title\":\"Milk\"")
-        assert ask("GET", "/notes", "", "")?.1.contains("Milk")
-        assert ask("PUT", "/notes/1", "{\"title\":\"Bread\"}", "")?.1.contains("Bread")
-        assert ask("DELETE", "/notes/1", "", "")?.0 == 204
-        let (missing, why, _) = ask("GET", "/notes/1", "", "")?
-        assert missing == 404 && why.contains("note not found")
-        assert ask("DELETE", "/notes/1", "", "")?.0 == 404
+        let client = artery.testing.Client.new()
+        let made = client.post("/notes", NewNote { title: " Milk " })?
+        made.status(201)?.has("title", "Milk")?
+        client.get("/notes")?.has("0.title", "Milk")?
+        client.put("/notes/1", NewNote { title: "Bread" })?.has("title", "Bread")?
+        client.delete("/notes/1")?.status(204)?
+        client.get("/notes/1")?.status(404)?.contains("note not found")?
+        // A test ends with `()`, so the last check is bound to `_`.
+        let _ = client.delete("/notes/1")?.status(404)?
     }
 }
 
 test "a note without a title is refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+    provide { sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
-        let (status, why, _) = ask("POST", "/notes", "{}", "")?
-        assert status == 422 && why.contains("title")
+        let client = artery.testing.Client.new()
+        let _ = client.send("POST", "/notes", "{}")?.status(422)?.contains("title")?
     }
 }
 "#
@@ -1064,6 +1092,7 @@ test "a note without a title is refused" {
         Dep { name: "artery.login.oauth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.login.sql", caps: [.Clock, .Random] }
         Dep { name: "artery.mail" }
+        Dep { name: "artery.mail.preview", caps: [.Clock, .Fs] }
         Dep { name: "artery.mail.terminal", caps: [.Stdio] }
         Dep { name: "artery.openapi" }
         Dep { name: "artery.orm", caps: [.Clock] }
@@ -1076,6 +1105,10 @@ test "a note without a title is refused" {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    // Only the tests use these.
+    test_deps: [
+        Dep { name: "artery.testing" }
     ]
     grants: [
         Grant { via: ["artery.login", "artery.authkit"], caps: [.Random] }
@@ -1323,6 +1356,8 @@ layer Site(dashboard: artery.telescope.ui.Config, more: bool, providers: artery.
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
         if request.pathname() == "/health" { return health() }
+        // The last e-mails, as they look: in development only.
+        if artery.mail.preview.answer(request, mail_folder(dashboard), dashboard) is .Some(page) { return page }
         let context = artery.server.context_of(request, std.sys.Clock.now())
         artery.telescope.ui.watch_jobs(request, context.trace_id, dashboard, { action => artery.queue.sql.board(action) }) { =>
             if web.before(request) is .Some(refused) { return refused }
@@ -1427,6 +1462,12 @@ fn telescope(config: Settings) -> artery.telescope.ui.Config {
     artery.telescope.ui.Config { access }
 }
 
+/// Where e-mails are kept for /telescope/mail: only while the dashboard is for this machine,
+/// since they hold links that sign people in. `""` keeps none.
+fn mail_folder(dashboard: artery.telescope.ui.Config) -> str {
+    if dashboard.access is .Local { ".mail" } else { "" }
+}
+
 /// Sign up, sign in and passwords. The pages are in `public/`.
 fn accounts(config: Settings) -> artery.login.Config {
     let login = artery.login.Config.new(config.origin)
@@ -1447,17 +1488,56 @@ fn files() -> artery.server.Folder { artery.server.Folder.at("/", "public") }
             path: "support_tests.blood"
             text: r##"namespace starter
 
-/// The status and body of a request to the whole app, over the database that is provided.
-fn ask(method: str, path: str, body: str, cookie: str) -> (u16, str, Option<str>)
-    needs { sql.Db, artery.mail.Mailer, artery.mail.Outbox, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.http.HttpError } {
-    let docs = documentation()
-    let request = artery.http.HttpRequest.create(method, path)?.with_header("content-type", "application/json").with_header("cookie", cookie).with_raw_body(body)
-    let login = artery.login.Config.new("http://localhost:3333")
-    provide { artery.login.sql.SqlLogins } {
-        provide { artery.login.Login.With(login, std.sync.Semaphore.new(1)) } {
-            let response = routes(docs).dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
-            assert (try queue_mail()).is_ok()
-            (response.get_status(), response.body_text(), response.get_headers().get("set-cookie"))
+// What `artery.testing.Client` asks: the app's own routes, on the database a test provides.
+
+/// A test provides a database and this.
+bundle Testing = { std.sys.Clock.Test, std.sys.Random.Live, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent, TestApp, TestAccounts }
+
+layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let docs: artery.Docs = documentation()
+    let table: artery.http.RouteTable = routes(documentation())
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse { asked(table, docs, hashing, request) }
+}
+
+/// `client.as_user("ana@example.com")?`: an account that signed up and confirmed, then signed in.
+layer TestAccounts: artery.testing.SignIn needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let hashing: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn cookie_for(email: str) -> str { session_for(email, hashing) }
+}
+
+fn test_accounts() -> artery.login.Config { artery.login.Config.new("http://localhost:3333") }
+
+/// As `server.blood` answers, with its e-mails put in the queue.
+fn asked(table: artery.http.RouteTable, docs: artery.Docs, hashing: std.sync.Semaphore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(test_accounts(), hashing) } {
+            let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
+            // A test that queues sees an e-mail that could not be queued as a failure.
+            if (try queue_mail()).is_err() { response.status(500) } else { response }
+        }
+    }
+}
+
+fn session_for(email: str, hashing: std.sync.Semaphore) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let config = test_accounts()
+    provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
+        provide { artery.login.Login.With(config, hashing) } {
+            let password = "a password for tests"
+            let known: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.sign_in(email, password, "", "")
+            if known is .Ok(session) { return "${test_accounts().cookie_name()}=${session.token}" }
+            let made: Result<(), artery.login.LoginError> = try artery.login.Login.sign_up(email, password, "")
+            let sent = artery.mail.Outbox.sent()
+            if made.is_err() || sent.is_empty() { return "" }
+            let confirmed: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.confirm(token_in(sent[sent.len() - 1].text), password, "")
+            match confirmed {
+                .Ok(session) => "${test_accounts().cookie_name()}=${session.token}"
+                .Err(_) => ""
+            }
         }
     }
 }
@@ -1486,16 +1566,19 @@ fn worker_settings(config: Settings) -> artery.queue.sql.Config {
 }
 
 /// What a thread of the workers does with its database connection. `database.blood` calls it.
-fn serve_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState)
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+fn serve_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     provide { artery.diagnostics.Events.Silent } {
         provide { artery.app.App.Over(app) } {
             // E-mails are printed here. `artery.mail.smtp.Smtp` sends them.
             provide { artery.mail.terminal.Terminal(artery.mail.terminal.Config {}) } {
-                seat.work({ mut claim =>
-                    run_job(mut claim)
-                    report(claim)
-                })
+                // In development each is also kept, for /telescope/mail.
+                provide { artery.mail.preview.Kept(mail_folder(telescope(config))) } {
+                    seat.work({ mut claim =>
+                        run_job(mut claim)
+                        report(claim)
+                    })
+                }
             }
         }
     }
@@ -1701,7 +1784,7 @@ fn work_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Sett
 
 fn attend_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
-    provide { sql.pg.Open(pooled(config.database, 4)?) } { serve_jobs(seat, app) }
+    provide { sql.pg.Open(pooled(config.database, 4)?) } { serve_jobs(seat, app, config) }
 }
 
 fn tables_made(database: str) -> bool needs { std.sys.Host } {
@@ -1753,6 +1836,7 @@ fn migrate_scratch(migrations: [artery.orm.Migration]) -> Vec<str> needs { sql.D
         Dep { name: "artery.login.oauth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.login.sql", caps: [.Clock, .Random] }
         Dep { name: "artery.mail" }
+        Dep { name: "artery.mail.preview", caps: [.Clock, .Fs] }
         Dep { name: "artery.mail.terminal", caps: [.Stdio] }
         Dep { name: "artery.openapi" }
         Dep { name: "artery.orm", caps: [.Clock] }
@@ -1766,6 +1850,10 @@ fn migrate_scratch(migrations: [artery.orm.Migration]) -> Vec<str> needs { sql.D
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    // Only the tests use these.
+    test_deps: [
+        Dep { name: "artery.testing" }
     ]
     grants: [
         Grant { via: ["artery.login", "artery.authkit"], caps: [.Random] }

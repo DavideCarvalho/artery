@@ -126,6 +126,10 @@ No certificate revocation is checked.
 
 ## Limits
 
+Files of a message go as `multipart/mixed`, pictures the HTML shows as `related`, and the text
+and HTML as `alternative`. A file name that is not short ASCII is written as RFC 2231 says.
+`max_message_bytes` counts the message as sent, where a file is a third larger.
+
 `Config` has `timeout_ms` (30 s for the whole message), `max_message_bytes` (10 MiB as sent) and
 `max_recipients` (50). The time does not cover a slow DNS answer: the system's resolver has its
 own limit. After the server took the message, `send` waits up to 2 s for its goodbye.
