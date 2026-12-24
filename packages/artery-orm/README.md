@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -98,7 +98,66 @@ let page = artery.orm.query<User>()
 | `all`, `first`, `first_or_fail`, `exists`, `count` | Run it |
 | `sum`, `avg`, `min`, `max`, `pluck` | One column of the matching rows |
 | `paginate(page, per_page)` | Rows, totals and page links |
+| `search(typed, columns)`, `newest_page(page, per_page)` | A list a person pages and searches (below) |
 | `after(key, limit)`, `for_each_chunk(size)` | Walk a large table by key, without counting |
+
+## A list with pages and search
+
+```blood
+@derive(artery.Input)
+struct PostsQuery {
+    q: str = ""
+    page: str = "1"
+}
+
+fn list_posts(query: PostsQuery) -> artery.orm.Page<Post> fails { artery.Failure } {
+    Post.query().search(query.q, ["title", "body"]).newest_page(query.page, 20)?
+}
+```
+
+`Page` is JSON: `rows`, `page`, `last_page`, `total`, `per_page`, `first_item`, `last_item`,
+`has_more`, `has_previous`.
+
+- `search(typed, columns)` keeps rows where one of the text columns contains what was typed.
+  `%`, `_` and `\` are characters like any other. Spaces around it are dropped, an empty search
+  keeps every row, and only the first 100 characters count. It matches in either case, but on
+  SQLite only for `a` to `z`: `é` does not find `É` there. A column that is not there, or holds
+  numbers, is an error.
+- `newest_page(page, per_page)` orders by `created_at` (when the model has it) and then by
+  primary key, so pages do not shuffle rows that were made together. `page` may be a number or
+  the text of `?page=`: nothing, zero, a negative number or a word is page 1, and a page past the
+  end is the last one. A literal needs its type: `newest_page(1u64, 20)`. An `order_by` already on
+  the query weighs more.
+- The count and the rows are two queries. A row added while a person reads page 1 moves the
+  others down, so page 2 may show one of them again.
+
+### What it costs
+
+A search reads every row and lowers the text of each, and each page also counts the matching
+rows. Measured once, on a shared machine, rows of a short title and about 500 characters of body,
+20 to a page:
+
+| | 100 000 rows | 1 000 000 rows |
+| --- | --- | --- |
+| SQLite, page 1 | 0.07 s | 0.4 s |
+| SQLite, a search | 0.3 to 0.6 s | 2 s |
+| PostgreSQL, page 1 | 0.04 s | 0.4 s |
+| PostgreSQL, a search | 0.1 s | 1.6 to 2.6 s |
+
+On PostgreSQL an index of trigrams answers a search for something rare at once (4 ms in the
+same table; a word that half the rows have still took about 1 s):
+
+```blood
+artery.orm.raw(7, "posts_search_trgm", up: "CREATE EXTENSION IF NOT EXISTS pg_trgm", down: "SELECT 1"),
+artery.orm.raw(8, "posts_title_search", up: "CREATE INDEX posts_title_search ON posts USING gin (lower(title) gin_trgm_ops)", down: "DROP INDEX posts_title_search"),
+artery.orm.raw(9, "posts_body_search", up: "CREATE INDEX posts_body_search ON posts USING gin (lower(body) gin_trgm_ops)", down: "DROP INDEX posts_body_search"),
+artery.orm.raw(10, "posts_newest", up: "CREATE INDEX posts_newest ON posts (created_at, id)", down: "DROP INDEX posts_newest"),
+```
+
+Index every column the search names, or PostgreSQL reads the whole table anyway. The user of
+the database must be allowed to create the extension. SQLite has no index that helps a search
+for text in the middle of a value; for a large table there, search fewer or shorter columns, or
+use its full text search with `sql` yourself.
 
 ## Writing
 

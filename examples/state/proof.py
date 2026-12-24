@@ -4,6 +4,9 @@
     proof.py BINARY sqlite:/path/to/new.db
     proof.py BINARY postgres://user:password@127.0.0.1:port/empty_database
 
+With `REDIS_URL` set the stores are in Redis, and the database has only the app's tables. The
+Redis must be one for tests: the keys under `state-example:` are removed.
+
 The database must be new. Only the standard library, and `psql` for PostgreSQL.
 """
 import atexit
@@ -30,6 +33,7 @@ if SQLITE:
 else:
     ENV["DATABASE_URL"] = TARGET
 
+REDIS = ENV.get("REDIS_URL", "")
 servers = {}
 ports = {}
 failed = []
@@ -53,6 +57,14 @@ def query(text):
             return [[str(v) for v in row] for row in db.execute(text)]
     out = subprocess.run(["psql", TARGET, "-Atc", text], capture_output=True, text=True, check=True).stdout
     return [line.split("|") for line in out.splitlines()]
+
+
+def redis(*args):
+    return subprocess.run(["redis-cli", "-u", REDIS, *args], capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+def redis_keys(part):
+    return redis("--scan", "--pattern", "state-example:" + part + "*")
 
 
 def free_port():
@@ -114,6 +126,9 @@ def computes():
 
 
 subprocess.run([BINARY, "migrate"], env=ENV, check=True)
+if REDIS:
+    for key in redis_keys(""):
+        redis("del", key)
 for n in range(4):
     start(n)
 
@@ -169,9 +184,12 @@ check("lock: fencing numbers only grow", fences_grow(1))
 # ---- sessions ----
 status, headers, _ = ask(0, "POST", "/login", {"user": "ana"})
 ana = cookie_of(headers)
-stored = query("select id_hash, data from artery_state_sessions")
+if REDIS:
+    stored = [[key, redis("hget", key, "d")] for key in redis_keys("session:")]
+else:
+    stored = query("select id_hash, data from artery_state_sessions")
 check("session: signed in on one process, known on another", status == 200 and ask(1, "GET", "/me", cookie=ana)[2] == {"user": "ana"})
-check("session: the id is not in the database", ana.split("=")[1] not in json.dumps(stored))
+check("session: the id is not in the store", bool(stored) and ana.split("=")[1] not in json.dumps(stored))
 again = cookie_of(ask(2, "POST", "/login", {"user": "ana"}, cookie=ana)[1])
 check("session: signing in again changes the id and ends the old one",
       again != ana and ask(3, "GET", "/me", cookie=ana)[0] == 401 and ask(3, "GET", "/me", cookie=again)[0] == 200)

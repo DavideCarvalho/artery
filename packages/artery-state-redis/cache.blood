@@ -1,0 +1,123 @@
+namespace artery.state.redis
+
+// An entry is a hash: the value `v`, fresh until `f`, kept until `s`, the claim `c` of who
+// computes it until `cu`, and a field `t:<tag>` for each tag. A tag is a sorted set of the
+// entries that had it, by when they end; `forget_tag` asks each one whether it still has it.
+// Redis removes what has ended by itself.
+
+/// Put the entry in the set of each of its tags, until it ends.
+const INDEX: str = "local function index(key, tags, ends) for _, field in ipairs(redis.call('HKEYS', key)) do if string.sub(field, 1, 2) == 't:' then local set = tags .. string.sub(field, 3) redis.call('ZADD', set, ends, key) redis.call('ZREMRANGEBYSCORE', set, '-inf', now) redis.call('PEXPIREAT', set, ends, 'NX') redis.call('PEXPIREAT', set, ends, 'GT') end end end "
+
+/// KEYS: entry. ARGV: token, lease, tag prefix, tags..
+const BEGIN: str = "local v, f, s, c, cu = unpack(redis.call('HMGET', KEYS[1], 'v', 'f', 's', 'c', 'cu')) if v and tonumber(f) > now then return {'hit', v} end if c and c ~= ARGV[1] and tonumber(cu) > now then if v and tonumber(s) > now then return {'hit', v} end return {'wait'} end local lease = now + ARGV[2] redis.call('HSET', KEYS[1], 'c', ARGV[1], 'cu', lease) for i = 4, #ARGV do redis.call('HSET', KEYS[1], 't:' .. ARGV[i], 1) end local ends = math.max(tonumber(s) or 0, lease) redis.call('PEXPIREAT', KEYS[1], ends) index(KEYS[1], ARGV[3], ends) return {'mine'}"
+
+/// KEYS: entry. ARGV: token, value, time to live, stale time, tag prefix.
+const FILL: str = "if redis.call('HGET', KEYS[1], 'c') ~= ARGV[1] then return 0 end local fresh = now + ARGV[3] local ends = fresh + ARGV[4] redis.call('HSET', KEYS[1], 'v', ARGV[2], 'f', fresh, 's', ends) redis.call('HDEL', KEYS[1], 'c', 'cu') index(KEYS[1], ARGV[5], ends) redis.call('PEXPIREAT', KEYS[1], ends) return 1"
+
+const ABANDON: str = "if redis.call('HGET', KEYS[1], 'c') ~= ARGV[1] then return 0 end local v, s = unpack(redis.call('HMGET', KEYS[1], 'v', 's')) if not v then return redis.call('DEL', KEYS[1]) end redis.call('HDEL', KEYS[1], 'c', 'cu') redis.call('PEXPIREAT', KEYS[1], s) return 1"
+
+const READ: str = "local v, f = unpack(redis.call('HMGET', KEYS[1], 'v', 'f')) if v and tonumber(f) > now then return v end return false"
+
+/// KEYS: entry. ARGV: value, time to live, tag prefix, tags..
+const WRITE: str = "redis.call('DEL', KEYS[1]) local ends = now + ARGV[2] redis.call('HSET', KEYS[1], 'v', ARGV[1], 'f', ends, 's', ends) for i = 4, #ARGV do redis.call('HSET', KEYS[1], 't:' .. ARGV[i], 1) end index(KEYS[1], ARGV[3], ends) redis.call('PEXPIREAT', KEYS[1], ends) return 1"
+
+/// KEYS: tag set. ARGV: tag.
+const DROP_TAG: str = "local n = 0 for _, key in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do if redis.call('HEXISTS', key, 't:' .. ARGV[1]) == 1 then n = n + redis.call('DEL', key) end end redis.call('DEL', KEYS[1]) return n"
+
+fn entry(key: str) -> str needs { artery.redis.Redis } { "${artery.redis.Redis.prefix()}cache:$key" }
+
+fn tag_prefix() -> str needs { artery.redis.Redis } { "${artery.redis.Redis.prefix()}cachetag:" }
+
+/// One look at a key: `.None` while somebody else computes it. When Redis cannot be asked
+/// the caller computes and nothing is stored.
+fn look(key: str, token: str, tags: [str], lease_ms: u64) -> Option<artery.state.Begun>
+    needs { artery.redis.Redis, artery.diagnostics.Events } {
+    let args: Vec<str> = [token.clone(), "$lease_ms", tag_prefix()]
+    for tag in tags { args.push(tag.clone()) }
+    let answer = script(false, "$NOW$INDEX$BEGIN", [entry(key)], args)
+    let .Ok(value) = move answer else { return .Some(.Bypass) }
+    let reply = items(move value)
+    let kind: str = text(reply.get_cloned(0) ?? .Null) ?? ""
+    if kind == "hit" { return .Some(.Hit(text(reply.get_cloned(1) ?? .Null) ?? "")) }
+    if kind == "mine" { return .Some(.Mine(token.clone())) }
+    if kind == "wait" { return .None }
+    .Some(.Bypass)
+}
+
+/// `*`, `?`, `[` and `\` mean something to `SCAN MATCH`.
+fn literal(text: str) -> str {
+    text.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[")
+}
+
+/// Remove every key that starts with `start`, a page at a time, so that others are served
+/// in between. It never looks at what is not ours to remove.
+fn remove_all(start: str) -> () needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let pattern: str = "${literal(start)}*"
+    let cursor: str = "0"
+    loop {
+        let reply = items(must(ask(true, ["SCAN", cursor.clone(), "MATCH", pattern.clone(), "COUNT", "500"]))?)
+        let next: str = text(reply.get_cloned(0) ?? .Null) ?? "0"
+        let keys: Vec<str> = ["UNLINK"]
+        for found in items(reply.get_cloned(1) ?? .Null) {
+            if text(found.clone()) is .Some(key) { keys.push(key.clone()) }
+        }
+        if keys.len() > 1 {
+            let _ = must(ask(true, keys))?
+        }
+        if next == "0" { break }
+        cursor = next
+    }
+}
+
+fn read_value(key: str) -> Option<str> needs { artery.redis.Redis, artery.diagnostics.Events } {
+    let answer = script(true, "$NOW$READ", [entry(key)], [])
+    match move answer {
+        .Ok(value) => text(move value)
+        .Err(_) => .None
+    }
+}
+
+/// The cache in Redis. Provide it over `artery.redis.Redis.At`.
+///
+/// While Redis cannot be reached a value is computed by every caller and not stored. What
+/// removes or replaces a value fails 503 instead, or an old value would be served later.
+pub layer Cache.Redis: artery.state.Cache
+    needs { artery.redis.Redis, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    fn begin(key: str, tags: [str], lease_ms: u64) -> artery.state.Begun fails { artery.Failure } {
+        let token = random_hex()?
+        loop (waited: u64 = 0, pause: u64 = 5) {
+            if look(key, token, tags, lease_ms) is .Some(begun) { break begun.clone() }
+            if waited >= lease_ms { break .Bypass }
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+            continue(waited + pause, std.num.min<u64>(pause * 2, 50))
+        }
+    }
+    fn fill(key: str, token: str, value: str, ttl_ms: u64, stale_ms: u64) -> bool fails { artery.Failure } {
+        let answer = script(false, "$NOW$INDEX$FILL", [entry(key)], [token.clone(), value.clone(), "$ttl_ms", "$stale_ms", tag_prefix()])
+        match move answer {
+            .Ok(reply) => number(move reply) == .Some(1)
+            .Err(_) => false
+        }
+    }
+    fn abandon(key: str, token: str) -> () fails { artery.Failure } {
+        // The claim ends by itself when this does not arrive.
+        let _ = script(false, "$NOW$ABANDON", [entry(key)], [token.clone()]).is_ok()
+    }
+    fn read(key: str) -> Option<str> fails { artery.Failure } { read_value(key) }
+    fn write(key: str, value: str, ttl_ms: u64, tags: [str]) -> () fails { artery.Failure } {
+        let args: Vec<str> = [value.clone(), "$ttl_ms", tag_prefix()]
+        for tag in tags { args.push(tag.clone()) }
+        let _ = must(script(false, "$NOW$INDEX$WRITE", [entry(key)], args))?
+    }
+    fn drop_key(key: str) -> () fails { artery.Failure } {
+        let _ = must(ask(false, ["DEL", entry(key)]))?
+    }
+    fn drop_tag(tag: str) -> u64 fails { artery.Failure } {
+        let reply = must(script(false, DROP_TAG, ["${tag_prefix()}$tag"], [tag.clone()]))?
+        counted_reply(move reply)?.to_u64()
+    }
+    fn drop_all() -> () fails { artery.Failure } {
+        remove_all("${artery.redis.Redis.prefix()}cache:")?
+        remove_all(tag_prefix())?
+    }
+}

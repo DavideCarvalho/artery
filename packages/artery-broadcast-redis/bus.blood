@@ -1,0 +1,123 @@
+namespace artery.broadcast.redis
+
+// What any process publishes goes into one Redis stream, which every process reads into a
+// hub of its own. So there is one order, listeners are served from memory, and replay is
+// what the hub already does.
+//
+// An entry names the one before it (`p`). A reader that does not find its own last one there
+// has missed something: it says so to its listeners instead of going on as if it had not.
+
+@derive(Copy)
+pub struct Options {
+    /// About how many events the stream keeps, of all topics together. What a process that
+    /// starts, or was away, can still read.
+    pub keep: u64 = 10_000
+}
+
+/// What the layer and the follower of one process share. Make one before the server starts
+/// and `close` it when both have stopped.
+pub struct Bus {
+    priv hub: std.sync.Mutex<artery.broadcast.Hub>
+    priv settings: artery.redis.Settings
+    priv config: artery.broadcast.Config
+    priv keep: u64
+    priv stopping: std.sync.Atomic<bool>
+    priv refused: std.sync.Atomic<u64>
+    priv lost: std.sync.Atomic<u64>
+    priv away: std.sync.Atomic<bool>
+}
+
+fn hub_cell(config: artery.broadcast.Config) -> std.sync.Mutex<artery.broadcast.Hub> {
+    std.sync.Mutex.new(artery.broadcast.Hub.new(config))
+}
+
+/// `config.start_id` is not used: ids come from Redis.
+pub fn Bus.new(settings: artery.redis.Settings, config: artery.broadcast.Config, options: Options) -> Bus {
+    Bus {
+        hub: hub_cell(config)
+        settings: settings.again()
+        config
+        keep: std.num.max<u64>(options.keep, 1)
+        stopping: std.sync.Atomic.new<bool>(false)
+        refused: std.sync.Atomic.new<u64>(0)
+        lost: std.sync.Atomic.new<u64>(0)
+        away: std.sync.Atomic.new<bool>(true)
+    }
+}
+
+pub fn Bus.close(move bus: Bus) {
+    let Bus { hub, .. } = move bus
+    let _ = hub.into_inner()
+}
+
+/// Make `follow` return, within a quarter of a second.
+pub fn Bus.stop(bus: Bus) { bus.stopping.store(true, .Release) }
+
+/// How many publishes of this process Redis did not take, or did not answer for.
+pub fn Bus.unsent(bus: Bus) -> u64 { bus.refused.load(.Relaxed) }
+
+/// How many times events were lost on the way to this process, and its listeners dropped so
+/// that they come back and hear of the gap.
+pub fn Bus.gaps(bus: Bus) -> u64 { bus.lost.load(.Relaxed) }
+
+/// Whether `follow` is reading. While it is not, listeners here hear nothing.
+pub fn Bus.reading(bus: Bus) -> bool { !bus.away.load(.Relaxed) }
+
+fn Bus.stream(bus: Bus) -> str { "${bus.settings.prefix}events" }
+fn Bus.counter(bus: Bus) -> str { "${bus.settings.prefix}events:last" }
+
+// ---- publishing ----
+
+/// KEYS: stream, counter. ARGV: keep, topic, name, data.
+///
+/// Ids are never below Redis's clock in microseconds, so they keep growing when Redis comes
+/// back without what it had. They stay under 2^53, which JSON numbers hold exactly.
+const PUBLISH: str = "local t = redis.call('TIME') local last = tonumber(redis.call('GET', KEYS[2]) or '0') local tail = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1) if tail[1] then local at = tonumber(string.match(tail[1][1], '^%d+')) if at > last then last = at end end local id = math.max(last + 1, t[1] * 1000000 + t[2]) local text = string.format('%.0f', id) redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[1], text .. '-0', 'p', string.format('%.0f', last), 't', ARGV[2], 'n', ARGV[3], 'd', ARGV[4]) redis.call('SET', KEYS[2], text) return id"
+
+fn send(bus: Bus, link: std.sync.Mutex<artery.redis.Link>, topic: str, name: str, data: str) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !artery.broadcast.accepts(bus.config, topic, name, data) { return 0 }
+    let args = artery.redis.script(PUBLISH, [bus.stream(), bus.counter()], ["${bus.keep}", topic.clone(), name.clone(), data.clone()])
+    let answer: Result<redis.Value, artery.redis.Problem> = link.with({ mut l => try l.call(false, args.view_of()) })
+    match move answer {
+        .Ok(value) => {
+            let read: Result<i64, redis.Error> = try value.into_i64()
+            match read {
+                .Ok(id) => id.to_u64()
+                .Err(_) => 0
+            }
+        }
+        .Err(_) => {
+            let _ = bus.refused.fetch_add(1, .Relaxed)
+            0
+        }
+    }
+}
+
+fn link_cell(bus: Bus) -> std.sync.Mutex<artery.redis.Link> {
+    std.sync.Mutex.new(artery.redis.Link.new(bus.settings))
+}
+
+fn close_cell(move cell: std.sync.Mutex<artery.redis.Link>) needs { std.sys.Net, std.sys.Poll } {
+    cell.into_inner().close()
+}
+
+/// The broadcast of every process that shares the Redis. Provide it where `Broadcast.Memory`
+/// was, and run `follow` on a thread of its own.
+///
+/// `publish` answers 0 when Redis did not take the event, or did not say that it did (it may
+/// then still arrive); `Bus.unsent` counts those. `listeners` counts this process only.
+pub layer Broadcast.Redis(bus: Bus): artery.broadcast.Broadcast
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let link: std.sync.Mutex<artery.redis.Link> = link_cell(bus)
+    defer close_cell(move link)
+
+    fn publish(topic: str, name: str, data: str) -> u64 { send(bus, link, topic, name, data) }
+    fn listeners(topic: str) -> u64 { bus.hub.with({ mut h => h.listener_count(topic) }) }
+    fn join(topic: str, member: u64) -> bool { bus.hub.with({ mut h => h.join(topic, member) }) }
+    fn leave(topic: str, member: u64) -> bool { bus.hub.with({ mut h => h.leave(topic, member) }) }
+    fn leave_all(member: u64) -> Vec<str> { bus.hub.with({ mut h => h.leave_all(member) }) }
+    fn replay(topics: Vec<str>, after: u64) -> artery.broadcast.Replay { bus.hub.with({ mut h => h.replay(topics, after) }) }
+    fn last_id() -> u64 { bus.hub.with({ mut h => h.last_id() }) }
+    fn take() -> artery.broadcast.Batch { bus.hub.with({ mut h => h.take() }) }
+}

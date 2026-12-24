@@ -1,7 +1,8 @@
 # artery.state
 
 Cache, rate limits, locks and sessions that every process of an app shares and that survive a
-restart. Each on SQLite, PostgreSQL, or in memory.
+restart. Each on SQLite, PostgreSQL, or in memory; [`artery.state.redis`](../artery-state-redis)
+has them in Redis.
 
 ```blood
 namespace shop
@@ -70,7 +71,7 @@ fn insert(text: str) -> () needs { sql.Db } fails { sql.Error } {
 ## Add it to an app
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.13.0 --name artery.state --path packages/artery-state
+blood pkg add github:DavideCarvalho/artery@v0.14.0 --name artery.state --path packages/artery-state
 ```
 
 It asks for `caps: [.Clock, .Random]` (time, and random session ids). `pkg add` prints the

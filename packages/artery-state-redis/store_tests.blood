@@ -1,0 +1,514 @@
+namespace artery.state.redis
+
+// The behaviour `artery.state` asks of its SQL and memory stores (these checks are a copy of
+// its tests), then what is particular to Redis. Against a real server when `REDIS_URL` names
+// one, under a prefix of its own, which it removes. There is no default address.
+
+struct Boom { why: str }
+
+fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+fn refused(result: Result<(), artery.Failure>) -> u64 {
+    match result {
+        .Err(.TooMany { retry_after, .. }) => retry_after
+        _ => 999
+    }
+}
+
+fn conflicted<T>(result: Result<T, artery.Failure>) -> bool {
+    match result {
+        .Err(.Conflict { .. }) => true
+        _ => false
+    }
+}
+
+fn counted_make(runs: std.sync.Atomic<u64>) -> u64 { runs.fetch_add(1, .Relaxed) + 1 }
+
+fn boom() -> u64 fails { Boom } { fail Boom { why: "no" } }
+
+fn check_cache() -> () needs { artery.state.Cache, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    let runs = std.sync.Atomic.new<u64>(0)
+    assert artery.state.Cache.remember("a", 60, { => counted_make(runs) })? == 1
+    assert artery.state.Cache.remember("a", 60, { => counted_make(runs) })? == 1
+    assert artery.state.Cache.get<u64>("a")? == .Some(1)
+    artery.state.Cache.forget("a")?
+    assert artery.state.Cache.get<u64>("a")? == .None
+    assert artery.state.Cache.remember("a", 60, { => counted_make(runs) })? == 2
+
+    // Tags.
+    let posts: Vec<str> = ["posts"]
+    let both: Vec<str> = ["posts", "users"]
+    artery.state.Cache.put_tagged("one", 60, posts.view_of(), 1u64)?
+    artery.state.Cache.put_tagged("two", 60, both.view_of(), 2u64)?
+    artery.state.Cache.put("three", 60, 3u64)?
+    assert artery.state.Cache.forget_tag("posts")? == 2
+    assert artery.state.Cache.get<u64>("one")? == .None && artery.state.Cache.get<u64>("two")? == .None
+    assert artery.state.Cache.get<u64>("three")? == .Some(3)
+    assert artery.state.Cache.forget_tag("users")? == 0
+
+    // What is computed while its tag or key is forgotten is not stored.
+    let during: u64 = artery.state.Cache.remember_tagged("late", 60, posts.view_of(), { => forget_then(7)? })?
+    assert during == 7
+    assert artery.state.Cache.get<u64>("late")? == .None
+    assert artery.state.Cache.remember("gone", 60, { => forget_key_then("gone")? })? == 8
+    assert artery.state.Cache.get<u64>("gone")? == .None
+
+    // A failure stores nothing, and the next caller computes at once.
+    let failed: u64 = try { artery.state.Cache.remember("bad", 60, { => boom()? })? } catch { Boom { .. } => 0, _ => ? }
+    assert failed == 0
+    assert artery.state.Cache.remember("bad", 60, { => 5u64 })? == 5
+
+    // A stored value of another shape is computed again.
+    artery.state.Cache.put("shape", 60, "text")?
+    assert artery.state.Cache.remember("shape", 60, { => 9u64 })? == 9
+    assert artery.state.Cache.get<u64>("shape")? == .Some(9)
+
+    // Expiry.
+    let none: Vec<str> = []
+    artery.state.Cache.write("short", "1", 40, none.view_of())?
+    assert artery.state.Cache.get<u64>("short")? == .Some(1)
+    pause(70)
+    assert artery.state.Cache.get<u64>("short")? == .None
+    artery.state.Cache.clear()?
+    assert artery.state.Cache.get<u64>("three")? == .None
+}
+
+fn forget_then(n: u64) -> u64 needs { artery.state.Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    let _ = artery.state.Cache.forget_tag("posts")?
+    n
+}
+
+fn forget_key_then(key: str) -> u64 needs { artery.state.Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    artery.state.Cache.forget(key)?
+    8
+}
+
+fn token_of(begun: artery.state.Begun) -> str {
+    match begun {
+        .Mine(token) => token.clone()
+        _ => ""
+    }
+}
+
+fn hit_of(begun: artery.state.Begun) -> str {
+    match begun {
+        .Hit(value) => value.clone()
+        _ => "not a hit"
+    }
+}
+
+/// The protocol under `remember`: who computes, who is served the old value, who waits.
+fn check_one_computes() -> () needs { artery.state.Cache, std.sys.Clock } fails { artery.Failure } {
+    let none: Vec<str> = []
+    let first = token_of(artery.state.Cache.begin("k", none.view_of(), 5_000)?)
+    assert !first.is_empty()
+    // Nothing stored yet: another caller waits its lease out, then computes without storing.
+    assert artery.state.Cache.begin("k", none.view_of(), 60)? is .Bypass
+    assert artery.state.Cache.fill("k", first, "old", 1_000, 10_000)?
+    assert hit_of(artery.state.Cache.begin("k", none.view_of(), 5_000)?) == "old"
+    pause(1_100)
+    let second = token_of(artery.state.Cache.begin("k", none.view_of(), 5_000)?)
+    assert !second.is_empty()
+    assert hit_of(artery.state.Cache.begin("k", none.view_of(), 5_000)?) == "old"
+    assert artery.state.Cache.fill("k", second, "new", 10_000, 10_000)?
+    assert hit_of(artery.state.Cache.begin("k", none.view_of(), 5_000)?) == "new"
+    assert !artery.state.Cache.fill("k", second, "again", 10_000, 10_000)?
+
+    // Given up: the next one computes at once.
+    let third = token_of(artery.state.Cache.begin("m", none.view_of(), 5_000)?)
+    artery.state.Cache.abandon("m", third)?
+    assert !token_of(artery.state.Cache.begin("m", none.view_of(), 5_000)?).is_empty()
+
+    // A caller that stalls past its lease is replaced, and may not store.
+    let stalled = token_of(artery.state.Cache.begin("s", none.view_of(), 30)?)
+    pause(60)
+    let taker = token_of(artery.state.Cache.begin("s", none.view_of(), 5_000)?)
+    assert !taker.is_empty()
+    assert !artery.state.Cache.fill("s", stalled, "late", 10_000, 0)?
+    assert artery.state.Cache.fill("s", taker, "right", 10_000, 0)?
+}
+
+fn check_limits() -> () needs { artery.state.Limit, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    for _ in 0..3 { artery.state.Limit.allow("comment:1", 3, 60)? }
+    let after: Result<(), artery.Failure> = try artery.state.Limit.allow("comment:1", 3, 60)
+    assert refused(after) == 60
+    artery.state.Limit.allow("comment:2", 3, 60)?
+    let stands = artery.state.Limit.status("comment:1", 3)?
+    assert stands.consumed == 4 && stands.remaining == 0
+    artery.state.Limit.reset("comment:1")?
+    artery.state.Limit.allow("comment:1", 3, 60)?
+    assert artery.state.Limit.status("comment:1", 3)?.remaining == 2
+    assert artery.state.Limit.status("nobody", 3)?.remaining == 3
+
+    // The window ends.
+    assert artery.state.Limit.count("w", 1, 1, 40, 0)?.hits == 1
+    assert artery.state.Limit.count("w", 1, 1, 40, 0)?.hits == 2
+    pause(70)
+    assert artery.state.Limit.count("w", 1, 1, 40, 0)?.hits == 1
+    // Going over blocks for longer than the window, once: asking again does not push it out.
+    assert artery.state.Limit.count("b", 1, 1, 40, 5_000)?.left_ms <= 40
+    let blocked = artery.state.Limit.count("b", 1, 1, 40, 5_000)?
+    assert blocked.left_ms > 4_000
+    pause(70)
+    let still = artery.state.Limit.count("b", 1, 1, 40, 5_000)?
+    assert still.hits == 3 && still.left_ms < blocked.left_ms
+    assert artery.state.Limit.count("c", 9, 1, 40, 5_000)?.left_ms > 4_000
+}
+
+fn check_locks() -> () needs { artery.state.Lock, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    let runs = std.sync.Atomic.new<u64>(0)
+    assert artery.state.Lock.hold("invoice:7", { => counted_make(runs) })? == 1
+    assert artery.state.Lock.hold("invoice:7", { => counted_make(runs) })? == 2
+
+    let first = artery.state.Lock.acquire("a", 30, 0)?
+    let again: Result<artery.state.Held, artery.Failure> = try artery.state.Lock.acquire("a", 30, 0)
+    assert conflicted(again)
+    assert artery.state.Lock.release(first)?
+    assert !artery.state.Lock.release(first)?
+    let second = artery.state.Lock.acquire("a", 30, 0)?
+    assert second.fence > first.fence
+    assert artery.state.Lock.release(second)?
+
+    // A failing body releases.
+    let failed: u64 = try { artery.state.Lock.hold("f", { => boom()? })? } catch { Boom { .. } => 0, _ => ? }
+    assert failed == 0
+    assert artery.state.Lock.release(artery.state.Lock.acquire("f", 30, 0)?)?
+
+    // A holder that stalls past its lease.
+    let stalled: Option<artery.state.Held> = artery.state.Lock.take("s", 30, 0)?
+    pause(60)
+    let taker: Option<artery.state.Held> = artery.state.Lock.take("s", 10_000, 0)?
+    assert stalled.is_some() && taker.is_some()
+    if stalled is .Some(old) && taker is .Some(new) {
+        assert new.fence > old.fence
+        let renewed: Result<(), artery.Failure> = try artery.state.Held.renew(old)
+        assert conflicted(renewed)
+        assert !artery.state.Lock.release(old)?
+        artery.state.Held.renew(new)?
+        assert artery.state.Lock.release(new)?
+    }
+
+    // A lease that ran out with nobody waiting is still the holder's to renew.
+    let late: Option<artery.state.Held> = artery.state.Lock.take("l", 30, 0)?
+    pause(60)
+    if late is .Some(h) {
+        assert artery.state.Lock.keep(h.key, h.owner, 10_000)?
+        assert artery.state.Lock.take("l", 30, 0)?.is_none()
+        assert artery.state.Lock.release(h)?
+    }
+
+    // Renewal keeps it.
+    let kept: Option<artery.state.Held> = artery.state.Lock.take("r", 150, 0)?
+    if kept is .Some(h) {
+        pause(90)
+        artery.state.Held.renew(h)?
+        pause(90)
+        assert artery.state.Lock.take("r", 30, 0)?.is_none()
+        assert artery.state.Lock.release(h)?
+    }
+
+    // Waiting gets it when the lease ends.
+    assert artery.state.Lock.take("x", 60, 0)?.is_some()
+    assert artery.state.Lock.take("x", 60, 2_000)?.is_some()
+
+    let overrun: Result<u64, artery.Failure> = try overrun_lock()
+    assert conflicted(overrun)
+}
+
+/// A body that runs past its lease while another takes the lock hears of it at the end.
+fn overrun_lock() -> u64 needs { artery.state.Lock, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    artery.state.Lock.hold_for("o", 1, 0, { held => take_over(held.key)? })?
+}
+
+fn take_over(key: str) -> u64 needs { artery.state.Lock, std.sys.Clock } fails { artery.Failure } {
+    pause(1_100)
+    let taken: Option<artery.state.Held> = artery.state.Lock.take(key, 10_000, 0)?
+    assert taken.is_some()
+    1
+}
+
+fn id_in(header: Option<str>) -> artery.state.Cookies {
+    let text: str = header ?? ""
+    let end: u64 = text.find(";") ?? text.len()
+    artery.state.Cookies { cookie: "other=1; ${text[0..end].clone()}" }
+}
+
+fn value(s: artery.session.Session, key: str) -> str {
+    let read: Result<Option<std.json.Value>, artery.session.SessionError> = try artery.session.Session.get_option(s, key)
+    if read is .Ok(found) {
+        if found is .Some(.Str { value }) { return value.clone() }
+    }
+    ""
+}
+
+fn put(mut s: artery.session.Session, key: str, text: str) {
+    let done: Result<(), artery.session.SessionError> = try artery.session.Session.put(mut s, key, artery.session.json_str(text))
+    assert done.is_ok()
+}
+
+fn visitor() -> Option<str> needs { artery.state.Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    let session = artery.state.Sessions.open(artery.state.Cookies {})?
+    put(mut session, "cart", "3 books")
+    artery.state.Sessions.save(mut session)?
+}
+
+fn signed_in(cookies: artery.state.Cookies, user: str) -> Option<str> needs { artery.state.Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    let session = artery.state.Sessions.open(cookies)?
+    artery.state.Sessions.sign_in(mut session, user)?
+    artery.state.Sessions.save(mut session)?
+}
+
+fn check_sessions() -> () needs { artery.state.Sessions, artery.diagnostics.Events } fails { artery.Failure } {
+    // An empty one is never stored.
+    let empty = artery.state.Sessions.open(artery.state.Cookies {})?
+    assert artery.state.Sessions.save(mut empty)? == .None
+
+    let cookie: Option<str> = visitor()?
+    let header: str = cookie.clone() ?? ""
+    assert header.starts_with("__Host-session=") && header.contains("; HttpOnly; SameSite=Lax; Secure")
+    let cookies = id_in(cookie)
+    let session = artery.state.Sessions.open(cookies)?
+    assert value(session, "cart") == "3 books" && artery.state.Sessions.user(session) == .None
+    assert !session.is_fresh()
+    assert artery.state.Sessions.save(mut session)? == .None
+
+    // An id we did not store is not taken over.
+    let planted = "__Host-session=0000000000000000000000000000000000000000000000000000000000000000"
+    let other = artery.state.Sessions.open(artery.state.Cookies { cookie: planted.clone() })?
+    assert other.is_fresh() && !planted.ends_with(other.id)
+
+    // Signing in changes the id; what was there stays, the old cookie is dead.
+    let after = id_in(signed_in(cookies, "7")?)
+    assert after.cookie != cookies.cookie
+    let ana = artery.state.Sessions.open(after)?
+    assert artery.state.Sessions.user(ana) == .Some("7") && value(ana, "cart") == "3 books"
+    assert artery.state.Sessions.require_user(ana)? == "7"
+    assert artery.state.Sessions.open(cookies)?.is_fresh()
+
+    // Another user on the same browser gets nothing of the first one.
+    let bob_cookies = id_in(signed_in(after, "8")?)
+    let bob = artery.state.Sessions.open(bob_cookies)?
+    assert artery.state.Sessions.user(bob) == .Some("8") && value(bob, "cart") == ""
+    assert artery.state.Sessions.open(after)?.is_fresh()
+
+    // Sign out everywhere wins over a request that was already running.
+    let second = id_in(signed_in(artery.state.Cookies {}, "8")?)
+    let running = artery.state.Sessions.open(second)?
+    assert artery.state.Sessions.sign_out_everywhere("8")? == 2
+    put(mut running, "cart", "late")
+    let told: str = artery.state.Sessions.save(mut running)? ?? ""
+    assert told.contains("Max-Age=0")
+    assert artery.state.Sessions.open(second)?.is_fresh() && artery.state.Sessions.open(bob_cookies)?.is_fresh()
+
+    // Sign out.
+    let third = id_in(signed_in(artery.state.Cookies {}, "9")?)
+    let leaving = artery.state.Sessions.open(third)?
+    artery.state.Sessions.sign_out(mut leaving)?
+    let gone: str = artery.state.Sessions.save(mut leaving)? ?? ""
+    assert gone.contains("Max-Age=0")
+    assert artery.state.Sessions.open(third)?.is_fresh()
+
+    // A regenerated id moves, and cannot be moved twice from the same old one.
+    let fourth = id_in(signed_in(artery.state.Cookies {}, "10")?)
+    let one = artery.state.Sessions.open(fourth)?
+    let two = artery.state.Sessions.open(fourth)?
+    one.regenerate_with(artery.state.Sessions.mint()?)
+    two.regenerate_with(artery.state.Sessions.mint()?)
+    let moved = id_in(artery.state.Sessions.save(mut one)?)
+    let refused_move: str = artery.state.Sessions.save(mut two)? ?? ""
+    assert refused_move.contains("Max-Age=0")
+    assert artery.state.Sessions.user(artery.state.Sessions.open(moved)?) == .Some("10")
+
+    // Flash messages are read once.
+    let flashing = artery.state.Sessions.open(moved)?
+    flash(mut flashing, "saved")
+    let _ = artery.state.Sessions.save(mut flashing)?
+    let next = artery.state.Sessions.open(moved)?
+    assert flashed(next) == "saved"
+    let _ = artery.state.Sessions.save(mut next)?
+    assert flashed(artery.state.Sessions.open(moved)?) == ""
+}
+
+fn flash(mut s: artery.session.Session, text: str) {
+    let done: Result<(), artery.session.SessionError> = try artery.session.Session.flash(mut s, "status", artery.session.json_str(text))
+    assert done.is_ok()
+}
+
+fn flashed(s: artery.session.Session) -> str {
+    match artery.session.Session.flash_get(s, "status", artery.session.json_str("")) {
+        .Str { value } => value.clone()
+        _ => ""
+    }
+}
+
+/// Sliding and absolute expiry, at the level of the store.
+fn check_session_expiry() -> () needs { artery.state.Sessions, std.sys.Clock } fails { artery.Failure } {
+    artery.state.Sessions.insert("h1", "{}", "1", 60, 10_000)?
+    assert artery.state.Sessions.find("h1")?.is_some()
+    pause(90)
+    assert artery.state.Sessions.find("h1")?.is_none()
+    assert !artery.state.Sessions.update("h1", "{}", "1", 10_000)?
+    artery.state.Sessions.insert("h2", "{}", "1", 10_000, 60)?
+    pause(90)
+    assert artery.state.Sessions.find("h2")?.is_none()
+    artery.state.Sessions.insert("h3", "{}", "1", 150, 10_000)?
+    pause(90)
+    artery.state.Sessions.extend("h3", 150)?
+    pause(90)
+    assert artery.state.Sessions.find("h3")?.is_some()
+}
+
+fn check_all() -> () needs { artery.state.Cache, artery.state.Limit, artery.state.Lock, artery.state.Sessions, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    check_cache()?
+    check_one_computes()?
+    check_limits()?
+    check_locks()?
+    check_sessions()?
+    check_session_expiry()?
+}
+
+
+fn check_redis() -> () needs { artery.state.Cache, artery.state.Lock, artery.state.Sessions, artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    // Only ours is cleared: a neighbour's key stays.
+    let neighbour: str = "artery-test-neighbour:${artery.redis.Redis.prefix()}"
+    let _ = must(ask(true, ["SET", neighbour.clone(), "mine", "PX", "60000"]))?
+    artery.state.Cache.put("a", 60, 1u64)?
+    artery.state.Cache.clear()?
+    assert artery.state.Cache.get<u64>("a")? == .None
+    assert text(must(ask(true, ["GET", neighbour.clone()]))?) == .Some("mine")
+    let _ = must(ask(true, ["DEL", neighbour.clone()]))?
+
+    // A value written again is no longer under its old tag.
+    let first: Vec<str> = ["old"]
+    let second: Vec<str> = ["new"]
+    artery.state.Cache.put_tagged("t", 60, first.view_of(), 1u64)?
+    artery.state.Cache.put_tagged("t", 60, second.view_of(), 2u64)?
+    assert artery.state.Cache.forget_tag("old")? == 0
+    assert artery.state.Cache.get<u64>("t")? == .Some(2)
+    assert artery.state.Cache.forget_tag("new")? == 1
+
+    // Redis holds the hash of a session, never its id.
+    let cookie: str = visitor()? ?? ""
+    let id: str = cookie[15..79].clone()
+    let found = items(must(ask(true, ["SCAN", "0", "MATCH", "${literal(artery.redis.Redis.prefix())}session:*", "COUNT", "100000"]))?)
+    let keys = items(found.get_cloned(1) ?? .Null)
+    assert keys.len() > 0
+    for key in keys {
+        let name: str = text(key.clone()) ?? ""
+        assert !name.contains(id)
+        let data: str = text(must(ask(true, ["HGET", name.clone(), "d"]))?) ?? ""
+        assert !data.contains(id)
+    }
+
+    // The fence is never below the clock of the server, so it grows even after a restart
+    // that lost the counter.
+    let before = artery.state.Lock.acquire("fence", 30, 0)?
+    assert artery.state.Lock.release(before)?
+    let _ = must(ask(true, ["DEL", "${artery.redis.Redis.prefix()}fence"]))?
+    let after = artery.state.Lock.acquire("fence", 30, 0)?
+    assert after.fence > before.fence
+    assert artery.state.Lock.release(after)?
+}
+
+fn run_checks() -> () needs { artery.redis.Redis, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    provide { Cache.Redis, Limit.Redis, Lock.Redis, Sessions.Redis } {
+        check_all()?
+        check_redis()?
+    }
+    remove_all(artery.redis.Redis.prefix())?
+}
+
+fn on_redis(url: str, prefix: str) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, artery.diagnostics.Events } {
+    let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new(url, prefix, artery.redis.Options {})
+    let .Ok(settings) = move made else { return false }
+    provide { artery.redis.Redis.At(settings) } {
+        let ran: Result<(), artery.Failure> = try run_checks()
+        ran.is_ok()
+    }
+}
+
+test "Redis: the stores" {
+    provide { std.sys.Host } {
+        provide { artery.diagnostics.Events.Silent } {
+            let ran = if std.sys.Env.var("REDIS_URL") is .Some(url) {
+                // Characters that `SCAN MATCH` would read as a pattern.
+                on_redis(url, "artery-test[*]?${std.sys.Clock.wall().ns}:")
+            } else {
+                std.sys.Stdio.eprintln("skipped: set REDIS_URL to a Redis made for tests")
+                true
+            }
+            assert ran
+        }
+    }
+}
+
+// ---- without Redis ----
+
+fn computed(runs: std.sync.Atomic<u64>) -> u64 { runs.fetch_add(1, .Relaxed) + 1 }
+
+fn is_503<T>(answer: Result<T, artery.Failure>) -> bool {
+    match answer {
+        .Err(.Unavailable { .. }) => true
+        _ => false
+    }
+}
+
+fn down_cache() -> bool needs { artery.state.Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    let runs = std.sync.Atomic.new<u64>(0)
+    // Computed by each caller, and nothing is lost but the work.
+    let one: u64 = artery.state.Cache.remember("k", 60, { => computed(runs) })?
+    let two: u64 = artery.state.Cache.remember("k", 60, { => computed(runs) })?
+    let read: Option<u64> = artery.state.Cache.get<u64>("k")?
+    let put: Result<(), artery.Failure> = try artery.state.Cache.put("k", 60, 1u64)
+    let forgot: Result<(), artery.Failure> = try artery.state.Cache.forget("k")
+    let tag: Result<u64, artery.Failure> = try artery.state.Cache.forget_tag("t")
+    let cleared: Result<(), artery.Failure> = try artery.state.Cache.clear()
+    one == 1 && two == 2 && read == .None && is_503(put) && is_503(forgot) && is_503(tag) && is_503(cleared)
+}
+
+fn down_refusing() -> bool needs { artery.state.Limit, artery.state.Lock, artery.state.Sessions, artery.diagnostics.Events } {
+    let limit: Result<(), artery.Failure> = try artery.state.Limit.allow("k", 1, 60)
+    let lock: Result<artery.state.Held, artery.Failure> = try artery.state.Lock.acquire("k", 30, 0)
+    let opened: Result<artery.session.Session, artery.Failure> = try artery.state.Sessions.open(artery.state.Cookies { cookie: "__Host-session=0000000000000000000000000000000000000000000000000000000000000000" })
+    let out: Result<u64, artery.Failure> = try artery.state.Sessions.sign_out_everywhere("u")
+    is_503(limit) && is_503(lock) && is_503(opened) && is_503(out)
+}
+
+fn down_allowing() -> bool needs { artery.state.Limit, artery.state.Lock, artery.diagnostics.Events } fails { artery.Failure } {
+    for _ in 0..5 { artery.state.Limit.allow("k", 1, 60)? }
+    let held = artery.state.Lock.acquire("k", 30, 0)?
+    let free = artery.state.Lock.release(held)?
+    held.fence == 0 && free
+}
+
+fn without_redis() -> Vec<bool> needs { artery.redis.Redis, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    let out: Vec<bool> = []
+    provide { Cache.Redis, Limit.Redis, Lock.Redis, Sessions.Redis } {
+        out.push(down_cache()?)
+        out.push(down_refusing())
+    }
+    provide { Limit.RedisWith(.Allow), Lock.RedisWith(.Allow) } { out.push(down_allowing()?) }
+    out
+}
+
+fn nobody() -> Vec<bool> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, artery.diagnostics.Events } {
+    let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new("redis://127.0.0.1:1", "artery-test:", artery.redis.Options {})
+    let .Ok(settings) = move made else { return [] }
+    provide { artery.redis.Redis.At(settings) } {
+        let ran: Result<Vec<bool>, artery.Failure> = try without_redis()
+        match move ran {
+            .Ok(out) => out
+            .Err(_) => []
+        }
+    }
+}
+
+test "without Redis: computed, refused or allowed" {
+    provide { std.sys.Host } {
+        provide { artery.diagnostics.Events.Silent } {
+            let said = nobody()
+            assert said == [true, true, true]
+        }
+    }
+}

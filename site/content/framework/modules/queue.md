@@ -92,6 +92,12 @@ Code that pushes with `artery.queue.sql.push` is tested against SQLite in memory
 blood test packages/artery-queue
 ```
 
+## Redis
+
+There is no Redis queue, on purpose. [`artery.queue.sql`](../artery-queue-sql) adds a job in the
+same transaction as the change that causes it, so there is never one without the other. Redis,
+used by [`artery.state.redis`](../artery-state-redis), cannot be part of that transaction.
+
 ## Module layout
 
 Package `artery-queue` (implementation in `memory.blood`, `queue.blood`; tests in `queue_tests.blood`).

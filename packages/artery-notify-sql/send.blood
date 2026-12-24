@@ -1,0 +1,103 @@
+namespace artery.notify.sql
+
+// The e-mail of a notification, sent by a worker.
+
+/// The job: one e-mail to send. It holds an id and nothing secret.
+@derive(Copy, std.Json)
+pub struct Send {
+    pub id: i64
+}
+
+impl artery.queue.Job for Send {
+    fn name() -> str { "notification_email" }
+}
+
+@derive(sql.Row)
+struct Unsent {
+    user_id: u64
+    name: str
+    link: str
+    letter: str
+    required: i64
+    read_ms: i64
+    mailed_ms: i64
+}
+
+/// Send it, unless it is not wanted any more: already read in the app, turned off since, or
+/// the account is gone or unconfirmed. In `run_job`:
+///
+/// ```blood
+/// claim.on({ job => try artery.notify.sql.send(job) })
+/// ```
+///
+/// A worker that dies between the mail server taking the message and this writing that it
+/// did sends it again: an e-mail is sent at least once.
+pub fn send(job: Send) -> () needs { sql.Db, artery.mail.Mailer, std.sys.Clock } fails { artery.queue.Failed } {
+    let found: Composed = artery.queue.check(try compose(job.id))?
+    match move found {
+        .Nothing => {}
+        .NoOrigin => fail artery.queue.Failed { message: "the address of the app is not known yet: it is written when the server starts" }
+        .Letter { message } => {
+            let _ = artery.queue.check(try artery.mail.Mailer.send(message))?
+            let _ = artery.queue.check(try mailed(job.id))?
+        }
+    }
+}
+
+enum Composed {
+    /// Not wanted any more.
+    Nothing
+    /// It has a link and nobody has said yet where the app is.
+    NoOrigin
+    Letter { message: artery.mail.Message }
+}
+
+fn compose(id: i64) -> Composed needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT user_id, name, link, letter, required, read_ms, mailed_ms FROM artery_notifications WHERE id = $id".query_opt<Unsent>()?
+    let .Some(row) = move found else { return .Nothing }
+    if row.letter.is_empty() || row.mailed_ms > 0 { return .Nothing }
+    let user = row.user_id
+    let name = row.name.clone()
+    if row.required == 0 && (row.read_ms > 0 || !wants_email(user, name)?) { return .Nothing }
+    let address = sql"SELECT email FROM artery_users WHERE id = $user AND confirmed <> 0".scalar_opt<str>()?
+    let .Some(to) = move address else { return .Nothing }
+    let made: Result<artery.notify.Email, std.json.Bad> = try std.json.decode<artery.notify.Email>(row.letter)
+    let .Ok(email) = move made else { return .Nothing }
+    let url: str = if row.link.is_empty() {
+        ""
+    } else {
+        let origin = sql"SELECT origin FROM artery_notification_site WHERE id = 1".scalar_opt<str>()? ?? ""
+        if origin.is_empty() { return .NoOrigin }
+        "$origin${row.link}"
+    }
+    .Letter { message: letter(name, email, url, row.required != 0, to) }
+}
+
+fn letter(name: str, email: artery.notify.Email, url: str, required: bool, to: str) -> artery.mail.Message {
+    let parts: Vec<artery.mail.Part> = [artery.mail.heading(email.subject)]
+    for line in email.lines { parts.push(artery.mail.paragraph(line)) }
+    if !url.is_empty() { parts.push(artery.mail.button(email.button, url)) }
+    parts.push(artery.mail.note(if !email.note.is_empty() {
+        email.note.clone()
+    } else if required {
+        "You get this because it is about the safety of your account."
+    } else {
+        "You can choose what you get by e-mail in the app, under Notifications."
+    }))
+    let message = artery.mail.layout(email.subject, parts).sent_to(to)
+    message.kind = "notify.$name"
+    message.link = url.clone()
+    message
+}
+
+fn mailed(id: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    let _ = sql"UPDATE artery_notifications SET mailed_ms = $now WHERE id = $id".exec()?
+}
+
+/// Where the app is reached, such as `https://example.com`, for the links of e-mails. The
+/// server writes it at start (`watch` does); it is kept in the database because a worker
+/// does not otherwise know it.
+pub fn use_origin(origin: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO artery_notification_site (id, origin) VALUES (1, $origin) ON CONFLICT (id) DO UPDATE SET origin = excluded.origin".exec()?
+}

@@ -23,6 +23,8 @@ OUTPUT = ROOT / "packages" / "artery-cli" / "template.blood"
 INERTIA = ROOT / "tools" / "starter-inertia"
 INERTIA_OUTPUT = ROOT / "packages" / "artery-cli" / "inertia_template.blood"
 FRAMEWORKS = ("react", "vue", "svelte")
+NOTIFY = ROOT / "tools" / "starter-notify"
+NOTIFY_OUTPUT = ROOT / "packages" / "artery-cli" / "notify_template.blood"
 # What an app with pages does not have: they are pages of the app instead.
 INERTIA_REMOVED = ["public/index.html", "public/login/index.html", "account-pages/login/index.html", "account-pages/providers.js"]
 # The one place the released version is written; the bundle is what a release is named after.
@@ -154,6 +156,14 @@ def files(folder=STARTER):
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise Stale(f"{relative} is not text, and `artery new` can only write text") from None
+        if relative.name == "support_tests.blood":
+            # An app runs its tests from its own root; only this repository does not.
+            text = changed(
+                text,
+                relative.name,
+                'if (try std.sys.Fs.stat("messages")).is_ok() { "messages" } else { "examples/starter/messages" }',
+                '"messages"',
+            )
         yield relative.as_posix(), text
 
 
@@ -214,19 +224,19 @@ def inertia_changes(starter):
 
     change(
         "server.blood",
-        ("policy().dev(config.dev)) }", "policy().dev(config.dev), front(config.vite)) }"),
+        ("config.words, config.dev.is_some()) }", "config.words, config.dev.is_some(), front(config.vite)) }"),
         (
-            "web: artery.web.Web): artery.server.Site",
-            "web: artery.web.Web, pages: artery.inertia.Front): artery.server.Site",
+            "developing: bool): artery.server.Site",
+            "developing: bool, pages: artery.inertia.Front): artery.server.Site",
         ),
-        ("web.after(request, response)", "web.after(request, dress(pages, more, request, move response))"),
+        ("web.after(request, response)", "web.after(request, dress(pages, more, words, request, move response))"),
     )
     change(
         "settings.blood",
         (
-            "    dev: Option<str> = .None\n}",
+            "    dev: Option<str> = .None\n",
             "    dev: Option<str> = .None\n    /// VITE_URL, set by `artery dev`: where the pages are served from then.\n"
-            "    vite: Option<str> = .None\n}",
+            "    vite: Option<str> = .None\n",
         ),
         (
             '        dev: std.sys.Env.var("ARTERY_DEV")\n',
@@ -247,14 +257,9 @@ def inertia_changes(starter):
     change(
         "support_tests.blood",
         (
-            "{ response.status(500) } else { response }",
-            '{ response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }',
+            "{ response.status(500) } else { artery.i18n.answered(request, move response) }",
+            '{ response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, words, request, artery.i18n.answered(request, move response)) }',
         ),
-    )
-    made["public/style.css"] = starter["public/style.css"] + (
-        "textarea { font: inherit; padding: .5rem .75rem; }\n"
-        "nav button { padding: .1rem .5rem; }\n"
-        ".error { color: light-dark(#b3001b, #ff6b7d); margin: 0; }\n"
     )
     made[".gitignore"] = starter[".gitignore"] + "node_modules/\npublic/build/\n"
     made[".dockerignore"] = "node_modules\npublic/build\n.blood\n.env\n*.db*\n"
@@ -273,7 +278,8 @@ once, without a build. An action shows a page with one line:
 artery.inertia.render("Notes/Index", NotesPage { notes: Note.newest(50)? })
 ```
 
-`artery make:page Notes/Show` writes a page, and `artery make:types` writes `pages/types.ts`
+`artery make:crud Post title:str body:text` writes a list with search, a form and a page to read
+one. `artery make:page Notes/Show` writes a page, and `artery make:types` writes `pages/types.ts`
 from the props' structs (`artery dev` keeps it up to date). `artery build` builds the pages into
 `public/build` and the program; the app then needs no Node.
 """
@@ -333,6 +339,8 @@ export interface EmptyPage {}
 export interface Shared {
   user: string | null
   account: boolean
+  locale: string
+  words: Record<string, string>
 }
 
 export interface Note {
@@ -408,12 +416,27 @@ def generate():
     return "\n".join(out)
 
 
+def generate_notify():
+    out = [
+        "namespace artery.cli",
+        "",
+        "// Written by tools/sync-starter.py from tools/starter-notify. Do not edit: change those.",
+        "",
+    ]
+    common = dict(files(NOTIFY / "common"))
+    for name, path in (("notify_listen", "listen.blood"), ("notify_listen_postgres", "listen_postgres.blood"), ("notify_setup", "setup.blood"), ("notify_script", "notifications.ts"), ("notify_style", "bell.css")):
+        out += ["fn %s() -> str {" % name, "    " + raw(common[path]), "}", ""]
+    for framework, path in (("react", "Bell.tsx"), ("vue", "Bell.vue"), ("svelte", "Bell.svelte")):
+        out += ["fn notify_bell_%s() -> str {" % framework, "    " + raw(dict(files(NOTIFY / framework))[path]), "}", ""]
+    return "\n".join(out)
+
+
 def main(arguments):
     if arguments not in ([], ["--check"]):
         print("usage: sync-starter.py [--check]", file=sys.stderr)
         return 2
     try:
-        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia())]
+        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify())]
     except (Stale, OSError, KeyError) as problem:
         print(f"sync-starter: {problem}", file=sys.stderr)
         return 1

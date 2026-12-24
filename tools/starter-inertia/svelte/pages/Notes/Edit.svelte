@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '../i18n'
   import { useForm } from '@inertiajs/svelte'
   import { untrack } from 'svelte'
   import Layout from '../Layout.svelte'
@@ -14,11 +15,11 @@
   }
 </script>
 
-<Layout title="Change a note">
+<Layout title={t('pages.notes.change')}>
   <form onsubmit={change}>
-    <label>Title <input bind:value={form.title} /></label>
+    <label>{t('pages.field.title')} <input bind:value={form.title} /></label>
     {#if form.errors.title}<p class="error">{form.errors.title}</p>{/if}
-    <label>Body <textarea bind:value={form.body}></textarea></label>
-    <button disabled={form.processing}>Save</button>
+    <label>{t('pages.field.body')} <textarea bind:value={form.body}></textarea></label>
+    <button disabled={form.processing}>{t('pages.notes.save')}</button>
   </form>
 </Layout>

@@ -34,9 +34,10 @@ fn bucket(e: Env) -> artery.media.s3.Config {
     artery.media.s3.Config.minio(e.s3, e.bucket, keys)
 }
 
-/// `media` serves; `media sweep [seconds]` finds and removes what crashes left, leaving alone
-/// what is younger than that (an hour).
-pub fn main() -> u8 fails { sql.Error, std.sys.IoError, artery.server.CrewError } {
+/// `media` serves and resizes; `media sweep [seconds]` finds and removes what crashes left,
+/// leaving alone what is younger than that (an hour); `media remake` makes every size again,
+/// after `conversions` changed.
+pub fn main() -> u8 fails { sql.Error, std.sys.IoError, artery.queue.sql.RunError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let e = env()
         if e.s3.is_empty() {
@@ -53,9 +54,11 @@ pub fn main() -> u8 fails { sql.Error, std.sys.IoError, artery.server.CrewError 
             }
         }
         if !ready(e)? { return 1 }
-        if std.sys.Env.arg(0) == .Some("sweep") { return sweep(e)? }
-        let options = artery.server.Options { max_body: 6_000_000 }
-        artery.server.serve_many(e.port, options, artery.server.Crew { threads: 4 }, { port => std.sys.Stdio.eprintln("media on $port") }, { seat => work(seat, e) })?
+        let command = std.sys.Env.arg(0) ?? ""
+        if command == "sweep" || command == "remake" { return tend(e, command)? }
+        // One picture at a time: a large one takes a few hundred megabytes while it is resized.
+        let jobs = artery.queue.sql.Config { threads: 1 }
+        artery.queue.sql.run_beside(move jobs, { seat => resize(seat, e) }, { over => listen(e, over) })?
         0
     }
 }
@@ -77,13 +80,32 @@ fn ready(e: Env) -> bool needs { std.sys.Host } fails { sql.Error } {
 fn migrate(e: Env) needs { std.sys.Host } fails { sql.Error } {
     if e.database_url.is_empty() {
         provide { sql.sqlite.Open(e.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
-            let _ = sql.migrate(artery.media.sql.migrations(1, .Sqlite))?
+            let _ = sql.migrate(tables(.Sqlite))?
         }
     } else {
         let pool = sql.pg.Pool.open_url(e.database_url)?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } { let _ = sql.migrate(artery.media.sql.migrations(1, .Postgres))? }
+        provide { sql.pg.Pooled(pool) } { let _ = sql.migrate(tables(.Postgres))? }
     }
+}
+
+/// The files, then the jobs.
+fn tables(dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let all = artery.media.sql.migrations(1, dialect)
+    // From 2: `artery.media.sql.MIGRATION_COUNT` is 1.
+    for more in artery.queue.sql.migrations(2, dialect) { all.push(more.clone()) }
+    all
+}
+
+/// The server, until the workers say to stop.
+fn listen(e: Env, over: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    let options = artery.server.Options { max_body: 31_000_000 }
+    let served: Option<()> = try artery.server.serve_many_until(
+        e.port, options, artery.server.Crew { threads: 4 }, { port => std.sys.Stdio.eprintln("media on $port") },
+        { seat => work(seat, e) }, { => over.load(.Acquire) },
+    )
+    if served.is_none() { std.sys.Stdio.eprintln("media: the server could not start on ${e.port}") }
 }
 
 /// A thread of the server, with a database connection of its own.
@@ -116,7 +138,7 @@ fn serving(seat: artery.server.Seat, e: Env)
     }
 }
 
-/// The only place that knows which disk it is.
+/// The only places that know which disk it is are this and the two like it below.
 fn serve(seat: artery.server.Seat, e: Env)
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     if e.s3.is_empty() {
@@ -141,28 +163,72 @@ fn answer_with(seat: artery.server.Seat, files: Option<artery.media.folder.Confi
     }
 }
 
-fn sweep(e: Env) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Env } fails { sql.Error } {
+/// A thread of the workers.
+fn resize(seat: artery.queue.sql.Seat, e: Env)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    // A database that does not open leaves the function, which is then called again.
+    let ended: Result<(), sql.Error> = try resizing(seat, e)
+    if ended is .Err(why) { std.sys.Stdio.eprintln("media: a worker has no database: ${why}") }
+}
+
+fn resizing(seat: artery.queue.sql.Seat, e: Env)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } fails { sql.Error } {
     if e.database_url.is_empty() {
-        provide { sql.sqlite.Open(e.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { sweep_disk(e) }
+        let options = sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }
+        provide { sql.sqlite.Open(e.database, options) } { attend(seat, e) }
     } else {
         let pool = sql.pg.Pool.open_url(e.database_url)?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } { sweep_disk(e) }
+        provide { sql.pg.Pooled(pool) } { attend(seat, e) }
     }
 }
 
-fn sweep_disk(e: Env) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+fn attend(seat: artery.queue.sql.Seat, e: Env)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     if e.s3.is_empty() {
-        provide { artery.media.folder.FolderDisk(folder(e)) } { report() }
+        provide { artery.media.folder.FolderDisk(folder(e)) } { take_jobs(seat) }
     } else {
         let config = bucket(e)
-        provide { http.DnsLookup, http.ClientFetch(config.client()), artery.media.s3.S3Disk(bucket(e)) } { report() }
+        provide { http.DnsLookup, http.ClientFetch(config.client()), artery.media.s3.S3Disk(bucket(e)) } { take_jobs(seat) }
     }
 }
 
-fn report() -> u8 needs { artery.media.Disk, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } {
+fn take_jobs(seat: artery.queue.sql.Seat)
+    needs { artery.media.Disk, sql.Db, std.sys.Clock, std.sys.Random } {
     provide { artery.diagnostics.Events.Silent, artery.media.sql.SqlRecords } {
-        provide { artery.media.MediaLive(settings()) } { swept() }
+        provide { artery.media.MediaLive(settings()) } { seat.work({ mut claim => handle(mut claim) }) }
+    }
+}
+
+fn handle(mut claim: artery.queue.Claim) needs { artery.media.Media, artery.diagnostics.Events } {
+    claim.on({ job => try artery.media.images.run(job) })
+}
+
+/// `sweep` and `remake`.
+fn tend(e: Env, command: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Env } fails { sql.Error } {
+    if e.database_url.is_empty() {
+        provide { sql.sqlite.Open(e.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { tend_disk(e, command) }
+    } else {
+        let pool = sql.pg.Pool.open_url(e.database_url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { tend_disk(e, command) }
+    }
+}
+
+fn tend_disk(e: Env, command: str) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    if e.s3.is_empty() {
+        provide { artery.media.folder.FolderDisk(folder(e)) } { report(command) }
+    } else {
+        let config = bucket(e)
+        provide { http.DnsLookup, http.ClientFetch(config.client()), artery.media.s3.S3Disk(bucket(e)) } { report(command) }
+    }
+}
+
+fn report(command: str) -> u8 needs { artery.media.Disk, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } {
+    provide { artery.diagnostics.Events.Silent, artery.media.sql.SqlRecords } {
+        provide { artery.media.MediaLive(settings()) } {
+            if command == "remake" { remade() } else { swept() }
+        }
     }
 }
 
@@ -178,8 +244,19 @@ fn swept() -> u8 needs { artery.media.Media, std.sys.Stdio, std.sys.Env } {
     }
 }
 
+fn remade() -> u8 needs { artery.media.Media, artery.diagnostics.Events, std.sys.Stdio } {
+    let done: Result<artery.media.images.Remade, artery.Failure> = try artery.media.images.remake_all()
+    match move done {
+        .Ok(found) => {
+            std.sys.Stdio.eprintln(std.json.encode(found))
+            if found.failed.is_empty() { 0 } else { 1 }
+        }
+        .Err(_) => 1
+    }
+}
+
 layer Site(files: Option<artery.media.folder.Config>): artery.server.Site
-    needs { Photos, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs } {
+    needs { Photos, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs, sql.Db } {
     let table: artery.http.RouteTable = routes()
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {

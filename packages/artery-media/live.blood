@@ -24,7 +24,7 @@ pub layer MediaLive(settings: MediaSettings): Media needs { Disk, MediaRecords, 
     }
     fn read(id: str) -> Vec<u8> fails { artery.Failure } { read_file(id)? }
     fn temporary_url(id: str, seconds: u64) -> str fails { artery.Failure } { address_for(id, seconds)? }
-    fn delete(id: str) -> bool fails { artery.Failure } { delete_file(id)? }
+    fn delete(id: str) -> bool fails { artery.Failure } { delete_file(settings, id)? }
     fn delete_owner(owner_type: str, owner_id: u64) -> u64 fails { artery.Failure } { delete_all(owner_type, owner_id)? }
     fn sign_upload(owner_type: str, owner_id: u64, collection: str, file_name: str, content_type: str, size: u64) -> UploadTicket
         fails { artery.Failure }
@@ -34,7 +34,10 @@ pub layer MediaLive(settings: MediaSettings): Media needs { Disk, MediaRecords, 
     fn confirm(owner_type: str, owner_id: u64, id: str) -> Stored fails { artery.Failure } {
         confirm_upload(settings, owner_type, owner_id, id)?
     }
-    fn sweep(options: Sweep) -> Swept fails { artery.Failure } { sweep_all(options)? }
+    fn sweep(options: Sweep) -> Swept fails { artery.Failure } { sweep_all(settings, options)? }
+    fn wanted_sizes(id: str) -> Option<Wanted> fails { artery.Failure } { wanted_of(settings, id)? }
+    fn keep_size(id: str, size: NewSize) -> bool fails { artery.Failure } { keep_one(settings, id, size)? }
+    fn pictures(after: str, limit: u64) -> Pictures fails { artery.Failure } { pictures_after(settings, after, limit)? }
 }
 
 // ---- failures ----
@@ -77,6 +80,7 @@ priv fn reason_of(why: Refused) -> str {
         .TooLarge => "file_too_large"
         .Type => "mime_not_allowed"
         .Content => "content_type_mismatch"
+        .Damaged => "damaged"
     }
 }
 
@@ -129,6 +133,20 @@ priv fn view(settings: MediaSettings, row: MediaRow) -> Stored
     }
 }
 
+/// `view`, with the sizes that are ready.
+priv fn view_all(settings: MediaSettings, row: MediaRow) -> Stored
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let out = view(settings, row)?
+    for preset in presets_of(settings, row.collection) {
+        for size in noted(try MediaRecords.ready(row.owner_type, row.owner_id, size_slot(row.id, preset.name)))? {
+            let (width, height) = measures(size.name)
+            out.sizes.push(SizeLink { name: preset.name.clone(), link: view(settings, size.copy_of())?.link, width, height })
+        }
+    }
+    out
+}
+
 priv fn ready_row(id: str) -> MediaRow needs { MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
     let .Some(row) = noted(try MediaRecords.row(id))? else { fail missing() }
     if row.state != .Ready { fail missing() }
@@ -140,14 +158,14 @@ priv fn find_ready(settings: MediaSettings, id: str) -> Option<Stored>
 {
     let .Some(row) = noted(try MediaRecords.row(id))? else { return .None }
     if row.state != .Ready { return .None }
-    .Some(view(settings, row)?)
+    .Some(view_all(settings, row)?)
 }
 
 priv fn all_of(settings: MediaSettings, owner_type: str, owner_id: u64, collection: str) -> Vec<Stored>
     needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
 {
     let out: Vec<Stored> = []
-    for row in noted(try MediaRecords.ready(owner_type, owner_id, collection))? { out.push(view(settings, row)?) }
+    for row in noted(try MediaRecords.ready(owner_type, owner_id, collection))? { out.push(view_all(settings, row)?) }
     out
 }
 
@@ -156,7 +174,7 @@ priv fn latest_of(settings: MediaSettings, owner_type: str, owner_id: u64, colle
 {
     let rows = noted(try MediaRecords.ready(owner_type, owner_id, collection))?
     if rows.is_empty() { return .None }
-    .Some(view(settings, rows[rows.len() - 1])?)
+    .Some(view_all(settings, rows[rows.len() - 1])?)
 }
 
 priv fn read_file(id: str) -> Vec<u8> needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
@@ -187,6 +205,11 @@ priv fn attach_file(settings: MediaSettings, owner_type: str, owner_id: u64, col
             fail refused(why)
         }
     }
+    let data = file.data.clone()
+    if !rule.keep_metadata && strip_metadata(mime, mut data) == .Damaged {
+        rejected(owner_type, collection, size, .Damaged)
+        fail refused(.Damaged)
+    }
     let id = noted(try MediaRecords.new_id())?
     let row = MediaRow {
         id: id.clone(), owner_type: owner_type.clone(), owner_id, collection: collection.clone()
@@ -195,7 +218,7 @@ priv fn attach_file(settings: MediaSettings, owner_type: str, owner_id: u64, col
         staging: "", state: .Pending, created_ms: MediaRecords.now_ms(), hold_ms: 0
     }
     noted(try MediaRecords.add(row.copy_of()))?
-    let written: Result<(), DiskError> = try Disk.put(row.key, file.data, content_type_of_key(row.key))
+    let written: Result<(), DiskError> = try Disk.put(row.key, data, content_type_of_key(row.key))
     if written is .Err(_) {
         // Nobody knows whether it was written, or still will be: the row stays, so that
         // `sweep` looks again later.
@@ -215,7 +238,7 @@ priv fn finish(settings: MediaSettings, row: MediaRow) -> Stored
         match noted(try MediaRecords.activate(row.id))? {
             .Done { replaced } => {
                 artery.diagnostics.emit("media", "attached", .None) { => row_fields(row) }
-                for old in replaced { drop_row(old) }
+                for old in replaced { drop_with_sizes(settings, old) }
                 return view(settings, MediaRow { state: .Ready, ..row.copy_of() })?
             }
             .Gone => {
@@ -259,16 +282,39 @@ priv fn drop_row(row: MediaRow) needs { Disk, MediaRecords, artery.diagnostics.E
     }
 }
 
-priv fn delete_file(id: str) -> bool needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
+priv fn delete_file(settings: MediaSettings, id: str) -> bool needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
     let .Some(row) = noted(try MediaRecords.release(id))? else { return false }
-    drop_row(row)
+    drop_with_sizes(settings, row)
     true
+}
+
+/// A released row, and the sizes made of it. What is missed here (a size the collection no
+/// longer asks for, one being written) `sweep` finds, as its picture is gone.
+priv fn drop_with_sizes(settings: MediaSettings, row: MediaRow) needs { Disk, MediaRecords, artery.diagnostics.Events } {
+    for preset in presets_of(settings, row.collection) {
+        let found: Result<Vec<MediaRow>, RecordError> = try MediaRecords.ready(row.owner_type, row.owner_id, size_slot(row.id, preset.name))
+        if found is .Ok(sizes) {
+            for size in sizes { drop_released(size.id) }
+        }
+    }
+    drop_row(row)
+}
+
+priv fn drop_released(id: str) needs { Disk, MediaRecords, artery.diagnostics.Events } {
+    let released: Result<Option<MediaRow>, RecordError> = try MediaRecords.release(id)
+    if released is .Ok(found) {
+        if found is .Some(row) { drop_row(row) }
+    }
 }
 
 priv fn delete_all(owner_type: str, owner_id: u64) -> u64 needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
     let rows = noted(try MediaRecords.release_owner(owner_type, owner_id))?
-    for row in rows { drop_row(row) }
-    rows.len()
+    let files: u64 = 0
+    for row in rows {
+        if size_of_row(row.collection).is_none() { files += 1 }
+        drop_row(row)
+    }
+    files
 }
 
 // ---- uploads straight from the browser ----
@@ -352,6 +398,7 @@ priv fn inspect(rule: MediaCollection, row: MediaRow, sent: u64) -> Option<Refus
     needs { Disk, artery.diagnostics.Events } fails { artery.Failure }
 {
     if sent != row.size { return .Some(.Content) }
+    if !rule.keep_metadata && is_picture(row.mime_type) { return write_clean(rule, row)? }
     stored(try Disk.copy(row.staging, row.key))?
     let .Some(found) = stored(try Disk.head(row.key))? else { fail broken("a copy did not appear") }
     if found.size != row.size { return .Some(.Content) }
@@ -363,9 +410,161 @@ priv fn inspect(rule: MediaCollection, row: MediaRow, sent: u64) -> Option<Refus
     }
 }
 
+/// A picture is read, cleaned and written, not copied: the browser cannot change what was
+/// read, and the metadata is never in the place it is served from.
+priv fn write_clean(rule: MediaCollection, row: MediaRow) -> Option<Refused>
+    needs { Disk, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let got: Result<Vec<u8>, DiskError> = try Disk.get(row.staging, row.size)
+    // Bigger than it was a moment ago.
+    if got is .Err(.TooLarge) { return .Some(.Content) }
+    let data = stored(move got)?
+    if data.len() != row.size { return .Some(.Content) }
+    let head = data.view_of()[0..std.num.min<u64>(data.len(), SIGNATURE_HEAD_BYTES)]
+    let checked: Result<str, Refused> = try check_file(rule, row.name, row.mime_type, data.len(), head)
+    match checked {
+        .Ok(mime) => if mime != row.mime_type { return .Some(.Content) }
+        .Err(why) => return .Some(why)
+    }
+    if strip_metadata(row.mime_type, mut data) == .Damaged { return .Some(.Damaged) }
+    stored(try Disk.put(row.key, data, content_type_of_key(row.key)))?
+    .None
+}
+
+// ---- sizes of pictures ----
+//
+// A size is a file like any other, of the same owner, so it goes with its owner and a crash
+// leaves it to `sweep`. Its "collection" is `<id of the picture>:<size>`, a name no collection
+// of an app can have, and `single`: there is one ready file of each size.
+
+priv fn size_slot(id: str, size: str) -> str { "$id:$size" }
+
+/// The picture and the size name of a size's row.
+priv fn size_of_row(collection: str) -> Option<(str, str)> {
+    let .Some(at) = (try collection.find(":")).ok() else { return .None }
+    .Some((collection[0..at].clone(), collection[at + 1..collection.len()].clone()))
+}
+
+/// A size's row is named `320x240`.
+priv fn measures(name: str) -> (u64, u64) {
+    let parts = name.split("x")
+    if parts.len() != 2 { return (0, 0) }
+    (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)
+}
+
+priv fn presets_of(settings: MediaSettings, collection: str) -> Vec<ConversionPreset> {
+    let out: Vec<ConversionPreset> = []
+    for rule in settings.collections {
+        if rule.name != collection { continue }
+        for preset in rule.conversions {
+            out.push(ConversionPreset { name: sanitize_conversion_name(preset.name), fit: preset.fit.clone(), format: preset.format.clone(), ..preset.clone() })
+        }
+    }
+    out
+}
+
+priv fn is_picture(mime: str) -> bool {
+    mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" || mime == "image/gif"
+}
+
+priv fn wanted_of(settings: MediaSettings, id: str) -> Option<Wanted>
+    needs { MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let .Some(row) = noted(try MediaRecords.row(id))? else { return .None }
+    if row.state != .Ready || !is_picture(row.mime_type) || size_of_row(row.collection).is_some() { return .None }
+    let sizes = presets_of(settings, row.collection)
+    let made: Vec<str> = []
+    for preset in sizes {
+        let found = noted(try MediaRecords.ready(row.owner_type, row.owner_id, size_slot(id, preset.name)))?
+        if !found.is_empty() { made.push(preset.name.clone()) }
+    }
+    .Some(Wanted { mime_type: row.mime_type.clone(), sizes, made })
+}
+
+priv fn keep_one(settings: MediaSettings, id: str, size: NewSize) -> bool
+    needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let .Some(picture) = noted(try MediaRecords.row(id))? else { return false }
+    if picture.state != .Ready || size_of_row(picture.collection).is_some() { return false }
+    let known = for preset in presets_of(settings, picture.collection) {
+        if preset.name == size.name { break true }
+    } else { false }
+    if !known || !is_picture(size.mime_type) { fail broken("a size the collection does not ask for") }
+    let own = noted(try MediaRecords.new_id())?
+    let row = MediaRow {
+        id: own.clone(), owner_type: picture.owner_type.clone(), owner_id: picture.owner_id
+        collection: size_slot(id, size.name), name: "${size.width}x${size.height}", mime_type: size.mime_type.clone()
+        size: size.data.len(), public: picture.public, single: true
+        key: object_key(picture.public, picture.owner_type, picture.owner_id, picture.collection, own, size.mime_type)
+        staging: "", state: .Pending, created_ms: MediaRecords.now_ms(), hold_ms: 0
+    }
+    noted(try MediaRecords.add(row.copy_of()))?
+    let written: Result<(), DiskError> = try Disk.put(row.key, size.data, content_type_of_key(row.key))
+    if written is .Err(_) {
+        let released: Result<Option<MediaRow>, RecordError> = try MediaRecords.release(row.id)
+        let _ = released.is_ok()
+        let _ = erase(row)
+        stored(move written)?
+    }
+    for _ in 0..100 {
+        match noted(try MediaRecords.activate(row.id))? {
+            .Done { replaced } => {
+                for old in replaced { drop_row(old) }
+                // The picture may have been deleted while this was written. Looked at only now,
+                // when the delete would see this size or this sees the delete.
+                let still = noted(try MediaRecords.row(id))?
+                if still is .Some(found) {
+                    if found.state == .Ready { return true }
+                }
+                drop_released(row.id)
+                return false
+            }
+            .Gone => {
+                discard(row)
+                return false
+            }
+            .Busy => {}
+        }
+    }
+    discard(row)
+    fail artery.Failure.Conflict { message: "this size is being made by many at once" }
+}
+
+priv fn pictures_after(settings: MediaSettings, after: str, limit: u64) -> Pictures
+    needs { MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let rows = noted(try MediaRecords.page(after, limit))?
+    let out = Pictures { ids: [], next: "" }
+    for row in rows {
+        if row.state == .Ready && is_picture(row.mime_type) && !presets_of(settings, row.collection).is_empty() {
+            out.ids.push(row.id.clone())
+        }
+    }
+    if rows.len() == limit && limit > 0 { out.next = rows[rows.len() - 1].id.clone() }
+    out
+}
+
+/// Whether a size is of no use: its picture is gone, or its collection, still declared, no
+/// longer asks for it.
+priv fn is_leftover(settings: MediaSettings, row: MediaRow) -> bool
+    needs { MediaRecords, artery.diagnostics.Events } fails { artery.Failure }
+{
+    let .Some((id, name)) = size_of_row(row.collection) else { return false }
+    let .Some(picture) = noted(try MediaRecords.row(id))? else { return true }
+    if picture.state != .Ready { return true }
+    let declared = for rule in settings.collections {
+        if rule.name == picture.collection { break true }
+    } else { false }
+    if !declared { return false }
+    for preset in presets_of(settings, picture.collection) {
+        if preset.name == name { return false }
+    }
+    true
+}
+
 // ---- sweeping ----
 
-priv fn sweep_all(options: Sweep) -> Swept needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
+priv fn sweep_all(settings: MediaSettings, options: Sweep) -> Swept needs { Disk, MediaRecords, artery.diagnostics.Events } fails { artery.Failure } {
     let out = Swept { unfinished: 0, finished: 0, unrecorded: [], missing: [], failed: 0 }
     let now = MediaRecords.now_ms()
     let age = options.older_than_seconds * 1000
@@ -376,6 +575,11 @@ priv fn sweep_all(options: Sweep) -> Swept needs { Disk, MediaRecords, artery.di
         let count = rows.len()
         for row in rows {
             after = row.id.clone()
+            if row.state == .Ready && is_leftover(settings, row)? {
+                drop_released(row.id)
+                out.finished += 1
+                continue
+            }
             sweep_row(row, cutoff, mut out)?
         }
         if count < 200 { break }

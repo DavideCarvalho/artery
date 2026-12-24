@@ -1,0 +1,148 @@
+namespace artery.redis
+
+/// Why a command has no answer.
+@derive(Eq, Show)
+pub enum Problem {
+    /// What was given is not a Redis address.
+    Address
+    /// Redis was not reached. The command was not sent.
+    Down(str)
+    /// It was sent and no answer came: it may have run, or may still run.
+    Unsure(str)
+    /// Redis answered with an error, such as `OOM` or `LOADING`.
+    Refused(str)
+}
+
+/// A connection that has been quiet for this long is asked for a sign of life before it is
+/// trusted with a command that must not be sent twice.
+const QUIET_NS: u64 = 1_000_000_000
+
+/// One connection to Redis, opened when first used and again whenever it breaks. For one
+/// thread: it answers one command at a time. Close it when you are done.
+pub linear struct Link {
+    priv settings: Settings
+    priv client: Option<redis.Client>
+    priv down_until: u64
+    priv used_at: u64
+}
+
+pub fn Link.new(settings: Settings) -> Link {
+    Link { settings: settings.again(), client: .None, down_until: 0, used_at: 0 }
+}
+
+pub fn Link.close(move link: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { settings: _, client, down_until: _, used_at: _ } = move link
+    if move client is .Some(open) { open.close() }
+}
+
+fn Link.keep(mut link: Link, move client: redis.Client) needs { std.sys.Net, std.sys.Poll } {
+    if move std.mem.replace(mut link.client, .Some(move client)) is .Some(before) { before.close() }
+}
+
+fn Link.drop_client(mut link: Link) needs { std.sys.Net, std.sys.Poll } {
+    if move std.mem.take(mut link.client) is .Some(open) { open.close() }
+}
+
+/// What went wrong, without anything that was sent: an error of Redis may quote the
+/// arguments, and those of the greeting hold the password.
+fn said(error: redis.Error) -> str {
+    match error {
+        .Server(server) => server.code().clone()
+        .Timeout(_) => "timed out"
+        .Auth(_) => "the password was refused"
+        .Tls(_) => "TLS failed"
+        .Io(_) => "the connection failed"
+        .Protocol(_) => "the connection ended"
+        _ => "the client refused the command"
+    }
+}
+
+fn Link.open(mut link: Link) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Problem } {
+    let made: Result<redis.Client, redis.Error> = try redis.Client.connect(link.settings.config)
+    match move made {
+        .Ok(client) => link.keep(move client)
+        .Err(error) => {
+            link.pause()
+            fail Problem.Down(said(error))
+        }
+    }
+}
+
+fn Link.pause(mut link: Link) needs { std.sys.Clock } {
+    link.down_until = std.sys.Clock.now() + link.settings.cooldown_ms * 1_000_000
+}
+
+/// Send what is on the open connection. A connection that failed is closed.
+fn Link.exchange(mut link: Link, args: [str]) -> redis.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let taken = std.mem.take(mut link.client)
+    let .Some(client) = move taken else { fail redis.Error.Closed }
+    let answer: Result<redis.Value, redis.Error> = try client.cmd_strs(args)
+    // A server that was demoted by a failover keeps its connections: leave it.
+    let demoted = match answer {
+        .Err(.Server(server)) => server.code() == "READONLY"
+        _ => false
+    }
+    if client.is_closed() || demoted {
+        client.close()
+    } else {
+        link.keep(move client)
+    }
+    link.used_at = std.sys.Clock.now()
+    match move answer {
+        .Ok(value) => value
+        .Err(error) => fail error.clone()
+    }
+}
+
+/// Send one command and answer its reply.
+///
+/// `again` says that sending it twice leaves Redis as sending it once does, and answers the
+/// same: a read, or a write made so. Only such a command is sent again, once, on a new
+/// connection, when the old one broke. Any other fails `Unsure`.
+pub fn Link.call(mut link: Link, again: bool, args: [str]) -> redis.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Problem } {
+    let now = std.sys.Clock.now()
+    if link.down_until > now { fail Problem.Down("it did not answer a moment ago") }
+    if link.client.is_some() && now - link.used_at > QUIET_NS {
+        let alive: Result<redis.Value, redis.Error> = try link.exchange(["PING"])
+        if alive is .Err(error) {
+            link.drop_client()
+            // It hangs: trying again now would make this request wait twice.
+            if error is .Timeout(_) {
+                link.pause()
+                fail Problem.Down("timed out")
+            }
+        }
+    }
+    let tries: u64 = 0
+    loop {
+        if link.client.is_none() { link.open()? }
+        tries += 1
+        let answer: Result<redis.Value, redis.Error> = try link.exchange(args)
+        match move answer {
+            .Ok(value) => return value
+            .Err(.Server(server)) => fail Problem.Refused(refusal(server))
+            .Err(.Timeout(_)) => {
+                link.pause()
+                fail Problem.Unsure("timed out")
+            }
+            .Err(error) => {
+                if !again || tries > 1 {
+                    link.pause()
+                    fail Problem.Unsure(said(error))
+                }
+            }
+        }
+    }
+}
+
+fn refusal(server: redis.ServerError) -> str {
+    let text: str = server.message().clone()
+    let code: str = server.code().clone()
+    // "unknown command .., with args beginning with: .." quotes what was sent.
+    let cut: u64 = text.find("with args") ?? text.len()
+    let shown: str = text[0..std.num.min<u64>(cut, 120)].clone()
+    "$code $shown"
+}

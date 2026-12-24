@@ -2,7 +2,7 @@ namespace starter
 
 /// What a thread of the server does with its database connection. `database.blood` calls it.
 fn serve(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
-    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { sql.Db, artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     provide { artery.diagnostics.Events.Silent, artery.server.Outlet.At(seat) } {
         provide { artery.app.App.Over(app) } {
             // E-mails go in the queue: see jobs/send_email.blood.
@@ -10,14 +10,14 @@ fn serve(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.S
                 // `Full` asks for a second factor of whoever turned one on. Keep it even with
                 // AUTH_KEY unset.
                 provide { artery.login.Login.Full(accounts(config), security_config(config), hashing), http.DnsLookup, http.ClientFetch(fetching(config)) } {
-                    provide { Site(telescope(config), account_on(config), config.oauth.again(), policy().dev(config.dev)) } { seat.attend() }
+                    provide { Site(telescope(config), account_on(config), config.oauth.again(), policy().dev(config.dev), config.words, config.dev.is_some()) } { seat.attend_live() }
                 }
             }
         }
     }
 }
 
-layer Site(dashboard: artery.telescope.ui.Config, more: bool, providers: artery.login.oauth.OAuth, web: artery.web.Web): artery.server.Site
+layer Site(dashboard: artery.telescope.ui.Config, more: bool, providers: artery.login.oauth.OAuth, web: artery.web.Web, words: artery.i18n.Catalog, developing: bool): artery.server.Site
     needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.LoginStore, http.Client, std.sys.Random, artery.mail.Outbox, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let docs: artery.Docs = documentation()
     let table: artery.http.RouteTable = routes(documentation())
@@ -33,24 +33,41 @@ layer Site(dashboard: artery.telescope.ui.Config, more: bool, providers: artery.
         artery.telescope.ui.watch_jobs(request, context.trace_id, dashboard, { action => artery.queue.sql.board(action) }) { =>
             if web.before(request) is .Some(refused) { return refused }
             let page: Option<artery.http.HttpResponse> = if more { account.answer(request) } else { .None }
-            let response = page ?? public.answer(request) ?? (if more && account_route(request.pathname()) {
-                account_respond(extra, providers, request, context)
-            } else {
-                respond(table, docs, request, context)
-            })
+            let file: Option<artery.http.HttpResponse> = match move page {
+                .Some(found) => .Some(move found)
+                .None => public.answer(request)
+            }
+            let response = match move file {
+                .Some(found) => in_words(words, request, developing, move found)
+                .None => if more && account_route(request.pathname()) {
+                    account_respond(extra, providers, words, developing, request, context)
+                } else {
+                    respond(table, docs, words, developing, request, context)
+                }
+            }
             web.after(request, response)
         }
     }
 }
 
+/// A file of `public/` or `account-pages/`, in the reader's language: see language.blood.
+fn in_words(words: artery.i18n.Catalog, request: artery.http.HttpRequest, developing: bool, move file: artery.http.HttpResponse) -> artery.http.HttpResponse
+    needs { sql.Db, artery.login.Login, std.sys.Stdio } {
+    // Only a page has words: a script or a picture asks the database nothing.
+    if !(file.get_header("content-type") ?? "").starts_with("text/html") { return file }
+    provide { artery.i18n.Words.In(words, language_of(words, request), developing) } {
+        artery.i18n.page(move file, ["js."])
+    }
+}
+
 /// The routes of account.blood, when they are on.
-fn account_respond(table: artery.http.RouteTable, providers: artery.login.oauth.OAuth, request: artery.http.HttpRequest, context: artery.context.Context) -> artery.http.HttpResponse
+fn account_respond(table: artery.http.RouteTable, providers: artery.login.oauth.OAuth, words: artery.i18n.Catalog, developing: bool, request: artery.http.HttpRequest, context: artery.context.Context) -> artery.http.HttpResponse
     needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.LoginStore, http.Client, artery.mail.Outbox, artery.diagnostics.Events, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     provide { artery.context.Scope.With(context.clone()) } {
-        provide { artery.orm.Watched } {
+        provide { artery.orm.Watched, artery.i18n.Words.In(words, language_of(words, request), developing) } {
             let response = table.dispatch_with(request) { ctx => account_answer(providers.again(), ctx) }.into_response()
             if (try queue_mail()).is_err() { std.sys.Stdio.eprintln("an e-mail could not be queued, and is lost") }
-            response
+            artery.i18n.answered(request, move response)
         }
     }
 }
@@ -65,15 +82,15 @@ fn health() -> artery.http.HttpResponse needs { sql.Db } {
 }
 
 /// What the modules record in here belongs to this request.
-fn respond(table: artery.http.RouteTable, docs: artery.Docs, request: artery.http.HttpRequest, context: artery.context.Context) -> artery.http.HttpResponse
+fn respond(table: artery.http.RouteTable, docs: artery.Docs, words: artery.i18n.Catalog, developing: bool, request: artery.http.HttpRequest, context: artery.context.Context) -> artery.http.HttpResponse
     needs { sql.Db, artery.login.Login, artery.mail.Outbox, artery.diagnostics.Events, std.sys.Clock, std.sys.Stdio } {
     provide { artery.context.Scope.With(context.clone()) } {
         // Each query, shown in Telescope under its request.
-        provide { artery.orm.Watched } {
+        provide { artery.orm.Watched, artery.i18n.Words.In(words, language_of(words, request), developing) } {
             let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
             // E-mails go in the queue: see jobs/send_email.blood.
             if (try queue_mail()).is_err() { std.sys.Stdio.eprintln("an e-mail could not be queued, and is lost") }
-            response
+            artery.i18n.answered(request, move response)
         }
     }
 }

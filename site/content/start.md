@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
-cache, feature flags, durable workflows, media, a CMS, agents and more: 65 modules
+cache, feature flags, durable workflows, media, a CMS, agents and more: 72 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -54,7 +54,8 @@ artery make:crud Post title:str body:str published:bool
 artery make:job SendWelcome email:str
 ```
 
-The first writes the model, its table, a controller with five routes and a test. See
+The first writes the model, its table, a controller, a test and a list 20 to a page with `?q=` to
+search. In an app with pages it writes the screens too: list, form, and one to read. See
 [Command line](/docs/modules/cli/).
 
 ## Change a table
@@ -84,7 +85,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -117,7 +118,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.13.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.14.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -138,9 +139,9 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.13.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> **What 0.14.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite or PostgreSQL. The CMS, collaboration
-> and the central Telescope server still keep theirs in memory, and there are no Redis drivers.
+> and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
 > only tested against servers of our own, not the real services. The server has no TLS: put
 > [Caddy in front](/docs/modules/deploy/). Each module page lists what is left out. Expect breaking
@@ -200,6 +201,8 @@ their keys in `.env`.
 
 A `files` parameter takes uploads, checked for size before your code runs.
 [Media](/docs/modules/media/) keeps them, in a folder or in S3: `Media.attach("users", user.id, "avatar", files.photo)?`.
+[Thumbnails](/docs/modules/media-images/) makes smaller sizes in the background, and the place
+where a photo was taken is removed from it.
  `artery.server.Folder`
 serves a folder. [CORS and CSRF](/docs/modules/web/) says which other sites may read your
 answers, and stops them from acting as your visitors.
@@ -211,6 +214,30 @@ run by workers. One that fails is tried again; `kill -9` loses none.
 [Jobs in SQL](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
 the dashboard shows what failed, with a button to try again.
 
+## Tell somebody
+
+```sh
+artery make:notification CommentAdded post_id:i64 author:str
+```
+
+```blood
+let _ = artery.notify.sql.notify(post.owner_id, CommentAdded { post_id: post.id, author })?
+```
+
+It shows in the app without reloading, and goes by e-mail unless the person turned that off. The
+first one also adds the bell to an app with pages. See [Notifications](/docs/modules/notify-sql/).
+
+## Speak their language
+
+The words of the app are in `messages/en.json` and `messages/pt-BR.json`:
+
+```blood
+artery.i18n.t("notes.total", [artery.i18n.count(notes)])     // 3 notes, or 3 notas
+```
+
+The language is the one the person chose, or else their browser's. Rule errors and login e-mails
+follow it too. See [Translations](/docs/modules/i18n/).
+
 ## Share what is in memory
 
 [Shared state](/docs/modules/state/) keeps cache, request limits, locks and sessions in your
@@ -219,6 +246,9 @@ database, so they survive a restart and every server sees the same:
 ```blood
 artery.state.Limit.allow("comment:${user.id}", 3, 60)?     // a fourth in a minute answers 429
 ```
+
+With [Redis](/docs/modules/state-redis/) the controllers stay the same, and
+[real time](/docs/modules/broadcast-redis/) crosses servers.
 
 ## Test a route
 
@@ -273,7 +303,7 @@ Telescope, and they answer over REST, GraphQL and MCP with one set of permission
 transactions. It comes with the framework; add the database driver you want.
 `examples/blog` is a small API built with it.
 
-Ten modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
+Eleven modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
 to add its tables to yours, and several processes may share the database:
 
 | Module | What stays |
@@ -286,6 +316,7 @@ to add its tables to yours, and several processes may share the database:
 | [Login in SQL](/docs/modules/login-sql/) | Accounts and sessions |
 | [Shared state](/docs/modules/state/) | Cache, limits, locks and sessions |
 | [Media in SQL](/docs/modules/media-sql/) | Which file is whose |
+| [Notifications](/docs/modules/notify-sql/) | What people were told, and what they want by e-mail |
 | [Jobs in SQL](/docs/modules/queue-sql/) | Work to do, and what failed |
 | [Chat in SQL](/docs/modules/chat-sql/) | Conversations with a model, and the actions they wait for |
 
@@ -328,7 +359,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   65 modules in total
+  ...                   72 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies
