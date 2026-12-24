@@ -9,7 +9,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.12.0     # that release
+sh tools/install.sh 0.13.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.

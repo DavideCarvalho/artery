@@ -7,8 +7,8 @@ It is not part of the `artery` package, because it needs the network. `package.b
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-mail" } }
-        Dep { name: "artery.mail.smtp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-mail-smtp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-mail" } }
+        Dep { name: "artery.mail.smtp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-mail-smtp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -118,6 +118,10 @@ openssl s_client -tls1_3 -connect smtp.example.com:465
 No certificate revocation is checked.
 
 ## Limits
+
+Files of a message go as `multipart/mixed`, pictures the HTML shows as `related`, and the text
+and HTML as `alternative`. A file name that is not short ASCII is written as RFC 2231 says.
+`max_message_bytes` counts the message as sent, where a file is a third larger.
 
 `Config` has `timeout_ms` (30 s for the whole message), `max_message_bytes` (10 MiB as sent) and
 `max_recipients` (50). The time does not cover a slow DNS answer: the system's resolver has its

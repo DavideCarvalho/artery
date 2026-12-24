@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-58 modules, written in Blood, released together and made to work together.
+65 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -41,7 +41,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.12.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.13.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see

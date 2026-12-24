@@ -145,7 +145,7 @@ are the ones `Media` uses, which gained one field: `public`.
 
 | File | Purpose |
 | --- | --- |
-| `package.blood` | Package manifest (`artery.media`, `0.12.0`). |
+| `package.blood` | Package manifest (`artery.media`, `0.13.0`). |
 | `disk.blood`, `service.blood`, `records.blood`, `live.blood` | `Disk`, `Media`, `MediaRecords` and `MediaLive`. |
 | `fakes.blood` | `MemoryFiles` and `MemoryRecords`, for the tests of an app. |
 | `live_tests.blood` | 6 tests of `MediaLive`, with a disk that fails. |

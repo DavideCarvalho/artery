@@ -4,6 +4,13 @@ E-mails are **printed in the log**, with their sign-up and password links, which
 Put `artery.mail.smtp.Smtp` in place of `artery.mail.terminal.Terminal` in `server.blood`
 (see [artery.mail.smtp](../artery-mail-smtp/README.md)).
 
+## An app with pages
+
+`artery build` writes the program and `public/build`. The server needs both and `public/`, and
+no Node. Leave `VITE_URL` and `ARTERY_DEV` unset: they are `artery dev`'s. The `Dockerfile`
+builds the pages in a Node stage of its own. Replace `public/build` together with the program:
+the manifest is read at start.
+
 ## Settings
 
 The app reads environment variables. `.env` is only for `artery dev`: on a server, set them in
@@ -192,4 +199,4 @@ clients must connect again.
 
 ## Module layout
 
-Package `artery-cli` (implementation in `app.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `generate.blood`, `job.blood`, `main.blood`, `make.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `postgres.blood`, `refusal.blood`, `template.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`).
+Package `artery-cli` (implementation in `app.blood`, `build.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notify.blood`, `pages_dev.blood`, `postgres.blood`, `refusal.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).
