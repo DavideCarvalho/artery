@@ -83,7 +83,7 @@ packages/
   artery-notify/             artery.notify              what a notification says, in the app and by e-mail
   artery-notify-sql/         artery.notify.sql          notifications in a database: bell, e-mail, live updates; MySQL too
   artery-teams/              artery.teams               teams with roles, invitations by e-mail
-  artery-teams-sql/          artery.teams.sql           teams in SQLite or PostgreSQL
+  artery-teams-sql/          artery.teams.sql           teams in SQLite, PostgreSQL or MySQL
   artery-payments-sql/       artery.payments.sql        charges, refunds and renewals that survive a crash
   artery-payments-stripe/    artery.payments.stripe     Stripe, tested only against a fake
   artery-orm/                artery.orm                 models, relations, transactions and migrations on SQL
@@ -217,8 +217,8 @@ which includes every test that records events.
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Notifications | `artery.notify` | 2 | 2 | 0 | push to phones, SMS, chat apps |
 | Notifications in SQL | `artery.notify.sql` | 15 | 0, 15 refused | 0 | digests |
-| Teams | `artery.teams` | 14 | 3, 11 refused | 0 | a team-scoped `make:crud`, MySQL |
-| Teams in SQL | `artery.teams.sql` | 4 | 1, 3 refused | 0 | MySQL |
+| Teams | `artery.teams` | 14 | 3, 11 refused | 0 | a team-scoped `make:crud` |
+| Teams in SQL | `artery.teams.sql` | 4 | 1, 3 refused | 0 | a killed database server |
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
@@ -239,7 +239,7 @@ which includes every test that records events.
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
 | Jobs in SQL | `artery.queue.sql` | 6 | 0, 6 refused | 0 | cron expressions, a history of done jobs |
-| Payments in SQL | `artery.payments.sql` | 52 | 0, 52 refused | 0 | MySQL, pruning |
+| Payments in SQL | `artery.payments.sql` | 54 | 0, 52 refused | 0 | pruning |
 | Stripe | `artery.payments.stripe` | 20 | 7, 13 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
 | Claude | `artery.ai.anthropic` | 27 | 22, 5 refused | 0 | images, server tools, Bedrock, batches |
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |

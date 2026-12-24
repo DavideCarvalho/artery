@@ -35,7 +35,7 @@ Package {
 
 Only the driver may touch the disk. Then run `blood pkg lock`.
 
-It works on SQLite and PostgreSQL, and its tests ran on both. For PostgreSQL use Blood's
+It works on SQLite, PostgreSQL, MySQL and MariaDB, and its tests ran on all four. For PostgreSQL use Blood's
 `sql.pg` instead of `sql.sqlite`:
 
 ```blood

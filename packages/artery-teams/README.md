@@ -2,7 +2,7 @@
 
 Teams: a person is in several, with a role in each, and joins by an invitation sent to their
 e-mail. This package holds the rules; [`artery.teams.sql`](../artery-teams-sql) keeps them in
-SQLite or PostgreSQL. It uses `artery.login` for who is signed in.
+SQLite, PostgreSQL, MySQL or MariaDB. It uses `artery.login` for who is signed in.
 
 ```sh
 artery make:teams
@@ -125,7 +125,6 @@ tests) and `Teams.With(Config.new("https://app.example"))`.
 - A `make:crud --team`.
 - A list of "invitations for me": an invitation is reached only by its link. Somebody who signs up
   to accept opens the link again afterwards, and the page says so.
-- MySQL.
 - The e-mail is queued after the invitation is written, not in one transaction with it. A process
   killed between the two leaves an invitation with no e-mail: send it again.
 

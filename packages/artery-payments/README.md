@@ -28,8 +28,8 @@ beyond `std` (time formatting, crypto HMAC-SHA256, hex/base64 encoding).
 
 ## In a database
 
-[`artery.payments.sql`](../artery-payments-sql/README.md) keeps these records in SQLite or
-PostgreSQL: charges and refunds that survive a crash, renewals for several workers and
+[`artery.payments.sql`](../artery-payments-sql/README.md) keeps these records in SQLite, PostgreSQL,
+MySQL or MariaDB: charges and refunds that survive a crash, renewals for several workers and
 webhooks processed once.
 
 ## Quick start
