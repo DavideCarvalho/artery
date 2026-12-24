@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
-cache, feature flags, durable workflows, media, a CMS, agents and more: 58 modules
+cache, feature flags, durable workflows, media, a CMS, agents and more: 65 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -43,6 +43,10 @@ and a folder for your pages. E-mails are printed in the terminal until you give 
 `artery dev` builds the app again each time you save, and the one from before keeps answering
 until the new one is ready. Its data is in SQLite; `artery new shop --postgres` uses PostgreSQL.
 
+For pages in React, Vue or Svelte, add `--inertia react` (or `vue`, `svelte`) and run
+`npm install` once. `artery dev` then runs Vite too: a change to a page shows at once, and a
+change to a controller reloads the browser by itself. See [Inertia](/docs/modules/inertia/).
+
 Then grow it:
 
 ```sh
@@ -80,7 +84,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -113,7 +117,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.12.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.13.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -134,11 +138,11 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.12.0 is.** The logic of each module, running in memory. The ORM, the
+> **What 0.13.0 is.** The logic of each module, running in memory. The ORM, the
 > server, and config, flags, permissions, workflows and payments in SQL go further and use a
 > real database or port. Login and jobs keep theirs there too. The other modules have no database store yet, and there
-> are no Redis drivers. The drivers for Claude, OpenAI and Stripe, and the one that sends mail, have
-> not talked to the real services yet.
+> are no Redis drivers. The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that
+> sends mail, have not talked to the real services yet.
 > The server has no TLS. Each module page lists what is
 > left out. Expect breaking changes between versions.
 
@@ -188,9 +192,15 @@ as routes under `/auth`. In a controller, `artery.login.require(ctx)?` is who is
 [Login in SQL](/docs/modules/login-sql/) keeps the accounts, and
 [Mail over SMTP](/docs/modules/mail-smtp/) sends the e-mails.
 
+A new app has buttons for [Google and GitHub](/docs/modules/login-oauth/), a second factor, a list
+of sessions, and pages to change the e-mail or delete the account. They are off until you put
+their keys in `.env`.
+
 ## Receive files and answer other sites
 
-A `files` parameter takes uploads, checked for size before your code runs. `artery.server.Folder`
+A `files` parameter takes uploads, checked for size before your code runs.
+[Media](/docs/modules/media/) keeps them, in a folder or in S3: `Media.attach("users", user.id, "avatar", files.photo)?`.
+ `artery.server.Folder`
 serves a folder. [CORS and CSRF](/docs/modules/web/) says which other sites may read your
 answers, and stops them from acting as your visitors.
 
@@ -200,6 +210,25 @@ answers, and stops them from acting as your visitors.
 run by workers. One that fails is tried again; `kill -9` loses none.
 [Jobs in SQL](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
 the dashboard shows what failed, with a button to try again.
+
+## Share what is in memory
+
+[Shared state](/docs/modules/state/) keeps cache, request limits, locks and sessions in your
+database, so they survive a restart and every server sees the same:
+
+```blood
+artery.state.Limit.allow("comment:${user.id}", 3, 60)?     // a fourth in a minute answers 429
+```
+
+## Test a route
+
+```blood
+let made = client.post("/posts", NewPost { title: "Hi", body: "There" })?
+let _ = made.status(201)?.has("title", "Hi")?
+```
+
+[Testing](/docs/modules/testing/) asks your routes without opening a port. `artery make:crud` writes
+these for you.
 
 ## Run a server
 
@@ -244,7 +273,7 @@ Telescope, and they answer over REST, GraphQL and MCP with one set of permission
 transactions. It comes with the framework; add the database driver you want.
 `examples/blog` is a small API built with it.
 
-Eight modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
+Ten modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
 to add its tables to yours, and several processes may share the database:
 
 | Module | What stays |
@@ -255,6 +284,8 @@ to add its tables to yours, and several processes may share the database:
 | [Flags in SQL](/docs/modules/flags-sql/) | Every version of your feature flags, and who changed what |
 | [Config in SQL](/docs/modules/config-sql/) | Every version of your configuration, secrets encrypted |
 | [Login in SQL](/docs/modules/login-sql/) | Accounts and sessions |
+| [Shared state](/docs/modules/state/) | Cache, limits, locks and sessions |
+| [Media in SQL](/docs/modules/media-sql/) | Which file is whose |
 | [Jobs in SQL](/docs/modules/queue-sql/) | Work to do, and what failed |
 | [Chat in SQL](/docs/modules/chat-sql/) | Conversations with a model, and the actions they wait for |
 
@@ -297,7 +328,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   58 modules in total
+  ...                   65 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

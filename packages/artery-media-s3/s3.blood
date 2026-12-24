@@ -1,0 +1,424 @@
+namespace artery.media.s3
+
+/// The `Disk` of a bucket. Provide an HTTP client with it:
+///
+/// ```
+/// provide { http.DnsLookup, http.ClientFetch(config.client()), artery.media.s3.S3Disk(config) }
+/// ```
+pub layer S3Disk(config: Config): artery.media.Disk needs { http.Client, std.sys.Clock } {
+    fn put(key: str, data: Vec<u8>, content_type: str) -> () fails { artery.media.DiskError } {
+        upload(config, key, data, content_type)?
+    }
+    fn get(key: str, most: u64) -> Vec<u8> fails { artery.media.DiskError } { download(config, key, most)? }
+    fn head(key: str) -> Option<artery.media.ObjectInfo> fails { artery.media.DiskError } { info(config, key)? }
+    fn read_start(key: str, bytes: u64) -> Vec<u8> fails { artery.media.DiskError } { start(config, key, bytes)? }
+    fn delete(key: str) -> () fails { artery.media.DiskError } { erase(config, key)? }
+    fn copy(from: str, to: str) -> () fails { artery.media.DiskError } { copy_object(config, from, to)? }
+    fn url(key: str) -> str fails { artery.media.DiskError } { plain_url(config, key)? }
+    fn temporary_url(key: str, seconds: u64) -> str fails { artery.media.DiskError } {
+        presigned(config, key, seconds)?
+    }
+    fn list(after: str, limit: u64) -> Vec<str> fails { artery.media.DiskError } { list_keys(config, after, limit)? }
+    fn sign_upload(key: str, content_type: str, size: u64, seconds: u64) -> artery.media.SignedUpload
+        fails { artery.media.DiskError }
+    {
+        upload_address(config, key, content_type, size, seconds)?
+    }
+}
+
+priv fn unavailable(why: str) -> artery.media.DiskError { .Unavailable { why: why.clone() } }
+
+// ---- addresses ----
+
+priv struct Target {
+    /// `scheme://host`.
+    origin: str
+    /// The `Host` header.
+    host: str
+    /// Encoded.
+    path: str
+}
+
+/// The object `key`, or the bucket itself when `key` is empty.
+priv fn target(c: Config, key: str) -> Target fails { artery.media.DiskError } {
+    let .Some(at) = address_of(c.endpoint) else { fail unavailable("the endpoint is not an address") }
+    if at.scheme == "http" && !c.insecure && !loopback(at.host) { fail unavailable("plain http to another machine") }
+    let host: str = if c.path_style { at.host.clone() } else { "${c.bucket}.${at.host}" }
+    let inside: str = if key.is_empty() { "" } else { uri_encode("${c.prefix}$key", true) }
+    let path: str = if c.path_style {
+        if key.is_empty() { "/${c.bucket}" } else { "/${c.bucket}/$inside" }
+    } else {
+        "/$inside"
+    }
+    Target { origin: "${at.scheme}://$host", host, path }
+}
+
+priv fn checked(key: str) -> () fails { artery.media.DiskError } {
+    if !artery.media.is_key(key) { fail artery.media.DiskError.BadKey }
+}
+
+priv fn time_now() -> str needs { std.sys.Clock } {
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    std.time.format_civil(std.time.utc(now), "%Y%m%dT%H%M%SZ")
+}
+
+priv fn signer(c: Config) -> Signer needs { std.sys.Clock } {
+    Signer { access_key: c.access_key.clone(), secret_key: c.secret_key.clone(), region_name: c.region_name.clone(), time: time_now() }
+}
+
+priv fn plain_url(c: Config, key: str) -> str fails { artery.media.DiskError } {
+    checked(key)?
+    if !c.public_url.is_empty() && artery.media.is_public_key(key) {
+        let base: str = if c.public_url.ends_with("/") { c.public_url[0..c.public_url.len() - 1].clone() } else { c.public_url.clone() }
+        return "$base/${uri_encode("${c.prefix}$key", true)}"
+    }
+    let at = target(c, key)?
+    "${at.origin}${at.path}"
+}
+
+/// A week is the longest S3 accepts.
+priv const MAX_SIGNED_SECONDS: u64 = 604_800
+
+priv fn presigned(c: Config, key: str, seconds: u64) -> str needs { std.sys.Clock } fails { artery.media.DiskError } {
+    checked(key)?
+    let at = target(c, key)?
+    let lasts = std.num.min<u64>(std.num.max<u64>(seconds, 1), MAX_SIGNED_SECONDS)
+    let query = signer(c).presign("GET", at.path, [], [("host", at.host.clone())], lasts)
+    "${at.origin}${at.path}?$query"
+}
+
+/// The length and the type are part of the signature: S3 refuses anything else.
+priv fn upload_address(c: Config, key: str, content_type: str, size: u64, seconds: u64) -> artery.media.SignedUpload
+    needs { std.sys.Clock } fails { artery.media.DiskError }
+{
+    checked(key)?
+    for i in 0..content_type.len() {
+        let b = content_type.byte(i)
+        if b < 32 || b > 126 { fail artery.media.DiskError.BadKey }
+    }
+    let at = target(c, key)?
+    let signed: Vec<(str, str)> = [("content-length", "$size"), ("content-type", content_type.clone()), ("host", at.host.clone())]
+    let lasts = std.num.min<u64>(std.num.max<u64>(seconds, 1), MAX_SIGNED_SECONDS)
+    let query = signer(c).presign("PUT", at.path, [], signed, lasts)
+    artery.media.SignedUpload {
+        method: "PUT", url: "${at.origin}${at.path}?$query"
+        // A browser sends the length by itself and does not let a page set it.
+        headers: [artery.media.Header { name: "content-type", value: content_type.clone() }]
+    }
+}
+
+// ---- requests ----
+
+priv struct Call {
+    method: http.Method
+    /// `""` for the bucket.
+    key: str = ""
+    query: Vec<(str, str)> = []
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+    /// The most bytes of an answer that are read.
+    most: u64 = 262_144
+}
+
+priv struct Answer {
+    status: u16
+    body: Vec<u8>
+    length: Option<u64>
+    content_type: str
+    etag: str
+    /// An earlier try of this request may have been carried out.
+    repeated: bool
+}
+
+priv fn request_of(c: Config, call: Call) -> Option<http.ClientRequest> needs { std.sys.Clock } fails { artery.media.DiskError } {
+    let at = target(c, call.key)?
+    let sign = signer(c)
+    let hash = hash_hex(call.body.view_of())
+    let query = canonical_query(call.query)
+    let headers: Vec<(str, str)> = call.headers.clone()
+    headers.push(("x-amz-content-sha256", hash.clone()))
+    headers.push(("x-amz-date", sign.time.clone()))
+    let signed: Vec<(str, str)> = headers.clone()
+    signed.push(("host", at.host.clone()))
+    let method: str = http.method_name(call.method)
+    headers.push(("authorization", sign.authorization(method, at.path, query, signed, hash)))
+    let url: str = if query.is_empty() { "${at.origin}${at.path}" } else { "${at.origin}${at.path}?$query" }
+    let limit = c.timeout_ms
+    try {
+        let request = http.ClientRequest.new(call.method, url)
+            .with_timeout(http.ClientTimeout { connect_ms: std.num.min<u64>(limit, 10_000), headers_ms: limit, total_ms: limit, idle_ms: limit })
+            .with_max_response_bytes(call.most)
+        for (name, value) in headers { request = request.with_header(name, value)? }
+        if !call.body.is_empty() { request = request.with_bytes_body(call.body.clone()) }
+        .Some(request)
+    } catch {
+        // The error would quote the header.
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => .None,
+    }
+}
+
+priv enum Tried {
+    Got { answer: Answer }
+    /// It may pass if tried again.
+    Again { why: str }
+    Never { why: str }
+    /// The answer is longer than asked for.
+    Long
+}
+
+priv fn attempt(c: Config, call: Call) -> Tried needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    let .Some(request) = request_of(c, call)? else { return Tried.Never { why: "a header cannot be sent" } }
+    match (try http.Client.execute(request)) {
+        .Ok(response) => {
+            let status: u16 = response.status
+            let length_text: str = response.header("content-length") ?? ""
+            // No file is as long as the number that stands for "unreadable".
+            let parsed: u64 = std.num.parse_u64(length_text) ?? std.u64.MAX
+            let length: Option<u64> = if parsed == std.u64.MAX { .None } else { .Some(parsed) }
+            let kind: str = response.header("content-type") ?? ""
+            let etag: str = response.header("etag") ?? ""
+            if status == 500 || status == 502 || status == 503 || status == 504 || status == 429 {
+                return Tried.Again { why: "status $status ${code_of(response.body.view_of())}" }
+            }
+            if status == 400 && code_of(response.body.view_of()) == "RequestTimeout" {
+                return Tried.Again { why: "status 400 RequestTimeout" }
+            }
+            // Cut short: the body is not what the server says it sends.
+            if call.method != http.Method.Head && length is .Some(n) && n != response.body.len() {
+                return Tried.Again { why: "an answer was cut" }
+            }
+            Tried.Got { answer: Answer { status, body: response.body.clone(), length, content_type: kind, etag, repeated: false } }
+        }
+        .Err(error) => match error {
+            http.ClientError.Request { kind, .. } => match kind {
+                http.RequestError.Connect { .. } => Tried.Again { why: "cannot connect" }
+                http.RequestError.Dns { .. } => Tried.Again { why: "the host has no address" }
+                http.RequestError.Timeout { .. } => Tried.Again { why: "timed out" }
+                http.RequestError.Transport { .. } => Tried.Again { why: "the connection failed" }
+                http.RequestError.BodyRead { .. } => Tried.Again { why: "the answer was cut" }
+                http.RequestError.Tls { .. } => Tried.Never { why: "TLS failed" }
+                _ => Tried.Never { why: "the request was refused by the client" }
+            }
+            http.ClientError.Response { kind, .. } => match kind {
+                http.ResponseError.BodyTooLarge { .. } => Tried.Long
+                _ => Tried.Again { why: "a broken answer" }
+            }
+        }
+    }
+}
+
+/// Every try is signed anew. All that is sent this way can be sent twice.
+priv fn send(c: Config, call: Call) -> Answer needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    let retries = std.num.min<u64>(c.retries, 5)
+    let tries: u64 = 0
+    loop {
+        let why: str = match attempt(c, call)? {
+            .Got { answer } => {
+                return Answer { repeated: tries > 0, ..answer }
+            }
+            .Again { why } => why.clone()
+            .Never { why } => fail unavailable(why)
+            .Long => fail artery.media.DiskError.TooLarge
+        }
+        if tries >= retries { fail unavailable(why) }
+        let jitter = std.sys.Clock.now() % 100
+        std.sys.Clock.sleep(std.time.millis(((100u64 << tries) + jitter).to_i64()))
+        tries += 1
+    }
+}
+
+/// The text of `<name>..</name>` from `from` on, and where it ends.
+priv fn element(text: str, name: str, from: u64) -> Option<(str, u64)> {
+    let at: u64 = text.find_from("<$name>", from) ?? std.u64.MAX
+    if at == std.u64.MAX { return .None }
+    let start = at + name.len() + 2
+    let end: u64 = text.find_from("</$name>", start) ?? std.u64.MAX
+    if end == std.u64.MAX { return .None }
+    .Some((unescape(text[start..end].clone()), end))
+}
+
+priv fn unescape(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+priv fn text_of(body: [u8]) -> str { std.text.from_utf8_lossy(body) }
+
+/// S3's `<Code>`, with nothing but letters and digits, fit for a log.
+priv fn code_of(body: [u8]) -> str {
+    let found = element(text_of(body), "Code", 0)
+    let .Some((code, _)) = found else { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.min<u64>(code.len(), 60) {
+        let c = code.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { out.push_byte(c) }
+    }
+    out.view_of().to_str() ?? ""
+}
+
+priv fn refusal(answer: Answer) -> artery.media.DiskError {
+    unavailable("status ${answer.status} ${code_of(answer.body.view_of())}")
+}
+
+// ---- objects ----
+
+priv fn upload(c: Config, key: str, data: Vec<u8>, content_type: str) -> ()
+    needs { http.Client, std.sys.Clock } fails { artery.media.DiskError }
+{
+    checked(key)?
+    let headers: Vec<(str, str)> = [("content-type", content_type.clone()), ("content-disposition", artery.media.disposition_of_key(key))]
+    if data.len() > c.multipart_over { return in_parts(c, key, data, headers)? }
+    let answer = send(c, Call { method: http.Method.Put, key: key.clone(), headers, body: data.clone() })?
+    if answer.status != 200 { fail refusal(answer) }
+}
+
+priv fn in_parts(c: Config, key: str, data: Vec<u8>, headers: Vec<(str, str)>) -> ()
+    needs { http.Client, std.sys.Clock } fails { artery.media.DiskError }
+{
+    let answer = send(c, Call { method: http.Method.Post, key: key.clone(), query: [("uploads", "")], headers: headers.clone() })?
+    if answer.status != 200 { fail refusal(answer) }
+    let .Some((id, _)) = element(text_of(answer.body.view_of()), "UploadId", 0) else { fail unavailable("no upload id") }
+    let done: Result<(), artery.media.DiskError> = try parts_of(c, key, id, data)
+    if done is .Err(_) {
+        // Best effort: a bucket should also expire unfinished uploads.
+        let abort: Result<Answer, artery.media.DiskError> = try send(c, Call { method: http.Method.Delete, key: key.clone(), query: [("uploadId", id.clone())] })
+        let _ = abort.is_ok()
+        done?
+    }
+}
+
+priv fn parts_of(c: Config, key: str, id: str, data: Vec<u8>) -> ()
+    needs { http.Client, std.sys.Clock } fails { artery.media.DiskError }
+{
+    let size = data.len()
+    let part = std.num.max<u64>(c.part_bytes, 5_242_880)
+    let all: [u8] = data.view_of()
+    let list = std.bytes.Bytes.new()
+    list.push_str("<CompleteMultipartUpload>")
+    let from: u64 = 0
+    let number: u64 = 1
+    while from < size {
+        let to = std.num.min<u64>(from + part, size)
+        let piece = std.bytes.Bytes.with_capacity(to - from)
+        piece.push_bytes(all[from..to])
+        let query: Vec<(str, str)> = [("partNumber", "$number"), ("uploadId", id.clone())]
+        let sent = send(c, Call { method: http.Method.Put, key: key.clone(), query, body: std.bytes.Bytes.into_vec(move piece) })?
+        if sent.status != 200 || sent.etag.is_empty() { fail refusal(sent) }
+        let tag: str = sent.etag.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
+        list.push_str("<Part><PartNumber>$number</PartNumber><ETag>$tag</ETag></Part>")
+        from = to
+        number += 1
+    }
+    list.push_str("</CompleteMultipartUpload>")
+    complete(c, key, id, std.bytes.Bytes.into_vec(move list), size)?
+}
+
+/// S3 may answer 200 and then say it failed, and a lost answer makes the next try find no
+/// upload. So the object itself has the last word.
+priv fn complete(c: Config, key: str, id: str, list: Vec<u8>, size: u64) -> ()
+    needs { http.Client, std.sys.Clock } fails { artery.media.DiskError }
+{
+    for turn in 0..3 {
+        let answer = send(c, Call { method: http.Method.Post, key: key.clone(), query: [("uploadId", id.clone())], body: list.clone() })?
+        let text = text_of(answer.body.view_of())
+        if answer.status == 200 && text.contains("<CompleteMultipartUploadResult") { return }
+        if (answer.repeated || turn > 0) && code_of(answer.body.view_of()) == "NoSuchUpload" {
+            if info(c, key)? is .Some(found) && found.size == size { return }
+        }
+        if answer.status != 200 { fail refusal(answer) }
+    }
+    fail unavailable("the parts were not put together")
+}
+
+priv fn download(c: Config, key: str, most: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    checked(key)?
+    // Room for an error message, however small the object.
+    let room = std.num.max<u64>(most, 65_536)
+    let answer = send(c, Call { method: http.Method.Get, key: key.clone(), most: room })?
+    if answer.status == 404 && code_of(answer.body.view_of()) != "NoSuchBucket" { fail artery.media.DiskError.Missing }
+    if answer.status != 200 { fail refusal(answer) }
+    if answer.body.len() > most { fail artery.media.DiskError.TooLarge }
+    answer.body.clone()
+}
+
+priv fn info(c: Config, key: str) -> Option<artery.media.ObjectInfo> needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    checked(key)?
+    let answer = send(c, Call { method: http.Method.Head, key: key.clone() })?
+    if answer.status == 404 { return .None }
+    if answer.status != 200 { fail refusal(answer) }
+    let .Some(size) = answer.length else { fail unavailable("no length for an object") }
+    .Some(artery.media.ObjectInfo { size, content_type: answer.content_type.clone() })
+}
+
+priv fn start(c: Config, key: str, bytes: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    checked(key)?
+    if bytes == 0 { return [] }
+    let room = std.num.max<u64>(bytes, 65_536)
+    let answer = send(c, Call { method: http.Method.Get, key: key.clone(), headers: [("range", "bytes=0-${bytes - 1}")], most: room })?
+    if answer.status == 404 { fail artery.media.DiskError.Missing }
+    // An empty object has no first byte.
+    if answer.status == 416 { return [] }
+    if answer.status != 206 && answer.status != 200 { fail refusal(answer) }
+    let out: Vec<u8> = []
+    for i in 0..std.num.min<u64>(bytes, answer.body.len()) { out.push(answer.body[i]) }
+    out
+}
+
+priv fn erase(c: Config, key: str) -> () needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    checked(key)?
+    let answer = send(c, Call { method: http.Method.Delete, key: key.clone() })?
+    if answer.status == 204 || answer.status == 200 { return }
+    if answer.status == 404 && code_of(answer.body.view_of()) == "NoSuchKey" { return }
+    fail refusal(answer)
+}
+
+priv fn copy_object(c: Config, from: str, to: str) -> () needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    checked(from)?
+    checked(to)?
+    let headers: Vec<(str, str)> = [
+        ("content-type", artery.media.content_type_of_key(to)),
+        ("content-disposition", artery.media.disposition_of_key(to)),
+        ("x-amz-copy-source", "/${c.bucket}/${uri_encode("${c.prefix}$from", true)}"),
+        ("x-amz-metadata-directive", "REPLACE"),
+    ]
+    let answer = send(c, Call { method: http.Method.Put, key: to.clone(), headers })?
+    if answer.status == 404 { fail artery.media.DiskError.Missing }
+    if answer.status != 200 || !text_of(answer.body.view_of()).contains("<CopyObjectResult") { fail refusal(answer) }
+}
+
+priv fn list_keys(c: Config, after: str, limit: u64) -> Vec<str> needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    let out: Vec<str> = []
+    let from: str = if after.is_empty() { "" } else { "${c.prefix}$after" }
+    while out.len() < limit {
+        let query: Vec<(str, str)> = [("list-type", "2"), ("max-keys", "${std.num.min<u64>(limit - out.len(), 1000)}")]
+        if !c.prefix.is_empty() { query.push(("prefix", c.prefix.clone())) }
+        if !from.is_empty() { query.push(("start-after", from.clone())) }
+        let answer = send(c, Call { method: http.Method.Get, query, most: 4_194_304 })?
+        if answer.status != 200 { fail refusal(answer) }
+        let text = text_of(answer.body.view_of())
+        if !text.contains("<ListBucketResult") { fail unavailable("not a list of objects") }
+        let at: u64 = 0
+        let got: u64 = 0
+        loop {
+            let .Some((key, end)) = element(text, "Key", at) else { break }
+            at = end
+            // A server that goes back would make this go on for ever.
+            if !key.starts_with(c.prefix) || (!from.is_empty() && key.cmp(from) != std.Ordering.Greater) {
+                fail unavailable("a list out of order")
+            }
+            from = key.clone()
+            got += 1
+            if out.len() < limit { out.push(key[c.prefix.len()..key.len()].clone()) }
+        }
+        let more: str = match element(text, "IsTruncated", 0) {
+            .Some((value, _)) => value.clone()
+            .None => "false"
+        }
+        if more != "true" { break }
+        if got == 0 { fail unavailable("a list that does not move") }
+    }
+    out
+}

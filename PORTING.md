@@ -64,6 +64,16 @@ semantics** faithfully, do not invent a different behaviour.
    borrowed parameter needs `.clone()`, or return `view str` when lifetime is
    obvious. `Vec.push` takes ownership (`push(x)` / `push(x.clone())`).
 
+Traps met by `artery.state`:
+
+- The failures a closure forwards are not a generic parameter: write `fn f<T>(body: () -> T fails E)
+  -> T fails { E }`. With `<T, E>` every call is refused for its type arguments.
+- A generic function that returns what its closure made needs `() -> T from {}`, or a closure
+  that captures a parameter is refused (`view_escapes`).
+- Under `sql.sqlite`, SQLite's `'now'` stays at one moment (seen on 0.0.19): bind the time.
+- The bundled SQLite refused a subquery inside `VALUES`, and reads a whole table for
+  `IN (SELECT ..)`.
+
 ## Events
 
 Every module publishes what it does through the `Events` service of
@@ -89,6 +99,10 @@ Every module publishes what it does through the `Events` service of
   `Events.Recorded()` and `EventLog.drain()`, which need the native engine.
 
 ## Blood 0.0.19 cheat sheet (verified)
+
+Traps: `region` is a keyword. `std.sync.Mutex` is linear, so a struct that holds one is too: keep
+it as state of a layer. An `assert` inside a `provide` whose layer holds a linear resource (a
+database, `sql.InTx`) is refused: return the value and assert outside.
 
 ```blood
 namespace pkg.name
@@ -160,10 +174,15 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
   read `blood guide testing`. Most ports should take `now_ms: u64` instead.
 - `blood test` type-checks only what a test reaches: an error in `main`'s path, or in a public
   function no test calls, shows up first in `blood build`. Build the program too.
+- A test that fails on `?` shows the type of the failure, not its fields. To say why, `dbg` it
+  before the `fail`. A `test` block whose last expression has a value is a type mismatch.
 - No `/* */` comments, only `//` and `///`. One statement per line. `;` optional
   but avoid.
 - Error type must be `Discard` (struct/enum of plain values is fine).
 - Lint/naming: `blood lint` checks unused values, `dbg`, naming, etc. Run it.
+
+- A package that a member lists in `deps` cannot also be granted through `grants`: Blood says
+  "exceeds its package.blood edge". `tools/sync-starter.py` keeps what `workspace.blood` cannot.
 
 ## Reading list (inside the installed Blood checkout)
 
@@ -176,7 +195,7 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 
 ## Package deliverable checklist
 
-- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.12.0"`)
+- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.13.0"`)
 - [ ] implementation `.blood` file(s), `namespace` matching the package name
 - [ ] `<name>_tests.blood` with solid coverage (aim 10–30 tests)
 - [ ] `README.md`: source repo/files, ported API (signatures), behaviour notes,

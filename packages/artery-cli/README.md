@@ -9,7 +9,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.12.0     # that release
+sh tools/install.sh 0.13.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.
@@ -22,7 +22,7 @@ blood build artery.cli.main -o artery
 ## Use
 
 ```sh
-artery new shop
+artery new shop                    # or: artery new shop --inertia react
 cd shop
 artery make:crud Post title:str body:str published:bool author_id:i64 'price:Option<f64>'
 blood test
@@ -36,10 +36,15 @@ sees them.
 | --- | --- |
 | `artery new <name>` | A folder with a working app, then `blood pkg lock` |
 | `artery new <name> --postgres` | The same app on PostgreSQL |
+| `artery new <name> --inertia react\|vue\|svelte` | An app with pages, with or without `--postgres` |
+| `artery make:page <Folder/Name>` | `pages/<Folder/Name>.tsx`, `.vue` or `.svelte` |
+| `artery make:types` | `pages/types.ts`, from the structs of the props |
+| `artery build` | The program, `--release`, and the pages in `public/build` when there are pages |
 | `artery make:model <Name> field:type ...` | `models/<name>.blood` and a migration |
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
-| `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood` |
+| `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood`, which asks the app's routes with `artery.testing` (in an app without its `Testing` bundle, the controller alone) |
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
+| `artery make:email <Name> field:type ...` | `emails/<name>.blood`, a function that makes the e-mail, and its test. Types: `str`, `i64`, `bool`, `f64` |
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
 | `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |
 | `artery make:seeder <name>` | `seeders/<name>.blood` and its call in `seeders.blood` |
@@ -70,10 +75,15 @@ dev  built in 4.1 s, restarting
 - **Watched:** every `*.blood` file and `.env`, new and deleted ones too. Not `vendor/`,
   `node_modules/`, hidden folders (`.blood/`) or hidden files. `public/` is served from disk, so
   a change there needs no restart, and the database never starts a build.
-- It looks at modification times and sizes about three times a second. Watching 10 files took
-  0.1% of one core here.
-- Files saved within 150 ms of each other are one build. A change during a build starts another
-  when that one ends.
+- On Linux it is told of a change (inotify) and starts the build at once; it also looks once a
+  second, for folders that change without a word, as network ones can. Elsewhere, or when the
+  system refuses, it looks three times a second.
+- A change during a build ends that build and starts another, so what you see is always what you
+  saved last. Saving several files at once is one build. Something that rewrites a `.blood` file
+  again and again would keep any build from ending.
+- **The browser reloads by itself** when the new app is up (see
+  [artery.web](../artery-web/README.md#while-you-work)). The starter passes `ARTERY_DEV` for
+  this; an older app adds `.dev(..)` to its `Web`.
 - **A build that fails** prints the compiler's errors and leaves the app from before running.
 - The old app answers until the new one is built. Then it gets `SIGTERM`, and `SIGKILL` if it
   is still there after 5 s. Between the two, for a moment, nothing answers.
@@ -86,6 +96,11 @@ dev  built in 4.1 s, restarting
   compiler's cache makes `.blood/` some hundreds of MB.
 - The app's output goes straight to your terminal. Its standard input is empty.
 - One `artery dev` for each folder: two would write the same program.
+
+The compiler is what takes the time. On the 8-core machine this was measured on, shared with
+other work, a change of the starter took a median of 3.6 s from saving to the page
+showing it with the `artery dev` of 0.12, reloading by hand as fast as a script can, and
+3.2 s with this one, of which the build is about 2.9 s.
 
 Linux is what it was tested on.
 
@@ -108,6 +123,30 @@ One variable a line. What the environment already has wins over the file, so
 **Only `artery dev` and `artery db:*` read `.env`.** The built program, `blood run` and `blood test` do not. On a
 server, give the program its variables from what starts it: `Environment=` or `EnvironmentFile=`
 in a systemd unit, `--env` or `env_file` for a container.
+
+## Pages
+
+`--inertia` writes `pages/`, `package.json` with exact versions, `package-lock.json`,
+`vite.config`, a `controllers/pages.blood` (home, sign in, sign up), the notes as pages, and
+`front.blood`, which connects them. It takes the place of `public/index.html` and
+`public/login/`; the pages that links in e-mails open stay in `public/`. Run `npm install`
+once (Node 22.12 or later). See [artery.inertia](../artery-inertia/README.md).
+
+`artery dev` runs Vite beside the app when there is a `vite.config.*`, on `127.0.0.1`, the first
+free port from 5173 (`VITE_PORT` to choose). Editing under `pages/` is Vite's hot reload: no
+build, no restart. React and Vue keep what was typed; Svelte resets the state of the component
+you edit, so the template names the forms worth keeping (`useForm('new note', ..)`). Without
+Node or `node_modules` it says so and does not start. Because Vite listens on this machine only,
+pages under `artery dev` do not load from another computer. The same Ctrl+C and `kill -9` care
+covers Vite.
+
+The `--inertia` app's `make:crud` still writes JSON controllers; turn an action into a page by
+answering `artery.inertia.render`.
+
+`artery make:types` reads the source, not the compiler: structs that derive `std.Json` and are
+named `..Page`, `..Props` or `Shared`, and the structs they name. An enum, or a type it does not
+know, becomes `unknown`; a renamed or skipped JSON field is not seen; `i64` is `number`, exact
+only up to 2^53. `artery dev` writes it again after each build when the file exists.
 
 ## On PostgreSQL
 
@@ -155,7 +194,7 @@ Run `make:*` in the app's folder. They insert above these comments, wherever the
 | `// artery:layers` | `PostsController,` |
 | `// artery:handlers` | `?? Posts.handle(ctx)` |
 | `// artery:jobs` | `claim.on({ job => try send_welcome(job) })` |
-| `// artery:migrations` | `artery.orm.new_table(4, "posts") { mut t => ... },` |
+| `// artery:migrations` | `artery.orm.new_table(5, "posts") { mut t => ... },` |
 | `// artery:seeders` | `if seed_posts()? { ran.push("seeded posts") }` |
 
 A migration gets one more than the highest number in the file with the marker. In an app

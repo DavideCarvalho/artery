@@ -27,6 +27,7 @@ const modules = [
   { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in SQL',     group: 'Server & storage',      ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
   // Core
   { id: 'cli',       folder: 'artery-cli',             title: 'Command line',     group: 'Core',                  ns: 'artery.cli',             blurb: 'Starts an app, runs it while you write, and changes its database.' },
+  { id: 'testing', folder: 'artery-testing', title: 'Testing', group: 'Core', ns: 'artery.testing', blurb: 'Ask a route and check the answer, in one line.' },
   { id: 'deploy',    folder: 'artery-cli',             title: 'Deploy',           group: 'Core',                  ns: 'artery.cli',             blurb: 'A server with HTTPS, backups, and updates that lose no request.', readme: 'DEPLOY.md' },
   { id: 'app',       folder: 'artery-app',             title: 'App',              group: 'Core',                  ns: 'artery.app',             blurb: 'One configuration that makes the modules work together.' },
   { id: 'context',   folder: 'artery-context',         title: 'Context',          group: 'Core',                  ns: 'artery.context',         blurb: 'Request-scoped values, baggage and W3C trace parents.' },
@@ -38,6 +39,7 @@ const modules = [
   { id: 'cache',     folder: 'artery-cache',           title: 'Cache',            group: 'Resilience & state',    ns: 'artery.cache',           blurb: 'In-memory cache with tags, TTL and stampede-safe gets.' },
   { id: 'lock',      folder: 'artery-lock',            title: 'Lock',             group: 'Resilience & state',    ns: 'artery.lock',            blurb: 'Named mutexes and leases with TTL and ownership tokens.' },
   { id: 'limiter',   folder: 'artery-limiter',         title: 'Rate limiter',     group: 'Resilience & state',    ns: 'artery.limiter',         blurb: 'Fixed-window limits, penalties and multi-limiters.' },
+  { id: 'state', folder: 'artery-state', title: 'Shared state', group: 'Resilience & state', ns: 'artery.state', blurb: 'Cache, limits, locks and sessions that every server shares.' },
   { id: 'session',   folder: 'artery-session',         title: 'Session',          group: 'Resilience & state',    ns: 'artery.session',         blurb: 'Session store, rotation, flash data and cookie binding.' },
   { id: 'resilience',folder: 'artery-resilience',      title: 'Resilience',       group: 'Resilience & state',    ns: 'artery.resilience',      blurb: 'Retry with backoff, circuit breakers, timeouts and bulkheads.' },
   { id: 'queue', folder: 'artery-queue', title: 'Jobs', group: 'Resilience & state', ns: 'artery.queue', blurb: 'Work done after the answer: jobs, retries and periodic work.' },
@@ -45,7 +47,7 @@ const modules = [
   { id: 'durable',   folder: 'artery-durable',         title: 'Durable workflows',group: 'Resilience & state',    ns: 'artery.durable',         blurb: 'Replayable steps, signals, timers and scheduled runs.' },
   // Web
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             group: 'Web',                   ns: 'artery.http',            blurb: 'Router, request, response and cookies.' },
-  { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          group: 'Web',                   ns: 'artery.inertia',         blurb: 'Inertia.js pages, partial reloads, deferred props and scroll.' },
+  { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          group: 'Web',                   ns: 'artery.inertia',         blurb: 'Pages in React, Vue or Svelte, answered by a controller.' },
   { id: 'controller', folder: 'artery', title: 'Controller', group: 'Web', ns: 'artery', blurb: 'Routes from a service, with inputs checked and docs written for you.' },
   { id: 'web', folder: 'artery-web', title: 'CORS and CSRF', group: 'Web', ns: 'artery.web', blurb: 'Which other sites may read yours, and which may not touch it.' },
   { id: 'validate', folder: 'artery', title: 'Validation', group: 'Web', ns: 'artery', blurb: 'Rules on your structs. Every problem at once, and where it is.', readme: 'INPUT.md' },
@@ -55,6 +57,7 @@ const modules = [
   // Security
   { id: 'login', folder: 'artery-login', title: 'Login', group: 'Security', ns: 'artery.login', blurb: 'Sign up, sign in, sessions and forgotten passwords, ready to use.' },
   { id: 'login-sql', folder: 'artery-login-sql', title: 'Login in SQL', group: 'Security', ns: 'artery.login.sql', blurb: 'Accounts and sessions in SQLite or PostgreSQL.' },
+  { id: 'login-oauth', folder: 'artery-login-oauth', title: 'Google and GitHub', group: 'Security', ns: 'artery.login.oauth', blurb: 'Sign in with Google, GitHub or any OpenID Connect provider.' },
   { id: 'hash',      folder: 'artery-hash',            title: 'Hash',             group: 'Security',              ns: 'artery.hash',            blurb: 'Password hashing, verification and rehash checks.' },
   { id: 'encryption',folder: 'artery-encryption',      title: 'Encryption',       group: 'Security',              ns: 'artery.encryption',      blurb: 'Authenticated encryption with key rotation.' },
   { id: 'crypto',    folder: 'artery-crypto',          title: 'Crypto',           group: 'Security',              ns: 'artery.crypto',          blurb: 'Versioned keys, encrypt/sign/HMAC and sealed envelopes.' },
@@ -67,10 +70,14 @@ const modules = [
   // Product
   { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Money, customers, subscriptions, invoices and webhooks.' },
   { id: 'payments-stripe', folder: 'artery-payments-stripe', title: 'Stripe',         group: 'Product',               ns: 'artery.payments.stripe', blurb: 'Stripe as the gateway: cards, refunds and webhooks.' },
-  { id: 'mail', folder: 'artery-mail', title: 'Mail', group: 'Product', ns: 'artery.mail', blurb: 'One way to send e-mail, printed in development and kept in tests.' },
+  { id: 'mail', folder: 'artery-mail', title: 'Mail', group: 'Product', ns: 'artery.mail', blurb: 'E-mails made of parts, with attachments, that look right in dark mode too.' },
   { id: 'mail-terminal', folder: 'artery-mail-terminal', title: 'Mail in the terminal', group: 'Product', ns: 'artery.mail.terminal', blurb: 'Prints e-mails while you develop, with links you can open.' },
+  { id: 'mail-preview', folder: 'artery-mail-preview', title: 'Mail preview', group: 'Product', ns: 'artery.mail.preview', blurb: 'The e-mails your app sent, as they look, while you develop.' },
   { id: 'mail-smtp', folder: 'artery-mail-smtp', title: 'Mail over SMTP', group: 'Product', ns: 'artery.mail.smtp', blurb: 'Sends through any provider that speaks SMTP, always encrypted.' },
-  { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Collections, disks, conversions and attachments.' },
+  { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Files people send: checked, kept, and removed with their owner.' },
+  { id: 'media-folder', folder: 'artery-media-folder', title: 'Media in a folder', group: 'Product', ns: 'artery.media.folder', blurb: 'Files on your server, private ones behind links that expire.' },
+  { id: 'media-s3', folder: 'artery-media-s3', title: 'Media in S3', group: 'Product', ns: 'artery.media.s3', blurb: 'Files in AWS S3, Cloudflare R2 or anything that speaks S3.' },
+  { id: 'media-sql', folder: 'artery-media-sql', title: 'Media in SQL', group: 'Product', ns: 'artery.media.sql', blurb: 'Which file is whose, in SQLite or PostgreSQL.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              group: 'Product',               ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
   // Realtime
   { id: 'broadcast', folder: 'artery-broadcast',       title: 'Broadcast',        group: 'Realtime',              ns: 'artery.broadcast',       blurb: 'Topics, who may listen, and replay for those who come back.' },

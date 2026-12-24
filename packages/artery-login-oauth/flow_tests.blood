@@ -1,0 +1,343 @@
+namespace artery.login.oauth
+
+// The routes, against a provider that answers what each test says, over the memory stores.
+
+const START_MS: u64 = 1_800_000_000_000
+const KEY: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+fn provider(name: str) -> Provider {
+    Provider {
+        name: name.clone(), label: name.clone(), client_id: "client-1", client_secret: "s&cret"
+        issuer: "https://issuer.example", auth_url: "https://issuer.example/auth"
+        token_url: "https://issuer.example/token", jwks_url: "https://issuer.example/jwks"
+    }
+}
+
+fn hub() -> Provider {
+    let p = github("client-g", "secret-g")
+    p.token_url = "https://hub.example/token"
+    p.api_url = "https://hub.example/api"
+    p
+}
+
+fn settings() -> OAuth { OAuth { providers: [provider("one"), provider("two"), hub()] } }
+
+fn cheap() -> artery.login.Config {
+    let config = artery.login.Config.new("https://app.example")
+    config.memory_kib = 64
+    config
+}
+
+fn answers(routes: Vec<(str, str)>) -> http.ClientStubConfig {
+    let stub = http.ClientStubConfig.empty()
+    for (path, body) in routes {
+        let reply = http.StubRoute { matcher: http.StubMatch.Exact { path: path.clone() }, reply: http.StubReply.Ok { status: 200, body: std.bytes.of_str(body) } }
+        stub = stub.with_route(move reply)
+    }
+    stub
+}
+
+fn oidc(token: str) -> http.ClientStubConfig {
+    answers([("/token", "{\"id_token\":\"$token\",\"access_token\":\"at\"}"), ("/jwks", jwks_of(7))])
+}
+
+fn nothing() -> http.ClientStubConfig { http.ClientStubConfig.empty() }
+
+fn request(method: str, path: str, cookie: str, body: str) -> artery.http.HttpRequest {
+    let made: Option<artery.http.HttpRequest> = try artery.http.HttpRequest.create(method, path)
+    let ready: artery.http.HttpRequest = match move made {
+        .Some(r) => r
+        .None => unmade()
+    }
+    let with = ready.with_header("cookie", cookie)
+    if body.is_empty() { with } else { with.with_header("content-type", "application/json").with_raw_body(body) }
+}
+
+fn unmade() -> artery.http.HttpRequest {
+    assert false
+    unmade()
+}
+
+/// What a request gets while the provider answers `stub`.
+fn send(move stub: http.ClientStubConfig, move asked: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+{
+    send_with(settings(), move stub, move asked)
+}
+
+fn send_with(config: OAuth, move stub: http.ClientStubConfig, move asked: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+{
+    let made: Option<artery.http.Router> = try artery.router([SocialLogin.endpoints()])
+    assert made.is_some()
+    let router = made ?? artery.http.Router.new()
+    provide { http.Client.Stub(move stub) } {
+        provide { SocialLogin.Live(config) } {
+            router.dispatch_with(asked) { ctx => SocialLogin.handle(ctx) ?? artery.not_found() }.response.clone()
+        }
+    }
+}
+
+fn location(response: artery.http.HttpResponse) -> str { response.get_header("location") ?? "" }
+
+/// The `name=value` of the cookie called `name` that an answer set.
+fn cookie(response: artery.http.HttpResponse, name: str) -> str {
+    for line in response.get_headers().get_all("set-cookie") {
+        let pair: str = line.split(";")[0].clone()
+        if pair.starts_with("$name=") { return pair }
+    }
+    ""
+}
+
+/// A value of the query of an address.
+fn param(url: str, name: str) -> str {
+    let parts = url.split("?")
+    if parts.len() != 2 { return "" }
+    for pair in parts[1].split("&") {
+        if pair.starts_with("$name=") { return pair[name.len() + 1..pair.len()].clone() }
+    }
+    ""
+}
+
+struct Started {
+    url: str
+    cookie: str
+}
+
+fn start(name: str, query: str) -> Started
+    needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+{
+    let out = send(nothing(), request("GET", "/auth/oauth/$name$query", "", ""))
+    assert out.get_status() == 303
+    Started { url: location(out), cookie: cookie(out, "__Host-artery_session_oauth") }
+}
+
+fn id_token(started: Started, subject: str, email: str) -> str {
+    signed(7, HEADER, "{\"iss\":\"https://issuer.example\",\"sub\":\"$subject\",\"aud\":\"client-1\",\"iat\":1800000000,\"exp\":1800000600,\"nonce\":\"${param(started.url, "nonce")}\",\"email\":\"$email\",\"email_verified\":true}")
+}
+
+fn back(name: str, started: Started, extra: str) -> str { "/auth/oauth/$name/callback?code=c1&state=${param(started.url, "state")}$extra" }
+
+fn who(session: str) -> str needs { artery.login.Login } {
+    let token: str = session.replace("__Host-artery_session=", "")
+    let found: Result<Option<artery.login.User>, artery.login.LoginError> = try artery.login.Login.user(token)
+    match move found {
+        .Ok(user) => match user {
+            .Some(u) => u.email.clone()
+            .None => ""
+        }
+        .Err(_) => ""
+    }
+}
+
+fn signing_in() needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let flow = start("one", "?next=%2Fnotes")
+    assert flow.url.starts_with("https://issuer.example/auth?response_type=code&client_id=client-1&")
+    assert param(flow.url, "redirect_uri") == "https%3A%2F%2Fapp.example%2Fauth%2Foauth%2Fone%2Fcallback"
+    assert param(flow.url, "code_challenge_method") == "S256" && param(flow.url, "code_challenge").len() == 43
+    assert !flow.url.contains("cret")
+    // Neither state nor nonce says the verifier, which only the cookie holds.
+    let secret: str = flow.cookie.split("=")[1].split(".")[0].clone()
+    assert param(flow.url, "code_challenge") == artery.authkit.pkce_s256_challenge(verifier_of(secret))
+    assert !flow.url.contains(secret) && !flow.url.contains(verifier_of(secret))
+    let good = id_token(flow, "g1", "new@example.com")
+
+    // A browser that did not start this, or a changed state, gets nothing, and uses nothing up.
+    assert location(send(oidc(good), request("GET", back("one", flow, ""), "", ""))) == "/login#error=expired"
+    let forged = "/auth/oauth/one/callback?code=c1&state=forged"
+    assert location(send(oidc(good), request("GET", forged, flow.cookie, ""))) == "/login#error=expired"
+    let other = start("one", "")
+    assert location(send(oidc(good), request("GET", back("one", flow, ""), other.cookie, ""))) == "/login#error=expired"
+    assert location(send(oidc(good), request("GET", back("one", flow, "&iss=https%3A%2F%2Fevil.example"), flow.cookie, ""))) == "/login#error=failed"
+
+    let done = send(oidc(good), request("GET", back("one", flow, ""), flow.cookie, ""))
+    assert done.get_status() == 303 && location(done) == "/notes"
+    assert cookie(done, "__Host-artery_session_oauth") == "__Host-artery_session_oauth="
+    assert (done.get_header("referrer-policy") ?? "") == "no-referrer"
+    assert who(cookie(done, "__Host-artery_session")) == "new@example.com"
+    // Once.
+    let again = send(oidc(good), request("GET", back("one", flow, ""), flow.cookie, ""))
+    assert location(again) == "/login#error=expired" && cookie(again, "__Host-artery_session") == ""
+
+    // A token of an earlier sign in does not do for this one.
+    let next = start("one", "")
+    assert location(send(oidc(good), request("GET", back("one", next, ""), next.cookie, ""))) == "/login#error=unverified"
+    // Started for one provider, answered to another: the mix-up.
+    let mixed = start("one", "")
+    let out = send(oidc(id_token(mixed, "g1", "new@example.com")), request("GET", back("two", mixed, ""), mixed.cookie, ""))
+    assert location(out) == "/login#error=expired"
+    // The person said no.
+    let refused = start("one", "")
+    let denied = "/auth/oauth/one/callback?error=access_denied&state=${param(refused.url, "state")}"
+    assert location(send(nothing(), request("GET", denied, refused.cookie, ""))) == "/login#error=cancelled"
+    // The provider is down.
+    let down = start("one", "")
+    assert location(send(nothing(), request("GET", back("one", down, ""), down.cookie, ""))) == "/login#error=failed"
+    assert send(nothing(), request("GET", "/auth/oauth/nobody", "", "")).get_status() == 404
+    assert send(nothing(), request("GET", "/auth/options", "", "")).body_text().contains("\"name\":\"github\"")
+}
+
+fn open_redirects() needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    assert local_path("/a/b?c=1", "/") == "/a/b?c=1"
+    for bad in ["", "//evil.example", "https://evil.example", "/\\evil.example", "evil", "/a\nb", "/ x", "/é", "\\\\evil"] {
+        assert local_path(bad, "/") == "/"
+    }
+    let flow = start("one", "?next=%2F%2Fevil.example")
+    let done = send(oidc(id_token(flow, "g2", "r@example.com")), request("GET", back("one", flow, ""), flow.cookie, ""))
+    assert location(done) == "/"
+    // The cookie rewritten to point elsewhere.
+    let again = start("one", "")
+    let secret: str = again.cookie.split(".")[0].clone()
+    let turned = "$secret.${std.enc.base64_str(std.bytes.of_str("//evil.example").view_of(), .UrlNoPad)}"
+    let out = send(oidc(id_token(again, "g2", "r@example.com")), request("GET", back("one", again, ""), turned, ""))
+    assert location(out) == "/"
+}
+
+fn linking() needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, std.sys.Clock, std.sys.Random, artery.mail.Outbox, artery.diagnostics.Events } {
+    let session: str = member("ana@example.com")
+    let mine = "__Host-artery_session=$session"
+
+    // Signing in with a provider that says it is her address: not linked, not let in.
+    let flow = start("one", "")
+    let out = send(oidc(id_token(flow, "a1", "ana@example.com")), request("GET", back("one", flow, ""), flow.cookie, ""))
+    assert location(out) == "/login#error=link_first" && cookie(out, "__Host-artery_session") == ""
+
+    // Linking takes the password as well as the session.
+    assert send(nothing(), request("POST", "/auth/oauth/one/link", mine, "{\"password\":\"no\"}")).get_status() == 422
+    assert send(nothing(), request("POST", "/auth/oauth/one/link", "", "{}")).get_status() == 401
+    let asked = send(nothing(), request("POST", "/auth/oauth/one/link", mine, "{\"password\":\"correct horse\"}"))
+    assert asked.get_status() == 200
+    let url: str = asked.body_text().replace("{\"url\":\"", "").replace("\"}", "")
+    let linking = Started { url, cookie: cookie(asked, "__Host-artery_session_oauth") }
+    let token = id_token(linking, "a1", "someone-else@example.com")
+    // Without the session that asked, nothing is linked: here, a second account's.
+    let theirs = "__Host-artery_session=${member("bo@example.com")}"
+    let stolen = send(oidc(token), request("GET", back("one", linking, ""), "${linking.cookie}; $theirs", ""))
+    assert location(stolen) == "/account#error=signed_out"
+    let again = send(nothing(), request("POST", "/auth/oauth/one/link", mine, "{\"password\":\"correct horse\"}"))
+    let second = Started { url: again.body_text().replace("{\"url\":\"", "").replace("\"}", ""), cookie: cookie(again, "__Host-artery_session_oauth") }
+    let linked = send(oidc(id_token(second, "a1", "other@example.com")), request("GET", back("one", second, ""), "${second.cookie}; $mine", ""))
+    assert location(linked) == "/account#linked"
+
+    // The same `sub` from another issuer under the same name is not the same person.
+    let moved = start("one", "")
+    let other = settings()
+    other.providers[0].issuer = "https://other.example"
+    let token_of_other = signed(7, HEADER, "{\"iss\":\"https://other.example\",\"sub\":\"a1\",\"aud\":\"client-1\",\"iat\":1800000000,\"exp\":1800000600,\"nonce\":\"${param(moved.url, "nonce")}\",\"email\":\"ana@example.com\",\"email_verified\":true}")
+    let strange = send_with(other, oidc(token_of_other), request("GET", back("one", moved, ""), moved.cookie, ""))
+    assert location(strange) == "/login#error=link_first"
+
+    let now = start("one", "")
+    let entered = send(oidc(id_token(now, "a1", "ana@example.com")), request("GET", back("one", now, ""), now.cookie, ""))
+    assert who(cookie(entered, "__Host-artery_session")) == "ana@example.com"
+}
+
+/// Sign up and confirm; the session's token.
+fn member(email: str) -> str needs { artery.login.Login, artery.mail.Outbox } {
+    let made: Result<str, artery.login.LoginError> = try join(email)
+    match move made {
+        .Ok(token) => token
+        .Err(_) => ""
+    }
+}
+
+fn join(email: str) -> str needs { artery.login.Login, artery.mail.Outbox } fails { artery.login.LoginError } {
+    artery.login.Login.sign_up(email, "correct horse", "")?
+    let sent = artery.mail.Outbox.sent()
+    let text = sent[sent.len() - 1].text.clone()
+    let at: u64 = text.find("#token=") ?? 0
+    let rest: str = text[at + 7..text.len()].clone()
+    let end: u64 = rest.find("\n") ?? rest.len()
+    artery.login.Login.confirm(rest[0..end].clone(), "correct horse", "")?.token
+}
+
+fn from_github() needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let flow = start("github", "")
+    assert param(flow.url, "nonce") == "" && param(flow.url, "scope") == "read%3Auser%20user%3Aemail"
+    let unverified = answers([
+        ("/token", "{\"access_token\":\"gho_x\"}"), ("/api/user", "{\"id\":42,\"login\":\"oc\"}"),
+        ("/api/user/emails", "[{\"email\":\"v@example.com\",\"primary\":false,\"verified\":true},{\"email\":\"p@example.com\",\"primary\":true,\"verified\":false}]"),
+    ])
+    assert location(send(move unverified, request("GET", back("github", flow, ""), flow.cookie, ""))) == "/login#error=unverified"
+    let again = start("github", "")
+    let good = answers([
+        ("/token", "{\"access_token\":\"gho_x\"}"), ("/api/user", "{\"id\":42}"),
+        ("/api/user/emails", "[{\"email\":\"p@example.com\",\"primary\":true,\"verified\":true}]"),
+    ])
+    let done = send(move good, request("GET", back("github", again, ""), again.cookie, ""))
+    assert who(cookie(done, "__Host-artery_session")) == "p@example.com"
+}
+
+fn expiring(at: std.sync.Atomic<u64>) needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let flow = start("one", "")
+    let _ = at.fetch_add(600_000, .Relaxed)
+    let out = send(oidc(id_token(flow, "z", "z@example.com")), request("GET", back("one", flow, ""), flow.cookie, ""))
+    assert location(out) == "/login#error=expired"
+}
+
+layer Timed(at: std.sync.Atomic<u64>): std.sys.Clock {
+    fn now() -> u64 { at.load(.Relaxed) * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (at.load(.Relaxed) * 1_000_000).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+fn scenario(which: str, logins: artery.login.MemoryLogins, at: std.sync.Atomic<u64>) needs { std.sys.Random, std.sys.Clock } {
+    let _ = std.sys.Clock.now()
+    provide { Timed(at), artery.diagnostics.Events.Silent, artery.mail.Mailer.Memory, artery.login.LoginStore.Memory(logins), artery.login.SecurityStore.Memory(logins) } {
+        provide { artery.login.Login.Full(cheap(), artery.login.SecurityConfig { keys: [KEY] }, std.sync.Semaphore.new(2)) } {
+            if which == "signing in" { signing_in() }
+            if which == "redirects" { open_redirects() }
+            if which == "linking" { linking() }
+            if which == "github" { from_github() }
+            if which == "expiring" { expiring(at) }
+        }
+    }
+}
+
+fn run(which: str) needs { std.sys.Random, std.sys.Clock } {
+    let logins = artery.login.MemoryLogins.new()
+    let at = std.sync.Atomic.new(START_MS)
+    scenario(which, logins, at)
+    logins.close()
+}
+
+test "sign in: state, nonce and PKCE from a cookie, taken once, by one browser, at one provider" {
+    provide { std.sys.Random.Live, std.sys.Clock.Test } { run("signing in") }
+}
+test "where to go afterwards is a page of this app" { provide { std.sys.Random.Live, std.sys.Clock.Test } { run("redirects") } }
+test "linking takes the session that asked and its password" { provide { std.sys.Random.Live, std.sys.Clock.Test } { run("linking") } }
+test "GitHub: only a verified primary address" { provide { std.sys.Random.Live, std.sys.Clock.Test } { run("github") } }
+test "a sign in left for ten minutes is over" { provide { std.sys.Random.Live, std.sys.Clock.Test } { run("expiring") } }
+
+fn found_at(document: str, issuer: str) -> str needs { http.Client } {
+    let registered = Registration { name: "corp", label: "Work", client_id: "c", client_secret: "s" }
+    let got: Result<Provider, OAuthError> = try discover(issuer, registered)
+    match move got {
+        .Ok(p) => "${p.issuer} ${p.auth_url} basic=${p.basic_auth}"
+        .Err(_) => "no"
+    }
+}
+
+fn description(issuer: str, token_url: str) -> str {
+    "{\"issuer\":\"$issuer\",\"authorization_endpoint\":\"$issuer/auth\",\"token_endpoint\":\"$token_url\",\"jwks_uri\":\"$issuer/jwks\"}"
+}
+
+fn discovered(document: str, issuer: str) -> str {
+    provide { http.Client.Stub(answers([("/.well-known/openid-configuration", document.clone())])) } { found_at(document, issuer) }
+}
+
+test "a provider's description is believed only for its own issuer, over https or to this machine" {
+    assert discovered(description("https://corp.example", "https://corp.example/token"), "https://corp.example")
+        == "https://corp.example https://corp.example/auth basic=true"
+    assert discovered(description("https://evil.example", "https://evil.example/token"), "https://corp.example") == "no"
+    assert discovered(description("https://corp.example", "http://corp.example/token"), "https://corp.example") == "no"
+    assert discovered(description("http://corp.example", "http://corp.example/token"), "http://corp.example") == "no"
+    assert discovered(description("http://127.0.0.1:9", "http://127.0.0.1:9/token"), "http://127.0.0.1:9") != "no"
+    assert discovered(description("http://127.0.0.1.evil.example", "http://127.0.0.1.evil.example/t"), "http://127.0.0.1.evil.example") == "no"
+    assert discovered("{}", "https://corp.example") == "no"
+    let listing = description("https://corp.example", "https://corp.example/token").replace("\"issuer\":", "\"token_endpoint_auth_methods_supported\": [\"client_secret_post\"], \"issuer\":")
+    assert discovered(listing, "https://corp.example") == "https://corp.example https://corp.example/auth basic=false"
+    assert !google("a", "b").client_id.is_empty() && google("a", "b").usable() && github("a", "b").usable()
+    assert !google("", "").usable()
+}

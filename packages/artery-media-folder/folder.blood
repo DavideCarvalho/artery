@@ -1,0 +1,266 @@
+namespace artery.media.folder
+
+// Files in a folder of the server. Keys are made by the library, and still checked here;
+// no part of the way to a file may be a link; a file appears whole or not at all.
+
+/// Where the files are, and what their addresses look like.
+pub struct Config {
+    /// The folder. Keep it out of the app's `public/`: a static server there would hand out
+    /// private files. `check` refuses that.
+    pub root: str
+    /// What addresses begin with, as `/files` or `https://app.example/files`.
+    pub url: str = "/files"
+    /// At least 32 bytes, from the environment. It signs the addresses of private files.
+    pub secret: str
+    /// Folders the files must not be inside.
+    pub served: Vec<str> = ["public"]
+}
+
+/// Why a `Config` cannot be used.
+@derive(Eq, Show)
+pub enum ConfigError {
+    ShortSecret
+    /// The folder is inside one that is served as it is.
+    Served { folder: str }
+    Unusable { why: str }
+}
+
+pub const MIN_SECRET_BYTES: u64 = 32
+
+/// Make the folder and fail when the files would not be safe there. Call it when the app
+/// starts.
+pub fn Config.check(c: Config) -> () needs { std.sys.Fs } fails { ConfigError } {
+    if c.secret.len() < MIN_SECRET_BYTES { fail ConfigError.ShortSecret }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(c.root)
+    if made is .Err(_) { fail ConfigError.Unusable { why: "cannot make the folder" } }
+    let .Some(root) = real_path(c.root) else { fail ConfigError.Unusable { why: "cannot find the folder" } }
+    for folder in c.served {
+        let .Some(served) = real_path(folder) else { continue }
+        if root == served || root.starts_with("$served/") { fail ConfigError.Served { folder: folder.clone() } }
+    }
+}
+
+/// The `Disk` of a folder.
+pub layer FolderDisk(config: Config): artery.media.Disk needs { std.sys.Fs, std.sys.Clock } {
+    fn put(key: str, data: Vec<u8>, content_type: str) -> () fails { artery.media.DiskError } { write(config, key, data)? }
+    fn get(key: str, most: u64) -> Vec<u8> fails { artery.media.DiskError } { read(config, key, most)? }
+    fn head(key: str) -> Option<artery.media.ObjectInfo> fails { artery.media.DiskError } { look(config, key)? }
+    fn read_start(key: str, bytes: u64) -> Vec<u8> fails { artery.media.DiskError } { start(config, key, bytes)? }
+    fn delete(key: str) -> () fails { artery.media.DiskError } { remove(config, key)? }
+    fn copy(from: str, to: str) -> () fails { artery.media.DiskError } {
+        write(config, to, read(config, from, std.u64.MAX)?)?
+    }
+    fn url(key: str) -> str fails { artery.media.DiskError } { public_address(config, key)? }
+    fn temporary_url(key: str, seconds: u64) -> str fails { artery.media.DiskError } {
+        signed_address(config, key, seconds)?
+    }
+    fn list(after: str, limit: u64) -> Vec<str> fails { artery.media.DiskError } { keys_after(config, after, limit)? }
+    fn sign_upload(key: str, content_type: str, size: u64, seconds: u64) -> artery.media.SignedUpload
+        fails { artery.media.DiskError }
+    {
+        // A browser cannot write into a folder: send the file to the app and `attach` it.
+        fail artery.media.DiskError.Unsupported
+    }
+}
+
+priv fn unavailable(why: str) -> artery.media.DiskError { .Unavailable { why: why.clone() } }
+
+priv fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match found {
+        .Ok(stat) => .Some(stat)
+        .Err(e) => if e.kind is .NotFound { .None } else { fail unavailable("cannot look at a file: ${e.kind}") }
+    }
+}
+
+/// The folder of `key` and its file name, when every folder on the way is a folder and not
+/// a link. With `make`, the missing ones are made. `None` when one is not there.
+priv fn folder_of(config: Config, key: str, make: bool) -> Option<(str, str)>
+    needs { std.sys.Fs } fails { artery.media.DiskError }
+{
+    if !artery.media.is_key(key) { fail artery.media.DiskError.BadKey }
+    if make {
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(config.root)
+        if made is .Err(e) { fail unavailable("cannot make the folder: ${e.kind}") }
+    }
+    let .Some(root) = real_path(config.root) else { fail unavailable("the folder is not there") }
+    let parts = key.split("/")
+    let at: str = root.clone()
+    for i in 0..parts.len() - 1 {
+        std.text.push(mut at, "/${parts[i]}")
+        let found = stat_of(at)?
+        if found is .Some(stat) {
+            if stat.kind != .Dir { fail artery.media.DiskError.BadKey }
+        } else {
+            if !make { return .None }
+            let mode: u32 = if i == 0 && artery.media.is_public_key(key) { 493 } else if i == 0 { 448 } else { 493 }
+            let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(at, mode)
+            if made is .Err(e) && !(e.kind is .Exists) { fail unavailable("cannot make a folder: ${e.kind}") }
+            let .Some(now) = stat_of(at)? else { fail unavailable("a folder did not appear") }
+            if now.kind != .Dir { fail artery.media.DiskError.BadKey }
+        }
+    }
+    .Some((at, parts[parts.len() - 1].clone()))
+}
+
+/// Written beside the target, flushed, and renamed over it, so nobody reads half a file. A
+/// link at the target is replaced, not followed.
+priv fn write(config: Config, key: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let .Some((folder, name)) = folder_of(config, key, true)? else { fail unavailable("no folder") }
+    let mode: u32 = if artery.media.is_public_key(key) { 420 } else { 384 }
+    let done: Result<(), std.sys.IoError> = try publish("$folder/$name", mode, data.view_of())
+    if done is .Err(e) { fail unavailable("cannot write a file: ${e.kind}") }
+}
+
+priv fn publish(path: str, mode: u32, data: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, mode)?
+    let wrote: Result<(), std.sys.IoError> = try file.write_all(data)
+    if wrote is .Err(e) {
+        file.abort()
+        fail e
+    }
+    file.commit_durable(.Stable)?
+}
+
+/// The open file and its size, or `None` when there is none.
+priv fn open_file(config: Config, key: str) -> Option<(str, std.sys.Stat)>
+    needs { std.sys.Fs } fails { artery.media.DiskError }
+{
+    let .Some((folder, name)) = folder_of(config, key, false)? else { return .None }
+    let path = "$folder/$name"
+    let .Some(found) = stat_of(path)? else { return .None }
+    if found.kind != .File { fail artery.media.DiskError.BadKey }
+    .Some((path, found))
+}
+
+priv fn bytes_of(path: str, from: u64, length: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let out = std.bytes.Bytes.with_capacity(length)
+    while out.len() < length {
+        if std.sys.Fs.read_at(fd, from + out.len(), length - out.len(), mut out)? == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn part_of(path: str, from: u64, length: u64) -> Vec<u8> needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try bytes_of(path, from, length)
+    match move read {
+        .Ok(data) => data
+        .Err(e) => if e.kind is .NotFound { fail artery.media.DiskError.Missing }
+            else { fail unavailable("cannot read a file: ${e.kind}") }
+    }
+}
+
+priv fn read(config: Config, key: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let .Some((path, found)) = open_file(config, key)? else { fail artery.media.DiskError.Missing }
+    if found.len > most { fail artery.media.DiskError.TooLarge }
+    part_of(path, 0, found.len)?
+}
+
+priv fn start(config: Config, key: str, bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let .Some((path, found)) = open_file(config, key)? else { fail artery.media.DiskError.Missing }
+    part_of(path, 0, std.num.min<u64>(bytes, found.len))?
+}
+
+priv fn look(config: Config, key: str) -> Option<artery.media.ObjectInfo> needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let .Some((_, found)) = open_file(config, key)? else { return .None }
+    .Some(artery.media.ObjectInfo { size: found.len, content_type: artery.media.content_type_of_key(key) })
+}
+
+/// The file, and what a write that was killed left beside it.
+priv fn remove(config: Config, key: str) -> () needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let .Some((folder, name)) = folder_of(config, key, false)? else { return }
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(folder)
+    let .Ok(entries) = move listed else { fail unavailable("cannot list a folder") }
+    for entry in entries {
+        if entry.name != name && !entry.name.starts_with(".$name.blood-tmp-") { continue }
+        let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove("$folder/${entry.name}")
+        if gone is .Err(e) && !(e.kind is .NotFound) { fail unavailable("cannot delete a file: ${e.kind}") }
+    }
+}
+
+/// Every key below the folder that comes after `after`, in order. It walks the whole tree
+/// each time: fine for the sweep of a server's folder.
+priv fn keys_after(config: Config, after: str, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { artery.media.DiskError } {
+    // Nothing was written yet.
+    if stat_of(config.root)?.is_none() { return [] }
+    let .Some(root) = real_path(config.root) else { fail unavailable("the folder is not there") }
+    let found: Vec<str> = []
+    let folders: Vec<str> = ["private", "public"]
+    let next: u64 = 0
+    while next < folders.len() {
+        let below: str = folders[next].clone()
+        next += 1
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list("$root/$below")
+        let entries: Vec<std.sys.DirEntry> = match move listed {
+            .Ok(entries) => entries
+            .Err(e) => if e.kind is .NotFound { [] } else { fail unavailable("cannot list a folder: ${e.kind}") }
+        }
+        for entry in entries {
+            let key = "$below/${entry.name}"
+            if entry.kind == .Dir {
+                if !entry.name.starts_with(".") { folders.push(key) }
+            } else if entry.kind == .File {
+                // A temporary file of a killed write counts as its target, so that the
+                // sweep sees it and `delete` removes it.
+                let real = target_of(below, entry.name)
+                if real.cmp(after) == std.Ordering.Greater && !found.contains(real) { found.push(real) }
+            }
+        }
+    }
+    found.sort()
+    let out: Vec<str> = []
+    for key in found {
+        if out.len() >= limit { break }
+        out.push(key.clone())
+    }
+    out
+}
+
+priv fn target_of(folder: str, name: str) -> str {
+    if !name.starts_with(".") { return "$folder/$name" }
+    let cut: u64 = name.find(".blood-tmp-") ?? 0
+    if cut <= 1 { return "$folder/$name" }
+    let kept: str = name[1..cut].clone()
+    "$folder/$kept"
+}
+
+// ---- addresses ----
+
+priv fn encoded(key: str) -> str {
+    let parts: Vec<str> = []
+    for part in key.split("/") { parts.push(artery.http.encode_component(part)) }
+    std.text.join(parts, "/")
+}
+
+priv fn base(config: Config) -> str {
+    if config.url.ends_with("/") { config.url[0..config.url.len() - 1].clone() } else { config.url.clone() }
+}
+
+priv fn public_address(config: Config, key: str) -> str fails { artery.media.DiskError } {
+    if !artery.media.is_key(key) { fail artery.media.DiskError.BadKey }
+    // The bare address of a private file opens nothing.
+    "${base(config)}/${encoded(key)}"
+}
+
+priv fn signature(secret: str, key: str, expires: u64) -> str {
+    let text = "artery.media\n$key\n$expires"
+    std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(text)))
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+priv fn signed_address(config: Config, key: str, seconds: u64) -> str needs { std.sys.Clock } fails { artery.media.DiskError } {
+    if !artery.media.is_key(key) { fail artery.media.DiskError.BadKey }
+    if config.secret.len() < MIN_SECRET_BYTES { fail unavailable("the secret is shorter than 32 bytes") }
+    let expires = now_seconds() + seconds
+    "${base(config)}/${encoded(key)}?e=$expires&s=${signature(config.secret, key, expires)}"
+}

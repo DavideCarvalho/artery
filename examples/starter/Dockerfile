@@ -12,7 +12,7 @@ WORKDIR /src
 COPY . .
 RUN blood pkg fetch && blood build starter.main --release -o /out/server \
     # Files kept private to you would not be readable by the user below.
-    && chmod -R a+rX public
+    && chmod -R a+rX public account-pages
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY --from=build /out/server /app/server
 COPY --from=build /src/public /app/public
+COPY --from=build /src/account-pages /app/account-pages
 # Listen on every address of the container, or nothing outside it could reach the app.
 ENV PUBLIC=yes
 # sqlite-begin

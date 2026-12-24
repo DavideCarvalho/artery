@@ -1,0 +1,223 @@
+namespace artery.login.oauth
+
+// OpenID Connect Core 3.1.3.7. Only RS256 and ES256 are taken: the list is ours, not the
+// token's, so `none` and an HMAC signed with the public key are not believed.
+
+/// How far the provider's clock may be from ours.
+const SKEW_SEC: u64 = 120
+/// A token older than this was not made for this sign in.
+const MAX_AGE_SEC: u64 = 900
+const MAX_TOKEN_BYTES: u64 = 16_384
+
+/// What an ID token says of a person, once checked.
+pub struct Claims {
+    pub subject: str
+    pub email: str
+    pub email_verified: bool
+}
+
+/// What an ID token must match.
+pub struct Expected {
+    pub issuer: str
+    pub client_id: str
+    pub nonce: str
+    pub now_sec: u64
+}
+
+priv struct Parts {
+    header: Vec<u8>
+    payload: Vec<u8>
+    signature: Vec<u8>
+    /// What was signed: the first two parts as sent.
+    signed: str
+}
+
+priv fn decoded(text: str) -> Vec<u8> fails { OAuthError } {
+    let found: Option<Vec<u8>> = try std.enc.base64_decode_vec(text, .UrlNoPad)
+    let .Some(bytes) = found else { fail OAuthError.BadToken }
+    bytes
+}
+
+priv fn split_token(token: str) -> Parts fails { OAuthError } {
+    if token.len() > MAX_TOKEN_BYTES { fail OAuthError.BadToken }
+    let parts = token.split(".")
+    if parts.len() != 3 { fail OAuthError.BadToken }
+    Parts {
+        header: decoded(parts[0])?, payload: decoded(parts[1])?, signature: decoded(parts[2])?
+        signed: "${parts[0]}.${parts[1]}"
+    }
+}
+
+priv struct Head {
+    alg: str
+    kid: str
+}
+
+priv fn head_of(header: [u8]) -> Option<Head> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(header)
+    // Extensions we were told we must understand, and do not.
+    if doc.opt_field("crit")?.is_some() { return .None }
+    let kid: str = doc.opt_str("kid")? ?? ""
+    .Some(Head { alg: doc.field("alg")?.as_str()?, kid })
+}
+
+/// A key of the provider that could have made a signature of `alg`.
+priv struct PublicKey {
+    /// For RS256 the modulus and exponent; for ES256 the point and nothing.
+    first: Vec<u8>
+    second: Vec<u8>
+}
+
+priv fn trimmed(bytes: Vec<u8>) -> Vec<u8> {
+    let at: u64 = 0
+    while at < bytes.len() && bytes[at] == 0 { at += 1 }
+    let out: Vec<u8> = []
+    for i in at..bytes.len() { out.push(bytes[i]) }
+    out
+}
+
+/// The keys of the set that fit the header.
+priv fn keys_of(jwks: [u8], alg: str, kid: str) -> Vec<PublicKey> fails { std.json.Bad } {
+    let out: Vec<PublicKey> = []
+    let list = std.json.Cursor.new(jwks).field("keys")?
+    // A key that does not say its algorithm is taken for the one asked.
+    let unsaid: str = alg.clone()
+    let seen: u64 = 0
+    while list.next_elem()? is .Some(key) {
+        seen += 1
+        if seen > 32 { break }
+        let kty: str = key.opt_str("kty")? ?? ""
+        let usage: str = key.opt_str("use")? ?? "sig"
+        let its: str = key.opt_str("alg")? ?? unsaid
+        let name: str = key.opt_str("kid")? ?? ""
+        if usage != "sig" || its != alg || (!kid.is_empty() && name != kid) { continue }
+        if alg == "RS256" && kty == "RSA" {
+            let n: Option<Vec<u8>> = try std.enc.base64_decode_vec(key.field("n")?.as_str()?, .UrlNoPad)
+            let e: Option<Vec<u8>> = try std.enc.base64_decode_vec(key.field("e")?.as_str()?, .UrlNoPad)
+            let .Some(modulus) = n else { continue }
+            let .Some(exponent) = e else { continue }
+            out.push(PublicKey { first: trimmed(modulus), second: trimmed(exponent) })
+        } else if alg == "ES256" && kty == "EC" && (key.opt_str("crv")? ?? "") == "P-256" {
+            let x: Option<Vec<u8>> = try std.enc.base64_decode_vec(key.field("x")?.as_str()?, .UrlNoPad)
+            let y: Option<Vec<u8>> = try std.enc.base64_decode_vec(key.field("y")?.as_str()?, .UrlNoPad)
+            let .Some(px) = x else { continue }
+            let .Some(py) = y else { continue }
+            if px.len() != 32 || py.len() != 32 { continue }
+            let point: Vec<u8> = [4]
+            for i in 0..32 { point.push(px[i]) }
+            for i in 0..32 { point.push(py[i]) }
+            out.push(PublicKey { first: point, second: [] })
+        }
+    }
+    out
+}
+
+/// One INTEGER of a DER signature.
+priv fn der_integer(mut out: Vec<u8>, value: [u8]) {
+    let at: u64 = 0
+    while at + 1 < value.len && value[at] == 0 { at += 1 }
+    let pad: u64 = if value[at] >= 128 { 1 } else { 0 }
+    out.push(2)
+    out.push((value.len - at + pad).to_u8())
+    if pad == 1 { out.push(0) }
+    for i in at..value.len { out.push(value[i]) }
+}
+
+/// JWS writes an ECDSA signature as the two numbers side by side; `tls` reads DER.
+priv fn der_signature(raw: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    der_integer(mut body, raw[0..32])
+    der_integer(mut body, raw[32..64])
+    let out: Vec<u8> = [48, body.len().to_u8()]
+    for i in 0..body.len() { out.push(body[i]) }
+    out
+}
+
+priv fn signed_by(alg: str, key: PublicKey, digest: [u8], signature: [u8]) -> bool {
+    if alg == "RS256" {
+        if !tls.rsa_key_ok(key.first.view_of(), key.second.view_of()) || signature.len != key.first.len() { return false }
+        let good: Option<()> = try tls.rsa_pkcs1_verify(key.first.view_of(), key.second.view_of(), .Sha256, digest, signature)
+        return good.is_some()
+    }
+    if signature.len != 64 { return false }
+    let der = der_signature(signature)
+    let good: Option<()> = try tls.ecdsa_verify(.P256, key.first.view_of(), digest, der.view_of())
+    good.is_some()
+}
+
+/// `aud` is our client, alone or among others, and `azp`, who it was made for, is us when there
+/// is one, and there must be one when others are named.
+priv fn audience_fits(doc: std.json.Cursor, client_id: str) -> bool fails { std.json.Bad } {
+    let aud = doc.field("aud")?
+    let ours = false
+    let others: u64 = 0
+    if aud.kind()? is .Array {
+        let list = aud
+        while list.next_elem()? is .Some(one) {
+            if one.as_str()? == client_id { ours = true } else { others += 1 }
+        }
+    } else {
+        ours = aud.as_str()? == client_id
+    }
+    if !ours { return false }
+    match doc.opt_str("azp")? {
+        .Some(party) => party == client_id
+        .None => others == 0
+    }
+}
+
+priv fn claims_of(payload: [u8], want: Expected) -> Option<Claims> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(payload)
+    let issuer: str = doc.field("iss")?.as_str()?
+    // Google documents both spellings of itself.
+    let google = want.issuer == "https://accounts.google.com" && issuer == "accounts.google.com"
+    if issuer != want.issuer && !google { return .None }
+    if !audience_fits(doc, want.client_id)? { return .None }
+    let exp = doc.field("exp")?.as_u64()?
+    let iat = doc.field("iat")?.as_u64()?
+    if exp > 9_000_000_000 || iat > 9_000_000_000 { return .None }
+    if want.now_sec >= exp + SKEW_SEC || iat > want.now_sec + SKEW_SEC || want.now_sec > iat + MAX_AGE_SEC { return .None }
+    if doc.opt_u64("nbf")? is .Some(after) && after > want.now_sec + SKEW_SEC { return .None }
+    if want.nonce.is_empty() || (doc.opt_str("nonce")? ?? "") != want.nonce { return .None }
+    let subject: str = doc.field("sub")?.as_str()?
+    if subject.is_empty() || subject.len() > 255 { return .None }
+    // Only `true` itself, which some providers write as text.
+    let verified = false
+    if doc.opt_field("email_verified")? is .Some(flag) {
+        verified = if flag.kind()? is .Str { flag.as_str()? == "true" } else { flag.as_bool()? }
+    }
+    .Some(Claims { subject, email: doc.opt_str("email")? ?? "", email_verified: verified })
+}
+
+/// Check an ID token against the provider's keys (`jwks`, the JSON of its key set) and what was
+/// asked for. Fails `BadToken` for anything that does not hold, without saying which.
+pub fn check_id_token(token: str, jwks: [u8], want: Expected) -> Claims fails { OAuthError } {
+    let parts = split_token(token)?
+    let head: Result<Option<Head>, std.json.Bad> = try head_of(parts.header.view_of())
+    let header: Head = match move head {
+        .Ok(found) => match move found {
+            .Some(h) => h
+            .None => fail OAuthError.BadToken
+        }
+        .Err(_) => fail OAuthError.BadToken
+    }
+    if header.alg != "RS256" && header.alg != "ES256" { fail OAuthError.BadToken }
+    let listed: Result<Vec<PublicKey>, std.json.Bad> = try keys_of(jwks, header.alg, header.kid)
+    let keys: Vec<PublicKey> = match move listed {
+        .Ok(found) => found
+        .Err(_) => fail OAuthError.BadToken
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(parts.signed).view_of())
+    let good = for i in 0..keys.len() {
+        if signed_by(header.alg, keys[i], digest, parts.signature.view_of()) { break true }
+    } else { false }
+    if !good { fail OAuthError.BadToken }
+    let read: Result<Option<Claims>, std.json.Bad> = try claims_of(parts.payload.view_of(), want)
+    match move read {
+        .Ok(found) => match move found {
+            .Some(claims) => claims
+            .None => fail OAuthError.BadToken
+        }
+        .Err(_) => fail OAuthError.BadToken
+    }
+}

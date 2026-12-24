@@ -1,0 +1,381 @@
+namespace artery.state
+
+// The same stores in the memory of one process: for tests, and for an app that runs as one
+// process and may lose all of it when it stops.
+
+struct Entry {
+    value: str
+    tags: Vec<str>
+    ready: bool
+    fresh_until: u64
+    stale_until: u64
+    claim: str
+    claim_until: u64
+}
+
+@derive(Copy)
+struct Window {
+    hits: u64
+    reset_at: u64
+}
+
+struct Owner {
+    owner: str
+    expires_at: u64
+}
+
+struct SessionEntry {
+    data: str
+    user: str
+    expires_at: u64
+    dies_at: u64
+}
+
+struct Tables {
+    cache: Map<str, Entry>
+    limits: Map<str, Window>
+    locks: Map<str, Owner>
+    sessions: Map<str, SessionEntry>
+    /// Numbers claims and locks.
+    last: u64
+    writes: u64
+}
+
+/// What the memory layers keep. Make one before the server starts and give it to the layers
+/// of every thread, then `close` it when they have stopped.
+pub struct Memory {
+    tables: std.sync.Mutex<Tables>
+    settings: SessionSettings
+}
+
+pub fn Memory.new() -> Memory { Memory.with_sessions(SessionSettings {}) }
+
+pub fn Memory.with_sessions(settings: SessionSettings) -> Memory {
+    Memory {
+        tables: std.sync.Mutex.new(Tables {
+            cache: Map.new(), limits: Map.new(), locks: Map.new(), sessions: Map.new(), last: 0, writes: 0
+        })
+        settings
+    }
+}
+
+pub fn Memory.close(move memory: Memory) {
+    let Memory { tables, .. } = move memory
+    let _ = tables.into_inner()
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+fn Tables.next(mut t: Tables) -> u64 {
+    t.last += 1
+    t.last
+}
+
+/// Every thousandth write removes what has ended.
+fn Tables.sweep(mut t: Tables, now: u64) {
+    t.writes += 1
+    if t.writes % 1000 != 0 { return }
+    let cache: Vec<str> = []
+    for key in t.cache.keys_view() {
+        if t.cache.get_view(key) is .Some(e) && e.stale_until <= now && e.claim_until <= now { cache.push(key.clone()) }
+    }
+    for key in cache { let _ = t.cache.remove(key) }
+    let limits: Vec<str> = []
+    for key in t.limits.keys_view() {
+        if t.limits.get_view(key) is .Some(w) && w.reset_at <= now { limits.push(key.clone()) }
+    }
+    for key in limits { let _ = t.limits.remove(key) }
+    let locks: Vec<str> = []
+    for key in t.locks.keys_view() {
+        if t.locks.get_view(key) is .Some(o) && o.expires_at <= now { locks.push(key.clone()) }
+    }
+    for key in locks { let _ = t.locks.remove(key) }
+    let sessions: Vec<str> = []
+    for key in t.sessions.keys_view() {
+        if t.sessions.get_view(key) is .Some(s) && s.expires_at <= now { sessions.push(key.clone()) }
+    }
+    for key in sessions { let _ = t.sessions.remove(key) }
+}
+
+fn Tables.step(mut t: Tables, key: str, tags: [str], lease_ms: u64, now: u64) -> Step {
+    let ready = false
+    let value = ""
+    if t.cache.get_view(key) is .Some(e) {
+        if e.ready && e.fresh_until > now { return .Done(.Hit(e.value.clone())) }
+        if e.claim_until > now {
+            if e.ready && e.stale_until > now { return .Done(.Hit(e.value.clone())) }
+            return .Wait
+        }
+        ready = e.ready
+        value = e.value.clone()
+    }
+    let token = "${t.next()}"
+    let all: Vec<str> = []
+    for tag in tags { all.push(tag.clone()) }
+    let fresh_until: u64 = 0
+    let stale_until: u64 = 0
+    if t.cache.remove(key) is .Some(old) {
+        stale_until = old.stale_until
+        fresh_until = old.fresh_until
+        for tag in old.tags {
+            if !all.contains(tag) { all.push(tag.clone()) }
+        }
+    }
+    t.cache.insert(key.clone(), Entry { value, tags: all, ready, fresh_until, stale_until, claim: token.clone(), claim_until: now + lease_ms })
+    .Done(.Mine(token))
+}
+
+fn Tables.fill(mut t: Tables, key: str, token: str, value: str, ttl_ms: u64, stale_ms: u64, now: u64) -> bool {
+    t.sweep(now)
+    let mine = false
+    if t.cache.get_view(key) is .Some(e) { mine = e.claim == token }
+    if !mine { return false }
+    if t.cache.remove(key) is .Some(old) {
+        let tags = old.tags.clone()
+        t.cache.insert(key.clone(), Entry {
+            value: value.clone(), tags, ready: true, fresh_until: now + ttl_ms, stale_until: now + ttl_ms + stale_ms, claim: "", claim_until: 0
+        })
+    }
+    true
+}
+
+fn Tables.abandon(mut t: Tables, key: str, token: str) {
+    let mine = false
+    if t.cache.get_view(key) is .Some(e) { mine = e.claim == token }
+    if !mine { return }
+    if t.cache.remove(key) is .Some(old) && old.ready {
+        t.cache.insert(key.clone(), Entry {
+            value: old.value.clone(), tags: old.tags.clone(), ready: true, fresh_until: old.fresh_until, stale_until: old.stale_until, claim: "", claim_until: 0
+        })
+    }
+}
+
+fn Tables.read(t: Tables, key: str, now: u64) -> Option<str> {
+    if t.cache.get_view(key) is .Some(e) && e.ready && e.fresh_until > now { return .Some(e.value.clone()) }
+    .None
+}
+
+fn Tables.write(mut t: Tables, key: str, value: str, ttl_ms: u64, tags: [str], now: u64) {
+    t.sweep(now)
+    let all: Vec<str> = []
+    for tag in tags { all.push(tag.clone()) }
+    t.cache.insert(key.clone(), Entry {
+        value: value.clone(), tags: all, ready: true, fresh_until: now + ttl_ms, stale_until: now + ttl_ms, claim: "", claim_until: 0
+    })
+}
+
+fn Tables.drop_tag(mut t: Tables, tag: str) -> u64 {
+    let wanted: str = tag.clone()
+    let doomed: Vec<str> = []
+    for key in t.cache.keys_view() {
+        if t.cache.get_view(key) is .Some(e) && e.tags.contains(wanted) { doomed.push(key.clone()) }
+    }
+    let removed: u64 = 0
+    for key in doomed {
+        if t.cache.remove(key) is .Some(_) { removed += 1 }
+    }
+    removed
+}
+
+fn Tables.count(mut t: Tables, key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64, now: u64) -> Counted {
+    t.sweep(now)
+    let hits = points
+    let reset_at = now + (if block_ms > 0 && points > limit { block_ms } else { window_ms })
+    if t.limits.get_view(key) is .Some(w) && w.reset_at > now {
+        hits = w.hits + points
+        reset_at = if block_ms > 0 && w.hits <= limit && hits > limit { now + block_ms } else { w.reset_at }
+    }
+    t.limits.insert(key.clone(), Window { hits, reset_at })
+    Counted { hits, left_ms: reset_at - now }
+}
+
+fn Tables.peek(t: Tables, key: str, now: u64) -> Option<Counted> {
+    if t.limits.get_view(key) is .Some(w) && w.reset_at > now { return .Some(Counted { hits: w.hits, left_ms: w.reset_at - now }) }
+    .None
+}
+
+fn Tables.take(mut t: Tables, key: str, lease_ms: u64, now: u64) -> Option<Held> {
+    t.sweep(now)
+    if t.locks.get_view(key) is .Some(o) && o.expires_at > now { return .None }
+    let fence = t.next()
+    let owner = "$fence"
+    t.locks.insert(key.clone(), Owner { owner: owner.clone(), expires_at: now + lease_ms })
+    .Some(Held { key: key.clone(), owner, fence, lease_ms })
+}
+
+fn Tables.owns(t: Tables, key: str, owner: str) -> bool {
+    if t.locks.get_view(key) is .Some(o) { return o.owner == owner }
+    false
+}
+
+fn Tables.keep(mut t: Tables, key: str, owner: str, lease_ms: u64, now: u64) -> bool {
+    if !t.owns(key, owner) { return false }
+    t.locks.insert(key.clone(), Owner { owner: owner.clone(), expires_at: now + lease_ms })
+    true
+}
+
+fn Tables.give(mut t: Tables, key: str, owner: str) -> bool {
+    if !t.owns(key, owner) { return false }
+    let _ = t.locks.remove(key)
+    true
+}
+
+fn Tables.find(t: Tables, hash: str, now: u64) -> Option<Found> {
+    if t.sessions.get_view(hash) is .Some(s) && s.expires_at > now && s.dies_at > now {
+        return .Some(Found { data: s.data.clone(), left_ms: s.expires_at - now })
+    }
+    .None
+}
+
+fn Tables.insert(mut t: Tables, hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64, now: u64) {
+    t.sweep(now)
+    t.sessions.insert(hash.clone(), SessionEntry { data: data.clone(), user: user.clone(), expires_at: now + ttl_ms, dies_at: now + max_ms })
+}
+
+fn Tables.update(mut t: Tables, hash: str, data: str, user: str, ttl_ms: u64, now: u64) -> bool {
+    let dies_at: u64 = 0
+    if t.sessions.get_view(hash) is .Some(s) && s.expires_at > now && s.dies_at > now { dies_at = s.dies_at }
+    if dies_at == 0 { return false }
+    t.sessions.insert(hash.clone(), SessionEntry { data: data.clone(), user: user.clone(), expires_at: now + ttl_ms, dies_at })
+    true
+}
+
+fn Tables.extend(mut t: Tables, hash: str, ttl_ms: u64, now: u64) {
+    if t.sessions.remove(hash) is .Some(s) && s.expires_at > now {
+        t.sessions.insert(hash.clone(), SessionEntry { data: s.data.clone(), user: s.user.clone(), expires_at: now + ttl_ms, dies_at: s.dies_at })
+    }
+}
+
+fn Tables.drop_user(mut t: Tables, user: str) -> u64 {
+    let wanted: str = user.clone()
+    let doomed: Vec<str> = []
+    for key in t.sessions.keys_view() {
+        if t.sessions.get_view(key) is .Some(s) && s.user == wanted { doomed.push(key.clone()) }
+    }
+    let removed: u64 = 0
+    for key in doomed {
+        if t.sessions.remove(key) is .Some(_) { removed += 1 }
+    }
+    removed
+}
+
+// Named functions: the compiler refuses some of these closures inside a fallible operation.
+
+fn mem_step(m: std.sync.Mutex<Tables>, key: str, tags: [str], lease_ms: u64, now: u64) -> Step {
+    m.with({ mut t => t.step(key, tags, lease_ms, now) })
+}
+fn mem_fill(m: std.sync.Mutex<Tables>, key: str, token: str, value: str, ttl_ms: u64, stale_ms: u64, now: u64) -> bool {
+    m.with({ mut t => t.fill(key, token, value, ttl_ms, stale_ms, now) })
+}
+fn mem_abandon(m: std.sync.Mutex<Tables>, key: str, token: str) { m.with({ mut t => t.abandon(key, token) }) }
+fn mem_read(m: std.sync.Mutex<Tables>, key: str, now: u64) -> Option<str> { m.with({ mut t => t.read(key, now) }) }
+fn mem_write(m: std.sync.Mutex<Tables>, key: str, value: str, ttl_ms: u64, tags: [str], now: u64) {
+    m.with({ mut t => t.write(key, value, ttl_ms, tags, now) })
+}
+fn mem_drop_key(m: std.sync.Mutex<Tables>, key: str) { m.with({ mut t => let _ = t.cache.remove(key) }) }
+fn mem_drop_tag(m: std.sync.Mutex<Tables>, tag: str) -> u64 { m.with({ mut t => t.drop_tag(tag) }) }
+fn mem_drop_all(m: std.sync.Mutex<Tables>) { m.with({ mut t => t.cache.clear() }) }
+fn mem_count(m: std.sync.Mutex<Tables>, key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64, now: u64) -> Counted {
+    m.with({ mut t => t.count(key, points, limit, window_ms, block_ms, now) })
+}
+fn mem_peek(m: std.sync.Mutex<Tables>, key: str, now: u64) -> Option<Counted> { m.with({ mut t => t.peek(key, now) }) }
+fn mem_drop_counter(m: std.sync.Mutex<Tables>, key: str) { m.with({ mut t => let _ = t.limits.remove(key) }) }
+fn mem_take(m: std.sync.Mutex<Tables>, key: str, lease_ms: u64, now: u64) -> Option<Held> {
+    m.with({ mut t => t.take(key, lease_ms, now) })
+}
+fn mem_keep(m: std.sync.Mutex<Tables>, key: str, owner: str, lease_ms: u64, now: u64) -> bool {
+    m.with({ mut t => t.keep(key, owner, lease_ms, now) })
+}
+fn mem_give(m: std.sync.Mutex<Tables>, key: str, owner: str) -> bool { m.with({ mut t => t.give(key, owner) }) }
+fn mem_find(m: std.sync.Mutex<Tables>, hash: str, now: u64) -> Option<Found> { m.with({ mut t => t.find(hash, now) }) }
+fn mem_insert(m: std.sync.Mutex<Tables>, hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64, now: u64) {
+    m.with({ mut t => t.insert(hash, data, user, ttl_ms, max_ms, now) })
+}
+fn mem_update(m: std.sync.Mutex<Tables>, hash: str, data: str, user: str, ttl_ms: u64, now: u64) -> bool {
+    m.with({ mut t => t.update(hash, data, user, ttl_ms, now) })
+}
+fn mem_move(m: std.sync.Mutex<Tables>, old: str, hash: str, ttl_ms: u64, max_ms: u64, data: str, user: str, now: u64) -> bool {
+    m.with({ mut t =>
+        if t.find(old, now) is .None {
+            false
+        } else {
+            let _ = t.sessions.remove(old)
+            t.insert(hash, data, user, ttl_ms, max_ms, now)
+            true
+        }
+    })
+}
+fn mem_extend(m: std.sync.Mutex<Tables>, hash: str, ttl_ms: u64, now: u64) { m.with({ mut t => t.extend(hash, ttl_ms, now) }) }
+fn mem_drop_one(m: std.sync.Mutex<Tables>, hash: str) -> bool { m.with({ mut t => t.sessions.remove(hash).is_some() }) }
+fn mem_drop_user(m: std.sync.Mutex<Tables>, user: str) -> u64 { m.with({ mut t => t.drop_user(user) }) }
+
+/// The cache in memory.
+pub layer Cache.Memory(memory: Memory): Cache needs { std.sys.Clock } {
+    fn begin(key: str, tags: [str], lease_ms: u64) -> Begun fails { artery.Failure } {
+        loop (waited: u64 = 0, pause: u64 = 1) {
+            match mem_step(memory.tables, key, tags, lease_ms, now_ms()) {
+                .Done(begun) => break move begun
+                .Wait => {}
+            }
+            if waited >= lease_ms { break .Bypass }
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+            continue(waited + pause, std.num.min<u64>(pause * 2, 20))
+        }
+    }
+    fn fill(key: str, token: str, value: str, ttl_ms: u64, stale_ms: u64) -> bool fails { artery.Failure } {
+        mem_fill(memory.tables, key, token, value, ttl_ms, stale_ms, now_ms())
+    }
+    fn abandon(key: str, token: str) -> () fails { artery.Failure } { mem_abandon(memory.tables, key, token) }
+    fn read(key: str) -> Option<str> fails { artery.Failure } { mem_read(memory.tables, key, now_ms()) }
+    fn write(key: str, value: str, ttl_ms: u64, tags: [str]) -> () fails { artery.Failure } {
+        mem_write(memory.tables, key, value, ttl_ms, tags, now_ms())
+    }
+    fn drop_key(key: str) -> () fails { artery.Failure } { mem_drop_key(memory.tables, key) }
+    fn drop_tag(tag: str) -> u64 fails { artery.Failure } { mem_drop_tag(memory.tables, tag) }
+    fn drop_all() -> () fails { artery.Failure } { mem_drop_all(memory.tables) }
+}
+
+/// Request limits in memory, for one process.
+pub layer Limit.Memory(memory: Memory): Limit needs { std.sys.Clock } {
+    fn count(key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64) -> Counted fails { artery.Failure } {
+        mem_count(memory.tables, key, points, limit, window_ms, block_ms, now_ms())
+    }
+    fn peek(key: str) -> Option<Counted> fails { artery.Failure } { mem_peek(memory.tables, key, now_ms()) }
+    fn drop_counter(key: str) -> () fails { artery.Failure } { mem_drop_counter(memory.tables, key) }
+}
+
+/// Locks in memory, for one process.
+pub layer Lock.Memory(memory: Memory): Lock needs { std.sys.Clock } {
+    fn take(key: str, lease_ms: u64, wait_ms: u64) -> Option<Held> fails { artery.Failure } {
+        loop (waited: u64 = 0, pause: u64 = 1) {
+            let got = mem_take(memory.tables, key, lease_ms, now_ms())
+            if got is .Some(_) { break move got }
+            if waited >= wait_ms { break .None }
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+            continue(waited + pause, std.num.min<u64>(pause * 2, 20))
+        }
+    }
+    fn keep(key: str, owner: str, lease_ms: u64) -> bool fails { artery.Failure } {
+        mem_keep(memory.tables, key, owner, lease_ms, now_ms())
+    }
+    fn give(key: str, owner: str) -> bool fails { artery.Failure } { mem_give(memory.tables, key, owner) }
+}
+
+/// Sessions in memory, for one process.
+pub layer Sessions.Memory(memory: Memory): Sessions needs { std.sys.Clock, std.sys.Random } {
+    fn settings() -> SessionSettings { memory.settings }
+    fn mint() -> str fails { artery.Failure } { random_hex()? }
+    fn find(hash: str) -> Option<Found> fails { artery.Failure } { mem_find(memory.tables, hash, now_ms()) }
+    fn insert(hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> () fails { artery.Failure } {
+        mem_insert(memory.tables, hash, data, user, ttl_ms, max_ms, now_ms())
+    }
+    fn update(hash: str, data: str, user: str, ttl_ms: u64) -> bool fails { artery.Failure } {
+        mem_update(memory.tables, hash, data, user, ttl_ms, now_ms())
+    }
+    fn move_to(old: str, hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> bool fails { artery.Failure } {
+        mem_move(memory.tables, old, hash, ttl_ms, max_ms, data, user, now_ms())
+    }
+    fn extend(hash: str, ttl_ms: u64) -> () fails { artery.Failure } { mem_extend(memory.tables, hash, ttl_ms, now_ms()) }
+    fn drop_one(hash: str) -> bool fails { artery.Failure } { mem_drop_one(memory.tables, hash) }
+    fn drop_user(user: str) -> u64 fails { artery.Failure } { mem_drop_user(memory.tables, user) }
+}

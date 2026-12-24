@@ -5,11 +5,13 @@ namespace artery.cli
 // stops them. `std.sys.Process` waits for a child to end; these calls are `std.sys.ProcSys`,
 // which lets one live beside us.
 
-/// How long the loop sleeps between looks at its children, and how often it looks at files.
-const TICK_MS: u64 = 50
-const SCAN_MS: u64 = 300
-/// Files must be quiet this long before a build, so that saving several is one build.
-const QUIET_MS: u64 = 150
+/// The longest the loop sleeps between looks at its children and signals. A change of a file
+/// wakes it at once.
+const TICK_MS: u64 = 20
+/// How often the files are looked at where the system does not tell of changes, and, as a
+/// safety net, where it does: a network folder, say, changes without a word.
+const POLL_MS: u64 = 300
+const SAFETY_MS: u64 = 1000
 /// How long the app has to stop after SIGTERM before it is killed.
 const STOP_MS: u64 = 5000
 
@@ -21,12 +23,19 @@ struct Project {
     work: str
     app_pid: str
     build_pid: str
+    vite_pid: str
+    /// Our own process id, which names each start of the app for the pages that reload.
+    id: u32
 }
 
-/// The two children, by process id, `0` for none.
+/// The children, by process id, `0` for none.
 struct Running {
     app: i32 = 0
     build: i32 = 0
+    vite: i32 = 0
+    /// Where Vite answers, for an app with pages.
+    vite_url: str = ""
+    starts: u64 = 0
     build_began: u64 = 0
     /// The files as they were when the last build began.
     built: Vec<Stamp> = []
@@ -179,7 +188,14 @@ fn start_app(mut running: Running, project: Project)
     needs { std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let script = r#"echo $$ > "$1"; exec "$2" </dev/null"#
     let argv: Vec<str> = ["/bin/sh", "-c", script, "sh", project.app_pid.clone(), "${project.work}/app"]
-    let started: Result<i32, std.os.Errno> = try launch(argv, environment("."))
+    running.starts += 1
+    let own: Vec<str> = []
+    for entry in environment(".") {
+        if !entry.starts_with("ARTERY_DEV=") && !(entry.starts_with("VITE_URL=") && !running.vite_url.is_empty()) { own.push(entry.clone()) }
+    }
+    own.push("ARTERY_DEV=${project.id}-${running.starts}")
+    if !running.vite_url.is_empty() { own.push("VITE_URL=${running.vite_url}") }
+    let started: Result<i32, std.os.Errno> = try launch(argv, own)
     match started {
         .Ok(pid) => running.app = pid
         .Err(problem) => tell("the app could not be started (error ${problem.code})")
@@ -216,6 +232,11 @@ fn built(mut running: Running, project: Project, exit: std.sys.Exit)
         tell("built in $took, but the new program cannot be put in place: ${problem.kind}")
         return
     }
+    // The pages' types follow the structs of what was just built.
+    if std.sys.Fs.exists(TYPES_FILE) ?? false {
+        let written: Option<bool> = try write_types(".")
+        if written == .Some(true) { tell("wrote $TYPES_FILE") }
+    }
     tell("built in $took, ${if again { "restarting" } else { "starting" }}")
     start_app(mut running, project)
 }
@@ -245,15 +266,42 @@ fn asked_to_stop(signals: std.sys.SignalWatcher, ms: u64) -> bool needs { std.sy
     }
 }
 
-/// The loop, until a signal. Changes made during a build are seen against what that build
-/// began with, so they start another one after it.
+/// Start a build of what changed since the last one began, ending one that is under way:
+/// its result would be out of date.
+fn rebuild(mut running: Running, project: Project)
+    needs { std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let now = watched()
+    let files = changed_files(running.built.view_of(), now.view_of())
+    if files.is_empty() {
+        return
+    }
+    let again = if running.build == 0 { "" } else { " again" }
+    if running.build != 0 {
+        let _ = stop(running.build, 0)
+        running.build = 0
+        forget(project.build_pid)
+    }
+    tell("changed ${named(files.view_of())}, building$again")
+    start_build(mut running, project)
+}
+
+/// The loop, until a signal. A change during a build ends it and starts another.
 fn follow(project: Project, signals: std.sys.SignalWatcher)
-    needs { std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio }
+    fails { Refusal } {
     let running = Running {}
+    let watch = Watch.open()
+    start_vite(mut running, project)?
     tell("building ${project.entry}; Ctrl+C stops")
+    watch.folders()
     start_build(mut running, project)
     let scanned = std.sys.Clock.now()
-    while !asked_to_stop(signals, TICK_MS) {
+    loop {
+        // With inotify the wait below is the sleep; without it, the wait for a signal.
+        if asked_to_stop(signals, if watch.tells() { 0 } else { TICK_MS }) {
+            break
+        }
+        let told = watch.wait(TICK_MS)
         if running.build != 0 && ended(running.build) is .Some(exit) {
             built(mut running, project, exit)
         }
@@ -262,40 +310,27 @@ fn follow(project: Project, signals: std.sys.SignalWatcher)
             forget(project.app_pid)
             tell("${how_it_ended(exit)}; it starts again after your next change")
         }
-        if running.build != 0 || std.sys.Clock.now() - scanned < SCAN_MS * 1_000_000 {
+        if running.vite != 0 && ended(running.vite) is .Some(_) {
+            running.vite = 0
+            forget(project.vite_pid)
+            tell("Vite stopped, so the pages cannot load. Its error is above; fix it and start `artery dev` again.")
+        }
+        let every: u64 = if watch.tells() { SAFETY_MS } else { POLL_MS }
+        if !told && std.sys.Clock.now() - scanned < every * 1_000_000 {
             continue
         }
         scanned = std.sys.Clock.now()
-        let now = watched()
-        let files = changed_files(running.built.view_of(), now.view_of())
-        if files.is_empty() {
-            continue
-        }
-        // Wait for the writing to end, but not for ever.
-        let quit = false
-        for _ in 0..20 {
-            if asked_to_stop(signals, QUIET_MS) {
-                quit = true
-                break
-            }
-            let later = watched()
-            let moving = !changed_files(now.view_of(), later.view_of()).is_empty()
-            now = later
-            if !moving {
-                break
-            }
-        }
-        if quit {
-            break
-        }
-        tell("changed ${named(changed_files(running.built.view_of(), now.view_of()).view_of())}, building")
-        start_build(mut running, project)
+        // A new folder has to be watched too.
+        watch.folders()
+        rebuild(mut running, project)
     }
     if running.build != 0 {
         let _ = stop(running.build, 0)
         forget(project.build_pid)
     }
     stop_app(mut running, project)
+    stop_vite(mut running, project)
+    watch.close()
     forget("${project.work}/next")
     tell("stopped")
 }
@@ -305,14 +340,15 @@ fn follow(project: Project, signals: std.sys.SignalWatcher)
 /// they change with each restart.
 fn watchdog(project: Project) -> std.sys.Command {
     let script = r#"read -r _
-signal() { for f in "$1" "$2"; do if [ -f "$f" ]; then read -r g < "$f" && kill "-$3" "-$g"; fi; done 2>/dev/null; }
-signal "$1" "$2" TERM; sleep 2; signal "$1" "$2" KILL; rm -f "$1" "$2""#
+signal() { for f in "$1" "$2" "$4"; do if [ -f "$f" ]; then read -r g < "$f" && kill "-$3" "-$g"; fi; done 2>/dev/null; }
+signal "$1" "$2" TERM "$3"; sleep 2; signal "$1" "$2" KILL "$3"; rm -f "$1" "$2" "$3""#
     let command = std.sys.command("/bin/sh")
     std.sys.arg(mut command, "-c")
     std.sys.arg(mut command, script)
     std.sys.arg(mut command, "sh")
     std.sys.arg(mut command, project.app_pid)
     std.sys.arg(mut command, project.build_pid)
+    std.sys.arg(mut command, project.vite_pid)
     command
 }
 
@@ -328,31 +364,34 @@ fn project() -> Project needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails
     }
     std.sys.Fs.make_dir_all(".blood/dev")?
     let id = std.sys.Process.pid()
-    let found = Project { entry, blood, work: ".blood/dev", app_pid: ".blood/dev/$id.app", build_pid: ".blood/dev/$id.build" }
+    let found = Project { entry, blood, work: ".blood/dev", app_pid: ".blood/dev/$id.app", build_pid: ".blood/dev/$id.build", vite_pid: ".blood/dev/$id.vite", id }
     // Left by one that had our id and no chance to tidy up: the watchdog must not act on them.
     forget(found.app_pid)
     forget(found.build_pid)
+    forget(found.vite_pid)
     found
 }
 
 /// Run the app in this folder until a signal.
 fn develop() -> u8
-    needs { std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio }
     fails { Refusal, std.sys.IoError } {
     let found = project()?
     // Before the children: a signal that arrives from here on waits for us to read it.
     let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     let guard: Result<std.sys.PipeChild, std.sys.IoError> = try std.sys.spawn_stdin(watchdog(found))
-    match guard {
+    let followed: Result<(), Refusal> = match guard {
         .Ok(child) => {
-            follow(found, signals)
+            let done: Result<(), Refusal> = try follow(found, signals)
             std.sys.PipeChild.abort(move child)
+            done
         }
         .Err(problem) => {
             tell("if `artery dev` is killed with -9, the app will stay behind: no watchdog (${problem.kind})")
-            follow(found, signals)
+            try follow(found, signals)
         }
     }
     std.sys.Signals.close(move signals) ?? ()
+    if followed is .Err(refused) { fail Refusal { message: refused.message.clone() } }
     0
 }

@@ -1,0 +1,306 @@
+namespace artery.login.sql
+
+// The security store on real databases, and the races that must have one winner, from 12 threads
+// each with a connection of its own.
+
+const KEY: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+fn store_contract() -> ()
+    needs { artery.login.LoginStore, artery.login.SecurityStore } fails { artery.login.StoreError }
+{
+    let ana: u64 = artery.login.LoginStore.create_user("ana@example.com", "h", 1)? ?? 0
+    let bo: u64 = artery.login.LoginStore.create_user("bo@example.com", "h", 1)? ?? 0
+    artery.login.LoginStore.confirm(ana, 1)?
+    assert artery.login.SecurityStore.totp(ana)? is .None
+    assert artery.login.SecurityStore.start_totp(ana, "one")?
+    assert artery.login.SecurityStore.start_totp(ana, "two")?
+    assert !artery.login.SecurityStore.use_step(ana, 5)?
+    assert !artery.login.SecurityStore.confirm_totp(ana, "one", 10, "a,b")?
+    assert artery.login.SecurityStore.confirm_totp(ana, "two", 10, "a,b")?
+    assert !artery.login.SecurityStore.confirm_totp(ana, "two", 11, "c")?
+    assert !artery.login.SecurityStore.start_totp(ana, "three")?
+    assert !artery.login.SecurityStore.use_step(ana, 10)?
+    assert artery.login.SecurityStore.use_step(ana, 11)?
+    assert !artery.login.SecurityStore.use_step(ana, 11)?
+    assert !artery.login.SecurityStore.swap_recovery(ana, "a", "z")?
+    assert artery.login.SecurityStore.swap_recovery(ana, "a,b", "b")?
+    let row = artery.login.SecurityStore.totp(ana)?
+    assert row is .Some(found) && found.secret == "two" && found.confirmed && found.last_step == 11 && found.recovery == "b"
+    artery.login.SecurityStore.delete_totp(ana)?
+    assert artery.login.SecurityStore.totp(ana)? is .None
+
+    assert artery.login.SecurityStore.add_identity(identity("google", "1", ana))?
+    assert !artery.login.SecurityStore.add_identity(identity("google", "1", bo))?
+    assert !artery.login.SecurityStore.add_identity(identity("google", "2", ana))?
+    assert artery.login.SecurityStore.add_identity(identity("github", "1", ana))?
+    let all = artery.login.SecurityStore.identities(ana)?
+    assert all.len() == 2 && all[0].provider == "github"
+    let one = artery.login.SecurityStore.identity("google", "1")?
+    assert one is .Some(there) && there.user_id == ana && there.email == "a@example.com"
+    artery.login.SecurityStore.delete_identity(ana, "google")?
+    assert artery.login.SecurityStore.identity("google", "1")? is .None
+
+    artery.login.LoginStore.add_session(artery.login.SessionRow { hash: "s1", user_id: ana, version: 1, created_ms: 1, seen_ms: 1, expires_ms: 9 })?
+    artery.login.LoginStore.add_token(artery.login.TokenRow { hash: "t1", user_id: ana, kind: "email:x@example.com", version: 1, created_ms: 1, expires_ms: 9 })?
+    artery.login.LoginStore.add_token(artery.login.TokenRow { hash: "t2", user_id: ana, kind: "reset", version: 1, created_ms: 1, expires_ms: 9 })?
+    assert artery.login.SecurityStore.sessions_of(ana)?.len() == 1
+    artery.login.SecurityStore.delete_links(ana, "email:")?
+    assert artery.login.LoginStore.token("t1")? is .None && artery.login.LoginStore.token("t2")? is .Some(_)
+
+    assert !artery.login.SecurityStore.change_email(ana, 1, "bo@example.com")?
+    assert !artery.login.SecurityStore.change_email(ana, 2, "new@example.com")?
+    assert artery.login.SecurityStore.change_email(ana, 1, "new@example.com")?
+    assert artery.login.LoginStore.user_by_email("ana@example.com")? is .None
+    let moved = artery.login.LoginStore.user_by_id(ana)?
+    assert moved is .Some(user) && user.email == "new@example.com" && user.version == 2
+    assert artery.login.SecurityStore.sessions_of(ana)?.len() == 0 && artery.login.LoginStore.token("t2")? is .None
+
+    assert artery.login.SecurityStore.start_totp(ana, "x")?
+    let _ = artery.login.LoginStore.save_limit("new@example.com", "second", "{}", 0, 9)?
+    artery.login.SecurityStore.delete_account(ana, "new@example.com")?
+    assert artery.login.LoginStore.user_by_id(ana)? is .None
+    assert artery.login.SecurityStore.totp(ana)? is .None && artery.login.SecurityStore.identities(ana)?.len() == 0
+    assert artery.login.LoginStore.limit("new@example.com", "second")? is .None
+    assert artery.login.LoginStore.user_by_id(bo)? is .Some(_)
+    // The number is not given again.
+    let next: u64 = artery.login.LoginStore.create_user("ana@example.com", "h", 1)? ?? 0
+    assert next > bo
+}
+
+fn identity(provider: str, subject: str, user_id: u64) -> artery.login.IdentityRow {
+    artery.login.IdentityRow { provider: provider.clone(), subject: subject.clone(), user_id, email: "a@example.com" }
+}
+
+// ── Races ────────────────────────────────────────────────────────────────────
+
+/// 1 when it got through, 0 when refused, 100 when told to wait, 1000 for anything else.
+fn try_one(what: str, key: str, other: str) -> u64 needs { artery.login.Security } {
+    let ended: Result<(), artery.login.LoginError> = try does(what, key, other)
+    match ended {
+        .Ok(_) => 1
+        .Err(.WrongCode) | .Err(.BadToken) | .Err(.Changed) | .Err(.Refused { .. }) => 0
+        .Err(.TooMany { .. }) => 100
+        .Err(_) => 1000
+    }
+}
+
+fn does(what: str, key: str, other: str) -> () needs { artery.login.Security } fails { artery.login.LoginError } {
+    if what == "second" {
+        let _ = artery.login.Security.second_step(key, other, "")?
+    } else if what == "enter" {
+        let who = artery.login.Identity { provider: "google", subject: key.clone(), email: other.clone(), email_verified: true }
+        let _ = artery.login.Security.enter(who, "")?
+    } else {
+        artery.login.Security.link(key, artery.login.Identity { provider: "github", subject: other.clone(), email: "x@example.com", email_verified: true })?
+    }
+}
+
+fn cheap_full() -> artery.login.Config {
+    let config = artery.login.Config.new("https://app.example")
+    config.memory_kib = 64
+    config.address_attempts = 100_000
+    config
+}
+
+fn more() -> artery.login.SecurityConfig { artery.login.SecurityConfig { keys: [KEY], second_attempts: 1000 } }
+
+fn secure_worker(what: str, key: str, other: str, hashing: std.sync.Semaphore) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    provide { artery.diagnostics.Events.Silent, artery.mail.Mailer.Memory, SqlLogins, SqlSecurity } {
+        provide { artery.login.Login.Full(cheap_full(), more(), hashing) } { try_one(what, key, other) }
+    }
+}
+
+fn secure_opened(path: str, what: str, key: str, other: str, hashing: std.sync.Semaphore) -> u64
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs } fails { sql.Error }
+{
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { secure_worker(what, key, other, hashing) }
+}
+
+fn secure_own_file(path: str, what: str, key: str, other: str, hashing: std.sync.Semaphore) -> u64
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs }
+{
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try secure_opened(path, what, key, other, hashing)
+        match ended {
+            .Ok(n) => return n
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    1000
+}
+
+/// The answers of 12 threads added up. `path` is a SQLite file, or `""` for the `Db` there is.
+fn secure_crowd(path: str, what: str, key: str, other: str, hashing: std.sync.Semaphore) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..12 {
+            tasks.push_linear(fork { if path.is_empty() { secure_worker(what, key, other, hashing) } else { secure_own_file(path, what, key, other, hashing) } })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if table == "users" { return sql"SELECT count(*) FROM artery_users".scalar<i64>()? }
+    sql"SELECT count(*) FROM artery_login_identities".scalar<i64>()?
+}
+
+/// A code an authenticator would show, worked out as it does: from the secret in base32.
+fn code_for(secret: str) -> str needs { std.sys.Clock } {
+    let bytes: Vec<u8> = []
+    let held: u64 = 0
+    let bits: u64 = 0
+    for i in 0..secret.len() {
+        let c = secret.byte(i)
+        let v: u64 = if c >= 'A' { (c - 'A').to_u64() } else { (c - '2').to_u64() + 26 }
+        held = ((held << 5) | v) & 65_535
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            bytes.push(((held >> bits.to_u32()) & 255).to_u8())
+        }
+    }
+    artery.login.totp_code(bytes.view_of(), (std.time.wall_ns() / 1_000_000).to_u64())
+}
+
+struct Member {
+    token: str
+    secret: str
+    codes: Vec<str>
+}
+
+fn with_factor(email: str) -> Member
+    needs { artery.login.Login, artery.login.Security, artery.mail.Outbox, std.sys.Clock } fails { artery.login.LoginError }
+{
+    artery.login.Login.sign_up(email, "race password", "")?
+    let session = artery.login.Login.confirm(last_token(), "race password", "")?
+    let setup = artery.login.Security.setup_second(session.token, "race password")?
+    let codes = artery.login.Security.enable_second(session.token, code_for(setup.secret))?
+    Member { token: session.token.clone(), secret: setup.secret.clone(), codes: codes.codes.clone() }
+}
+
+fn half(email: str) -> str needs { artery.login.Login } {
+    let got: Result<artery.login.Session, artery.login.LoginError> = try artery.login.Login.sign_in(email, "race password", "", "")
+    match move got {
+        .Ok(_) => ""
+        .Err(error) => match move error {
+            .SecondStep { token, .. } => token
+            _ => ""
+        }
+    }
+}
+
+fn secure_races(path: str, hashing: std.sync.Semaphore) -> ()
+    needs {
+        sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks,
+        artery.login.Login, artery.login.Security, artery.mail.Outbox
+    }
+    fails { sql.Error, artery.login.LoginError }
+{
+    let ana = with_factor("ana@example.com")?
+    for round in 0..3 {
+        // One half sign in and one recovery code, twelve at once: one session.
+        let pending = half("ana@example.com")
+        assert !pending.is_empty()
+        let got = secure_crowd(path, "second", pending, ana.codes[round], hashing)
+        assert got % 100 == 1 && got < 1000
+    }
+    // Twelve half sign ins would each take the same recovery code: it works once.
+    let pendings: Vec<str> = []
+    for _ in 0..4 { pendings.push(half("ana@example.com")) }
+    let spent = secure_crowd(path, "second", pendings[0], ana.codes[3], hashing) + secure_crowd(path, "second", pendings[1], ana.codes[3], hashing)
+    assert spent % 100 == 1 && spent < 1000
+    assert artery.login.Security.overview(ana.token)?.recovery_codes_left == 6
+
+    for round in 0..4 {
+        // A person signing in for the first time, twelve times at once: one account, all in.
+        let before = count("users")?
+        assert secure_crowd(path, "enter", "new-$round", "new$round@example.com", hashing) == 12
+        assert count("users")? == before + 1
+        assert count("identities")? == round.to_i64() + 1
+    }
+    // Twelve links of one account at once: linked once, and saying so again is no error.
+    assert secure_crowd(path, "link", ana.token, "77", hashing) == 12
+    assert count("identities")? == 5
+}
+
+fn secure_run_races(path: str, hashing: std.sync.Semaphore) -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.LoginError }
+{
+    provide { artery.diagnostics.Events.Silent, artery.mail.Mailer.Memory, SqlLogins, SqlSecurity } {
+        provide { artery.login.Login.Full(cheap_full(), more(), hashing) } { secure_races(path, hashing)? }
+    }
+}
+
+/// An app that already has `artery_login` at 1, with an account, then gets the next number.
+fn upgrade() -> () needs { sql.Db } fails { sql.Error, artery.login.StoreError } {
+    assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1
+    provide { SqlLogins } { let _ = artery.login.LoginStore.create_user("old@example.com", "h", 1)? }
+    let all = migrations(1, sql.Db.dialect())
+    for step in security_migrations(2, sql.Db.dialect()) { all.push(step.clone()) }
+    assert sql.migrate(all)? == 1
+    assert count("users")? == 1 && count("identities")? == 0
+    let _ = sql"DELETE FROM artery_users".exec()?
+}
+
+fn on_database(path: str, hashing: std.sync.Semaphore) -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError, artery.login.LoginError }
+{
+    upgrade()?
+    provide { SqlLogins, SqlSecurity } { store_contract()? }
+    let _ = sql"DELETE FROM artery_users".exec()?
+    let _ = sql"DELETE FROM artery_login_identities".exec()?
+    let _ = sql"DELETE FROM artery_login_limits".exec()?
+    secure_run_races(path, hashing)?
+}
+
+fn secure_on_file(path: str, hashing: std.sync.Semaphore) -> ()
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError, artery.login.LoginError }
+{
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { on_database(path, hashing)? }
+}
+
+test "SQLite: an app at login 1 gets the security tables, and the races have one winner" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-login-security")?
+        defer { dir.close() ?? () }
+        secure_on_file("${dir.path()}/logins.db", std.sync.Semaphore.new(4))?
+    }
+}
+
+fn clean_all() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS artery_users; DROP TABLE IF EXISTS artery_sessions; DROP TABLE IF EXISTS artery_login_tokens; DROP TABLE IF EXISTS artery_login_limits; DROP TABLE IF EXISTS artery_login_totp; DROP TABLE IF EXISTS artery_login_identities; DROP TABLE IF EXISTS schema_migrations")?
+}
+
+fn secure_on_postgres(hashing: std.sync.Semaphore) -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError, artery.login.LoginError }
+{
+    clean_all()?
+    on_database("", hashing)?
+    clean_all()?
+}
+
+test "PostgreSQL: the security store, and the same races" {
+    provide { std.sys.Host } {
+        // A database of its own: the other PostgreSQL test drops the same tables.
+        if std.sys.Env.var("PG_URL_SECURITY") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks } {
+                provide { sql.pg.Pooled(pool) } { secure_on_postgres(std.sync.Semaphore.new(4))? }
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL_SECURITY") is .None
+        }
+    }
+}

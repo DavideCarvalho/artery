@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-58 modules, written in Blood, released together and made to work together.
+65 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -41,7 +41,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 For one module:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.12.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.13.0 --name artery.lock --path packages/artery-lock
 ```
 
 For the whole framework, see
@@ -55,14 +55,15 @@ PORTING.md                   Playbook + Blood 0.0.19 rules and pitfalls
 packages/
   artery/                    artery                     controllers and inputs: routes, rules, answers and /docs
   artery-all/                artery.all                 every module in one package
-  artery-cli/                artery.cli                 the `artery` command: new apps, `dev`, models and CRUD
-  artery-cli/                artery.cli                 the `artery` command: new apps, models, CRUD and migrations
+  artery-cli/                artery.cli                 the `artery` command: new apps (with React, Vue or Svelte pages), `dev`, models and migrations
   artery-app/                artery.app                 one configuration that links the modules
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits
+  artery-state/              artery.state               cache, limits, locks and sessions in SQLite or PostgreSQL
   artery-login/              artery.login               accounts: sign up, sign in, password reset
   artery-login-sql/          artery.login.sql           accounts in SQLite or PostgreSQL
+  artery-login-oauth/        artery.login.oauth         sign in with Google, GitHub or OpenID Connect
   artery-session/            artery.session             session store, flash, cookies
   artery-server/             artery.server              serves the router over HTTP, and static files
   artery-web/                artery.web                 CORS, CSRF and security headers
@@ -82,7 +83,7 @@ packages/
   artery-graphql/            artery.graphql             a GraphQL API from structs and services
   artery-openapi/            artery.openapi             OpenAPI 3.1, with Scalar, Swagger, Redoc or Elements
   artery-http/               artery.http                router, request/response, middleware
-  artery-inertia/            artery.inertia             Inertia.js pages, partial reloads, deferred props
+  artery-inertia/            artery.inertia             Inertia.js pages from controllers, Vite, partial reloads
   artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
   artery-encryption/         artery.encryption          AES-256-GCM / ChaCha20-Poly1305
   artery-context/            artery.context             request context, baggage, traceparent
@@ -98,7 +99,10 @@ packages/
   artery-durable/            artery.durable             replayable workflows, signals, timers
   artery-crypto/             artery.crypto              versioned keys, envelopes, audit
   artery-authkit/            artery.authkit             PATs, PKCE, passwords, lockout
-  artery-media/              artery.media               collections, disks, conversions
+  artery-media/              artery.media               files that stay: collections, checks, owners, uploads
+  artery-media-folder/       artery.media.folder        files in a folder of the server
+  artery-media-s3/           artery.media.s3            files in S3 or R2, tried only on this machine
+  artery-media-sql/          artery.media.sql           file records in SQLite or PostgreSQL
   artery-payments/           artery.payments            money, subscriptions, webhooks
   artery-cms/                artery.cms                 collections, drafts, versions
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
@@ -113,14 +117,19 @@ packages/
   artery-mail/               artery.mail                the Mailer service, and a layer that keeps mail for tests
   artery-mail-terminal/      artery.mail.terminal       prints mail while you develop
   artery-mail-smtp/          artery.mail.smtp           sends mail over SMTP, tried only against a fake
+  artery-mail-preview/       artery.mail.preview        the last e-mails on a page, for development
+  artery-testing/            artery.testing             route tests: a client that asks your app
 examples/blog/               a blog API: a controller, its docs, ORM, tokens, cache and traces
 examples/live/               a chat over WebSocket and server-sent events
 examples/chat/               a chat page with useChat, streamed, with approvals
 examples/orders/             an API and its workers: orders that survive kill -9
 examples/config-server/      a configuration service over HTTP and SQLite
+examples/media/              avatars on a folder or S3, with uploads from the browser
 examples/starter/            the app `artery new` writes
 examples/tour/               the code shown on the landing page
+examples/state/              cache, limits, locks and sessions among several processes
 tools/starter-postgres/      what `artery new --postgres` writes differently
+tools/starter-inertia/       what `artery new --inertia` writes differently
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
   sync-content.mjs           pulls module READMEs into the docs pages
@@ -158,9 +167,10 @@ which includes every test that records events.
 | Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
+| Shared state | `artery.state` | 6 | 0, 6 refused | 0 | Redis, MySQL, a size limit for the cache |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
-| Inertia | `artery.inertia` | 27 | 26, 1 refused | 0 | SSR runtime, Vite, page types, browser helpers |
+| Inertia | `artery.inertia` | 35 | 34, 1 refused | 0 | SSR runtime |
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |
@@ -177,7 +187,10 @@ which includes every test that records events.
 | Background jobs | `artery.queue` | 11 | 11 | 0 | batches, chains, rate limits |
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
-| Media | `artery.media` | 48 | 44, 4 refused | 0 | S3/Drive/Lucid/TUS/HLS, image processors, dashboard |
+| Media | `artery.media` | 54 | 45, 9 refused | 0 | Drive/Lucid/TUS/HLS, image processors, streaming, dashboard |
+| Media on a folder | `artery.media.folder` | 4 | 0, 4 refused | 0 | streaming |
+| Media on S3 | `artery.media.s3` | 9 | 6, 3 refused | 0 | a run against AWS, R2 or MinIO, streaming, temporary AWS credentials |
+| Media records | `artery.media.sql` | 2 | 0, 2 refused | 0 | MySQL |
 | Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for other gateways, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
@@ -198,7 +211,7 @@ which includes every test that records events.
 | Durable in SQL | `artery.durable.sql` | 34 | 1, 33 refused | 0 | MySQL, a scheduler, renewing a lease during a step |
 | Controllers and inputs | `artery` | 48 | 47, 1 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
-| Web | `artery.web` | 7 | 7 | 0 | per-path CORS, tokens tied to a session |
+| Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
 | Jobs in SQL | `artery.queue.sql` | 5 | 0, 5 refused | 0 | MySQL, cron expressions, a history of done jobs |
 | Payments in SQL | `artery.payments.sql` | 52 | 0, 52 refused | 0 | MySQL, pruning |
 | Stripe | `artery.payments.stripe` | 20 | 7, 13 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
@@ -206,13 +219,16 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
-| Command line | `artery.cli` | 30 | 17, 13 refused | 0 | other databases, removing what it wrote |
-| Mail | `artery.mail` | 2 | 1, 1 refused | 0 | attachments, templates |
-| Mail in the terminal | `artery.mail.terminal` | 2 | 1, 1 refused | 0 | attachments |
-| SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, attachments, pooling |
-| Login | `artery.login` | 15 | 2, 13 refused | 0 | e-mail change, second factor, pages |
-| Login in SQL | `artery.login.sql` | 4 | 0, 4 refused | 0 | MySQL |
-| **Total** | **58 modules** | **2,085** | **1,411, 674 refused** | **0** | |
+| Command line | `artery.cli` | 32 | 19, 13 refused | 0 | other databases, removing what it wrote |
+| Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
+| Mail | `artery.mail` | 10 | 8, 2 refused | 0 | — |
+| Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
+| Mail preview | `artery.mail.preview` | 3 | 0, 3 refused | 0 | production use |
+| SMTP | `artery.mail.smtp` | 16 | 9, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
+| Login | `artery.login` | 26 | 5, 21 refused | 0 | passkeys, "remember me" choices |
+| Login in SQL | `artery.login.sql` | 6 | 0, 6 refused | 0 | MySQL |
+| Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
+| **Total** | **65 modules** | **2,165** | **1,441, 724 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

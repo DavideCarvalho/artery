@@ -1,0 +1,87 @@
+namespace artery.state
+
+/// Request limits that every process counts together.
+///
+/// Controllers call `Limit.allow`; the operations here are what a store implements.
+/// Layers: `Limit.Sql` and `Limit.Memory`.
+pub service Limit {
+    /// Add `points` to the window of `key`, opening one of `window_ms` if none is open. When
+    /// `block_ms` is not 0, going over `limit` keeps the key over it for that long.
+    fn count(key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64) -> Counted fails { artery.Failure }
+    fn peek(key: str) -> Option<Counted> fails { artery.Failure }
+    fn drop_counter(key: str) -> () fails { artery.Failure }
+}
+
+/// A window of one key: what was asked in it, and how long it still lasts.
+@derive(Copy, Eq, Show)
+pub struct Counted {
+    pub hits: u64
+    pub left_ms: u64
+}
+
+fn seconds(ms: u64) -> u64 { ms / 1000 + (if ms % 1000 > 0 { 1 } else { 0 }) }
+
+fn response(counted: Counted, limit: u64) -> artery.limiter.LimiterResponse {
+    artery.limiter.LimiterResponse {
+        limit
+        remaining: if counted.hits >= limit { 0 } else { limit - counted.hits }
+        consumed: counted.hits
+        available_in: seconds(counted.left_ms)
+    }
+}
+
+fn limit_event(event: str, key: str, r: artery.limiter.LimiterResponse) -> () needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("limiter", event, .None) { =>
+        [
+            artery.diagnostics.text("key", key)
+            artery.diagnostics.uint("limit", r.limit)
+            artery.diagnostics.uint("remaining", r.remaining)
+            artery.diagnostics.uint("consumed", r.consumed)
+            artery.diagnostics.uint("available_in", r.available_in)
+        ]
+    }
+}
+
+/// Let this through `limit` times in `window_s` seconds, then fail `TooMany` (429) with the
+/// seconds left in `retry-after`.
+///
+/// ```blood
+/// artery.state.Limit.allow("comment:${user.id}", 3, 60)?
+/// ```
+///
+/// The window opens at the first request and does not slide, so a burst at its end and one at
+/// the start of the next are both let through.
+pub fn Limit.allow(key: str, limit: u64, window_s: u64) -> () needs { Limit, artery.diagnostics.Events } fails { artery.Failure } {
+    Limit.allow_or_block(key, limit, window_s, 0)?
+}
+
+/// `allow`, and a key that goes over its limit stays refused for `block_s` seconds.
+pub fn Limit.allow_or_block(key: str, limit: u64, window_s: u64, block_s: u64) -> ()
+    needs { Limit, artery.diagnostics.Events } fails { artery.Failure } {
+    let r = Limit.hit(key, 1, limit, window_s, block_s)?
+    if r.consumed > limit {
+        fail artery.Failure.TooMany { message: "too many requests", retry_after: r.available_in }
+    }
+}
+
+/// Count `points` and say where the key stands, without failing over the limit: it is over
+/// when `consumed > limit`. `block_s` 0 means no block.
+pub fn Limit.hit(key: str, points: u64, limit: u64, window_s: u64, block_s: u64) -> artery.limiter.LimiterResponse
+    needs { Limit, artery.diagnostics.Events } fails { artery.Failure } {
+    let counted = Limit.count(key, points, limit, milliseconds(window_s), milliseconds(block_s))?
+    let r = response(counted, limit)
+    limit_event(if counted.hits > limit { "blocked" } else { "allowed" }, key, r)
+    r
+}
+
+/// Where the key stands, without counting.
+pub fn Limit.status(key: str, limit: u64) -> artery.limiter.LimiterResponse needs { Limit } fails { artery.Failure } {
+    let counted: Counted = Limit.peek(key)? ?? Counted { hits: 0, left_ms: 0 }
+    response(counted, limit)
+}
+
+/// Forget what was counted for `key`, for example after a good password.
+pub fn Limit.reset(key: str) -> () needs { Limit, artery.diagnostics.Events } fails { artery.Failure } {
+    Limit.drop_counter(key)?
+    artery.diagnostics.emit("limiter", "reset", .None) { => [artery.diagnostics.text("key", key)] }
+}

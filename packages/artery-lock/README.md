@@ -1,5 +1,7 @@
 # artery.lock
 
+Locks that every process shares and that survive a restart: [`artery.state`](../artery-state).
+
 Blood port of `@adonisjs/lock` and the `@verrou/core` lock semantics it wraps.
 
 Source: `lock` (`src/*.ts`) and

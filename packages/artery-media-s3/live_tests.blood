@@ -1,0 +1,196 @@
+namespace artery.media.s3
+
+// Against a real S3 server on this machine, started by `testing/run.py`. Without
+// `ARTERY_S3_ENDPOINT` these do nothing.
+
+fn var(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+fn config() -> Option<Config> needs { std.sys.Env } {
+    let endpoint = var("ARTERY_S3_ENDPOINT")
+    if endpoint.is_empty() { return .None }
+    let c = Config.minio(endpoint, var("ARTERY_S3_BUCKET"), Credentials { access_key: var("ARTERY_S3_ACCESS_KEY"), secret_key: var("ARTERY_S3_SECRET_KEY") })
+    .Some(c)
+}
+
+fn bytes(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Bytes that repeat nowhere near a part boundary.
+fn big(size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(size)
+    let x: u64 = 88172645463325252
+    while out.len() < size {
+        x = x ^ (x << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ (x << 17u64)
+        out.push_byte(((x >> 24u64) & 255u64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What a browser, or anybody with the address, would get.
+fn fetch(method: http.Method, url: str, content_type: str, body: Vec<u8>) -> (u16, Vec<u8>)
+    needs { http.Client }
+{
+    let ended: Result<(u16, Vec<u8>), http.ClientError> = try fetched(method, url, content_type, body)
+    match move ended {
+        .Ok(answer) => answer
+        .Err(_) => (0, [])
+    }
+}
+
+fn fetched(method: http.Method, url: str, content_type: str, body: Vec<u8>) -> (u16, Vec<u8>)
+    needs { http.Client } fails { http.ClientError }
+{
+    let request = http.ClientRequest.new(method, url).with_max_response_bytes(32_000_000)
+    if !content_type.is_empty() { request = with_type(move request, content_type) }
+    if !body.is_empty() { request = request.with_bytes_body(body.clone()) }
+    let response = http.Client.execute(request)?
+    (response.status, response.body.clone())
+}
+
+fn with_type(move request: http.ClientRequest, content_type: str) -> http.ClientRequest {
+    let made: Option<http.ClientRequest> = try { .Some(request.with_header("content-type", content_type)?) } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => .None,
+    }
+    made ?? http.ClientRequest.get("http://invalid")
+}
+
+fn objects() needs { artery.media.Disk, http.Client } fails { artery.media.DiskError } {
+    let key = "private/users/1/papers/a.txt"
+    artery.media.Disk.put(key, bytes("hello"), "text/plain")?
+    assert artery.media.Disk.get(key, 5)? == bytes("hello")
+    assert artery.media.Disk.head(key)?.map { move i => i.size } == .Some(5)
+    assert artery.media.Disk.read_start(key, 3)? == bytes("hel")
+    assert artery.media.Disk.read_start(key, 30)? == bytes("hello")
+    assert artery.media.Disk.head("private/users/1/papers/no.txt")?.is_none()
+    let absent: Result<Vec<u8>, artery.media.DiskError> = try artery.media.Disk.get("private/users/1/papers/no.txt", 5)
+    assert absent is .Err(.Missing)
+    let long: Result<Vec<u8>, artery.media.DiskError> = try artery.media.Disk.get(key, 4)
+    assert long is .Err(.TooLarge)
+    artery.media.Disk.put("private/users/1/papers/empty.txt", [], "text/plain")?
+    assert artery.media.Disk.read_start("private/users/1/papers/empty.txt", 10)?.is_empty()
+    artery.media.Disk.copy(key, "public/users/1/avatar/b.png")?
+    assert artery.media.Disk.head("public/users/1/avatar/b.png")?.map { move i => i.content_type.clone() } == .Some("image/png")
+
+    // Without a signature a private object is not handed out; with one it is.
+    let bare = artery.media.Disk.url(key)?
+    let (refused, _) = fetch(http.Method.Get, bare, "", [])
+    assert refused == 403
+    let signed = artery.media.Disk.temporary_url(key, 60)?
+    assert fetch(http.Method.Get, signed, "", []) == (200, bytes("hello"))
+    let (other, _) = fetch(http.Method.Get, signed.replace("a.txt", "empty.txt"), "", [])
+    assert other == 403
+
+    assert artery.media.Disk.list("", 2)?.len() == 2
+    assert artery.media.Disk.list("", 100)? == [key.clone(), "private/users/1/papers/empty.txt", "public/users/1/avatar/b.png"]
+    assert artery.media.Disk.list(key, 100)?.len() == 2
+    for k in [key.clone(), "private/users/1/papers/empty.txt", "public/users/1/avatar/b.png"] { artery.media.Disk.delete(k)? }
+    artery.media.Disk.delete(key)?
+    assert artery.media.Disk.list("", 100)?.is_empty()
+}
+
+/// Sent in parts: 5 MiB, 5 MiB and a rest.
+fn in_three_parts() needs { artery.media.Disk } fails { artery.media.DiskError } {
+    let key = "private/users/1/papers/big.bin"
+    let data = big(11_000_000)
+    artery.media.Disk.put(key, data, "application/octet-stream")?
+    let back = artery.media.Disk.get(key, 11_000_000)?
+    assert back == data
+    artery.media.Disk.delete(key)?
+}
+
+fn browser_uploads() needs { artery.media.Disk, http.Client } fails { artery.media.DiskError } {
+    let key = "private/incoming/up"
+    let ticket = artery.media.Disk.sign_upload(key, "image/png", 6, 60)?
+    assert ticket.method == "PUT" && ticket.headers.len() == 1
+    // Another length or another type is another signature.
+    let (longer, _) = fetch(http.Method.Put, ticket.url, "image/png", bytes("1234567"))
+    let (shorter, _) = fetch(http.Method.Put, ticket.url, "image/png", bytes("123"))
+    let (typed, _) = fetch(http.Method.Put, ticket.url, "text/html", bytes("123456"))
+    let (elsewhere, _) = fetch(http.Method.Put, ticket.url.replace("/incoming/up", "/incoming/other"), "image/png", bytes("123456"))
+    assert longer == 403 && shorter == 403 && typed == 403 && elsewhere == 403
+    assert artery.media.Disk.head(key)?.is_none()
+    let (sent, _) = fetch(http.Method.Put, ticket.url, "image/png", bytes("123456"))
+    assert sent == 200
+    assert artery.media.Disk.get(key, 6)? == bytes("123456")
+    artery.media.Disk.delete(key)?
+}
+
+fn settings() -> artery.media.MediaSettings {
+    artery.media.MediaSettings {
+        collections: [artery.media.MediaCollection { name: "avatar", single: true, accepts_mime_types: ["image/png"] }]
+    }
+}
+
+fn a_png(extra: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    out.push_str(extra)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn library() needs { artery.media.Media, http.Client } fails { artery.Failure } {
+    let file = artery.http.Upload { field: "photo", name: "me.png", claimed_type: "image/png", data: a_png("one") }
+    let first = artery.media.Media.attach("users", 1, "avatar", file)?
+    assert fetch(http.Method.Get, first.url(), "", []) == (200, a_png("one"))
+    let data = a_png("direct")
+    let ticket = artery.media.Media.sign_upload("users", 1, "avatar", "me.png", "image/png", data.len())?
+    let (sent, _) = fetch(http.Method.Put, ticket.upload.url, "image/png", data)
+    assert sent == 200
+    let second = artery.media.Media.confirm("users", 1, ticket.id)?
+    assert artery.media.Media.read(second.id)? == data
+    assert artery.media.Media.find(first.id)?.is_none()
+    assert artery.media.Media.delete_owner("users", 1)? == 1
+    let swept = artery.media.Media.sweep(artery.media.Sweep { older_than_seconds: 0 })?
+    assert swept.unrecorded.is_empty() && swept.missing.is_empty() && swept.failed == 0
+}
+
+fn on(c: Config) -> () needs { http.Client, std.sys.Clock } fails { artery.media.DiskError, artery.Failure } {
+    provide { S3Disk(c) } {
+        objects()?
+        in_three_parts()?
+        browser_uploads()?
+    }
+    // The same code with a prefix, and through the library.
+    provide { artery.diagnostics.Events.Silent, S3Disk(prefixed(c)), artery.media.MemoryRecords } {
+        provide { artery.media.MediaLive(settings()) } { library()? }
+    }
+}
+
+fn prefixed(c: Config) -> Config {
+    let out = Config.minio(c.endpoint, c.bucket, Credentials { access_key: c.access_key.clone(), secret_key: c.secret_key.clone() })
+    out.prefix = "shop/"
+    out
+}
+
+fn wrong(c: Config) -> () needs { http.Client, std.sys.Clock } {
+    let bad = Config.minio(c.endpoint, c.bucket, Credentials { access_key: c.access_key.clone(), secret_key: "not-the-secret-key" })
+    provide { S3Disk(bad) } {
+        let put: Result<(), artery.media.DiskError> = try artery.media.Disk.put("private/a/b", bytes("x"), "text/plain")
+        assert put is .Err(.Unavailable { .. })
+    }
+}
+
+test "live: objects, parts, signed addresses and the library on a real S3 server" {
+    provide { std.sys.Host } {
+        if config() is .Some(c) {
+            let small = Config.minio(c.endpoint, c.bucket, Credentials { access_key: c.access_key.clone(), secret_key: c.secret_key.clone() })
+            small.multipart_over = 5_242_880
+            small.part_bytes = 5_242_880
+            c.check()?
+            provide { http.DnsLookup, http.ClientFetch(small.client()) } {
+                on(small)?
+                wrong(small)
+            }
+        } else {
+            assert var("ARTERY_S3_ENDPOINT") == ""
+        }
+    }
+}

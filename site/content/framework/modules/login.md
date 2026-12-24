@@ -1,3 +1,20 @@
+## What you write
+
+```blood
+// Who is signed in, or 401.
+let user = artery.login.require(ctx)?
+// And their password again, before what a session alone must not do (with `Login.Full`).
+let token: str = artery.login.Login.config().token_of(ctx.request) ?? ""
+let _ = try { artery.login.Security.prove(token, body.password)? } catch {
+    error => fail artery.login.refusal(error)
+}
+```
+
+A second factor, sessions, e-mail change and deleting are in
+[their own section](#second-factor-sessions-e-mail-deleting); signing in with Google, GitHub or
+OpenID Connect in [`artery.login.oauth`](../artery-login-oauth/README.md), whose README has a
+complete program with all of it.
+
 ## Add it
 
 ```blood
@@ -61,6 +78,31 @@ await fetch("/auth/confirm", { method: "POST", headers: { "content-type": "appli
 
 Confirming asks for the password. Without that, somebody could sign up with your address and a
 password of theirs, wait for you to click the link, and sign in.
+
+## Your own e-mails
+
+Each arrives as HTML and text. To send your words instead, rewrite the message before your
+mailer: it says what it is in `kind` and carries its link in `link`.
+
+| `kind` | Sent when | `link` |
+| --- | --- | --- |
+| `login.confirm` | somebody signs up | confirms the address |
+| `login.taken` | somebody signs up with an address that has an account | sets a new password |
+| `login.reset` | a password is forgotten | sets a new password |
+| `login.stranger` | the same, for an address with no account | your origin |
+| `login.changed` | a password was changed | your origin |
+
+```blood
+fn worded(message: artery.mail.Message) -> artery.mail.Message {
+    if message.kind != "login.confirm" { return message.clone() }
+    artery.mail.layout("Welcome to Shop", [
+        artery.mail.heading("One more step"),
+        artery.mail.button("Confirm my address", message.link),
+    ]).addressed_like(message)
+}
+```
+
+In the starter, call it in `jobs/send_email.blood`: `SendEmail { message: worded(message) }`.
 
 ## What it defends, and how
 
@@ -131,13 +173,13 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery" } }
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-http" } }
-        Dep { name: "artery.login", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-login" }, caps: [.Clock, .Random] }
-        Dep { name: "artery.login.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-login-sql" }, caps: [.Clock, .Random] }
-        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-mail" } }
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.12.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery" } }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-http" } }
+        Dep { name: "artery.login", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-login" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.login.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-login-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-mail" } }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
@@ -273,13 +315,71 @@ curl -H 'cookie: artery_session=as_...' localhost:3000/
 ## Events
 
 `login:signed_up`, `signed_in`, `signed_out`, `failed`, `confirmed`, `password_reset`,
-`password_changed`, `mail_failed`, `purge_failed`. At most a `user_id`: no e-mail, password or
+`password_changed`, `mail_failed`, `purge_failed`, and with `Login.Full`: `second_enabled`,
+`second_disabled`, `second_failed`, `recovery_used`, `email_change_asked`, `email_changed`,
+`session_ended`, `deleted`, `linked`, `unlinked`, `provider_refused`. At most a `user_id`: no e-mail, password or
 token.
+
+## Second factor, sessions, e-mail, deleting
+
+Provide `Login.Full(config, SecurityConfig { keys: [key] }, hashing)` in place of `Login.With`,
+with a `SecurityStore` beside the `LoginStore` (`artery.login.sql.SqlSecurity`, and its migration;
+`SecurityStore.Memory` for tests). It provides `Login` and `Security`. `AccountSecurity.Live` and
+`AccountSecurity.endpoints()` add the routes. `key` is 32 random bytes in base64 from the
+environment (`head -c 32 /dev/urandom | base64`); `valid_secret_key` checks it at start.
+
+**Once anybody has a second factor, keep `Login.Full`.** `Login.With` does not ask for it.
+
+| Route | Body | Good answer |
+| --- | --- | --- |
+| `POST /auth/second` | `code` | 200, the user; signed in |
+| `GET /auth/security` | | e-mail, second factor, linked accounts, sessions |
+| `POST /auth/second/setup` | `password` | the secret and its `otpauth:` link |
+| `POST /auth/second/enable` | `code` | ten recovery codes; every other session ends |
+| `POST /auth/second/disable` | `password`, `code` | off |
+| `POST /auth/second/recovery` | `password`, `code` | ten new codes |
+| `POST /auth/sessions/end` | `id` | that session ends |
+| `POST /auth/sessions/end-others` | | every other one ends |
+| `POST /auth/email` | `email`, `password` | 202; a link to the new address, a note to the old |
+| `POST /auth/email/confirm` | `token`, signed in | 200; a new session, every other one ends |
+| `POST /auth/account/delete` | `password` | gone |
+| `POST /auth/unlink` | `provider`, `password` | the linked account is removed |
+
+With a second factor on, `login`, `password/reset` and `confirm` answer **202** with the user and
+a five minute cookie, and there is no session until `POST /auth/second`. Your page must tell 202
+from 200. In code, those calls fail `LoginError.SecondStep { token, user }`.
+
+`password` may be empty for an account without one (made by a provider); then the session must be
+less than 10 minutes old (`fresh_sec`), or the answer is 403.
+
+What it defends:
+
+* **A code works once.** The step of an accepted code is kept; of many requests with one code, or
+  one recovery code, one gets in.
+* **Guessing.** Each code is counted before it is looked at: 5 for an account
+  (`second_attempts`), then the waits of `lockout`. Somebody with your password can make you wait.
+* **At rest.** The secret is AES-256-GCM encrypted and bound to its account; recovery codes (80
+  random bits) are stored as SHA-256. A new key goes first in `keys`; old ones still read. A
+  secret whose key is gone lets no code in (500): a recovery code still does.
+* **No way round.** A password reset, a confirmation and a provider all stop at the second step.
+  Lost authenticator and codes: `Security.remove_second(user_id)`, after you know who is asking.
+* **E-mail change** needs the link **and** a session of that account, so a mistyped address gets
+  nothing. A change of password cancels it. An address that has an account is answered the same.
+
+Times are the server's clock, with one step (30 s) of tolerance for the phone.
 
 ## Not there
 
-Changing the e-mail, deleting an account, a second factor, "remember me" choices, a list of
-common passwords, other languages for the e-mails, and a route to list sessions.
+"Remember this device", passkeys, a QR picture (the page shows the secret and the `otpauth:`
+link), names for sessions, a list of common passwords, other languages for the e-mails.
+
+## Upgrading to 0.13
+
+* `LoginError` has new cases (`SecondStep`, `WrongCode`, `SignInAgain`, `LinkFirst`, `Unverified`,
+  `Refused`): a `match` without `_` needs them.
+* An account with no password (made by a provider) answers a password sign in like no account.
+* `artery.Reply` has a `status` field and `with_status`.
+* Nothing else to do for an app on `Login.With`: no new table or grant.
 
 ## Tests
 
@@ -290,4 +390,4 @@ blood lint packages/artery-login
 
 ## Module layout
 
-Package `artery-login` (implementation in `accounts.blood`, `config.blood`, `limits.blood`, `login.blood`, `mail.blood`, `memory.blood`, `store.blood`; tests in `accounts_tests.blood`, `support_tests.blood`).
+Package `artery-login` (implementation in `accounts.blood`, `config.blood`, `limits.blood`, `login.blood`, `mail.blood`, `memory.blood`, `security.blood`, `security_http.blood`, `security_store.blood`, `store.blood`, `totp.blood`; tests in `accounts_tests.blood`, `mail_tests.blood`, `security_tests.blood`, `support_tests.blood`).

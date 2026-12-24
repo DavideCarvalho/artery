@@ -1,0 +1,594 @@
+namespace artery.state
+
+// The stores on SQLite and PostgreSQL. Each layer keeps the `sql.Db` it was provided with,
+// so a store call inside `artery.orm.Atomic` is not part of that transaction.
+//
+// Time is the database's on PostgreSQL: two machines whose clocks disagree still agree on
+// when a value, a window, a lease or a session ends. A SQLite file is on one machine, so
+// there it is that machine's clock, bound as a parameter: SQLite's own `'now'` does not
+// move under `sql.sqlite` in Blood 0.0.19.
+
+fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// The caller hears only that something broke. What it was is in the event `state:failed`.
+fn stored<T>(run: () -> Result<T, sql.Error>) -> T needs { artery.diagnostics.Events } fails { artery.Failure } {
+    match move run() {
+        .Ok(value) => value
+        .Err(problem) => {
+            artery.diagnostics.emit("state", "failed", .None) { => [artery.diagnostics.text("error", "$problem")] }
+            fail artery.Failure.Broken
+        }
+    }
+}
+
+/// Epoch milliseconds. On PostgreSQL, read when the expression runs.
+fn db_now() -> sql.Query needs { sql.Db, std.sys.Clock } {
+    if sql.Db.dialect() == .Postgres {
+        sql.frag("CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)")
+    } else {
+        let ms = wall_ms()
+        sql"$ms"
+    }
+}
+
+/// The same for every use inside one statement.
+fn statement_now() -> sql.Query needs { sql.Db, std.sys.Clock } {
+    if sql.Db.dialect() == .Postgres {
+        sql.frag("CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT)")
+    } else {
+        let ms = wall_ms()
+        sql"$ms"
+    }
+}
+
+/// Old rows are removed by the writes themselves: the first write of a layer and each
+/// hundredth after it take up to this many along.
+const SWEEP_EVERY: u64 = 100
+const SWEEP_ROWS: u64 = 200
+
+fn due(writes: std.sync.Atomic<u64>) -> bool { writes.fetch_add(1, .Relaxed) % SWEEP_EVERY == 0 }
+
+// The SQLite of Blood 0.0.19 reads a whole table for `name IN (SELECT ..)`, so there the
+// names are read first and each row is removed by its key.
+
+@derive(sql.Row)
+struct Name {
+    name: str
+}
+
+/// 256 random bits in hexadecimal.
+fn random_hex() -> str needs { std.sys.Random } fails { artery.Failure } {
+    let drawn: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(32)
+    match drawn {
+        .Ok(bytes) => std.enc.hex_str(bytes.view_of())
+        .Err(_) => fail artery.Failure.Broken
+    }
+}
+
+// ---- cache ----
+
+@derive(sql.Row)
+struct CacheRow {
+    value: str
+    ready: i64
+    fresh_left: i64
+    stale_left: i64
+    claim_left: i64
+}
+
+/// What to do about a key, after looking at it once.
+enum Step {
+    Done(Begun)
+    Wait
+}
+
+fn sql_look(key: str) -> Option<CacheRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    sql"SELECT value, ready, fresh_until - $now AS fresh_left, stale_until - $now AS stale_left, claim_until - $now AS claim_left FROM artery_cache WHERE name = $key".query_opt<CacheRow>()?
+}
+
+fn sql_claim_row(key: str, token: str, lease_ms: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    sql"INSERT INTO artery_cache (name, value, ready, fresh_until, stale_until, claim, claim_until) VALUES ($key, '', 0, 0, 0, $token, $now + $lease_ms) ON CONFLICT (name) DO UPDATE SET claim = excluded.claim, claim_until = excluded.claim_until WHERE artery_cache.claim_until <= $now AND artery_cache.fresh_until <= $now".exec()? == 1
+}
+
+fn sql_tag(key: str, tags: [str]) -> () needs { sql.Db } fails { sql.Error } {
+    for tag in tags {
+        let name: str = tag.clone()
+        let _ = sql"INSERT INTO artery_cache_tags (tag, name) VALUES ($name, $key) ON CONFLICT (tag, name) DO NOTHING".exec()?
+    }
+}
+
+/// Claim a key and record its tags together, so that `forget_tag` finds a computation that
+/// is under way.
+fn sql_claim(key: str, token: str, tags: [str], lease_ms: u64) -> bool
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    if tags.is_empty() { return sql_claim_row(key, token, lease_ms)? }
+    provide { artery.orm.Atomic() } {
+        let mine = sql_claim_row(key, token, lease_ms)?
+        if mine { sql_tag(key, tags)? }
+        mine
+    }
+}
+
+fn sql_step(key: str, token: str, tags: [str], lease_ms: u64) -> Step
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    if sql_look(key)? is .Some(row) {
+        if row.ready == 1 && row.fresh_left > 0 { return .Done(.Hit(row.value.clone())) }
+        if row.claim_left > 0 {
+            if row.ready == 1 && row.stale_left > 0 { return .Done(.Hit(row.value.clone())) }
+            return .Wait
+        }
+    }
+    if sql_claim(key, token, tags, lease_ms)? { .Done(.Mine(token.clone())) } else { .Wait }
+}
+
+fn sql_fill(key: str, token: str, value: str, ttl_ms: u64, stale_ms: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    let kept = ttl_ms + stale_ms
+    sql"UPDATE artery_cache SET value = $value, ready = 1, fresh_until = $now + $ttl_ms, stale_until = $now + $kept, claim = '', claim_until = 0 WHERE name = $key AND claim = $token".exec()? == 1
+}
+
+fn sql_abandon(key: str, token: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM artery_cache WHERE name = $key AND claim = $token AND ready = 0".exec()?
+    let _ = sql"UPDATE artery_cache SET claim = '', claim_until = 0 WHERE name = $key AND claim = $token".exec()?
+}
+
+fn sql_read(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    sql"SELECT value FROM artery_cache WHERE name = $key AND ready = 1 AND fresh_until > $now".scalar_opt<str>()?
+}
+
+/// The row, with an empty claim: whoever was computing this key may not store over it.
+fn sql_write_row(key: str, value: str, ttl_ms: u64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    let _ = sql"INSERT INTO artery_cache (name, value, ready, fresh_until, stale_until, claim, claim_until) VALUES ($key, $value, 1, $now + $ttl_ms, $now + $ttl_ms, '', 0) ON CONFLICT (name) DO UPDATE SET value = excluded.value, ready = 1, fresh_until = excluded.fresh_until, stale_until = excluded.stale_until, claim = '', claim_until = 0".exec()?
+}
+
+fn sql_write(key: str, value: str, ttl_ms: u64, tags: [str]) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        sql_write_row(key, value, ttl_ms)?
+        let _ = sql"DELETE FROM artery_cache_tags WHERE name = $key".exec()?
+        sql_tag(key, tags)?
+    }
+}
+
+fn sql_drop_key(key: str) -> () needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let _ = sql"DELETE FROM artery_cache WHERE name = $key".exec()?
+        let _ = sql"DELETE FROM artery_cache_tags WHERE name = $key".exec()?
+    }
+}
+
+fn sql_drop_tag(tag: str) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres {
+        // A tag with nothing takes no write lock.
+        if sql_tagged(tag)?.is_empty() { return 0 }
+        return sql_drop_each(tag)?
+    }
+    provide { artery.orm.Atomic() } {
+        let removed = sql"DELETE FROM artery_cache WHERE name IN (SELECT name FROM artery_cache_tags WHERE tag = $tag)".exec()?
+        let _ = sql"DELETE FROM artery_cache_tags WHERE name IN (SELECT name FROM artery_cache_tags WHERE tag = $tag)".exec()?
+        removed.to_u64()
+    }
+}
+
+fn sql_tagged(tag: str) -> Vec<Name> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name FROM artery_cache_tags WHERE tag = $tag".query_as<Name>()?
+}
+
+fn sql_drop_each(tag: str) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let removed: u64 = 0
+        for row in sql_tagged(tag)? {
+            let name: str = row.name.clone()
+            removed += sql"DELETE FROM artery_cache WHERE name = $name".exec()?.to_u64()
+            let _ = sql"DELETE FROM artery_cache_tags WHERE name = $name".exec()?
+        }
+        removed
+    }
+}
+
+fn sql_drop_all() -> () needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let _ = sql"DELETE FROM artery_cache".exec()?
+        let _ = sql"DELETE FROM artery_cache_tags".exec()?
+    }
+}
+
+fn sql_sweep_cache() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres { return sql_sweep_cache_each()? }
+    let now = statement_now()
+    let old = sql"SELECT name FROM artery_cache WHERE stale_until <= $now AND claim_until <= $now ORDER BY stale_until LIMIT $SWEEP_ROWS"
+    let _ = sql"DELETE FROM artery_cache_tags WHERE name IN ($old)".exec()?
+    let now_again = statement_now()
+    let older = sql"SELECT name FROM artery_cache WHERE stale_until <= $now_again AND claim_until <= $now_again ORDER BY stale_until LIMIT $SWEEP_ROWS"
+    // The condition again, outside: a row renewed while this ran is kept.
+    let _ = sql"DELETE FROM artery_cache WHERE stale_until <= $now_again AND claim_until <= $now_again AND name IN ($older)".exec()?
+}
+
+fn sql_sweep_cache_each() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let now = statement_now()
+    let old = sql"SELECT name FROM artery_cache WHERE stale_until <= $now ORDER BY stale_until LIMIT $SWEEP_ROWS".query_as<Name>()?
+    if old.is_empty() { return }
+    provide { artery.orm.Atomic() } {
+        for row in old {
+            let name: str = row.name.clone()
+            let again = statement_now()
+            if sql"DELETE FROM artery_cache WHERE name = $name AND stale_until <= $again AND claim_until <= $again".exec()? == 1 {
+                let _ = sql"DELETE FROM artery_cache_tags WHERE name = $name".exec()?
+            }
+        }
+    }
+}
+
+/// Sweeping is nobody's request: a failure of it fails nothing.
+fn sweep_cache(writes: std.sync.Atomic<u64>) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    if due(writes) {
+        let swept: Result<(), sql.Error> = try sql_sweep_cache()
+        let _ = swept.is_ok()
+    }
+}
+
+/// The cache in the database. Provide it over each thread's `sql.Db`.
+pub layer Cache.Sql: Cache needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let writes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn begin(key: str, tags: [str], lease_ms: u64) -> Begun fails { artery.Failure } {
+        let token = random_hex()?
+        loop (waited: u64 = 0, pause: u64 = 5) {
+            let step: Step = stored({ => try sql_step(key, token, tags, lease_ms) })?
+            match step {
+                .Done(begun) => break move begun
+                .Wait => {}
+            }
+            if waited >= lease_ms { break .Bypass }
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+            continue(waited + pause, std.num.min<u64>(pause * 2, 50))
+        }
+    }
+    fn fill(key: str, token: str, value: str, ttl_ms: u64, stale_ms: u64) -> bool fails { artery.Failure } {
+        let stored = stored({ => try sql_fill(key, token, value, ttl_ms, stale_ms) })?
+        sweep_cache(writes)
+        stored
+    }
+    fn abandon(key: str, token: str) -> () fails { artery.Failure } {
+        stored({ => try sql_abandon(key, token) })?
+    }
+    fn read(key: str) -> Option<str> fails { artery.Failure } {
+        stored({ => try sql_read(key) })?
+    }
+    fn write(key: str, value: str, ttl_ms: u64, tags: [str]) -> () fails { artery.Failure } {
+        stored({ => try sql_write(key, value, ttl_ms, tags) })?
+        sweep_cache(writes)
+    }
+    fn drop_key(key: str) -> () fails { artery.Failure } {
+        stored({ => try sql_drop_key(key) })?
+    }
+    fn drop_tag(tag: str) -> u64 fails { artery.Failure } {
+        stored({ => try sql_drop_tag(tag) })?
+    }
+    fn drop_all() -> () fails { artery.Failure } {
+        stored({ => try sql_drop_all() })?
+    }
+}
+
+// ---- limits ----
+
+@derive(Copy, sql.Row)
+struct CountRow {
+    hits: u64
+    left_ms: i64
+}
+
+fn counted(row: CountRow) -> Counted {
+    Counted { hits: row.hits, left_ms: if row.left_ms > 0 { row.left_ms.to_u64() } else { 0 } }
+}
+
+/// One statement: exact however many ask at once, and one round trip.
+fn sql_count(key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64) -> Counted needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    let first: u64 = if block_ms > 0 && points > limit { block_ms } else { window_ms }
+    let row = sql"INSERT INTO artery_limits (name, hits, reset_at) VALUES ($key, $points, $now + $first) ON CONFLICT (name) DO UPDATE SET hits = CASE WHEN artery_limits.reset_at <= $now THEN excluded.hits ELSE artery_limits.hits + excluded.hits END, reset_at = CASE WHEN artery_limits.reset_at <= $now THEN excluded.reset_at WHEN $block_ms > 0 AND artery_limits.hits <= $limit AND artery_limits.hits + excluded.hits > $limit THEN $now + $block_ms ELSE artery_limits.reset_at END RETURNING hits, reset_at - $now AS left_ms".query_opt<CountRow>()?
+    match row {
+        .Some(found) => counted(found)
+        .None => fail sql.Error.Decode
+    }
+}
+
+fn sql_peek(key: str) -> Option<Counted> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    let row = sql"SELECT hits, reset_at - $now AS left_ms FROM artery_limits WHERE name = $key AND reset_at > $now".query_opt<CountRow>()?
+    match row {
+        .Some(found) => .Some(counted(found))
+        .None => .None
+    }
+}
+
+fn sql_drop_counter(key: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM artery_limits WHERE name = $key".exec()?
+}
+
+fn sql_sweep_limits() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let now = statement_now()
+    if sql.Db.dialect() == .Postgres {
+        let _ = sql"DELETE FROM artery_limits WHERE reset_at <= $now AND name IN (SELECT name FROM artery_limits WHERE reset_at <= $now ORDER BY reset_at LIMIT $SWEEP_ROWS)".exec()?
+        return
+    }
+    let old = sql"SELECT name FROM artery_limits WHERE reset_at <= $now ORDER BY reset_at LIMIT $SWEEP_ROWS".query_as<Name>()?
+    if old.is_empty() { return }
+    provide { artery.orm.Atomic() } {
+        for row in old {
+            let name: str = row.name.clone()
+            let again = statement_now()
+            let _ = sql"DELETE FROM artery_limits WHERE name = $name AND reset_at <= $again".exec()?
+        }
+    }
+}
+
+fn sweep_limits(writes: std.sync.Atomic<u64>) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    if due(writes) {
+        let swept: Result<(), sql.Error> = try sql_sweep_limits()
+        let _ = swept.is_ok()
+    }
+}
+
+/// Request limits in the database.
+pub layer Limit.Sql: Limit needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let writes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn count(key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64) -> Counted fails { artery.Failure } {
+        sweep_limits(writes)
+        stored({ => try sql_count(key, points, limit, window_ms, block_ms) })?
+    }
+    fn peek(key: str) -> Option<Counted> fails { artery.Failure } {
+        stored({ => try sql_peek(key) })?
+    }
+    fn drop_counter(key: str) -> () fails { artery.Failure } {
+        stored({ => try sql_drop_counter(key) })?
+    }
+}
+
+// ---- locks ----
+
+/// Whether somebody holds `key`. Read before writing: on SQLite even a write that changes
+/// nothing takes the one write lock.
+fn sql_held(key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    sql"SELECT fence FROM artery_locks WHERE name = $key AND expires_at > $now".scalar_opt<u64>()?.is_some()
+}
+
+fn sql_take_postgres(key: str, owner: str, lease_ms: u64) -> Option<u64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = db_now()
+    // In `SET` the clock and the number are read after the row is locked, so a taker that
+    // waited for it gets a whole lease and a larger number.
+    sql"INSERT INTO artery_locks (name, owner, fence, expires_at) VALUES ($key, $owner, nextval('artery_fence'), $now + $lease_ms) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, fence = nextval('artery_fence'), expires_at = $now + $lease_ms WHERE artery_locks.expires_at <= $now RETURNING fence".scalar_opt<u64>()?
+}
+
+fn sql_take_sqlite(key: str, owner: str, lease_ms: u64) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let now = statement_now()
+        let _ = sql"UPDATE artery_fence SET n = n + 1".exec()?
+        let fence = sql"SELECT n FROM artery_fence".scalar<u64>()?
+        sql"INSERT INTO artery_locks (name, owner, fence, expires_at) VALUES ($key, $owner, $fence, $now + $lease_ms) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, fence = excluded.fence, expires_at = excluded.expires_at WHERE artery_locks.expires_at <= $now RETURNING fence".scalar_opt<u64>()?
+    }
+}
+
+fn sql_take(key: str, owner: str, lease_ms: u64) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    if sql_held(key)? { return .None }
+    if sql.Db.dialect() == .Postgres {
+        sql_take_postgres(key, owner, lease_ms)?
+    } else {
+        sql_take_sqlite(key, owner, lease_ms)?
+    }
+}
+
+fn sql_keep(key: str, owner: str, lease_ms: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = db_now()
+    sql"UPDATE artery_locks SET expires_at = $now + $lease_ms WHERE name = $key AND owner = $owner".exec()? == 1
+}
+
+/// The row stays, so that the next number of this key is larger. It is swept a day later.
+fn sql_give(key: str, owner: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = db_now()
+    sql"UPDATE artery_locks SET owner = '', expires_at = $now WHERE name = $key AND owner = $owner".exec()? == 1
+}
+
+const LOCK_ROW_KEPT_MS: u64 = 86_400_000
+
+fn sql_sweep_locks() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let now = statement_now()
+    if sql.Db.dialect() == .Postgres {
+        let _ = sql"DELETE FROM artery_locks WHERE expires_at <= $now - $LOCK_ROW_KEPT_MS AND name IN (SELECT name FROM artery_locks WHERE expires_at <= $now - $LOCK_ROW_KEPT_MS ORDER BY expires_at LIMIT $SWEEP_ROWS)".exec()?
+        return
+    }
+    let old = sql"SELECT name FROM artery_locks WHERE expires_at <= $now - $LOCK_ROW_KEPT_MS ORDER BY expires_at LIMIT $SWEEP_ROWS".query_as<Name>()?
+    if old.is_empty() { return }
+    provide { artery.orm.Atomic() } {
+        for row in old {
+            let name: str = row.name.clone()
+            let again = statement_now()
+            let _ = sql"DELETE FROM artery_locks WHERE name = $name AND expires_at <= $again - $LOCK_ROW_KEPT_MS".exec()?
+        }
+    }
+}
+
+fn sweep_locks(writes: std.sync.Atomic<u64>) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    if due(writes) {
+        let swept: Result<(), sql.Error> = try sql_sweep_locks()
+        let _ = swept.is_ok()
+    }
+}
+
+/// Locks in the database.
+pub layer Lock.Sql: Lock needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let writes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn take(key: str, lease_ms: u64, wait_ms: u64) -> Option<Held> fails { artery.Failure } {
+        let owner = random_hex()?
+        sweep_locks(writes)
+        loop (waited: u64 = 0, pause: u64 = 5) {
+            let got: Option<u64> = stored({ => try sql_take(key, owner, lease_ms) })?
+            if got is .Some(fence) {
+                break .Some(Held { key: key.clone(), owner: owner.clone(), fence, lease_ms })
+            }
+            if waited >= wait_ms { break .None }
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+            continue(waited + pause, std.num.min<u64>(pause * 2, 100))
+        }
+    }
+    fn keep(key: str, owner: str, lease_ms: u64) -> bool fails { artery.Failure } {
+        stored({ => try sql_keep(key, owner, lease_ms) })?
+    }
+    fn give(key: str, owner: str) -> bool fails { artery.Failure } {
+        stored({ => try sql_give(key, owner) })?
+    }
+}
+
+/// Make sure a lock is still yours, and keep others out until the transaction ends. Call it
+/// inside the transaction that writes (`artery.orm.Atomic`): when it passes, what you write
+/// is committed before anybody else can take the lock. Only for `Lock.Sql` on this database.
+pub fn guard(held: Held) -> () needs { sql.Db } fails { artery.Failure } {
+    let found: Option<u64> = artery.or_broken({ => try sql_guard(held.key, held.owner) })?
+    if found.is_none() { fail lost() }
+}
+
+fn sql_guard(key: str, owner: str) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    let row_lock = if sql.Db.dialect() == .Postgres { sql.frag("FOR UPDATE") } else { sql.frag("") }
+    sql"SELECT fence FROM artery_locks WHERE name = $key AND owner = $owner $row_lock".scalar_opt<u64>()?
+}
+
+// ---- sessions ----
+
+@derive(sql.Row)
+struct SessionRow {
+    data: str
+    left_ms: i64
+}
+
+fn sql_find(hash: str) -> Option<Found> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    let row = sql"SELECT data, expires_at - $now AS left_ms FROM artery_state_sessions WHERE id_hash = $hash AND expires_at > $now AND dies_at > $now".query_opt<SessionRow>()?
+    match row {
+        .Some(found) => .Some(Found { data: found.data.clone(), left_ms: found.left_ms.to_u64() })
+        .None => .None
+    }
+}
+
+fn sql_insert(hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    let _ = sql"INSERT INTO artery_state_sessions (id_hash, data, user_id, expires_at, dies_at) VALUES ($hash, $data, $user, $now + $ttl_ms, $now + $max_ms)".exec()?
+}
+
+fn sql_update(hash: str, data: str, user: str, ttl_ms: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    sql"UPDATE artery_state_sessions SET data = $data, user_id = $user, expires_at = $now + $ttl_ms WHERE id_hash = $hash AND expires_at > $now AND dies_at > $now".exec()? == 1
+}
+
+fn sql_move(old: str, hash: str, ttl_ms: u64, max_ms: u64, data: str, user: str) -> bool
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let was_there = sql"DELETE FROM artery_state_sessions WHERE id_hash = $old".exec()? == 1
+        if was_there { sql_insert(hash, data, user, ttl_ms, max_ms)? }
+        was_there
+    }
+}
+
+fn sql_extend(hash: str, ttl_ms: u64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = statement_now()
+    let _ = sql"UPDATE artery_state_sessions SET expires_at = $now + $ttl_ms WHERE id_hash = $hash AND expires_at > $now".exec()?
+}
+
+fn sql_drop_one(hash: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM artery_state_sessions WHERE id_hash = $hash".exec()? == 1
+}
+
+fn sql_drop_user(user: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM artery_state_sessions WHERE user_id = $user".exec()?.to_u64()
+}
+
+fn sql_sweep_sessions() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let now = statement_now()
+    if sql.Db.dialect() == .Postgres {
+        let _ = sql"DELETE FROM artery_state_sessions WHERE expires_at <= $now AND id_hash IN (SELECT id_hash FROM artery_state_sessions WHERE expires_at <= $now ORDER BY expires_at LIMIT $SWEEP_ROWS)".exec()?
+        return
+    }
+    let old = sql"SELECT id_hash AS name FROM artery_state_sessions WHERE expires_at <= $now ORDER BY expires_at LIMIT $SWEEP_ROWS".query_as<Name>()?
+    if old.is_empty() { return }
+    provide { artery.orm.Atomic() } {
+        for row in old {
+            let hash: str = row.name.clone()
+            let again = statement_now()
+            let _ = sql"DELETE FROM artery_state_sessions WHERE id_hash = $hash AND expires_at <= $again".exec()?
+        }
+    }
+}
+
+fn sweep_sessions(writes: std.sync.Atomic<u64>) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    if due(writes) {
+        let swept: Result<(), sql.Error> = try sql_sweep_sessions()
+        let _ = swept.is_ok()
+    }
+}
+
+/// Sessions in the database, with `SessionSettings {}`.
+pub layer Sessions.Sql: Sessions needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let writes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn settings() -> SessionSettings { SessionSettings {} }
+    fn mint() -> str fails { artery.Failure } { random_hex()? }
+    fn find(hash: str) -> Option<Found> fails { artery.Failure } {
+        stored({ => try sql_find(hash) })?
+    }
+    fn insert(hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> () fails { artery.Failure } {
+        sweep_sessions(writes)
+        stored({ => try sql_insert(hash, data, user, ttl_ms, max_ms) })?
+    }
+    fn update(hash: str, data: str, user: str, ttl_ms: u64) -> bool fails { artery.Failure } {
+        stored({ => try sql_update(hash, data, user, ttl_ms) })?
+    }
+    fn move_to(old: str, hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> bool fails { artery.Failure } {
+        stored({ => try sql_move(old, hash, ttl_ms, max_ms, data, user) })?
+    }
+    fn extend(hash: str, ttl_ms: u64) -> () fails { artery.Failure } {
+        stored({ => try sql_extend(hash, ttl_ms) })?
+    }
+    fn drop_one(hash: str) -> bool fails { artery.Failure } {
+        stored({ => try sql_drop_one(hash) })?
+    }
+    fn drop_user(user: str) -> u64 fails { artery.Failure } {
+        stored({ => try sql_drop_user(user) })?
+    }
+}
+
+/// `Sessions.Sql` with your own settings.
+pub layer Sessions.SqlWith(options: SessionSettings): Sessions needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let writes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn settings() -> SessionSettings { options }
+    fn mint() -> str fails { artery.Failure } { random_hex()? }
+    fn find(hash: str) -> Option<Found> fails { artery.Failure } {
+        stored({ => try sql_find(hash) })?
+    }
+    fn insert(hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> () fails { artery.Failure } {
+        sweep_sessions(writes)
+        stored({ => try sql_insert(hash, data, user, ttl_ms, max_ms) })?
+    }
+    fn update(hash: str, data: str, user: str, ttl_ms: u64) -> bool fails { artery.Failure } {
+        stored({ => try sql_update(hash, data, user, ttl_ms) })?
+    }
+    fn move_to(old: str, hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> bool fails { artery.Failure } {
+        stored({ => try sql_move(old, hash, ttl_ms, max_ms, data, user) })?
+    }
+    fn extend(hash: str, ttl_ms: u64) -> () fails { artery.Failure } {
+        stored({ => try sql_extend(hash, ttl_ms) })?
+    }
+    fn drop_one(hash: str) -> bool fails { artery.Failure } {
+        stored({ => try sql_drop_one(hash) })?
+    }
+    fn drop_user(user: str) -> u64 fails { artery.Failure } {
+        stored({ => try sql_drop_user(user) })?
+    }
+}

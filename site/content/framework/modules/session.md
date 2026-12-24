@@ -17,6 +17,9 @@ assert next.flash_get("status", json_null()) == json_str("Profile saved")
 
 ## Public API
 
+`Session.restore(id, data, ttl_ms)` builds the session of a request from a store outside this
+package.
+
 All items are exported from `namespace artery.session`.
 
 ### Types

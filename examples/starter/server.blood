@@ -2,33 +2,55 @@ namespace starter
 
 /// What a thread of the server does with its database connection. `database.blood` calls it.
 fn serve(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     provide { artery.diagnostics.Events.Silent, artery.server.Outlet.At(seat) } {
         provide { artery.app.App.Over(app) } {
             // E-mails go in the queue: see jobs/send_email.blood.
-            provide { artery.login.sql.SqlLogins, artery.mail.Mailer.Memory } {
-                provide { artery.login.Login.With(accounts(config), hashing) } {
-                    provide { Site(telescope(config)) } { seat.attend() }
+            provide { artery.login.sql.SqlLogins, artery.login.sql.SqlSecurity, artery.mail.Mailer.Memory } {
+                // `Full` asks for a second factor of whoever turned one on. Keep it even with
+                // AUTH_KEY unset.
+                provide { artery.login.Login.Full(accounts(config), security_config(config), hashing), http.DnsLookup, http.ClientFetch(fetching(config)) } {
+                    provide { Site(telescope(config), account_on(config), config.oauth.again(), policy().dev(config.dev)) } { seat.attend() }
                 }
             }
         }
     }
 }
 
-layer Site(dashboard: artery.telescope.ui.Config): artery.server.Site
-    needs { sql.Db, artery.login.Login, artery.mail.Outbox, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+layer Site(dashboard: artery.telescope.ui.Config, more: bool, providers: artery.login.oauth.OAuth, web: artery.web.Web): artery.server.Site
+    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.LoginStore, http.Client, std.sys.Random, artery.mail.Outbox, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let docs: artery.Docs = documentation()
     let table: artery.http.RouteTable = routes(documentation())
-    let web: artery.web.Web = policy()
     let public: artery.server.Folder = files()
+    let account: artery.server.Folder = account_pages()
+    let extra: artery.http.RouteTable = account_table()
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
         if request.pathname() == "/health" { return health() }
+        // The last e-mails, as they look: in development only.
+        if artery.mail.preview.answer(request, mail_folder(dashboard), dashboard) is .Some(page) { return page }
         let context = artery.server.context_of(request, std.sys.Clock.now())
         artery.telescope.ui.watch_jobs(request, context.trace_id, dashboard, { action => artery.queue.sql.board(action) }) { =>
             if web.before(request) is .Some(refused) { return refused }
-            let response = public.answer(request) ?? respond(table, docs, request, context)
+            let page: Option<artery.http.HttpResponse> = if more { account.answer(request) } else { .None }
+            let response = page ?? public.answer(request) ?? (if more && account_route(request.pathname()) {
+                account_respond(extra, providers, request, context)
+            } else {
+                respond(table, docs, request, context)
+            })
             web.after(request, response)
+        }
+    }
+}
+
+/// The routes of account.blood, when they are on.
+fn account_respond(table: artery.http.RouteTable, providers: artery.login.oauth.OAuth, request: artery.http.HttpRequest, context: artery.context.Context) -> artery.http.HttpResponse
+    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.LoginStore, http.Client, artery.mail.Outbox, artery.diagnostics.Events, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { artery.context.Scope.With(context.clone()) } {
+        provide { artery.orm.Watched } {
+            let response = table.dispatch_with(request) { ctx => account_answer(providers.again(), ctx) }.into_response()
+            if (try queue_mail()).is_err() { std.sys.Stdio.eprintln("an e-mail could not be queued, and is lost") }
+            response
         }
     }
 }

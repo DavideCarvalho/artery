@@ -20,11 +20,16 @@ ROOT = Path(__file__).resolve().parent.parent
 STARTER = ROOT / "examples" / "starter"
 POSTGRES = ROOT / "tools" / "starter-postgres"
 OUTPUT = ROOT / "packages" / "artery-cli" / "template.blood"
+INERTIA = ROOT / "tools" / "starter-inertia"
+INERTIA_OUTPUT = ROOT / "packages" / "artery-cli" / "inertia_template.blood"
+FRAMEWORKS = ("react", "vue", "svelte")
+# What an app with pages does not have: they are pages of the app instead.
+INERTIA_REMOVED = ["public/index.html", "public/login/index.html", "account-pages/login/index.html", "account-pages/providers.js"]
 # The one place the released version is written; the bundle is what a release is named after.
 VERSION_FROM = ROOT / "packages" / "artery-all" / "package.blood"
 
 # What running the starter leaves behind.
-SKIPPED_NAMES = {"package.lock", "target", ".blood", ".git", ".DS_Store", ".env"}
+SKIPPED_NAMES = {"package.lock", "target", ".blood", ".git", ".DS_Store", ".env", "node_modules", "build"}
 DATABASE = re.compile(r"\.(db|sqlite)(-wal|-shm|-journal)?$")
 
 
@@ -81,6 +86,9 @@ def grants_for(starter_manifest):
     blood_grants = []
     for via, caps in re.findall(r"Grant\s*\{\s*via:\s*\[([^\]]*)\],\s*caps:\s*\[([^\]]*)\]", workspace):
         blood_grants.append((re.findall(r'"([^"]+)"', via), caps.strip()))
+
+    # `http` takes `tls`. workspace.blood cannot grant it: `artery.login.oauth` lists `tls` itself.
+    blood_grants.append((["http", "tls"], ".Fs"))
 
     found = {}
 
@@ -187,6 +195,182 @@ def postgres_files():
     return sorted(made.items())
 
 
+def changed(text, path, old, new):
+    """`text` with `old`, which must be there once, replaced."""
+    if text.count(old) != 1:
+        raise Stale(f"{path}: expected one `{old.strip()}` to change for `--inertia`")
+    return text.replace(old, new)
+
+
+def inertia_changes(starter):
+    """The starter's files as an app with pages has them, where they differ by a few lines."""
+    made = {}
+
+    def change(path, *pairs):
+        text = made.get(path, starter[path])
+        for old, new in pairs:
+            text = changed(text, path, old, new)
+        made[path] = text
+
+    change(
+        "server.blood",
+        ("policy().dev(config.dev)) }", "policy().dev(config.dev), front(config.vite)) }"),
+        (
+            "web: artery.web.Web): artery.server.Site",
+            "web: artery.web.Web, pages: artery.inertia.Front): artery.server.Site",
+        ),
+        ("web.after(request, response)", "web.after(request, dress(pages, more, request, move response))"),
+    )
+    change(
+        "settings.blood",
+        (
+            "    dev: Option<str> = .None\n}",
+            "    dev: Option<str> = .None\n    /// VITE_URL, set by `artery dev`: where the pages are served from then.\n"
+            "    vite: Option<str> = .None\n}",
+        ),
+        (
+            '        dev: std.sys.Env.var("ARTERY_DEV")\n',
+            '        dev: std.sys.Env.var("ARTERY_DEV")\n        vite: std.sys.Env.var("VITE_URL")\n',
+        ),
+        (
+            'artery.server.Folder.at("/", "public") }',
+            'artery.server.Folder.at("/", "public").immutable("build/assets") }',
+        ),
+    )
+    change(
+        "routes.blood",
+        ("        // artery:endpoints\n", "        Pages.endpoints(),\n        // artery:endpoints\n"),
+        ("        // artery:layers\n", "        PagesController,\n        // artery:layers\n"),
+        ("            // artery:handlers\n", "            ?? Pages.handle(ctx)\n            // artery:handlers\n"),
+    )
+    # Tests see pages as a browser does, without the files of a build.
+    change(
+        "support_tests.blood",
+        (
+            "{ response.status(500) } else { response }",
+            '{ response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }',
+        ),
+    )
+    made["public/style.css"] = starter["public/style.css"] + (
+        "textarea { font: inherit; padding: .5rem .75rem; }\n"
+        "nav button { padding: .1rem .5rem; }\n"
+        ".error { color: light-dark(#b3001b, #ff6b7d); margin: 0; }\n"
+    )
+    made[".gitignore"] = starter[".gitignore"] + "node_modules/\npublic/build/\n"
+    made[".dockerignore"] = "node_modules\npublic/build\n.blood\n.env\n*.db*\n"
+    made["README.md"] = starter["README.md"] + PAGES_README
+    return made
+
+
+PAGES_README = """
+## Pages
+
+The pages are in `pages/`, served through [Inertia](https://inertiajs.com) with Vite. Run
+`npm install` once; `artery dev` then runs Vite beside the app. A change under `pages/` shows at
+once, without a build. An action shows a page with one line:
+
+```blood
+artery.inertia.render("Notes/Index", NotesPage { notes: Note.newest(50)? })
+```
+
+`artery make:page Notes/Show` writes a page, and `artery make:types` writes `pages/types.ts`
+from the props' structs (`artery dev` keeps it up to date). `artery build` builds the pages into
+`public/build` and the program; the app then needs no Node.
+"""
+
+
+def inertia_dockerfile(dockerfile):
+    stage = (
+        "FROM node:24-trixie-slim AS pages\nWORKDIR /src\nCOPY package.json package-lock.json ./\n"
+        "RUN npm ci\nCOPY . .\nRUN npm run build && chmod -R a+rX public\n\n"
+        "FROM debian:trixie-slim AS build\n"
+    )
+    out = changed(dockerfile, "Dockerfile", "FROM debian:trixie-slim AS build\n", stage)
+    return changed(
+        out,
+        "Dockerfile",
+        "COPY --from=build /src/public /app/public\n",
+        "COPY --from=build /src/public /app/public\nCOPY --from=pages /src/public/build /app/public/build\n",
+    )
+
+
+def inertia_manifest(manifest):
+    line = '        Dep { name: "artery.http" }\n'
+    return changed(manifest, "package.blood", line, line + '        Dep { name: "artery.inertia" }\n')
+
+
+def inertia_files(framework, postgres):
+    starter = dict(files())
+    made = inertia_changes(starter)
+    made.update(files(INERTIA / "common"))
+    made.update(files(INERTIA / framework))
+    entry = "tsx" if framework == "react" else "ts"
+    made["front.blood"] = changed(made["front.blood"], "front.blood", "app.ENTRY", "app." + entry)
+    made["pages/types.ts"] = TYPES
+    manifest = inertia_manifest(starter["package.blood"])
+    dockerfile = inertia_dockerfile(starter["Dockerfile"])
+    if postgres:
+        manifest = postgres_manifest(manifest)
+        dockerfile = without_sqlite(dockerfile)
+    made["package.blood"] = with_grants(manifest)
+    made["Dockerfile"] = dockerfile
+    return sorted(made.items())
+
+
+# What `artery make:types` writes for the structs of the templates.
+TYPES = """// Written by `artery make:types` from the structs that derive std.Json. Do not edit.
+
+export interface NotesPage {
+  notes: Note[]
+}
+
+export interface NotePage {
+  note: Note
+}
+
+export interface EmptyPage {}
+
+export interface Shared {
+  user: string | null
+  account: boolean
+}
+
+export interface Note {
+  id: number
+  title: string
+  body: string
+  created_at: number
+}
+"""
+
+
+def generate_inertia():
+    out = [
+        "namespace artery.cli",
+        "",
+        "// Written by tools/sync-starter.py from examples/starter and tools/starter-inertia.",
+        "// Do not edit: change those.",
+        "",
+        "/// What an app with pages does not have.",
+        "fn inertia_removed() -> Vec<str> {",
+        "    [%s]" % ", ".join(json.dumps(path) for path in INERTIA_REMOVED),
+        "}",
+        "",
+    ]
+    for framework in FRAMEWORKS:
+        for database, postgres in (("sqlite", False), ("postgres", True)):
+            name = f"inertia_{framework}_{database}"
+            out += listing(name, f"What `new --inertia {framework}` changes and adds, on {database}.", inertia_files(framework, postgres))
+    out += [
+        "fn inertia_template(framework: str, postgres: bool) -> Vec<TemplateFile> {",
+    ]
+    for framework in FRAMEWORKS[:-1]:
+        out.append(f'    if framework == "{framework}" {{ return if postgres {{ inertia_{framework}_postgres() }} else {{ inertia_{framework}_sqlite() }} }}')
+    last = FRAMEWORKS[-1]
+    out += [f"    if postgres {{ inertia_{last}_postgres() }} else {{ inertia_{last}_sqlite() }}", "}", ""]
+    return "\n".join(out)
+
+
 def listing(name, about, entries):
     out = ["/// " + about, "fn %s() -> Vec<TemplateFile> {" % name, "    ["]
     for path, text in entries:
@@ -229,19 +413,18 @@ def main(arguments):
         print("usage: sync-starter.py [--check]", file=sys.stderr)
         return 2
     try:
-        text = generate()
-    except (Stale, OSError) as problem:
+        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia())]
+    except (Stale, OSError, KeyError) as problem:
         print(f"sync-starter: {problem}", file=sys.stderr)
         return 1
-    old = OUTPUT.read_bytes() if OUTPUT.exists() else None
-    if old == text.encode("utf-8"):
-        return 0
-    if arguments:
+    stale = [(path, text) for path, text in made if not path.exists() or path.read_bytes() != text.encode("utf-8")]
+    if stale and arguments:
         print("sync-starter: the template is stale, run tools/sync-starter.py", file=sys.stderr)
         return 1
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_bytes(text.encode("utf-8"))
-    print(f"wrote {OUTPUT.relative_to(ROOT)}")
+    for path, text in stale:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        print(f"wrote {path.relative_to(ROOT)}")
     return 0
 
 

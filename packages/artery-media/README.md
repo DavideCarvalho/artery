@@ -1,16 +1,155 @@
 # artery.media
 
-Self-contained, synchronous Blood 0.0.19 port of `@adonis-agora/media`
-(`artery-media`). Everything runs in memory behind explicit `MemoryDisk` /
-`MemoryStore` values; there is no network, async I/O, or native image
-processing dependency.
+Files that stay. An app keeps them in a folder of its server or in S3, R2 or anything that
+speaks S3, and the records in SQLite or PostgreSQL. The controller is the same either way:
+
+```blood
+@derive(Copy, artery.Input)
+struct UserId { @artery.Input(min: 1) id: i64 }
+
+struct AvatarFiles { photo: artery.http.Upload }
+
+@derive(artery.Controller)
+service Photos {
+    @artery.post(path: "/users/:id/avatar", status: 201, max_file: 5000000)
+    fn set_avatar(params: UserId, files: AvatarFiles) -> artery.media.Stored fails { artery.Failure }
+}
+
+layer PhotosController: Photos needs { artery.media.Media } {
+    fn set_avatar(params: UserId, files: AvatarFiles) -> artery.media.Stored fails { artery.Failure } {
+        artery.media.Media.attach("users", params.id.to_u64(), "avatar", files.photo)?
+    }
+}
+```
+
+The answer is the file, with its address in `link` (`photo.url()` in Blood). The whole app is in
+[`examples/media`](../../examples/media).
+
+**`Media` does not know who is asking.** Before you call it, check that the caller may touch
+that owner, and for calls that take only an id (`find`, `read`, `delete`, `temporary_url`),
+check `owner_type` and `owner_id` of what `find` answers.
+
+## Setting it up
+
+Collections are declared. A file for one that is not declared answers 500.
+
+```blood
+artery.media.MediaSettings {
+    collections: [
+        artery.media.MediaCollection {
+            name: "avatar", single: true, public: true, max_file_size: .Some(5_000_000)
+            accepts_mime_types: ["image/png", "image/jpeg", "image/webp"]
+        },
+        // Private, any type, any number, at most 25 MiB each.
+        artery.media.MediaCollection { name: "papers" },
+    ]
+    link_seconds: 300
+    upload_seconds: 600
+}
+```
+
+Then, in each thread of the server:
+
+```blood
+provide { artery.diagnostics.Events.Silent, artery.media.sql.SqlRecords, artery.media.folder.FolderDisk(folder) } {
+    provide { artery.media.MediaLive(settings) } {
+        provide { PhotosController } { provide { Site(..) } { seat.attend() } }
+    }
+}
+```
+
+- The disk: [`artery.media.folder`](../artery-media-folder) or
+  [`artery.media.s3`](../artery-media-s3).
+- The records: [`artery.media.sql`](../artery-media-sql), which has the migration.
+- The server's `max_body` and the action's `max_file` must be at least the collection's limit.
+
+## What `Media` does
+
+| Call | |
+| --- | --- |
+| `attach(owner_type, owner_id, collection, upload)` | checks and keeps a file; in a `single` collection it replaces |
+| `find(id)`, `all(..)`, `latest(..)` | only files that are complete |
+| `read(id)` | the bytes, checked against the recorded size |
+| `temporary_url(id, seconds)` | an address that stops working |
+| `delete(id)`, `delete_owner(owner_type, owner_id)` | the files and their records |
+| `sign_upload(..)`, `confirm(owner_type, owner_id, id)` | the browser sends the file to the bucket |
+| `sweep(options)` | finishes what crashes and failures left |
+
+What a file is comes from its first bytes, not from its name. A file that has the signature of
+one type and claims another is refused; so is a claimed PNG, JPEG, GIF, WebP, PDF or video
+without the signature. Only pictures, video and audio are served `inline`; HTML and SVG are
+never served as pages.
+
+A public file's address is open to anyone who has it, and hard to guess (128 random bits). A
+private file's `link` works for `link_seconds`.
+
+Deleting an owner does not happen by itself: call `delete_owner` where you delete it, or
+[`release_owner` inside your transaction](../artery-media-sql).
+
+## Uploads straight from the browser
+
+S3 only; a folder answers 409.
+
+1. `sign_upload("users", id, "avatar", name, type, size)` answers `{ id, upload }`.
+2. The browser sends the file: `fetch(upload.url, {method: upload.method, headers, body: file})`,
+   with `headers` built from `upload.headers`. Another size or type is refused by S3.
+3. `confirm("users", id, ticket.id)` looks at what arrived and keeps or deletes it.
+
+The browser writes to a place nothing is served from. `confirm` copies the object, then checks
+the copy, which the signed address cannot write to. The bucket needs a CORS rule that allows
+`PUT` with `content-type` from your site.
+
+## A crash, a failure, and `sweep`
+
+A record is written before its object and removed after it. So a crash leaves at worst a record
+that says what there is to clean, and a file is visible only once it is complete.
+
+**Run `sweep` regularly** (an `every(..)` job, or a command such as `media sweep`), also because
+direct uploads leave a record until their signed address has expired.
+
+```blood
+let report = artery.media.Media.sweep(artery.media.Sweep {})?
+```
+
+- Unfinished writes and deletions older than `older_than_seconds` (an hour) are removed.
+- `unrecorded` lists objects no record names, such as after restoring an older database. They
+  are deleted only with `delete_unrecorded: true`. **Never with a database that is not the one
+  of that disk**: it would delete every file.
+- `missing` lists records whose object is gone. Nothing is done to them.
+- `failed` counts what the disk refused this time. Run it again.
+
+The age is measured with the clock of the process that wrote the record, so machines that
+share a database need clocks within minutes of each other. An upload still running after
+`older_than_seconds` is cancelled and fails.
+
+`sweep` walks every record and up to `look_at` objects, asking the disk once for each record
+it does not see in the list.
+
+Events: `media:attached`, `media:rejected`, `media:deleted`, and `media:failed` when the disk or
+the database let a call down (the caller only sees 500).
+
+## Not done
+
+Image conversions for stored files (the in-memory library below has the hooks), streaming
+(a file is held in memory, at most `max_file_size`), Range requests to S3, resumable uploads.
+
+---
+
+# The in-memory library
+
+What was here before, unchanged, ported from `@adonis-agora/media` (`artery-media`): explicit
+`MemoryDisk` / `MemoryStore` values, collections, conversions and attachments. Its collections
+are the ones `Media` uses, which gained one field: `public`.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `package.blood` | Package manifest (`artery.media`, `0.12.0`). |
-| `media.blood` | Full implementation: errors, MIME/content tables, magic-byte verification, sanitizer, layouts, collections, disks, store, library, manager, attachments. |
+| `package.blood` | Package manifest (`artery.media`, `0.13.0`). |
+| `disk.blood`, `service.blood`, `records.blood`, `live.blood` | `Disk`, `Media`, `MediaRecords` and `MediaLive`. |
+| `fakes.blood` | `MemoryFiles` and `MemoryRecords`, for the tests of an app. |
+| `live_tests.blood` | 6 tests of `MediaLive`, with a disk that fails. |
+| `media.blood` | The in-memory library: errors, MIME/content tables, magic-byte verification, sanitizer, layouts, collections, disks, store, library, manager, attachments. |
 | `media_tests.blood` | 38 tests covering policies, storage, conversions and attachments. |
 | `events_tests.blood` | 4 tests covering the published events (native engine only). |
 | `README.md` | This document. |
@@ -457,17 +596,16 @@ media record and publish nothing; neither does using `MemoryDisk` or `MemoryStor
   the flags and request/response metadata, but width/height detection is not
   performed because there is no image processor.
 
-## Omitted surface
+## Omitted surface of the in-memory library
 
 The following parts of `@adonis-agora/media` are intentionally left out of this
 Blood port:
 
-- S3, Google Drive, Lucid, TUS, HLS and HTTP controller/upload endpoints.
+- Google Drive, Lucid, TUS and HLS. (S3 and uploads over HTTP are above.)
 - Dashboard, federation, Telescope integration and the Adonis provider.
 - `sharp` / native image processing, transforms, metadata stripping, `prefix`
   and multi-artifact (`files`) conversion outputs.
-- Access control, tenancy, resumable/direct uploads, and database-backed
-  stores or models.
+- Access control, tenancy and resumable uploads.
 - Async/streaming variants of any operation.
 
 ## Tests

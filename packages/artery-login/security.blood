@@ -1,0 +1,711 @@
+namespace artery.login
+
+// A second factor, the list of sessions, a change of e-mail, deleting an account, and signing in
+// with an account of another provider. `Login.Full` provides `Login` and `Security` together, so
+// whoever can turn a second factor on is also asked for it.
+
+/// How `Login.Full` behaves, beside `Config`.
+pub struct SecurityConfig {
+    /// Keys for second factor secrets: 32 random bytes in base64, the newest first. Older ones
+    /// are still read. Take them from the environment, never from the code. With none, a second
+    /// factor cannot be set up.
+    pub keys: Vec<str> = []
+    /// Codes tried for one account before it waits, with the waits of `Config.lockout`.
+    pub second_attempts: u64 = 5
+    /// Whether signing in with a provider may make an account.
+    pub open_signup: bool = true
+    /// How new a session of an account with no password must be for what asks for a password.
+    pub fresh_sec: u64 = 600
+    /// The page that the link of an e-mail change opens. The token follows as `#token=...`.
+    pub email_path: str = "/confirm-email"
+}
+
+/// Whether `text` is a key `SecurityConfig.keys` takes. Check it when the app starts.
+pub fn valid_secret_key(text: str) -> bool { seal_key(text).is_some() }
+
+/// An account of another provider, whose ID token or profile the caller has checked.
+pub struct Identity {
+    pub provider: str
+    /// The provider's own id of the person, which never changes. Never the e-mail.
+    pub subject: str
+    pub email: str
+    /// Whether the provider says the address is theirs.
+    pub email_verified: bool
+}
+
+/// A session, without what would let anybody use it.
+@derive(Eq, Show, std.Json)
+pub struct SessionInfo {
+    pub id: str
+    pub created_ms: u64
+    pub seen_ms: u64
+    /// The one that asked.
+    pub current: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Linked {
+    pub provider: str
+    pub email: str
+}
+
+/// What an account page shows.
+@derive(Eq, Show, std.Json)
+pub struct Overview {
+    pub email: str
+    pub has_password: bool
+    pub second_factor: bool
+    pub recovery_codes_left: u64
+    pub linked: Vec<Linked>
+    pub sessions: Vec<SessionInfo>
+}
+
+/// What an authenticator app is given: the secret as text, and as a link.
+@derive(Eq, std.Json)
+pub struct SecondSetup {
+    pub secret: str
+    pub uri: str
+}
+
+/// Each signs in once instead of a code. They are shown here and never again.
+@derive(Eq, std.Json)
+pub struct RecoveryCodes {
+    pub codes: Vec<str>
+}
+
+/// What `Login` does not do. `token` is the session's. What can take an account away also asks for
+/// the password, or, for an account without one, for a session made in the last `fresh_sec`.
+pub service Security {
+    fn settings() -> SecurityConfig
+    fn overview(token: str) -> Overview fails { LoginError }
+    /// The password alone, for something of your own that must not be done with a session only.
+    fn prove(token: str, password: str) -> User fails { LoginError }
+
+    /// The second half of a sign in that failed `SecondStep`. `code` is from the authenticator, or
+    /// a recovery code.
+    fn second_step(pending: str, code: str, old: str) -> Session fails { LoginError }
+    fn setup_second(token: str, password: str) -> SecondSetup fails { LoginError }
+    /// Turn it on with a first code. Every other session ends.
+    fn enable_second(token: str, code: str) -> RecoveryCodes fails { LoginError }
+    fn disable_second(token: str, password: str, code: str) -> () fails { LoginError }
+    /// New recovery codes. The old ones stop working.
+    fn new_recovery_codes(token: str, password: str, code: str) -> RecoveryCodes fails { LoginError }
+    /// For an operator, when somebody lost their authenticator and their codes: be sure who
+    /// asks. No route calls it.
+    fn remove_second(user_id: u64) -> () fails { LoginError }
+
+    fn end_session(token: str, id: str) -> () fails { LoginError }
+    fn end_other_sessions(token: str) -> () fails { LoginError }
+
+    /// Send a link to `email`, and tell the address the account has now.
+    fn change_email(token: str, password: str, email: str, address: str) -> () fails { LoginError }
+    /// The link, opened by whoever is signed in to that account. Every other session ends.
+    fn confirm_email(token: str, link: str) -> Session fails { LoginError }
+    fn delete_account(token: str, password: str) -> () fails { LoginError }
+
+    /// Sign in with a provider's account: the account it is linked to, or a new one when no
+    /// account has its verified address. Never one that was not linked: that fails `LinkFirst`.
+    fn enter(identity: Identity, old: str) -> Session fails { LoginError }
+    /// Link a provider's account to who is signed in. Ask for proof first: see `prove`.
+    fn link(token: str, identity: Identity) -> () fails { LoginError }
+    fn unlink(token: str, password: str, provider: str) -> () fails { LoginError }
+}
+
+fn second_lockout(config: Config, more: SecurityConfig) -> artery.authkit.LockoutConfig {
+    artery.authkit.LockoutConfig {
+        enabled: true, max_attempts: more.second_attempts, window_sec: config.lockout.window_sec,
+        base_lockout_sec: config.lockout.base_lockout_sec, max_lockout_sec: config.lockout.max_lockout_sec
+    }
+}
+
+fn random(count: u64) -> Vec<u8> needs { std.sys.Random } fails { LoginError } {
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(count)
+    let .Some(bytes) = drawn else { fail LoginError.Unavailable }
+    if bytes.len() != count { fail LoginError.Unavailable }
+    bytes
+}
+
+fn second_on(user_id: u64) -> bool needs { SecurityStore } fails { StoreError } {
+    match SecurityStore.totp(user_id)? {
+        .Some(row) => row.confirmed
+        .None => false
+    }
+}
+
+/// The only way to a session for whoever has not given a second factor yet.
+fn gate(config: Config, old: str, user: UserRow) -> Session
+    needs { LoginStore, SecurityStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let now = now_ms()
+    if !second_on(user.id)? {
+        if !old.is_empty() && old.len() <= 128 { LoginStore.delete_session(artery.authkit.hash_opaque_token(old))? }
+        let session = start_session(config, user, user.version, now)?
+        // Turned on while this one was made: `enable_second` ends the sessions after it saves, so
+        // either it saw this one, or this look sees the factor.
+        if !second_on(user.id)? { return session }
+        LoginStore.delete_session(artery.authkit.hash_opaque_token(session.token))?
+    }
+    let token = new_link(user.id, user.version, "second", 300, now)?
+    fail LoginError.SecondStep { token, user: User { id: user.id, email: user.email.clone() } }
+}
+
+fn signed(config: Config, token: str) -> UserRow needs { LoginStore, std.sys.Clock } fails { LoginError, StoreError } {
+    let .Some(user) = session_of(config, token, now_ms())? else { fail LoginError.NotSignedIn }
+    user
+}
+
+/// Who is signed in, having shown more than the session: a stolen cookie or a screen left open
+/// must not be enough to lock the owner out.
+fn proven(config: Config, more: SecurityConfig, hashing: std.sync.Semaphore, token: str, password: str) -> UserRow
+    needs { LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let user = signed(config, token)?
+    let now = now_ms()
+    if user.password_hash.is_empty() {
+        let .Some(session) = LoginStore.session(artery.authkit.hash_opaque_token(token))? else { fail LoginError.NotSignedIn }
+        if now >= session.created_ms + more.fresh_sec * 1000 { fail LoginError.SignInAgain }
+        return user
+    }
+    let waited = attempt(user.email, "change", config.lockout, now)?
+    if waited is .Some(seconds) { fail LoginError.TooMany { retry_after: seconds } }
+    if password.len() > MAX_PASSWORD_BYTES || !password_fits(config, hashing, .Some(copy_user(user)), password)? {
+        fail LoginError.Invalid { field: "password", message: "is not your password" }
+    }
+    LoginStore.delete_limit(user.email, "change")?
+    user
+}
+
+// ── Second factor ────────────────────────────────────────────────────────────
+
+fn code_hash(code: str) -> str {
+    let plain = std.text.with_capacity(code.len())
+    for c: u32 in code.chars() {
+        if c != 45 && c != 32 { std.text.push_u64(mut plain, if c >= 97 && c <= 122 { c.to_u64() - 32 } else { c.to_u64() }) }
+    }
+    // The numbers of the letters, not the letters: it only has to say the same code the same way.
+    artery.authkit.hash_opaque_token(plain)
+}
+
+/// Ten codes of 80 random bits, and their hashes as the store keeps them.
+fn fresh_codes() -> (RecoveryCodes, str) needs { std.sys.Random } fails { LoginError } {
+    let codes: Vec<str> = []
+    let hashes: Vec<str> = []
+    for _ in 0..10 {
+        let text = base32_text(random(10)?.view_of())
+        let code: str = "${text[0..4]}-${text[4..8]}-${text[8..12]}-${text[12..16]}"
+        hashes.push(code_hash(code))
+        codes.push(code)
+    }
+    (RecoveryCodes { codes }, std.text.join(hashes, ","))
+}
+
+fn codes_left(recovery: str) -> u64 { if recovery.is_empty() { 0 } else { recovery.split(",").len() } }
+
+fn six_digits(code: str) -> bool {
+    if code.len() != 6 { return false }
+    for i in 0..6 {
+        if code.byte(i) < '0' || code.byte(i) > '9' { return false }
+    }
+    true
+}
+
+/// Use up a recovery code. Of two requests with one code, one gets true.
+fn spend_recovery(user_id: u64, hash: str) -> bool needs { SecurityStore } fails { StoreError } {
+    for _ in 0..16 {
+        let .Some(row) = SecurityStore.totp(user_id)? else { return false }
+        if !row.confirmed { return false }
+        let left: Vec<str> = []
+        let found = false
+        for one in row.recovery.split(",") {
+            if same_text(one, hash) { found = true } else if !one.is_empty() { left.push(one.clone()) }
+        }
+        if !found { return false }
+        if SecurityStore.swap_recovery(user_id, row.recovery, std.text.join(left, ","))? { return true }
+    }
+    false
+}
+
+/// Count a code before it is looked at, so that many sent at once are not all tried.
+fn count_code(config: Config, more: SecurityConfig, email: str) -> ()
+    needs { LoginStore, std.sys.Clock, artery.diagnostics.Events } fails { LoginError, StoreError }
+{
+    let waited = attempt(email, "second", second_lockout(config, more), now_ms())?
+    if waited is .Some(seconds) { fail LoginError.TooMany { retry_after: seconds } }
+}
+
+/// A code of the authenticator, or a recovery code, used up by this look.
+fn check_code(config: Config, more: SecurityConfig, user: UserRow, code: str) -> ()
+    needs { LoginStore, SecurityStore, std.sys.Clock, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let now = now_ms()
+    count_code(config, more, user.email)?
+    let .Some(row) = SecurityStore.totp(user.id)? else { fail LoginError.WrongCode }
+    if !row.confirmed || code.len() > 64 { fail LoginError.WrongCode }
+    let typed: str = code.trim().replace(" ", "")
+    let good = false
+    if six_digits(typed) {
+        // No key that opens it: fail, and let nobody in without the code.
+        let .Some(secret) = open_sealed(more.keys.view_of(), user.id, row.secret) else { fail LoginError.Unavailable }
+        if totp_step(secret.view_of(), typed, now, row.last_step) is .Some(step) {
+            good = SecurityStore.use_step(user.id, step)?
+        }
+    } else {
+        good = spend_recovery(user.id, code_hash(typed))?
+        if good { artery.diagnostics.emit("login", "recovery_used", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] } }
+    }
+    if !good {
+        artery.diagnostics.emit("login", "second_failed", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+        fail LoginError.WrongCode
+    }
+    LoginStore.delete_limit(user.email, "second")?
+}
+
+fn end_others(user_id: u64, token: str) -> () needs { LoginStore, SecurityStore } fails { StoreError } {
+    let mine = artery.authkit.hash_opaque_token(token)
+    for session in SecurityStore.sessions_of(user_id)? {
+        if session.hash != mine { LoginStore.delete_session(session.hash)? }
+    }
+}
+
+fn do_second_step(config: Config, more: SecurityConfig, pending: str, code: str, old: str) -> Session
+    needs { LoginStore, SecurityStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let now = now_ms()
+    let user = link_user(pending, "second", now)?
+    check_code(config, more, user, code)?
+    use_link(pending)?
+    if !old.is_empty() && old.len() <= 128 { LoginStore.delete_session(artery.authkit.hash_opaque_token(old))? }
+    start_session(config, user, user.version, now)?
+}
+
+fn do_setup(config: Config, more: SecurityConfig, hashing: std.sync.Semaphore, token: str, password: str) -> SecondSetup
+    needs { LoginStore, SecurityStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let user = proven(config, more, hashing, token, password)?
+    if more.keys.is_empty() { fail LoginError.Refused { message: "a second factor is not set up in this app" } }
+    let secret = random(20)?
+    let nonce = random(12)?
+    let .Some(sealed) = seal(more.keys.view_of(), user.id, secret.view_of(), nonce.view_of()) else { fail LoginError.Unavailable }
+    if !SecurityStore.start_totp(user.id, sealed)? { fail LoginError.Refused { message: "a second factor is on already: turn it off first" } }
+    let shown = base32_text(secret.view_of())
+    let uri = otpauth_uri(config.name, user.email, shown)
+    SecondSetup { secret: shown, uri }
+}
+
+fn do_enable(config: Config, more: SecurityConfig, token: str, code: str) -> RecoveryCodes
+    needs { LoginStore, SecurityStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let user = signed(config, token)?
+    let now = now_ms()
+    count_code(config, more, user.email)?
+    let .Some(row) = SecurityStore.totp(user.id)? else { fail LoginError.Refused { message: "start the setup again" } }
+    if row.confirmed { fail LoginError.Refused { message: "a second factor is on already" } }
+    let .Some(secret) = open_sealed(more.keys.view_of(), user.id, row.secret) else { fail LoginError.Unavailable }
+    let .Some(step) = totp_step(secret.view_of(), code.trim().replace(" ", ""), now, 0) else { fail LoginError.WrongCode }
+    let (codes, hashes) = fresh_codes()?
+    if !SecurityStore.confirm_totp(user.id, row.secret, step, hashes)? { fail LoginError.Changed }
+    end_others(user.id, token)?
+    LoginStore.delete_limit(user.email, "second")?
+    artery.diagnostics.emit("login", "second_enabled", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    deliver(second_on_letter(config, user.email), now)
+    codes
+}
+
+fn do_disable(config: Config, more: SecurityConfig, hashing: std.sync.Semaphore, token: str, password: str, code: str) -> ()
+    needs { LoginStore, SecurityStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let user = proven(config, more, hashing, token, password)?
+    check_code(config, more, user, code)?
+    SecurityStore.delete_totp(user.id)?
+    let now = now_ms()
+    artery.diagnostics.emit("login", "second_disabled", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    deliver(second_off_letter(config, user.email), now)
+}
+
+fn do_new_codes(config: Config, more: SecurityConfig, hashing: std.sync.Semaphore, token: str, password: str, code: str) -> RecoveryCodes
+    needs { LoginStore, SecurityStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let user = proven(config, more, hashing, token, password)?
+    check_code(config, more, user, code)?
+    let .Some(row) = SecurityStore.totp(user.id)? else { fail LoginError.Changed }
+    let (codes, hashes) = fresh_codes()?
+    if !SecurityStore.swap_recovery(user.id, row.recovery, hashes)? { fail LoginError.Changed }
+    codes
+}
+
+// ── Sessions, e-mail, deleting ───────────────────────────────────────────────
+
+fn session_id(hash: str) -> str { if hash.len() < 32 { hash.clone() } else { hash[0..32].clone() } }
+
+fn do_overview(config: Config, token: str) -> Overview
+    needs { LoginStore, SecurityStore, std.sys.Clock } fails { LoginError, StoreError }
+{
+    let user = signed(config, token)?
+    let now = now_ms()
+    let mine = artery.authkit.hash_opaque_token(token)
+    let sessions: Vec<SessionInfo> = []
+    for s in SecurityStore.sessions_of(user.id)? {
+        let alive = s.version == user.version && now < s.expires_ms && now < s.seen_ms + config.idle_sec * 1000
+        if alive {
+            sessions.push(SessionInfo { id: session_id(s.hash), created_ms: s.created_ms, seen_ms: s.seen_ms, current: s.hash == mine })
+        }
+    }
+    let linked: Vec<Linked> = []
+    for one in SecurityStore.identities(user.id)? { linked.push(Linked { provider: one.provider.clone(), email: one.email.clone() }) }
+    let factor = SecurityStore.totp(user.id)?
+    let on = false
+    let left: u64 = 0
+    if factor is .Some(row) && row.confirmed {
+        on = true
+        left = codes_left(row.recovery)
+    }
+    Overview {
+        email: user.email.clone(), has_password: !user.password_hash.is_empty(), second_factor: on
+        recovery_codes_left: left, linked, sessions
+    }
+}
+
+fn do_end_session(config: Config, token: str, id: str) -> ()
+    needs { LoginStore, SecurityStore, std.sys.Clock, artery.diagnostics.Events } fails { LoginError, StoreError }
+{
+    let user = signed(config, token)?
+    if id.len() != 32 { return }
+    // Only among this account's: an id of another's is not found.
+    for s in SecurityStore.sessions_of(user.id)? {
+        if session_id(s.hash) == id {
+            LoginStore.delete_session(s.hash)?
+            artery.diagnostics.emit("login", "session_ended", .Some(now_ms())) { => [artery.diagnostics.uint("user_id", user.id)] }
+        }
+    }
+}
+
+/// What an e-mail change came with.
+struct Move {
+    token: str
+    password: str
+    email: str
+    address: str
+}
+
+fn do_change_email(config: Config, more: SecurityConfig, hashing: std.sync.Semaphore, move given: Move) -> ()
+    needs { LoginStore, SecurityStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let Move { token, password, email: typed, address } = move given
+    let user = proven(config, more, hashing, token, password)?
+    let now = now_ms()
+    let email = normal_email(typed)?
+    if email == user.email { fail LoginError.Invalid { field: "email", message: "is your address already" } }
+    from_address(config, address, now)?
+    // A newer wish replaces an older one.
+    SecurityStore.delete_links(user.id, "email:")?
+    let link = new_link(user.id, user.version, "email:$email", config.confirm_sec, now)?
+    let taken = LoginStore.user_by_email(email)?.is_some()
+    if may_mail(config, user.email, now)? { deliver(email_asked_letter(config, user.email, email), now) }
+    // Whether the new address has an account is not said here: it gets one e-mail either way.
+    if may_mail(config, email, now)? {
+        let letter = if taken { email_taken_letter(config, email) } else { email_confirm_letter(config, more, email, link) }
+        deliver(letter, now)
+    }
+    artery.diagnostics.emit("login", "email_change_asked", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+}
+
+fn do_confirm_email(config: Config, token: str, link: str) -> Session
+    needs { LoginStore, SecurityStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    // Signed in too: the link alone, sent to a mistyped address, would give a stranger the account.
+    let user = signed(config, token)?
+    let now = now_ms()
+    if link.len() > 128 { fail LoginError.BadToken }
+    let .Some(row) = LoginStore.token(artery.authkit.hash_opaque_token(link))? else { fail LoginError.BadToken }
+    if !row.kind.starts_with("email:") || row.user_id != user.id { fail LoginError.BadToken }
+    let owner = link_user(link, row.kind, now)?
+    let email: str = row.kind[6..row.kind.len()].clone()
+    use_link(link)?
+    if !SecurityStore.change_email(owner.id, owner.version, email)? {
+        fail LoginError.Refused { message: "that address cannot be used" }
+    }
+    artery.diagnostics.emit("login", "email_changed", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    deliver(email_changed_letter(config, user.email), now)
+    let after = copy_user(owner)
+    after.email = email.clone()
+    after.version += 1
+    start_session(config, after, after.version, now)?
+}
+
+fn do_delete(config: Config, more: SecurityConfig, hashing: std.sync.Semaphore, token: str, password: str) -> ()
+    needs { LoginStore, SecurityStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let user = proven(config, more, hashing, token, password)?
+    let now = now_ms()
+    SecurityStore.delete_account(user.id, user.email)?
+    artery.diagnostics.emit("login", "deleted", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    deliver(deleted_letter(config, user.email), now)
+}
+
+// ── Other providers ──────────────────────────────────────────────────────────
+
+fn check_identity(identity: Identity) -> () fails { LoginError } {
+    if identity.provider.is_empty() || identity.provider.len() > 64 || identity.provider.contains("\n")
+        || identity.subject.is_empty() || identity.subject.len() > 768 || identity.email.len() > 1024
+    {
+        fail LoginError.Refused { message: "the provider's answer cannot be used" }
+    }
+}
+
+fn row_of(identity: Identity, user_id: u64) -> IdentityRow {
+    IdentityRow { provider: identity.provider.clone(), subject: identity.subject.clone(), user_id, email: identity.email.clone() }
+}
+
+fn do_enter(config: Config, more: SecurityConfig, identity: Identity, old: str) -> Session
+    needs { LoginStore, SecurityStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    check_identity(identity)?
+    let now = now_ms()
+    // More than once: other requests may be making the same account at this moment.
+    for _ in 0..8 {
+        if SecurityStore.identity(identity.provider, identity.subject)? is .Some(known) {
+            if LoginStore.user_by_id(known.user_id)? is .Some(user) {
+                // Left unconfirmed by a stop between making the account and confirming it.
+                if !user.confirmed { LoginStore.confirm(user.id, user.version)? }
+                return gate(config, old, user)?
+            }
+            // Its account was deleted, and the process stopped before this went too.
+            SecurityStore.delete_identity(known.user_id, known.provider)?
+        }
+        if !identity.email_verified { fail LoginError.Unverified }
+        let usable: Result<str, LoginError> = try normal_email(identity.email)
+        let email: str = match move usable {
+            .Ok(address) => address
+            .Err(_) => fail LoginError.Unverified
+        }
+        let found = LoginStore.user_by_email(email)?
+        let user: UserRow = match move found {
+            // An account with no password that was never confirmed can only be one of these,
+            // stopped half way. Any other may be somebody else's: the address alone opens none.
+            .Some(there) => {
+                if there.confirmed || !there.password_hash.is_empty() {
+                    // Made and linked by another request since the look above?
+                    if SecurityStore.identity(identity.provider, identity.subject)?.is_some() { continue }
+                    fail LoginError.LinkFirst
+                }
+                there
+            }
+            .None => {
+                if !more.open_signup { fail LoginError.Refused { message: "there is no account for that address" } }
+                let .Some(id) = LoginStore.create_user(email, "", now)? else { continue }
+                artery.diagnostics.emit("login", "signed_up", .Some(now)) { => [artery.diagnostics.uint("user_id", id)] }
+                UserRow { id, email: email.clone(), password_hash: "", version: 1, confirmed: false }
+            }
+        }
+        if !SecurityStore.add_identity(row_of(identity, user.id))? { continue }
+        LoginStore.confirm(user.id, user.version)?
+        return gate(config, old, user)?
+    }
+    fail LoginError.Changed
+}
+
+fn do_link(config: Config, token: str, identity: Identity) -> ()
+    needs { LoginStore, SecurityStore, artery.mail.Mailer, std.sys.Clock, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    check_identity(identity)?
+    let user = signed(config, token)?
+    let now = now_ms()
+    if SecurityStore.add_identity(row_of(identity, user.id))? {
+        artery.diagnostics.emit("login", "linked", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+        deliver(linked_letter(config, user.email, identity.provider), now)
+        return
+    }
+    if SecurityStore.identity(identity.provider, identity.subject)? is .Some(known) && known.user_id == user.id { return }
+    fail LoginError.Refused { message: "that account is linked already, or you have one of that provider" }
+}
+
+fn do_unlink(config: Config, more: SecurityConfig, hashing: std.sync.Semaphore, token: str, password: str, provider: str) -> ()
+    needs { LoginStore, SecurityStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    let user = proven(config, more, hashing, token, password)?
+    if user.password_hash.is_empty() && SecurityStore.identities(user.id)?.len() <= 1 {
+        fail LoginError.Refused { message: "it is your only way in: set a password first, with \"forgot password\"" }
+    }
+    SecurityStore.delete_identity(user.id, provider)?
+    artery.diagnostics.emit("login", "unlinked", .Some(now_ms())) { => [artery.diagnostics.uint("user_id", user.id)] }
+}
+
+fn copy_settings(c: SecurityConfig) -> SecurityConfig {
+    SecurityConfig {
+        keys: c.keys.clone(), second_attempts: c.second_attempts, open_signup: c.open_signup
+        fresh_sec: c.fresh_sec, email_path: c.email_path.clone()
+    }
+}
+
+
+/// `Login` and `Security` over a `LoginStore`, a `SecurityStore` and a `Mailer`. Use it in place of
+/// `Login.With` once an account may have a second factor: `Login.With` does not ask for it.
+pub layer Login.Full(config: Config, more: SecurityConfig, hashing: std.sync.Semaphore): Login, Security
+    needs { LoginStore, SecurityStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+{
+    fn config() -> Config { copy_config(config) }
+
+    fn user(token: str) -> Option<User> fails { LoginError } {
+        let found: Option<UserRow> = try { session_of(config, token, now_ms())? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+        match found {
+            .Some(u) => .Some(User { id: u.id, email: u.email.clone() })
+            .None => .None
+        }
+    }
+
+    fn sign_up(email: str, password: str, address: str) -> () fails { LoginError } {
+        try { do_sign_up(config, hashing, email, password, address)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn sign_in(email: str, password: str, old: str, address: str) -> Session fails { LoginError } {
+        try {
+            let given = SignIn { email: email.clone(), password: password.clone(), old: old.clone(), address: address.clone() }
+            let user = do_sign_in(config, hashing, move given)?
+            gate(config, "", user)?
+        }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn sign_out(token: str) -> () fails { LoginError } {
+        if token.is_empty() || token.len() > 128 { return }
+        try {
+            LoginStore.delete_session(artery.authkit.hash_opaque_token(token))?
+            artery.diagnostics.emit("login", "signed_out", .Some(now_ms())) { => [] }
+        } catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+
+    fn sign_out_everywhere(user_id: u64) -> () fails { LoginError } {
+        try { LoginStore.delete_sessions(user_id)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+
+    fn forgot(email: str, address: str) -> () fails { LoginError } {
+        try { do_forgot(config, email, address)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn reset(token: str, password: str, address: str) -> Session fails { LoginError } {
+        try {
+            let user = do_reset(config, hashing, token, password, address)?
+            gate(config, "", user)?
+        }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn change_password(token: str, current: str, password: str, address: str) -> Session fails { LoginError } {
+        try {
+            let given = Change { token: token.clone(), current: current.clone(), password: password.clone(), address: address.clone() }
+            do_change(config, hashing, move given)?
+        }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn confirm(token: str, password: str, address: str) -> Session fails { LoginError } {
+        try {
+            let user = do_confirm(config, hashing, token, password, address)?
+            gate(config, "", user)?
+        }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn settings() -> SecurityConfig { copy_settings(more) }
+
+    fn overview(token: str) -> Overview fails { LoginError } {
+        try { do_overview(config, token)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn prove(token: str, password: str) -> User fails { LoginError } {
+        try { let u = proven(config, more, hashing, token, password)?
+            User { id: u.id, email: u.email.clone() } }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn second_step(pending: str, code: str, old: str) -> Session fails { LoginError } {
+        try { do_second_step(config, more, pending, code, old)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn setup_second(token: str, password: str) -> SecondSetup fails { LoginError } {
+        try { do_setup(config, more, hashing, token, password)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn enable_second(token: str, code: str) -> RecoveryCodes fails { LoginError } {
+        try { do_enable(config, more, token, code)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn disable_second(token: str, password: str, code: str) -> () fails { LoginError } {
+        try { do_disable(config, more, hashing, token, password, code)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn new_recovery_codes(token: str, password: str, code: str) -> RecoveryCodes fails { LoginError } {
+        try { do_new_codes(config, more, hashing, token, password, code)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn remove_second(user_id: u64) -> () fails { LoginError } {
+        try { SecurityStore.delete_totp(user_id)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+
+    fn end_session(token: str, id: str) -> () fails { LoginError } {
+        try { do_end_session(config, token, id)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn end_other_sessions(token: str) -> () fails { LoginError } {
+        try { let u = signed(config, token)?
+            end_others(u.id, token)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn change_email(token: str, password: str, email: str, address: str) -> () fails { LoginError } {
+        try { let given = Move { token: token.clone(), password: password.clone(), email: email.clone(), address: address.clone() }
+            do_change_email(config, more, hashing, move given)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn confirm_email(token: str, link: str) -> Session fails { LoginError } {
+        try { do_confirm_email(config, token, link)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn delete_account(token: str, password: str) -> () fails { LoginError } {
+        try { do_delete(config, more, hashing, token, password)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn enter(identity: Identity, old: str) -> Session fails { LoginError } {
+        try { do_enter(config, more, identity, old)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn link(token: str, identity: Identity) -> () fails { LoginError } {
+        try { do_link(config, token, identity)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn unlink(token: str, password: str, provider: str) -> () fails { LoginError } {
+        try { do_unlink(config, more, hashing, token, password, provider)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+}

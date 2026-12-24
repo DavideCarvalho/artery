@@ -1,0 +1,142 @@
+namespace artery.login.oauth
+
+// The authorization code flow with PKCE (RFC 6749, 7636, 9700). One random value, in a cookie of
+// the browser that started, gives `state`, `nonce` and the PKCE verifier: an answer is taken only
+// by that browser, a token only for that sign in, and a stolen code is worth nothing without it.
+
+/// How long somebody has at the provider.
+const FLOW_SEC: u64 = 600
+
+fn digest_of(label: str, secret: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str("artery.oauth.$label\n$secret").view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+fn state_of(secret: str) -> str { digest_of("state", secret) }
+fn nonce_of(secret: str) -> str { digest_of("nonce", secret) }
+fn verifier_of(secret: str) -> str { digest_of("verifier", secret) }
+
+/// Where to go afterwards, if it is a page of this app: a path, not an address. `//host` and
+/// `/\host` are other sites to a browser.
+pub fn local_path(path: str, fallback: str) -> str {
+    if path.is_empty() || path.len() > 512 || path.byte(0) != '/' { return fallback.clone() }
+    if path.len() > 1 && path.byte(1) == '/' { return fallback.clone() }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b <= 32 || b >= 127 || b == 92 { return fallback.clone() }
+    }
+    path.clone()
+}
+
+fn redirect_uri(config: artery.login.Config, provider: Provider) -> str {
+    "${config.origin}/auth/oauth/${provider.name}/callback"
+}
+
+/// The address at the provider for the sign in that `secret` stands for.
+fn authorize_url(config: artery.login.Config, provider: Provider, secret: str) -> str {
+    let challenge = artery.authkit.pkce_s256_challenge(verifier_of(secret))
+    let joiner: str = if provider.auth_url.contains("?") { "&" } else { "?" }
+    let nonce: str = if provider.issuer.is_empty() { "" } else { "&nonce=${nonce_of(secret)}" }
+    std.text.join([
+        "${provider.auth_url}${joiner}response_type=code",
+        "&client_id=${artery.login.url_part(provider.client_id)}",
+        "&redirect_uri=${artery.login.url_part(redirect_uri(config, provider))}",
+        "&scope=${artery.login.url_part(provider.scopes)}",
+        "&state=${state_of(secret)}",
+        "&code_challenge=$challenge&code_challenge_method=S256",
+        nonce,
+    ], "")
+}
+
+priv struct Tokens {
+    id_token: str
+    access_token: str
+}
+
+priv fn tokens_of(body: [u8]) -> Tokens fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(body)
+    Tokens { id_token: doc.opt_str("id_token")? ?? "", access_token: doc.opt_str("access_token")? ?? "" }
+}
+
+priv fn exchange(config: artery.login.Config, provider: Provider, code: str, secret: str) -> Tokens
+    needs { http.Client } fails { OAuthError }
+{
+    let form: str = std.text.join([
+        "grant_type=authorization_code",
+        "&code=${artery.login.url_part(code)}",
+        "&redirect_uri=${artery.login.url_part(redirect_uri(config, provider))}",
+        "&code_verifier=${verifier_of(secret)}",
+    ], "")
+    let request = with_header(http.ClientRequest.post(provider.token_url), "content-type", "application/x-www-form-urlencoded")?
+    let asking = with_header(move request, "accept", "application/json")?
+    let ready: http.ClientRequest = if provider.basic_auth {
+        let pair = "${artery.login.url_part(provider.client_id)}:${artery.login.url_part(provider.client_secret)}"
+        let encoded = std.enc.base64_str(std.bytes.of_str(pair).view_of(), .Standard)
+        with_header(move asking, "authorization", "Basic $encoded")?.with_text_body(form)
+    } else {
+        asking.with_text_body("$form&client_id=${artery.login.url_part(provider.client_id)}&client_secret=${artery.login.url_part(provider.client_secret)}")
+    }
+    let body = fetch(move ready)?
+    let read: Result<Tokens, std.json.Bad> = try tokens_of(body.view_of())
+    match move read {
+        .Ok(tokens) => tokens
+        .Err(_) => fail OAuthError.Provider
+    }
+}
+
+// ── GitHub ───────────────────────────────────────────────────────────────────
+
+priv fn api_get(provider: Provider, path: str, token: str) -> Vec<u8> needs { http.Client } fails { OAuthError } {
+    let request = with_header(http.ClientRequest.get("${provider.api_url}$path"), "authorization", "Bearer $token")?
+    let named = with_header(move request, "user-agent", "artery-login-oauth")?
+    fetch(with_header(move named, "accept", "application/vnd.github+json")?)?
+}
+
+priv fn github_id(body: [u8]) -> u64 fails { std.json.Bad } { std.json.Cursor.new(body).field("id")?.as_u64()? }
+
+/// The primary address, when GitHub verified it.
+priv fn github_email(body: [u8]) -> str fails { std.json.Bad } {
+    let list = std.json.Cursor.new(body)
+    while list.next_elem()? is .Some(one) {
+        let primary = one.opt_bool("primary")? ?? false
+        let verified = one.opt_bool("verified")? ?? false
+        if primary && verified { return one.field("email")?.as_str()? }
+    }
+    ""
+}
+
+priv fn github_identity(provider: Provider, token: str) -> artery.login.Identity needs { http.Client } fails { OAuthError } {
+    if token.is_empty() || token.len() > 4096 { fail OAuthError.Provider }
+    let who = api_get(provider, "/user", token)?
+    let id: Result<u64, std.json.Bad> = try github_id(who.view_of())
+    let number: u64 = match move id {
+        .Ok(n) => n
+        .Err(_) => fail OAuthError.Provider
+    }
+    let listed = api_get(provider, "/user/emails", token)?
+    let read: Result<str, std.json.Bad> = try github_email(listed.view_of())
+    let email: str = match move read {
+        .Ok(found) => found
+        .Err(_) => fail OAuthError.Provider
+    }
+    let verified = !email.is_empty()
+    artery.login.Identity { provider: provider.name.clone(), subject: "$number", email, email_verified: verified }
+}
+
+/// Who the provider says came back with `code`.
+fn identity_of(config: artery.login.Config, provider: Provider, code: str, secret: str, now_sec: u64) -> artery.login.Identity
+    needs { http.Client } fails { OAuthError }
+{
+    let tokens = exchange(config, provider, code, secret)?
+    if provider.issuer.is_empty() { return github_identity(provider, tokens.access_token)? }
+    // Fetched each time: a key the provider withdrew is not believed a moment longer.
+    let keys = fetch(http.ClientRequest.get(provider.jwks_url))?
+    let want = Expected { issuer: provider.issuer.clone(), client_id: provider.client_id.clone(), nonce: nonce_of(secret), now_sec }
+    let claims = check_id_token(tokens.id_token, keys.view_of(), want)?
+    // Who they are is the issuer's word for them: the same `sub` at another issuer, put under the
+    // same name by a change of configuration, is somebody else.
+    artery.login.Identity {
+        provider: provider.name.clone(), subject: "${provider.issuer} ${claims.subject}", email: claims.email.clone()
+        email_verified: claims.email_verified
+    }
+}

@@ -1,0 +1,434 @@
+namespace artery.login
+
+// The second factor, sessions, e-mail change, deleting and other providers, over the memory
+// stores, with a clock the test moves and mail it can read.
+
+const KEY_A: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+const KEY_B: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+
+fn with_key() -> SecurityConfig { SecurityConfig { keys: [KEY_A] } }
+
+fn unbase32(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let held: u64 = 0
+    let bits: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let v: u64 = if c >= 'A' { (c - 'A').to_u64() } else { (c - '2').to_u64() + 26 }
+        held = ((held << 5) | v) & 65_535
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push(((held >> bits.to_u32()) & 255).to_u8())
+        }
+    }
+    out
+}
+
+test "RFC 4226 and RFC 6238 vectors, and RFC 4648 base32" {
+    let secret = std.bytes.of_str("12345678901234567890")
+    let hotp_wants = ["755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871", "520489"]
+    for i in 0..10 { assert hotp(secret.view_of(), i, 6) == hotp_wants[i] }
+    let times: [u64; 6] = [59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000]
+    let wants = ["94287082", "07081804", "14050471", "89005924", "69279037", "65353130"]
+    for i in 0..6 { assert hotp(secret.view_of(), times[i] / 30, 8) == wants[i] }
+    assert totp_code(secret.view_of(), 59_000) == "287082"
+    assert base32_text(std.bytes.of_str("foobar").view_of()) == "MZXW6YTBOI"
+    assert base32_text(std.bytes.of_str("fooba").view_of()) == "MZXW6YTB"
+    assert unbase32(base32_text(secret.view_of())) == secret
+}
+
+test "a code is taken one step early or late, and never at or before one already used" {
+    let secret = std.bytes.of_str("12345678901234567890")
+    let now: u64 = 1_800_000_000_000
+    let step = now / 30_000
+    for offset in 0..3 {
+        let at = step - 1 + offset
+        assert totp_step(secret.view_of(), hotp(secret.view_of(), at, 6), now, 0) == .Some(at)
+        assert totp_step(secret.view_of(), hotp(secret.view_of(), at, 6), now, at) is .None
+    }
+    assert totp_step(secret.view_of(), hotp(secret.view_of(), step - 2, 6), now, 0) is .None
+    assert totp_step(secret.view_of(), hotp(secret.view_of(), step + 2, 6), now, 0) is .None
+}
+
+test "the secret at rest opens only with its key and for its own account" {
+    let secret = std.bytes.of_str("12345678901234567890")
+    let nonce = std.bytes.of_str("abcdefghijkl")
+    let sealed: str = seal([KEY_A], 7, secret.view_of(), nonce.view_of()) ?? ""
+    assert sealed.starts_with("v1.") && !sealed.contains("12345")
+    assert open_sealed([KEY_A], 7, sealed) == .Some(secret.clone())
+    // Rotated: a new key in front, the old one still reads.
+    assert open_sealed([KEY_B, KEY_A], 7, sealed) == .Some(secret.clone())
+    assert open_sealed([KEY_B], 7, sealed) is .None
+    assert open_sealed([KEY_A], 8, sealed) is .None
+    assert open_sealed([KEY_A], 7, "${sealed}A") is .None
+    assert valid_secret_key(KEY_A) && valid_secret_key(KEY_B)
+    assert !valid_secret_key("short") && !valid_secret_key("") && !valid_secret_key("!!!!")
+    assert seal([], 7, secret.view_of(), nonce.view_of()) is .None
+}
+
+// ── Flows ────────────────────────────────────────────────────────────────────
+
+const PASSWORD: str = "correct horse"
+
+fn joined(email: str) -> Session needs { Login, artery.mail.Outbox } {
+    let made: Result<Session, LoginError> = try join(email)
+    match move made {
+        .Ok(session) => session
+        .Err(_) => never_session()
+    }
+}
+
+fn never_session() -> Session {
+    assert false
+    never_session()
+}
+
+fn join(email: str) -> Session needs { Login, artery.mail.Outbox } fails { LoginError } {
+    Login.sign_up(email, PASSWORD, "")?
+    Login.confirm(mailed_token(), PASSWORD, "")?
+}
+
+fn enter_password(email: str, password: str) -> str needs { Login } {
+    let got: Result<Session, LoginError> = try Login.sign_in(email, password, "", "")
+    match move got {
+        .Ok(session) => "session ${session.token}"
+        .Err(error) => match move error {
+            .SecondStep { token, .. } => "second $token"
+            .WrongCredentials => "wrong"
+            .TooMany { .. } => "wait"
+            _ => "other"
+        }
+    }
+}
+
+fn pending_of(said: str) -> str {
+    assert said.starts_with("second al_")
+    said[7..said.len()].clone()
+}
+
+fn kind(error: LoginError) -> str {
+    match error {
+        .Invalid { field, .. } => "invalid $field"
+        .WrongCredentials => "wrong"
+        .TooMany { .. } => "wait"
+        .BadToken => "bad link"
+        .NotSignedIn => "signed out"
+        .Changed => "changed"
+        .Unavailable => "unavailable"
+        .SecondStep { .. } => "second"
+        .WrongCode => "wrong code"
+        .SignInAgain => "sign in again"
+        .LinkFirst => "link first"
+        .Unverified => "unverified"
+        .Refused { .. } => "refused"
+    }
+}
+
+fn outcome_of<T>(move result: Result<T, LoginError>) -> str {
+    match move result {
+        .Ok(_) => "ok"
+        .Err(error) => kind(error)
+    }
+}
+
+fn signed_in_as(token: str) -> bool needs { Login } {
+    let found: Result<Option<User>, LoginError> = try Login.user(token)
+    match move found {
+        .Ok(user) => user.is_some()
+        .Err(_) => false
+    }
+}
+
+struct Factor {
+    secret: Vec<u8>
+    codes: Vec<str>
+}
+
+fn turn_on(token: str) -> Factor needs { Security, std.sys.Clock } fails { LoginError } {
+    let setup = Security.setup_second(token, PASSWORD)?
+    let secret = unbase32(setup.secret)
+    let codes = Security.enable_second(token, totp_code(secret.view_of(), now_ms()))?
+    Factor { secret, codes: codes.codes }
+}
+
+fn second_factor_life(at: std.sync.Atomic<u64>)
+    needs { Login, Security, std.sys.Clock, artery.mail.Outbox } fails { LoginError }
+{
+    let first = joined("ana@example.com")
+    let other = Login.sign_in("ana@example.com", PASSWORD, "", "")?
+    assert outcome_of(try Security.setup_second(first.token, "not it")) == "invalid password"
+    let setup = Security.setup_second(first.token, PASSWORD)?
+    assert setup.uri.starts_with("otpauth://totp/the%20app:ana%40example.com?secret=${setup.secret}&")
+    // Not on until a code is shown: signing in is as before.
+    assert enter_password("ana@example.com", PASSWORD).starts_with("session ")
+    assert outcome_of(try Security.enable_second(first.token, "000000")) == "wrong code"
+    let secret = unbase32(setup.secret)
+    let codes = Security.enable_second(first.token, totp_code(secret.view_of(), now_ms()))?
+    assert codes.codes.len() == 10 && codes.codes[0].len() == 19
+    // Every other session ended.
+    assert signed_in_as(first.token) && !signed_in_as(other.token)
+    assert outcome_of(try Security.setup_second(first.token, PASSWORD)) == "refused"
+
+    let pending = pending_of(enter_password("ana@example.com", PASSWORD))
+    // The first half is no session, and no link of another kind.
+    assert !signed_in_as(pending)
+    assert outcome_of(try Login.reset(pending, "a new password", "")) == "bad link"
+    // The code that turned it on was used.
+    assert outcome_of(try Security.second_step(pending, totp_code(secret.view_of(), now_ms()), "")) == "wrong code"
+    pass(at, 30)
+    let code = totp_code(secret.view_of(), now_ms())
+    let done = Security.second_step(pending, code, first.token)?
+    assert signed_in_as(done.token) && !signed_in_as(first.token)
+    // The same half sign in does not work twice, and the same code neither.
+    assert outcome_of(try Security.second_step(pending, code, "")) == "bad link"
+    assert outcome_of(try Security.second_step(pending_of(enter_password("ana@example.com", PASSWORD)), code, "")) == "wrong code"
+
+    // A recovery code, typed any way, once.
+    let typed: str = codes.codes[0].replace("-", " ")
+    let by_code = Security.second_step(pending_of(enter_password("ana@example.com", PASSWORD)), typed, "")?
+    assert signed_in_as(by_code.token)
+    assert outcome_of(try Security.second_step(pending_of(enter_password("ana@example.com", PASSWORD)), codes.codes[0], "")) == "wrong code"
+    assert Security.overview(by_code.token)?.recovery_codes_left == 9
+
+    // Wrong codes are counted for the account, over as many half sign ins as somebody likes.
+    for _ in 0..3 {
+        assert outcome_of(try Security.second_step(pending_of(enter_password("ana@example.com", PASSWORD)), "000000", "")) == "wrong code"
+    }
+    assert outcome_of(try Security.second_step(pending_of(enter_password("ana@example.com", PASSWORD)), "000000", "")) == "wrong code"
+    let held = pending_of(enter_password("ana@example.com", PASSWORD))
+    pass(at, 1)
+    assert outcome_of(try Security.second_step(held, codes.codes[1], "")) == "wait"
+    pass(at, 3600)
+    // And a half sign in lasts five minutes.
+    assert outcome_of(try Security.second_step(held, codes.codes[1], "")) == "bad link"
+
+    // A new password from the mail does not skip it.
+    Login.forgot("ana@example.com", "")?
+    assert outcome_of(try Login.reset(mailed_token(), "another password", "")) == "second"
+    assert !signed_in_as(by_code.token)
+    let back = Security.second_step(pending_of(enter_password("ana@example.com", "another password")), codes.codes[1], "")?
+
+    // New codes end the old ones; turning it off takes password and code.
+    let fresh = Security.new_recovery_codes(back.token, "another password", codes.codes[2])?
+    assert outcome_of(try Security.disable_second(back.token, "another password", codes.codes[3])) == "wrong code"
+    assert outcome_of(try Security.disable_second(back.token, "nope", fresh.codes[0])) == "invalid password"
+    Security.disable_second(back.token, "another password", fresh.codes[0])?
+    assert enter_password("ana@example.com", "another password").starts_with("session ")
+}
+
+fn sessions_and_email(at: std.sync.Atomic<u64>)
+    needs { Login, Security, artery.mail.Outbox } fails { LoginError }
+{
+    let ana = joined("ana@example.com")
+    pass(at, 5)
+    let ana_two = Login.sign_in("ana@example.com", PASSWORD, "", "")?
+    let bo = joined("bo@example.com")
+    let mine = Security.overview(ana.token)?
+    assert mine.email == "ana@example.com" && mine.has_password && !mine.second_factor && mine.sessions.len() == 2
+    let other: str = if mine.sessions[0].current { mine.sessions[1].id.clone() } else { mine.sessions[0].id.clone() }
+    assert other.len() == 32 && !other.contains(ana_two.token)
+    // Another account's id does nothing, and an id is not a session.
+    Security.end_session(bo.token, other)?
+    assert signed_in_as(ana_two.token) && !signed_in_as(other)
+    Security.end_session(ana.token, other)?
+    assert !signed_in_as(ana_two.token) && signed_in_as(ana.token)
+    let ana_three = Login.sign_in("ana@example.com", PASSWORD, "", "")?
+    Security.end_other_sessions(ana.token)?
+    assert !signed_in_as(ana_three.token) && signed_in_as(ana.token)
+    assert outcome_of(try Security.overview("made up")) == "signed out"
+
+    // A new address: a link there, a note here, and nothing changes until the link is used.
+    pass(at, 1000)
+    assert outcome_of(try Security.change_email(ana.token, "nope", "new@example.com", "")) == "invalid password"
+    Security.change_email(ana.token, PASSWORD, "New@Example.com", "")?
+    let sent = artery.mail.Outbox.sent()
+    assert sent[sent.len() - 2].to[0].email == "ana@example.com" && sent[sent.len() - 2].text.contains("new@example.com")
+    assert !sent[sent.len() - 2].text.contains("#token=")
+    assert sent[sent.len() - 1].to[0].email == "new@example.com"
+    assert sent[sent.len() - 1].text.contains("https://app.example/confirm-email#token=al_")
+    let link = mailed_token()
+    assert enter_password("new@example.com", PASSWORD) == "wrong"
+    // The link alone is not enough, and not with somebody else's session.
+    assert outcome_of(try Security.confirm_email("", link)) == "signed out"
+    assert outcome_of(try Security.confirm_email(bo.token, link)) == "bad link"
+    let ana_four = Login.sign_in("ana@example.com", PASSWORD, "", "")?
+    Login.forgot("ana@example.com", "")?
+    let reset_to_old = mailed_token()
+    let moved = Security.confirm_email(ana.token, link)?
+    assert moved.user.email == "new@example.com" && signed_in_as(moved.token)
+    assert !signed_in_as(ana.token) && !signed_in_as(ana_four.token)
+    assert outcome_of(try Login.reset(reset_to_old, "a stolen one", "")) == "bad link"
+    let after = artery.mail.Outbox.sent()
+    assert after[after.len() - 1].to[0].email == "ana@example.com"
+    assert enter_password("ana@example.com", PASSWORD) == "wrong"
+    assert enter_password("new@example.com", PASSWORD).starts_with("session ")
+
+    // An address that has an account: the same answer, and no link.
+    pass(at, 1000)
+    let before = mails()
+    Security.change_email(moved.token, PASSWORD, "bo@example.com", "")?
+    assert mails() == before + 2 && mailed_token().is_empty()
+
+    // A change of password cancels one that was asked for.
+    pass(at, 1000)
+    Security.change_email(moved.token, PASSWORD, "third@example.com", "")?
+    let asked = mailed_token()
+    let kept = Login.change_password(moved.token, PASSWORD, "a newer password", "")?
+    assert outcome_of(try Security.confirm_email(kept.token, asked)) == "bad link"
+}
+
+fn deleting() needs { Login, Security, std.sys.Clock, artery.mail.Outbox } fails { LoginError } {
+    let ana = joined("ana@example.com")
+    let factor = turn_on(ana.token)?
+    Security.link(ana.token, stranger("google", "g-1", "ana@example.com", true))?
+    assert outcome_of(try Security.delete_account(ana.token, "nope")) == "invalid password"
+    Security.delete_account(ana.token, PASSWORD)?
+    assert !signed_in_as(ana.token) && enter_password("ana@example.com", PASSWORD) == "wrong"
+    assert !factor.codes.is_empty()
+    // The address is free, and nothing of the old account comes with the new one.
+    let again = joined("ana@example.com")
+    assert again.user.id != ana.user.id
+    let fresh = Security.overview(again.token)?
+    assert !fresh.second_factor && fresh.linked.is_empty() && fresh.sessions.len() == 1
+    let by_google = Security.enter(stranger("google", "g-1", "other@example.com", true), "")?
+    assert by_google.user.id != again.user.id
+}
+
+fn stranger(provider: str, subject: str, email: str, verified: bool) -> Identity {
+    Identity { provider: provider.clone(), subject: subject.clone(), email: email.clone(), email_verified: verified }
+}
+
+fn providers(at: std.sync.Atomic<u64>)
+    needs { Login, Security, std.sys.Clock, artery.mail.Outbox } fails { LoginError }
+{
+    // Somebody new: an account with no password, at once.
+    let new = Security.enter(stranger("google", "g-7", "Zed@Example.com", true), "")?
+    assert new.user.email == "zed@example.com" && signed_in_as(new.token)
+    let zed = Security.overview(new.token)?
+    assert !zed.has_password && zed.linked.len() == 1 && zed.linked[0].provider == "google"
+    // The same person, whatever address the provider says today.
+    assert Security.enter(stranger("google", "g-7", "changed@example.com", false), "")?.user.id == new.user.id
+    // No password of theirs exists to be guessed, and it is answered like no account.
+    assert enter_password("zed@example.com", "") == "wrong"
+    assert enter_password("zed@example.com", PASSWORD) == "wrong"
+
+    // An address the provider does not vouch for opens and makes nothing.
+    assert outcome_of(try Security.enter(stranger("google", "g-8", "q@example.com", false), "")) == "unverified"
+    assert outcome_of(try Security.enter(stranger("google", "g-8", "", true), "")) == "unverified"
+    let ana = joined("ana@example.com")
+    assert outcome_of(try Security.enter(stranger("google", "g-9", "ana@example.com", false), "")) == "unverified"
+    // Vouched for, and still not let into an account that was not linked from inside.
+    assert outcome_of(try Security.enter(stranger("google", "g-9", "ana@example.com", true), "")) == "link first"
+    // Nor into one somebody made with that address and never confirmed.
+    Login.sign_up("victim@example.com", "attacker knows", "")?
+    assert outcome_of(try Security.enter(stranger("google", "g-10", "victim@example.com", true), "")) == "link first"
+
+    Security.link(ana.token, stranger("google", "g-9", "ana@example.com", true))?
+    Security.link(ana.token, stranger("google", "g-9", "ana@example.com", true))?
+    assert Security.enter(stranger("google", "g-9", "ana@example.com", true), "")?.user.id == ana.user.id
+    // One account of a provider here, and one account here of each of theirs.
+    assert outcome_of(try Security.link(ana.token, stranger("google", "g-11", "a@example.com", true))) == "refused"
+    assert outcome_of(try Security.link(new.token, stranger("google", "g-9", "ana@example.com", true))) == "refused"
+    assert outcome_of(try Security.link("made up", stranger("github", "1", "a@example.com", true))) == "signed out"
+
+    // With a second factor, a provider gets no further than a password does.
+    let factor = turn_on(ana.token)?
+    assert outcome_of(try Security.enter(stranger("google", "g-9", "ana@example.com", true), "")) == "second"
+    Security.disable_second(ana.token, PASSWORD, factor.codes[0])?
+
+    assert outcome_of(try Security.unlink(ana.token, "nope", "google")) == "invalid password"
+    Security.unlink(ana.token, PASSWORD, "google")?
+    assert outcome_of(try Security.enter(stranger("google", "g-9", "ana@example.com", true), "")) == "link first"
+
+    // The only way in stays. Without a password, a fresh session is the proof.
+    assert outcome_of(try Security.unlink(new.token, "", "google")) == "refused"
+    pass(at, 601)
+    assert outcome_of(try Security.unlink(new.token, "", "google")) == "sign in again"
+    assert outcome_of(try Security.delete_account(new.token, "")) == "sign in again"
+}
+
+fn under_full(which: str, more: SecurityConfig, logins: MemoryLogins, at: std.sync.Atomic<u64>)
+    needs { std.sys.Random, std.sys.Clock } fails { LoginError }
+{
+    provide { LoginStore.Memory(logins), SecurityStore.Memory(logins), artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+        provide { Login.Full(cheap(), more, std.sync.Semaphore.new(2)) } {
+            if which == "second" { second_factor_life(at)? }
+            if which == "sessions" { sessions_and_email(at)? }
+            if which == "deleting" { deleting()? }
+            if which == "providers" { providers(at)? }
+            if which == "http" { second_over_http(at)? }
+            if which == "no key" { without_a_key() }
+        }
+    }
+}
+
+fn run_full(which: str, more: SecurityConfig) needs { std.sys.Random } {
+    let at = std.sync.Atomic.new(START_MS)
+    let logins = MemoryLogins.new()
+    hermetic_full(which, more, logins, at)
+    logins.close()
+}
+
+fn hermetic_full(which: str, more: SecurityConfig, logins: MemoryLogins, at: std.sync.Atomic<u64>) needs { std.sys.Random } {
+    timed_full(which, more, logins, at)
+}
+
+fn timed_full(which: str, more: SecurityConfig, logins: MemoryLogins, at: std.sync.Atomic<u64>) needs { std.sys.Random } {
+    provide { Timed(at) } {
+        let ended: Result<(), LoginError> = try under_full(which, more, logins, at)
+        assert outcome_of(move ended) == "ok"
+    }
+}
+
+test "a second factor: set up, asked for, used once, recovered, counted, turned off" { provide { std.sys.Random.Live } { run_full("second", with_key()) } }
+test "sessions can be listed and ended, and an e-mail change needs the link and the session" { provide { std.sys.Random.Live } { run_full("sessions", with_key()) } }
+test "deleting an account leaves nothing that signs in" { provide { std.sys.Random.Live } { run_full("deleting", with_key()) } }
+test "another provider: never into an account that was not linked from inside" { provide { std.sys.Random.Live } { run_full("providers", with_key()) } }
+test "the second step over HTTP: 202, a cookie of its own, then the session" { provide { std.sys.Random.Live } { run_full("http", with_key()) } }
+test "without a key no second factor can be set up" { provide { std.sys.Random.Live } { run_full("no key", SecurityConfig {}) } }
+
+fn without_a_key() needs { Login, Security, artery.mail.Outbox } {
+    let ana = joined("ana@example.com")
+    assert outcome_of(try Security.setup_second(ana.token, PASSWORD)) == "refused"
+    assert Security.settings().keys.is_empty()
+}
+
+fn security_routes() -> artery.http.Router {
+    let made: Option<artery.http.Router> = try artery.router([Accounts.endpoints(), AccountSecurity.endpoints()])
+    assert made.is_some()
+    made ?? artery.http.Router.new()
+}
+
+fn ask(request: artery.http.HttpRequest) -> artery.http.HttpResponse needs { Accounts, AccountSecurity, artery.diagnostics.Events } {
+    security_routes().dispatch_with(request) { ctx => Accounts.handle(ctx) ?? AccountSecurity.handle(ctx) ?? artery.not_found() }.response.clone()
+}
+
+fn second_over_http(at: std.sync.Atomic<u64>)
+    needs { Login, Security, std.sys.Clock, artery.mail.Outbox, artery.diagnostics.Events } fails { LoginError }
+{
+    let ana = joined("ana@example.com")
+    let factor = turn_on(ana.token)?
+    pass(at, 30)
+    provide { Accounts.Live, AccountSecurity.Live } {
+        let first = ask(post("/auth/login", credentials("ana@example.com", PASSWORD)))
+        assert said(first) == "202 {\"id\":1,\"email\":\"ana@example.com\"}"
+        let cookie = cookie_of(first)
+        assert cookie.starts_with("__Host-artery_session_second=al_")
+        assert ask(with_cookie(get("/auth/me"), cookie)).get_status() == 401
+        assert ask(post("/auth/second", "{\"code\":\"123456\"}")).get_status() == 422
+        // Another site's form cannot send it.
+        let bare = with_cookie(post("/auth/second", "{\"code\":\"1\"}"), cookie).with_header("sec-fetch-site", "cross-site")
+        assert ask(bare).get_status() == 403
+        let done = ask(with_cookie(post("/auth/second", "{\"code\":\"${totp_code(factor.secret.view_of(), now_ms())}\"}"), cookie))
+        assert done.get_status() == 200
+        let cookies = done.get_headers().get_all("set-cookie")
+        assert cookies.len() == 2 && cookies[1].contains("Max-Age=0")
+        let session = cookie_of(done)
+        let seen = ask(with_cookie(get("/auth/security"), session))
+        assert seen.get_status() == 200 && seen.body_text().contains("\"second_factor\":true")
+        // No session token in the list: only ids that sign nobody in.
+        assert !seen.body_text().contains(session[session.len() - 20..session.len()])
+        assert ask(get("/auth/security")).get_status() == 401
+    }
+}
