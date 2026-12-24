@@ -14,7 +14,7 @@ const CONTENT = join(ROOT, 'content')
 const SITE = {
   name: 'Artery',
   title: 'Artery: the batteries-included framework for Blood',
-  description: 'Artery is a batteries-included framework for the Blood programming language: ORM, HTTP server, auth, payments, cache, durable workflows and more, built in.',
+  description: 'Artery is a batteries-included framework for the Blood programming language: ORM, login, pages in React, files, jobs, payments and more, built in.',
   github: 'https://github.com/anomalyco/blood',
   discord: 'https://discord.gg/blood-lang',
   repo: 'https://github.com/DavideCarvalho/artery',
@@ -44,7 +44,7 @@ function addPage(section, p) {
 
 {
   const items = [
-    { slug: 'start', title: 'Getting started', seoTitle: 'Getting started with Artery and Blood', description: 'Install the Blood toolchain, clone Artery and run the test suite. Requirements for macOS, Linux and Windows, workspace layout and the commands you need.', blurb: 'Install Blood, clone Artery, and run the whole test suite.', file: 'content/start.md' },
+    { slug: 'start', title: 'Getting started', seoTitle: 'Getting started with Artery and Blood', description: 'Install Artery, start an app with login, jobs and a dashboard, add a model with its routes, change a table and put it on a server. For Blood 0.0.19.', blurb: 'Install Blood, clone Artery, and run the whole test suite.', file: 'content/start.md' },
   ]
   sections.push({ name: 'Start', items: items.map((p) => addPage('Start', p)) })
 }
@@ -975,7 +975,7 @@ const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://w
 writeFileSync(join(OUT, 'sitemap.xml'), sitemap)
 writeFileSync(
   join(OUT, 'llms.txt'),
-  `# Artery\n\n> Artery is the framework for Blood (blood-lang.org): ${modules.length} modules built in — cache, locks, rate limits, sessions, HTTP, flags, authorization, durable workflows, payments, media, CMS, collaboration, agents and more.\n\nModules publish what they do on \`artery:<module>:<event>\`, through the \`artery.diagnostics.Events\` service.\n\n## Pages\n\n${orderedPages
+  `# Artery\n\n> Artery is the framework for Blood (blood-lang.org): ${modules.length} modules built in — controllers, ORM, Inertia pages, login, mail, files, background jobs, API docs, GraphQL, a dashboard, cache, flags, authorization, durable workflows, payments, CMS, AI and more.\n\nModules publish what they do on \`artery:<module>:<event>\`, through the \`artery.diagnostics.Events\` service.\n\n## Pages\n\n${orderedPages
     .filter((p) => existsSync(join(ROOT, p.file)))
     .map((p) => `- [${p.title}](${SITE.url}${p.urlFromRoot}): ${p.blurb || ''}`)
     .join('\n')}\n`

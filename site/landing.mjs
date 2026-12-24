@@ -2,6 +2,26 @@
 // that running it produced (see sync-tour.mjs).
 const GET = 'curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh'
 const NEW = 'artery new shop && cd shop && artery dev'
+const SESSION = `artery new shop
+cd shop && artery dev
+# app        http://localhost:3333
+# api docs   http://localhost:3333/docs
+# telescope  http://localhost:3333/telescope
+# e-mails    http://localhost:3333/telescope/mail
+
+artery make:crud Post title:str body:str published:bool
+# updated migrations.blood
+# updated routes.blood
+# created models/post.blood
+# created controllers/posts.blood
+# created posts_tests.blood
+
+artery make:migration add_slug_to_posts slug:str
+artery db:migrate
+# ran 5 add_slug_to_posts
+
+artery new shop --postgres
+artery new shop --inertia react`
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
 // What an app needs, and the modules that are the answer.
@@ -11,7 +31,7 @@ function codeTabs(id, code, codeBlock, esc) {
   // The controller is what people came to read; the rest is a tab away.
   const open = Math.max(0, code.findIndex((c) => c.tab === 'Controller'))
   const tabs = code.map((c, i) => `<button type="button" role="tab" id="${id}-tab-${i}" aria-controls="${id}-code-${i}" aria-selected="${i === open}"${i === open ? '' : ' tabindex="-1"'}>${esc(c.tab)}</button>`).join('')
-  const panels = code.map((c, i) => `<div role="tabpanel" id="${id}-code-${i}" aria-labelledby="${id}-tab-${i}"${i === open ? '' : ' hidden'}>${codeBlock(c.code, 'blood')}</div>`).join('')
+  const panels = code.map((c, i) => `<div role="tabpanel" id="${id}-code-${i}" aria-labelledby="${id}-tab-${i}"${i === open ? '' : ' hidden'}>${codeBlock(c.code, c.lang ?? 'blood')}</div>`).join('')
   return `<div class="code-tabs"><div class="code-tabs-list" role="tablist" aria-label="Parts of the code" data-tabs>${tabs}</div>${panels}</div>`
 }
 
@@ -19,7 +39,7 @@ const NEEDS = [
   ['A database', ['orm', 'config-sql']],
   ['Controllers', ['controller', 'validate', 'http', 'server', 'web']],
   ['An API with docs', ['openapi', 'graphql', 'api', 'filter']],
-  ['Pages', ['inertia', 'session']],
+  ['Pages', ['inertia', 'web', 'session']],
   ['Login', ['login', 'login-oauth', 'login-sql', 'authkit', 'hash']],
   ['E-mail', ['mail', 'mail-smtp', 'mail-preview']],
   ['Permissions', ['authz', 'authz-sql']],
@@ -79,7 +99,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="hero-copy">
       <h1 class="hero-h1" id="hero-title"><span class="hero-title"><span class="hero-title-text" data-text="ARTERY">Artery</span></span>
       <span class="hero-tagline">the <em>framework</em> for Blood. <span class="uline">Batteries included</span>.</span></h1>
-      <p class="hero-lead">Controllers with validation, an ORM, API docs, GraphQL, WebSocket, auth, payments, cache, durable workflows and the rest of ${count} modules. Written together, tested together, and they already know how to work with each other.</p>
+      <p class="hero-lead">Controllers, an ORM, pages in React, Vue or Svelte, login, e-mail, files, background jobs, API docs, a dashboard, payments, AI and the rest of ${count} modules. Written together, tested together, and they already know how to work with each other.</p>
       <div class="hero-cta">
         <a class="btn btn-red" href="docs/start/">Get started</a>
         <a class="btn btn-ghost" href="#modules">See the modules</a>
@@ -109,6 +129,22 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   </div>
 </section>
 
+<section class="reader" id="start-app" aria-labelledby="start-app-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="start-app-title">Start with <em>an app.</em></h2>
+      <p>Not with an empty folder. People can already sign up, sign in and get a new password, by an e-mail that a background job sends.</p>
+      <dl>
+        <div><dt>Save, and see it</dt><dd><code>artery dev</code> builds and starts again on each change. If the code does not compile, the app from before keeps running.</dd></div>
+        <div><dt>One command for a whole resource</dt><dd><code>make:crud</code> writes the model, its table, five routes and a test. <code>make:migration</code> changes a table later, and can undo it.</dd></div>
+        <div><dt>Ready for a server</dt><dd>A <code>Dockerfile</code>, <code>/health</code>, and SQLite or PostgreSQL.</dd></div>
+      </dl>
+      <a class="more" href="docs/start/">Getting started</a>
+    </div>
+    ${codeBlock(SESSION, 'sh')}
+  </div>
+</section>
+
 <section class="reader" id="controllers" aria-labelledby="controllers-title">
   <div class="wrap reader-grid">
     <div class="lead-in">
@@ -119,6 +155,22 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <a class="more" href="docs/modules/controller/">Controller reference</a>
     </div>
     ${codeTabs('crud', tour.controller, codeBlock, esc)}
+  </div>
+</section>
+
+<section class="reader data" id="pages" aria-labelledby="pages-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="pages-title">Pages in React, <em>Vue or Svelte.</em></h2>
+      <p>The controller names the page and gives it data. There is no API in between to write, call and keep in step.</p>
+      <dl>
+        <div><dt>Forms that answer</dt><dd>What breaks a rule goes back to the form, next to its field. What works says so on the next page.</dd></div>
+        <div><dt>At once</dt><dd>Change a page and it changes in the browser. React and Vue keep what you had typed. Vite runs inside <code>artery dev</code>.</dd></div>
+        <div><dt>Typed</dt><dd>The TypeScript types of a page's props are written from your Blood structs.</dd></div>
+      </dl>
+      <a class="more" href="docs/modules/inertia/">Inertia reference</a>
+    </div>
+    ${codeTabs('pages-code', tour.pages, codeBlock, esc)}
   </div>
 </section>
 

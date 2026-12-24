@@ -51,7 +51,10 @@ a layer of your own.
 
 ## Where to go next
 
-- [Getting started](/docs/start/): install it and run a first test.
+- [Getting started](/docs/start/): a running app in three commands.
+- [Command line](/docs/modules/cli/): what writes your models, controllers, jobs and pages.
+- [Controller](/docs/modules/controller/) and [Inertia](/docs/modules/inertia/): routes, and pages for them.
+- [Deploy](/docs/modules/deploy/): put it on a server.
 - [ORM](/docs/modules/orm/): models, relations and transactions.
 - [App](/docs/modules/app/): the configuration that links the modules.
 - [Events](/docs/events/): how to read what they publish.

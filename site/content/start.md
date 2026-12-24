@@ -138,13 +138,13 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.13.0 is.** The logic of each module, running in memory. The ORM, the
-> server, and config, flags, permissions, workflows and payments in SQL go further and use a
-> real database or port. Login and jobs keep theirs there too. The other modules have no database store yet, and there
-> are no Redis drivers. The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that
-> sends mail, have not talked to the real services yet.
-> The server has no TLS. Each module page lists what is
-> left out. Expect breaking changes between versions.
+> **What 0.13.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> state, workflows and payments keep their data in SQLite or PostgreSQL. The CMS, collaboration
+> and the central Telescope server still keep theirs in memory, and there are no Redis drivers.
+> The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
+> only tested against servers of our own, not the real services. The server has no TLS: put
+> [Caddy in front](/docs/modules/deploy/). Each module page lists what is left out. Expect breaking
+> changes between versions.
 
 ## Make the modules work together
 

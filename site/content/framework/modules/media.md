@@ -1,3 +1,32 @@
+Files that stay. An app keeps them in a folder of its server or in S3, R2 or anything that
+speaks S3, and the records in SQLite or PostgreSQL. The controller is the same either way:
+
+```blood
+@derive(Copy, artery.Input)
+struct UserId { @artery.Input(min: 1) id: i64 }
+
+struct AvatarFiles { photo: artery.http.Upload }
+
+@derive(artery.Controller)
+service Photos {
+    @artery.post(path: "/users/:id/avatar", status: 201, max_file: 5000000)
+    fn set_avatar(params: UserId, files: AvatarFiles) -> artery.media.Stored fails { artery.Failure }
+}
+
+layer PhotosController: Photos needs { artery.media.Media } {
+    fn set_avatar(params: UserId, files: AvatarFiles) -> artery.media.Stored fails { artery.Failure } {
+        artery.media.Media.attach("users", params.id.to_u64(), "avatar", files.photo)?
+    }
+}
+```
+
+The answer is the file, with its address in `link` (`photo.url()` in Blood). The whole app is in
+[`examples/media`](../../examples/media).
+
+**`Media` does not know who is asking.** Before you call it, check that the caller may touch
+that owner, and for calls that take only an id (`find`, `read`, `delete`, `temporary_url`),
+check `owner_type` and `owner_id` of what `find` answers.
+
 ## Setting it up
 
 Collections are declared. A file for one that is not declared answers 500.

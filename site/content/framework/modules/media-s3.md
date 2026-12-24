@@ -1,3 +1,31 @@
+The `Disk` of [`artery.media`](../artery-media) as a bucket of AWS S3, Cloudflare R2 or anything
+that speaks S3.
+
+**It has never run against AWS, R2 or MinIO.** It is tested against
+[Versity S3 Gateway](https://github.com/versity/versitygw) on this machine, a fake server that
+fails and lies, and AWS's published signature examples.
+
+```blood
+let keys = artery.media.s3.Credentials { access_key: id, secret_key: secret }
+let config = artery.media.s3.Config.aws("eu-west-1", "my-bucket", keys)
+//           artery.media.s3.Config.r2(account_id, "my-bucket", keys)
+//           artery.media.s3.Config.minio("http://127.0.0.1:9000", "my-bucket", keys)
+config.check()?
+provide { http.DnsLookup, http.ClientFetch(config.client()), artery.media.s3.S3Disk(config) } { .. }
+```
+
+The thread that does this needs `std.sys.Net`, `Poll`, `Dns`, `TlsRoots`, `Random` and `Clock`.
+
+```
+Dep { name: "artery.media.s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Grant { via: ["http", "schedule"], caps: [.Clock] }
+Grant { via: ["http", "tls"], caps: [.Fs] }
+Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+```
+
+Blood's TLS is early and unaudited, and speaks 1.3 only.
+
 ## The bucket
 
 - Keys begin `public/` or `private/`. Set `prefix: "shop/"` to share a bucket.

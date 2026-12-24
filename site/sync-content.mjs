@@ -132,7 +132,18 @@ function presentAsBuiltIn(body, m) {
 
   // The page header (title, blurb, namespace, package) is rendered by build.mjs
   // from index.json, so only real callouts survive from the preface.
-  const intro = callouts ? callouts + '\n' : ''
+  // The first thing a README shows is often the code somebody came for: keep it, without the
+  // sentences about where the module was ported from.
+  const lead = preface
+    .split(/(```[\s\S]*?```)/)
+    .map((part) => (part.startsWith('```') ? part : part.split(/\n{2,}/).map((block) => (block.startsWith('|') ? block : block
+      .split(/(?<=[.!?])\s+(?=[A-Z`[])/)
+      .filter((sentence) => !/\bport(?:ed)?\s(?:of|from)\b/i.test(sentence))
+      .join(' '))).join('\n\n')))
+    .join('')
+    .trim()
+  const shows = /```|^\|/m.test(lead)
+  const intro = shows ? lead + '\n' : callouts ? callouts + '\n' : ''
 
   const renames = [
     [/^##\s+(Source|Files|Package)\b.*$/i, '## Module layout'],

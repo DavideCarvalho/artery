@@ -1,3 +1,11 @@
+Sessions that every process shares and that survive a restart: [`artery.state`](../artery-state).
+
+It implements the values store, the flash lifecycle (`__flash__` bucket), the `Session` object, a synchronous `MemoryStore`, the `SessionManager`, and the cookie/payload codecs. It is synchronous and pure: every time-sensitive operation takes an explicit `now_ms: u64`; nothing reads the wall clock.
+
+```blood
+namespace artery.session
+```
+
 ## Quick example
 
 ```blood

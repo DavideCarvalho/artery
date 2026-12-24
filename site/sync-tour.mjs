@@ -54,5 +54,12 @@ const stops = [...events].map(([title, list]) => {
   for (const e of list.toReversed()) e.ts -= list[0].ts
   return { id, title, module: (list.find((e) => e.lib !== 'http') ?? list[0]).lib, code: blocks.get(title), events: list }
 }).filter(Boolean)
-writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, controller: blocks.get('controller'), ai: blocks.get('ai'), chat: blocks.get('chat'), refusal, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
+const starter = (file) => readFileSync(join(repo, 'tools/starter-inertia', file), 'utf8')
+const notes = starter('common/controllers/notes.blood')
+const cut = (from, to) => { const at = notes.indexOf(from); if (at < 0) throw new Error(`no ${from}`); return notes.slice(at, notes.indexOf(to, at) + to.length) }
+const pages = [
+  { tab: 'Controller', code: [cut('@derive(std.Json)\nstruct NotesPage', '}'), '\n\n', cut('layer NotesController', '{\n').replace(' needs {', '\n    needs {'), cut('    fn list_notes() -> artery.http.HttpResponse fails { artery.Failure } {', '\n    }\n'), '\n', cut('    fn create_note(body: NewNote) -> artery.http.HttpResponse fails { artery.Failure } {', '\n    }\n'), '    ...\n}'].join('') },
+  { tab: 'pages/Notes/Index.tsx', lang: 'tsx', code: starter('react/pages/Notes/Index.tsx').trim() },
+]
+writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, pages, controller: blocks.get('controller'), ai: blocks.get('ai'), chat: blocks.get('chat'), refusal, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
 console.log(`tour: ${stops.map((s) => `${s.title} (${s.events.length})`).join(', ')}`)

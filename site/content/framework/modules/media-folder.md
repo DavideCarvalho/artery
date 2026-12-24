@@ -1,3 +1,23 @@
+The `Disk` of [`artery.media`](../artery-media) as a folder of the server.
+
+```blood
+let folder = artery.media.folder.Config { root: "storage", secret: secret }   // 32 bytes, from the environment
+folder.check()?                                                               // at start
+provide { artery.media.folder.FolderDisk(folder) } { .. }
+```
+
+The folder does not serve itself. In your `Site`, before the router:
+
+```blood
+if artery.media.folder.answer(folder, request) is .Some(found) { return found }
+```
+
+`answer` needs `std.sys.Fs` and `std.sys.Clock`. It serves `url` (`/files` unless you say),
+public files to anyone, private files only at their signed, expiring address, and 404 for all
+else. It answers one `Range`, and sends `nosniff`, `Content-Disposition` and a `sandbox` policy.
+
+In the dependency list: `Dep { name: "artery.media.folder", caps: [.Clock, .Fs] }`.
+
 ## Safety
 
 - Keys come from the library and are still checked: no `..`, no dot files, no odd bytes.
