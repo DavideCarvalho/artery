@@ -184,6 +184,11 @@ the browser-side `Link`, `Form` and router helpers, which are the official clien
 blood test packages/artery-inertia
 ```
 
+## Language
+
+The document's `lang` is the `Content-Language` of the answer, `en` without one. `artery.i18n.answered`
+sets it.
+
 ## Module layout
 
 Package `artery-inertia` (implementation in `front.blood`, `inertia.blood`, `props.blood`, `vite.blood`; tests in `front_tests.blood`, `inertia_tests.blood`).

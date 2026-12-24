@@ -28,6 +28,7 @@ const modules = [
   // Core
   { id: 'cli',       folder: 'artery-cli',             title: 'Command line',     group: 'Core',                  ns: 'artery.cli',             blurb: 'Starts an app, runs it while you write, and changes its database.' },
   { id: 'testing', folder: 'artery-testing', title: 'Testing', group: 'Core', ns: 'artery.testing', blurb: 'Ask a route and check the answer, in one line.' },
+  { id: 'i18n', folder: 'artery-i18n', title: 'Translations', group: 'Core', ns: 'artery.i18n', blurb: 'Pages, errors and e-mails in the language of who reads them.' },
   { id: 'deploy',    folder: 'artery-cli',             title: 'Deploy',           group: 'Core',                  ns: 'artery.cli',             blurb: 'A server with HTTPS, backups, and updates that lose no request.', readme: 'DEPLOY.md' },
   { id: 'app',       folder: 'artery-app',             title: 'App',              group: 'Core',                  ns: 'artery.app',             blurb: 'One configuration that makes the modules work together.' },
   { id: 'context',   folder: 'artery-context',         title: 'Context',          group: 'Core',                  ns: 'artery.context',         blurb: 'Request-scoped values, baggage and W3C trace parents.' },
@@ -73,11 +74,14 @@ const modules = [
   { id: 'mail', folder: 'artery-mail', title: 'Mail', group: 'Product', ns: 'artery.mail', blurb: 'E-mails made of parts, with attachments, that look right in dark mode too.' },
   { id: 'mail-terminal', folder: 'artery-mail-terminal', title: 'Mail in the terminal', group: 'Product', ns: 'artery.mail.terminal', blurb: 'Prints e-mails while you develop, with links you can open.' },
   { id: 'mail-preview', folder: 'artery-mail-preview', title: 'Mail preview', group: 'Product', ns: 'artery.mail.preview', blurb: 'The e-mails your app sent, as they look, while you develop.' },
+  { id: 'notify-sql', folder: 'artery-notify-sql', title: 'Notifications', group: 'Product', ns: 'artery.notify.sql', blurb: 'A bell in the app and an e-mail, from one struct, without reloading.' },
+  { id: 'notify', folder: 'artery-notify', title: 'What a notification says', group: 'Product', ns: 'artery.notify', blurb: 'The words, the link, and what counts as the same burst.' },
   { id: 'mail-smtp', folder: 'artery-mail-smtp', title: 'Mail over SMTP', group: 'Product', ns: 'artery.mail.smtp', blurb: 'Sends through any provider that speaks SMTP, always encrypted.' },
   { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Files people send: checked, kept, and removed with their owner.' },
   { id: 'media-folder', folder: 'artery-media-folder', title: 'Media in a folder', group: 'Product', ns: 'artery.media.folder', blurb: 'Files on your server, private ones behind links that expire.' },
   { id: 'media-s3', folder: 'artery-media-s3', title: 'Media in S3', group: 'Product', ns: 'artery.media.s3', blurb: 'Files in AWS S3, Cloudflare R2 or anything that speaks S3.' },
   { id: 'media-sql', folder: 'artery-media-sql', title: 'Media in SQL', group: 'Product', ns: 'artery.media.sql', blurb: 'Which file is whose, in SQLite or PostgreSQL.' },
+  { id: 'media-images', folder: 'artery-media-images', title: 'Thumbnails', group: 'Product', ns: 'artery.media.images', blurb: 'The sizes of a picture, made in the background.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              group: 'Product',               ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
   // Realtime
   { id: 'broadcast', folder: 'artery-broadcast',       title: 'Broadcast',        group: 'Realtime',              ns: 'artery.broadcast',       blurb: 'Topics, who may listen, and replay for those who come back.' },

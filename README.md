@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-65 modules, written in Blood, released together and made to work together.
+69 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.13.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.14.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -205,6 +205,8 @@ which includes every test that records events.
 | Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for other gateways, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
+| Notifications | `artery.notify` | 0 | 0 | 0 | push to phones, SMS, chat apps |
+| Notifications in SQL | `artery.notify.sql` | 0 | 0 | 0 | text in each reader's language, digests |
 | Broadcast | `artery.broadcast` | 17 | 14, 3 refused | 0 | sharing between processes, presence |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |

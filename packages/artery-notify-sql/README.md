@@ -48,6 +48,9 @@ that change something want `content-type: application/json` from your own origin
 
 ## How it behaves
 
+- **Language.** The bell has its words in `messages/`, under `pages.bell`. What a notification says is
+  written when it happens, in the language your `app` and `email` use, not in each reader's. The
+  small print of the e-mail is English until `email` gives a `note`.
 - **Transaction.** The notification and the e-mail job are written on your `sql.Db`. No commit,
   no notification. The job is run by your workers.
 - **Once.** The same `event` for the same person is written once, also across processes and

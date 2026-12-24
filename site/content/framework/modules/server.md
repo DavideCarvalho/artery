@@ -26,8 +26,8 @@ run `blood pkg lock`:
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.13.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
@@ -436,6 +436,7 @@ on a thread of its own: `examples/orders` shows how to connect it to `artery.dur
 | `serve_many_until(port, options, crew, ready, work, stop)` | `serve_many` for a program that watches its own signals |
 | `Crew`, `CrewError` | Its settings and refusals |
 | `Seat`, `Seat.attend(seat)`, `Seat.number(seat)` | One thread's place; `attend` answers with the provided `Site` until the server stops |
+| `Seat.closing(seat)` | Whether the server is over, for a thread that does something beside the requests and so is never told by them |
 | `Outlet.At(seat)` | The `artery.http.Outlet` of a thread: pieces leave as they are written |
 | `Folder.at(prefix, root)`, `immutable`, `cache`, `fallback`, `except`, `max_file`, `check`, `answer(request)` | Static files |
 | `content_type_of(name)` | The type of a file by its extension |

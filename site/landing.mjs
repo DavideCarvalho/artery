@@ -20,6 +20,9 @@ artery make:migration add_slug_to_posts slug:str
 artery db:migrate
 # ran 5 add_slug_to_posts
 
+artery make:notification CommentAdded post_id:i64 author:str
+# the bell, the e-mail and the job
+
 artery new shop --postgres
 artery new shop --inertia react`
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
@@ -39,15 +42,15 @@ const NEEDS = [
   ['A database', ['orm', 'config-sql']],
   ['Controllers', ['controller', 'validate', 'http', 'server', 'web']],
   ['An API with docs', ['openapi', 'graphql', 'api', 'filter']],
-  ['Pages', ['inertia', 'web', 'session']],
+  ['Pages', ['inertia', 'web', 'session', 'i18n']],
   ['Login', ['login', 'login-oauth', 'login-sql', 'authkit', 'hash']],
-  ['E-mail', ['mail', 'mail-smtp', 'mail-preview']],
+  ['E-mail and notifications', ['mail', 'mail-smtp', 'mail-preview', 'notify-sql']],
   ['Permissions', ['authz', 'authz-sql']],
   ['Payments', ['payments', 'payments-sql', 'payments-stripe']],
   ['Speed', ['state', 'cache', 'limiter', 'lock']],
   ['Work in the background', ['queue', 'queue-sql', 'durable', 'durable-sql', 'resilience']],
   ['Real time', ['websocket', 'sse', 'broadcast', 'collaboration']],
-  ['Files and content', ['media', 'media-folder', 'media-s3', 'media-sql', 'cms']],
+  ['Files and content', ['media', 'media-folder', 'media-s3', 'media-sql', 'media-images', 'cms']],
   ['Safe releases', ['flags', 'flags-sql', 'config']],
   ['AI', ['ai', 'ai-anthropic', 'ai-openai', 'agent', 'mcp', 'chat', 'chat-sql']],
   ['Answers at 3 a.m.', ['telescope-ui', 'telescope', 'events']],
@@ -136,7 +139,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <p>Not with an empty folder. People can already sign up, sign in and get a new password, by an e-mail that a background job sends.</p>
       <dl>
         <div><dt>Save, and see it</dt><dd><code>artery dev</code> builds and starts again on each change. If the code does not compile, the app from before keeps running.</dd></div>
-        <div><dt>One command for a whole resource</dt><dd><code>make:crud</code> writes the model, its table, five routes and a test. <code>make:migration</code> changes a table later, and can undo it.</dd></div>
+        <div><dt>One command for a whole resource</dt><dd><code>make:crud</code> writes the model, its table, a list with search and pages, the forms and a test. <code>make:migration</code> changes a table later, and can undo it.</dd></div>
         <div><dt>Ready for a server</dt><dd>A <code>Dockerfile</code>, <code>/health</code>, and SQLite or PostgreSQL.</dd></div>
       </dl>
       <a class="more" href="docs/start/">Getting started</a>
@@ -167,6 +170,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
         <div><dt>Forms that answer</dt><dd>What breaks a rule goes back to the form, next to its field. What works says so on the next page.</dd></div>
         <div><dt>At once</dt><dd>Change a page and it changes in the browser. React and Vue keep what you had typed. Vite runs inside <code>artery dev</code>.</dd></div>
         <div><dt>Typed</dt><dd>The TypeScript types of a page's props are written from your Blood structs.</dd></div>
+        <div><dt>In your reader's language</dt><dd>A new app speaks English and Portuguese, in its pages, its errors and its e-mails.</dd></div>
       </dl>
       <a class="more" href="docs/modules/inertia/">Inertia reference</a>
     </div>
