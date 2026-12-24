@@ -189,10 +189,10 @@ which includes every test that records events.
 | Broadcast over Redis | `artery.broadcast.redis` | 3 | 2, 1 refused | 0 | presence, a topic's own stream |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
-| Translations | `artery.i18n` | 26 | 16, 10 refused | 0 | artery's own words beyond English and Portuguese |
+| Translations | `artery.i18n` | 26 | 2, 24 refused | 0 | artery's own words beyond English and Portuguese |
 | Inertia | `artery.inertia` | 37 | 36, 1 refused | 0 | SSR runtime |
-| Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
-| Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
+| Hash | `artery.hash` | 32 | 17, 15 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
+| Encryption | `artery.encryption` | 20 | 14, 6 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |
 | Config | `artery.config` | 62 | 55, 7 refused | 0 | HTTP routes/admin, vault resolvers, SQL stores |
 | Flags | `artery.flags` | 73 | 69, 4 refused | 0 | stats module, queues, HTTP/dashboard |
@@ -211,7 +211,7 @@ which includes every test that records events.
 | Media on a folder | `artery.media.folder` | 4 | 0, 4 refused | 0 | streaming |
 | Media on S3 | `artery.media.s3` | 9 | 6, 3 refused | 0 | a run against AWS, R2 or MinIO, streaming, temporary AWS credentials |
 | Media records | `artery.media.sql` | 3 | 0, 3 refused | 0 | other databases |
-| Picture sizes | `artery.media.images` | 15 | 3, 12 refused | 0 | HEIC/AVIF, lossy WebP, video, sizes on demand |
+| Picture sizes | `artery.media.images` | 15 | 6, 9 refused | 0 | HEIC/AVIF, lossy WebP, video, sizes on demand |
 | Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for other gateways, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
@@ -228,22 +228,22 @@ which includes every test that records events.
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| Server | `artery.server` | 31 | 5, 26 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
+| Server | `artery.server` | 31 | 7, 24 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
 | ORM | `artery.orm` | 109 | 11, 98 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | MySQL and MariaDB | `artery.mysql` | 23 | 6, 17 refused | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
 | Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
 | Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
 | Durable in SQL | `artery.durable.sql` | 42 | 1, 41 refused | 0 | a scheduler, renewing a lease during a step |
-| Controllers and inputs | `artery` | 49 | 48, 1 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
+| Controllers and inputs | `artery` | 49 | 47, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
 | Jobs in SQL | `artery.queue.sql` | 7 | 0, 7 refused | 0 | cron expressions, a history of done jobs |
 | Payments in SQL | `artery.payments.sql` | 54 | 1, 53 refused | 0 | pruning |
-| Stripe | `artery.payments.stripe` | 20 | 7, 13 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
-| Claude | `artery.ai.anthropic` | 27 | 22, 5 refused | 0 | images, server tools, Bedrock, batches |
+| Stripe | `artery.payments.stripe` | 20 | 9, 11 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
+| Claude | `artery.ai.anthropic` | 27 | 25, 2 refused | 0 | images, server tools, Bedrock, batches |
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
-| Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
+| Chat | `artery.chat` | 27 | 5, 22 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 4 | 0, 4 refused | 0 | pruning |
 | Command line | `artery.cli` | 47 | 19, 28 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
@@ -251,10 +251,10 @@ which includes every test that records events.
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
 | Mail preview | `artery.mail.preview` | 3 | 0, 3 refused | 0 | production use |
 | SMTP | `artery.mail.smtp` | 16 | 9, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
-| Login | `artery.login` | 27 | 6, 21 refused | 0 | passkeys, "remember me" choices |
+| Login | `artery.login` | 27 | 8, 19 refused | 0 | passkeys, "remember me" choices |
 | Login in SQL | `artery.login.sql` | 8 | 0, 8 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
-| **Total** | **75 modules** | **2,348** | **1,494, 854 refused** | **0** | |
+| **Total** | **75 modules** | **2,348** | **1,515, 833 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
