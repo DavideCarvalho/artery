@@ -1,10 +1,12 @@
 namespace artery.examples.state
 
-/// `DATABASE_URL` for PostgreSQL, or `DATABASE` for a SQLite file.
+/// `DATABASE_URL` for PostgreSQL, or `DATABASE` for a SQLite file. With `REDIS_URL` the cache,
+/// limits, locks and sessions are in Redis instead; the controller is the same.
 struct Settings {
     port: u16
     url: str
     file: str
+    redis: str
 }
 
 fn settings() -> Settings needs { std.sys.Env } {
@@ -13,6 +15,7 @@ fn settings() -> Settings needs { std.sys.Env } {
         port: (std.num.parse_u64(port) ?? 3333).to_u16()
         url: std.sys.Env.var("DATABASE_URL") ?? ""
         file: std.sys.Env.var("DATABASE") ?? "state.db"
+        redis: std.sys.Env.var("REDIS_URL") ?? ""
     }
 }
 
@@ -52,25 +55,53 @@ fn migrate(config: Settings) -> () needs { std.sys.Host } fails { sql.Error } {
 /// One thread of the server, with a database connection of its own.
 fn work(seat: artery.server.Seat, config: Settings)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let ended: Result<(), sql.Error> = try attend(seat, config)
-    if ended.is_err() { std.sys.Stdio.eprintln("a thread could not open the database") }
+    // Opening a SQLite file fails `Busy` while another thread is opening it.
+    for _ in 0..100 {
+        let ended: Result<(), sql.Error> = try attend(seat, config)
+        match ended {
+            .Ok(_) => return
+            .Err(.Busy) => std.sys.Clock.sleep(std.time.millis(20))
+            .Err(_) => break
+        }
+    }
+    std.sys.Stdio.eprintln("a thread could not open the database")
 }
 
 fn attend(seat: artery.server.Seat, config: Settings)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { sql.Error } {
     if config.url.is_empty() {
-        provide { sql.sqlite.Open(config.file, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { serve(seat) }
+        provide { sql.sqlite.Open(config.file, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { serve(seat, config) }
     } else {
-        provide { sql.pg.Open(server(config.url)?) } { serve(seat) }
+        provide { sql.pg.Open(server(config.url)?) } { serve(seat, config) }
     }
 }
 
-fn serve(seat: artery.server.Seat) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn serve(seat: artery.server.Seat, config: Settings)
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     provide { artery.diagnostics.Events.Silent } {
-        // The stores over this thread's connection. `Cache.Memory(..)` and the others take
-        // their place in a test.
-        provide { artery.state.Cache.Sql, artery.state.Limit.Sql, artery.state.Lock.Sql, artery.state.Sessions.Sql } {
+        if config.redis.is_empty() {
+            // The stores over this thread's database connection. `Cache.Memory(..)` and the
+            // others take their place in a test.
+            provide { artery.state.Cache.Sql, artery.state.Limit.Sql, artery.state.Lock.Sql, artery.state.Sessions.Sql } {
+                provide { Site() } { seat.attend() }
+            }
+        } else {
+            on_redis(seat, config.redis)
+        }
+    }
+}
+
+/// The same stores in Redis, over a connection of this thread's own.
+fn on_redis(seat: artery.server.Seat, url: str)
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, artery.diagnostics.Events } {
+    let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new(url, "state-example:", artery.redis.Options {})
+    let .Ok(settings) = move made else {
+        std.sys.Stdio.eprintln("REDIS_URL is not a redis:// address")
+        return
+    }
+    provide { artery.redis.Redis.At(settings) } {
+        provide { artery.state.redis.Cache.Redis, artery.state.redis.Limit.Redis, artery.state.redis.Lock.Redis, artery.state.redis.Sessions.Redis } {
             provide { Site() } { seat.attend() }
         }
     }

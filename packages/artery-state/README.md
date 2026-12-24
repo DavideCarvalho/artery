@@ -1,7 +1,8 @@
 # artery.state
 
 Cache, rate limits, locks and sessions that every process of an app shares and that survive a
-restart. Each on SQLite, PostgreSQL, or in memory.
+restart. Each on SQLite, PostgreSQL, or in memory; [`artery.state.redis`](../artery-state-redis)
+has them in Redis.
 
 ```blood
 namespace shop

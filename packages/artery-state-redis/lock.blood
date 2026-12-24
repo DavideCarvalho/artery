@@ -1,0 +1,96 @@
+namespace artery.state.redis
+
+// A lock is a hash of its owner `o` and when its lease ends `until`. The key outlives the
+// lease by a day, so that a holder that was late, and was not overtaken, still has it.
+//
+// The fence is one counter for all keys, never below Redis's clock in microseconds. So it
+// keeps growing when Redis comes back without what it had, unless the clock went back.
+
+/// KEYS: lock, fence. ARGV: owner, lease.
+const TAKE: str = "local ends = redis.call('HGET', KEYS[1], 'until') if ends and tonumber(ends) > now then return false end local last = tonumber(redis.call('GET', KEYS[2]) or '0') local fence = math.max(last + 1, t[1] * 1000000 + t[2]) redis.call('SET', KEYS[2], string.format('%.0f', fence)) redis.call('HSET', KEYS[1], 'o', ARGV[1], 'until', now + ARGV[2]) redis.call('PEXPIREAT', KEYS[1], now + ARGV[2] + 86400000) return fence"
+
+/// KEYS: lock. ARGV: owner, lease.
+const KEEP: str = "if redis.call('HGET', KEYS[1], 'o') ~= ARGV[1] then return 0 end redis.call('HSET', KEYS[1], 'until', now + ARGV[2]) redis.call('PEXPIREAT', KEYS[1], now + ARGV[2] + 86400000) return 1"
+
+/// KEYS: lock. ARGV: owner.
+const GIVE: str = "if redis.call('HGET', KEYS[1], 'o') ~= ARGV[1] then return 0 end return redis.call('DEL', KEYS[1])"
+
+/// Says to `artery.state.guard` that this lock is not in the database.
+const OWNER: str = "redis:"
+
+fn lock_key(key: str) -> str needs { artery.redis.Redis } { "${artery.redis.Redis.prefix()}lock:$key" }
+
+/// The fence, `.None` when somebody holds the lock. A grant without Redis has fence 0, which
+/// a writer that compares fences refuses.
+fn take_once(outage: Outage, key: str, owner: str, lease_ms: u64) -> Option<u64>
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let fences: str = "${artery.redis.Redis.prefix()}fence"
+    let answer = script(false, "$NOW$TAKE", [lock_key(key), fences], [owner.clone(), "$lease_ms"])
+    match move answer {
+        .Ok(value) => match number(move value) {
+            .Some(fence) => .Some(fence.to_u64())
+            .None => .None
+        }
+        .Err(_) => {
+            if outage == .Refuse { fail unavailable() }
+            .Some(0)
+        }
+    }
+}
+
+fn take_in(outage: Outage, key: str, lease_ms: u64, wait_ms: u64) -> Option<artery.state.Held>
+    needs { artery.redis.Redis, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    let owner: str = "$OWNER${random_hex()?}"
+    loop (waited: u64 = 0, pause: u64 = 5) {
+        if take_once(outage, key, owner, lease_ms)? is .Some(fence) {
+            break .Some(artery.state.Held { key: key.clone(), owner: owner.clone(), fence, lease_ms })
+        }
+        if waited >= wait_ms { break .None }
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        continue(waited + pause, std.num.min<u64>(pause * 2, 100))
+    }
+}
+
+/// Whether a script on the lock said yes. Without Redis, `Allow` says it did.
+fn owned(outage: Outage, move answer: Result<redis.Value, artery.redis.Problem>) -> bool fails { artery.Failure } {
+    match move answer {
+        .Ok(value) => number(move value) == .Some(1)
+        .Err(_) => {
+            if outage == .Refuse { fail unavailable() }
+            true
+        }
+    }
+}
+
+fn keep_in(outage: Outage, key: str, owner: str, lease_ms: u64) -> bool
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    owned(outage, script(true, "$NOW$KEEP", [lock_key(key)], [owner.clone(), "$lease_ms"]))?
+}
+
+fn give_in(outage: Outage, key: str, owner: str) -> bool
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    owned(outage, script(false, GIVE, [lock_key(key)], [owner.clone()]))?
+}
+
+/// Locks in Redis. While it cannot be reached taking one fails 503.
+///
+/// `artery.state.guard` does not work with these: the lock is not in your database. Send
+/// `held.fence` with what you write and refuse one that is not larger than the last.
+pub layer Lock.Redis: artery.state.Lock needs { artery.redis.Redis, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    fn take(key: str, lease_ms: u64, wait_ms: u64) -> Option<artery.state.Held> fails { artery.Failure } {
+        take_in(.Refuse, key, lease_ms, wait_ms)?
+    }
+    fn keep(key: str, owner: str, lease_ms: u64) -> bool fails { artery.Failure } { keep_in(.Refuse, key, owner, lease_ms)? }
+    fn give(key: str, owner: str) -> bool fails { artery.Failure } { give_in(.Refuse, key, owner)? }
+}
+
+/// `Lock.Redis`, choosing what happens while Redis cannot be reached. With `Allow` the lock
+/// then keeps nobody out.
+pub layer Lock.RedisWith(outage: Outage): artery.state.Lock
+    needs { artery.redis.Redis, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    fn take(key: str, lease_ms: u64, wait_ms: u64) -> Option<artery.state.Held> fails { artery.Failure } {
+        take_in(outage, key, lease_ms, wait_ms)?
+    }
+    fn keep(key: str, owner: str, lease_ms: u64) -> bool fails { artery.Failure } { keep_in(outage, key, owner, lease_ms)? }
+    fn give(key: str, owner: str) -> bool fails { artery.Failure } { give_in(outage, key, owner)? }
+}

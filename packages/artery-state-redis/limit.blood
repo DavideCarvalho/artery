@@ -1,0 +1,69 @@
+namespace artery.state.redis
+
+// A window is one number that expires: it counts, and Redis's expiry ends the window.
+
+/// KEYS: window. ARGV: points, limit, window, block.
+const COUNT: str = "local points, limit, window, block = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4]) if redis.call('EXISTS', KEYS[1]) == 0 then local left = window if block > 0 and points > limit then left = block end if left > 0 then redis.call('SET', KEYS[1], ARGV[1], 'PX', left) end return {points, left} end local before = tonumber(redis.call('GET', KEYS[1])) local hits = redis.call('INCRBY', KEYS[1], ARGV[1]) if block > 0 and before <= limit and hits > limit then redis.call('PEXPIRE', KEYS[1], block) end return {hits, redis.call('PTTL', KEYS[1])}"
+
+const PEEK: str = "local hits = redis.call('GET', KEYS[1]) if not hits then return false end return {tonumber(hits), redis.call('PTTL', KEYS[1])}"
+
+fn window(key: str) -> str needs { artery.redis.Redis } { "${artery.redis.Redis.prefix()}limit:$key" }
+
+fn counted(move value: redis.Value) -> Option<artery.state.Counted> {
+    let reply = items(move value)
+    let .Some(hits) = number(reply.get_cloned(0) ?? .Null) else { return .None }
+    let .Some(left) = number(reply.get_cloned(1) ?? .Null) else { return .None }
+    .Some(artery.state.Counted { hits: hits.to_u64(), left_ms: std.num.max<i64>(left, 0).to_u64() })
+}
+
+fn count_in(outage: Outage, key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64) -> artery.state.Counted
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    // A limit above what Redis can count is no limit.
+    let most = std.num.min<u64>(limit, 1_000_000_000_000)
+    let answer = script(false, COUNT, [window(key)], ["$points", "$most", "$window_ms", "$block_ms"])
+    match move answer {
+        .Ok(value) => match counted(move value) {
+            .Some(found) => found
+            .None => fail artery.Failure.Broken
+        }
+        .Err(_) => {
+            if outage == .Refuse { fail unavailable() }
+            artery.state.Counted { hits: 0, left_ms: 0 }
+        }
+    }
+}
+
+fn peek_in(outage: Outage, key: str) -> Option<artery.state.Counted>
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let answer = script(true, PEEK, [window(key)], [])
+    match move answer {
+        .Ok(value) => counted(move value)
+        .Err(_) => {
+            if outage == .Refuse { fail unavailable() }
+            .None
+        }
+    }
+}
+
+fn drop_window(key: str) -> () needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let _ = must(ask(true, ["DEL", window(key)]))?
+}
+
+/// Request limits in Redis. While it cannot be reached every limited action fails 503: the
+/// other choice lets anybody who can stop Redis guess passwords without end.
+pub layer Limit.Redis: artery.state.Limit needs { artery.redis.Redis, artery.diagnostics.Events } {
+    fn count(key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64) -> artery.state.Counted fails { artery.Failure } {
+        count_in(.Refuse, key, points, limit, window_ms, block_ms)?
+    }
+    fn peek(key: str) -> Option<artery.state.Counted> fails { artery.Failure } { peek_in(.Refuse, key)? }
+    fn drop_counter(key: str) -> () fails { artery.Failure } { drop_window(key)? }
+}
+
+/// `Limit.Redis`, choosing what happens while Redis cannot be reached.
+pub layer Limit.RedisWith(outage: Outage): artery.state.Limit needs { artery.redis.Redis, artery.diagnostics.Events } {
+    fn count(key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64) -> artery.state.Counted fails { artery.Failure } {
+        count_in(outage, key, points, limit, window_ms, block_ms)?
+    }
+    fn peek(key: str) -> Option<artery.state.Counted> fails { artery.Failure } { peek_in(outage, key)? }
+    fn drop_counter(key: str) -> () fails { artery.Failure } { drop_window(key)? }
+}

@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
-cache, feature flags, durable workflows, media, a CMS, agents and more: 69 modules
+cache, feature flags, durable workflows, media, a CMS, agents and more: 72 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -141,7 +141,7 @@ blood test
 
 > **What 0.14.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite or PostgreSQL. The CMS, collaboration
-> and the central Telescope server still keep theirs in memory, and there are no Redis drivers.
+> and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
 > only tested against servers of our own, not the real services. The server has no TLS: put
 > [Caddy in front](/docs/modules/deploy/). Each module page lists what is left out. Expect breaking
@@ -246,6 +246,9 @@ database, so they survive a restart and every server sees the same:
 ```blood
 artery.state.Limit.allow("comment:${user.id}", 3, 60)?     // a fourth in a minute answers 429
 ```
+
+With [Redis](/docs/modules/state-redis/) the controllers stay the same, and
+[real time](/docs/modules/broadcast-redis/) crosses servers.
 
 ## Test a route
 
@@ -356,7 +359,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   69 modules in total
+  ...                   72 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

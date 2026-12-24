@@ -39,6 +39,7 @@ artery.broadcast.Rules.new()
 | `Topics`, `Topics.listened(prefix)` | The topics with a listener, also provided by `Broadcast.Memory`: for a program that has to know whom to look for |
 | `Broadcast.Silent` (default), `Broadcast.Recorded()` | Nothing, and for tests (`BroadcastLog.published()`) |
 | `Rules`, `Access`, `Action`, `Verdict`, `match_topic`, `valid_topic` | Authorization |
+| `Hub` (`new`, `publish`, `insert`, `restore`, `miss`, ..), `accepts` | For a store that shares events among processes |
 
 `Config`: `replay` (100 events per topic), `replay_bytes` (256 KiB per topic),
 `replay_topics` (1000), `max_data` (64 KiB), `topics_per_member` (64), `max_pending`
@@ -65,8 +66,8 @@ artery.broadcast.Rules.new()
 
 ## Deliberately left out
 
-Sharing between processes (Transmit's Redis transport), presence, wildcard topics,
-and keeping the replay buffer on disk.
+Presence, wildcard topics, and keeping the replay buffer on disk. Sharing between processes is
+[`artery.broadcast.redis`](../artery-broadcast-redis).
 
 ## Tests
 

@@ -1,0 +1,124 @@
+namespace artery.state.redis
+
+// A session is a hash of its data `d`, its user `u` and when it dies however much it is
+// used `dies`; the key expires when it ends. Each user has a sorted set of their sessions,
+// by when they die, for `sign_out_everywhere`.
+
+/// ARGV: hash, data, user, time to live, most, prefix.
+const PUT: str = "local function put(dies) local key = ARGV[6] .. 'session:' .. ARGV[1] redis.call('HSET', key, 'd', ARGV[2], 'u', ARGV[3], 'dies', dies) redis.call('PEXPIREAT', key, math.min(now + ARGV[4], dies)) if ARGV[3] ~= '' then local set = ARGV[6] .. 'sessions-of:' .. ARGV[3] redis.call('ZADD', set, dies, ARGV[1]) redis.call('ZREMRANGEBYSCORE', set, '-inf', now) redis.call('PEXPIREAT', set, dies, 'NX') redis.call('PEXPIREAT', set, dies, 'GT') end end "
+
+/// Remove session `hash` and its place in the set of its user.
+const END: str = "local function drop(prefix, hash) local key = prefix .. 'session:' .. hash local user = redis.call('HGET', key, 'u') if user and user ~= '' then redis.call('ZREM', prefix .. 'sessions-of:' .. user, hash) end return redis.call('DEL', key) end "
+
+const INSERT: str = "put(now + ARGV[5]) return 1"
+
+const UPDATE: str = "local key = ARGV[6] .. 'session:' .. ARGV[1] local dies, user = unpack(redis.call('HMGET', key, 'dies', 'u')) if not dies then return 0 end if user ~= '' and user ~= ARGV[3] then redis.call('ZREM', ARGV[6] .. 'sessions-of:' .. user, ARGV[1]) end put(tonumber(dies)) return 1"
+
+/// ARGV[7] is the id the session had.
+const MOVE: str = "if drop(ARGV[6], ARGV[7]) == 0 then return 0 end put(now + ARGV[5]) return 1"
+
+const FIND: str = "local d = redis.call('HGET', KEYS[1], 'd') if not d then return false end return {d, redis.call('PTTL', KEYS[1])}"
+
+const EXTEND: str = "local dies = redis.call('HGET', KEYS[1], 'dies') if not dies then return 0 end return redis.call('PEXPIREAT', KEYS[1], math.min(now + ARGV[1], tonumber(dies)))"
+
+/// ARGV: prefix, hash.
+const DROP_ONE: str = "return drop(ARGV[1], ARGV[2])"
+
+/// KEYS: the set of a user. ARGV: prefix, user.
+const DROP_USER: str = "local n = 0 for _, hash in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do local key = ARGV[1] .. 'session:' .. hash if redis.call('HGET', key, 'u') == ARGV[2] then n = n + redis.call('DEL', key) end end redis.call('DEL', KEYS[1]) return n"
+
+fn session_key(hash: str) -> str needs { artery.redis.Redis } { "${artery.redis.Redis.prefix()}session:$hash" }
+
+/// What is written of one session.
+struct Kept { hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64 }
+
+fn put_args(hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> Vec<str> needs { artery.redis.Redis } {
+    [hash.clone(), data.clone(), user.clone(), "$ttl_ms", "$max_ms", artery.redis.Redis.prefix()]
+}
+
+fn find_session(hash: str) -> Option<artery.state.Found>
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let reply = items(must(script(true, FIND, [session_key(hash)], []))?)
+    let .Some(data) = text(reply.get_cloned(0) ?? .Null) else { return .None }
+    let left = number(reply.get_cloned(1) ?? .Null) ?? 0
+    .Some(artery.state.Found { data: data.clone(), left_ms: std.num.max<i64>(left, 0).to_u64() })
+}
+
+fn insert_session(hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> ()
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let _ = must(script(false, "$NOW$PUT$INSERT", [], put_args(hash, data, user, ttl_ms, max_ms)))?
+}
+
+fn update_session(hash: str, data: str, user: str, ttl_ms: u64) -> bool
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let reply = must(script(false, "$NOW$PUT$UPDATE", [], put_args(hash, data, user, ttl_ms, 0)))?
+    counted_reply(move reply)? == 1
+}
+
+fn move_session(old: str, kept: Kept) -> bool
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let args = put_args(kept.hash, kept.data, kept.user, kept.ttl_ms, kept.max_ms)
+    args.push(old.clone())
+    let reply = must(script(false, "$NOW$PUT$END$MOVE", [], args))?
+    counted_reply(move reply)? == 1
+}
+
+fn extend_session(hash: str, ttl_ms: u64) -> ()
+    needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let _ = must(script(true, "$NOW$EXTEND", [session_key(hash)], ["$ttl_ms"]))?
+}
+
+fn drop_session(hash: str) -> bool needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let reply = must(script(false, "$END$DROP_ONE", [], [artery.redis.Redis.prefix(), hash.clone()]))?
+    counted_reply(move reply)? == 1
+}
+
+fn drop_sessions_of(user: str) -> u64 needs { artery.redis.Redis, artery.diagnostics.Events } fails { artery.Failure } {
+    let set: str = "${artery.redis.Redis.prefix()}sessions-of:$user"
+    let reply = must(script(false, DROP_USER, [set], [artery.redis.Redis.prefix(), user.clone()]))?
+    counted_reply(move reply)?.to_u64()
+}
+
+/// Sessions in Redis, with `SessionSettings {}`. While it cannot be reached they fail 503:
+/// nobody is told that they are signed out.
+///
+/// Give Redis `maxmemory-policy noeviction`, and persistence if a restart of it must not
+/// sign everybody out.
+pub layer Sessions.Redis: artery.state.Sessions
+    needs { artery.redis.Redis, std.sys.Random, artery.diagnostics.Events } {
+    fn settings() -> artery.state.SessionSettings { artery.state.SessionSettings {} }
+    fn mint() -> str fails { artery.Failure } { random_hex()? }
+    fn find(hash: str) -> Option<artery.state.Found> fails { artery.Failure } { find_session(hash)? }
+    fn insert(hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> () fails { artery.Failure } {
+        insert_session(hash, data, user, ttl_ms, max_ms)?
+    }
+    fn update(hash: str, data: str, user: str, ttl_ms: u64) -> bool fails { artery.Failure } {
+        update_session(hash, data, user, ttl_ms)?
+    }
+    fn move_to(old: str, hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> bool fails { artery.Failure } {
+        move_session(old, Kept { hash: hash.clone(), data: data.clone(), user: user.clone(), ttl_ms, max_ms })?
+    }
+    fn extend(hash: str, ttl_ms: u64) -> () fails { artery.Failure } { extend_session(hash, ttl_ms)? }
+    fn drop_one(hash: str) -> bool fails { artery.Failure } { drop_session(hash)? }
+    fn drop_user(user: str) -> u64 fails { artery.Failure } { drop_sessions_of(user)? }
+}
+
+/// `Sessions.Redis` with your own settings.
+pub layer Sessions.RedisWith(options: artery.state.SessionSettings): artery.state.Sessions
+    needs { artery.redis.Redis, std.sys.Random, artery.diagnostics.Events } {
+    fn settings() -> artery.state.SessionSettings { options }
+    fn mint() -> str fails { artery.Failure } { random_hex()? }
+    fn find(hash: str) -> Option<artery.state.Found> fails { artery.Failure } { find_session(hash)? }
+    fn insert(hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> () fails { artery.Failure } {
+        insert_session(hash, data, user, ttl_ms, max_ms)?
+    }
+    fn update(hash: str, data: str, user: str, ttl_ms: u64) -> bool fails { artery.Failure } {
+        update_session(hash, data, user, ttl_ms)?
+    }
+    fn move_to(old: str, hash: str, data: str, user: str, ttl_ms: u64, max_ms: u64) -> bool fails { artery.Failure } {
+        move_session(old, Kept { hash: hash.clone(), data: data.clone(), user: user.clone(), ttl_ms, max_ms })?
+    }
+    fn extend(hash: str, ttl_ms: u64) -> () fails { artery.Failure } { extend_session(hash, ttl_ms)? }
+    fn drop_one(hash: str) -> bool fails { artery.Failure } { drop_session(hash)? }
+    fn drop_user(user: str) -> u64 fails { artery.Failure } { drop_sessions_of(user)? }
+}

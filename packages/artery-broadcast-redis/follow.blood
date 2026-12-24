@@ -1,0 +1,219 @@
+namespace artery.broadcast.redis
+
+/// How long one read waits for news.
+const WAIT_MS: u64 = 250
+/// Events read at once.
+const PAGE: str = "100"
+
+/// An entry of the stream.
+struct Entry {
+    id: u64
+    before: u64
+    topic: str
+    name: str
+    data: str
+}
+
+/// Where this process is in the stream: the id of the last entry it took. `.None` before
+/// the first look.
+@derive(Copy)
+struct Place {
+    seen: Option<u64>
+}
+
+fn items(move value: redis.Value) -> Vec<redis.Value> {
+    match move value {
+        .Array(all) => all
+        _ => []
+    }
+}
+
+fn word(move value: redis.Value) -> str {
+    let read: Result<str, redis.Error> = try value.into_str()
+    match move read {
+        .Ok(found) => move found
+        .Err(_) => ""
+    }
+}
+
+/// `[id, [field, value, ..]]` as an entry.
+fn entry(move raw: redis.Value) -> Option<Entry> {
+    let parts = items(move raw)
+    let id: str = word(parts.get_cloned(0) ?? .Null)
+    let dash: u64 = id.find("-") ?? id.len()
+    let number: str = id[0..dash].clone()
+    let at = std.num.parse_u64(number) ?? 0
+    if at == 0 { return .None }
+    let out = Entry { id: at, before: 0, topic: "", name: "", data: "" }
+    let fields = items(parts.get_cloned(1) ?? .Null)
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let field: str = word(fields.get_cloned(i) ?? .Null)
+        let value: str = word(fields.get_cloned(i + 1) ?? .Null)
+        if field == "p" { out.before = std.num.parse_u64(value) ?? 0 }
+        if field == "t" { out.topic = value.clone() }
+        if field == "n" { out.name = value.clone() }
+        if field == "d" { out.data = value.clone() }
+        i += 2
+    }
+    .Some(out)
+}
+
+fn entries(move list: redis.Value) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for raw in items(move list) {
+        if entry(raw.clone()) is .Some(found) { out.push(found.clone_entry()) }
+    }
+    out
+}
+
+fn Entry.clone_entry(e: Entry) -> Entry {
+    Entry { id: e.id, before: e.before, topic: e.topic.clone(), name: e.name.clone(), data: e.data.clone() }
+}
+
+/// The entries of the one stream an `XREAD` answered: a map with RESP3, pairs with RESP2,
+/// null when nothing came.
+fn read_reply(move value: redis.Value) -> Vec<Entry> {
+    match move value {
+        .Map(pairs) => {
+            for pair in pairs { return entries(pair.value.clone()) }
+            []
+        }
+        .Array(streams) => {
+            for stream in streams {
+                let parts = items(stream.clone())
+                return entries(parts.get_cloned(1) ?? .Null)
+            }
+            []
+        }
+        _ => []
+    }
+}
+
+fn restore(mut hub: artery.broadcast.Hub, page: Vec<Entry>) {
+    for e in page { hub.restore(e.id, e.topic, e.name, e.data) }
+}
+
+fn deliver(mut hub: artery.broadcast.Hub, page: Vec<Entry>, after: u64) -> u64 {
+    let missed: u64 = 0
+    let seen: u64 = after
+    for e in page {
+        // Something between the last one taken and this one never arrived here.
+        if e.before != seen || e.id <= hub.last_id() {
+            if e.before != seen { missed += 1 }
+            hub.miss(e.id - 1)
+        }
+        hub.insert(e.id, e.topic, e.name, e.data)
+        seen = e.id
+    }
+    missed
+}
+
+fn command(mut link: artery.redis.Link, args: Vec<str>) -> Result<redis.Value, artery.redis.Problem>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try link.call(true, args.view_of())
+}
+
+/// Read what the stream still holds, for replay. An empty stream still says what the last id
+/// was.
+fn load(bus: Bus, mut link: artery.redis.Link, mut place: Place) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { artery.redis.Problem } {
+    let from: str = "-"
+    let seen: u64 = 0
+    let first = true
+    loop {
+        let reply = match command(mut link, ["XRANGE", bus.stream(), from.clone(), "+", "COUNT", PAGE]) {
+            .Ok(value) => value.clone()
+            .Err(problem) => fail problem.clone()
+        }
+        let page = entries(move reply)
+        if page.len() == 0 { break }
+        if first {
+            let before = page.items[0].before
+            bus.hub.with({ mut h => h.miss(before) })
+            first = false
+        }
+        seen = page.items[page.len() - 1].id
+        from = "($seen-0"
+        bus.hub.with({ mut h => restore(mut h, page) })
+    }
+    if first {
+        let last: str = match command(mut link, ["GET", bus.counter()]) {
+            .Ok(value) => word(value.clone())
+            .Err(problem) => fail problem.clone()
+        }
+        seen = std.num.parse_u64(last) ?? 0
+        bus.hub.with({ mut h => h.miss(seen) })
+    }
+    place.seen = .Some(seen)
+}
+
+/// KEYS: stream, counter. ARGV: the last id taken. The counter, when it is not that id and
+/// no entry after it is there to be read: what was published never will be.
+const LOST: str = "local last = redis.call('GET', KEYS[2]) or '0' if last == ARGV[1] then return false end if redis.call('XRANGE', KEYS[1], '(' .. ARGV[1] .. '-0', '+', 'COUNT', 1)[1] then return false end return last"
+
+/// One turn: wait for news and take it. True when listeners may have something to hear.
+fn turn(bus: Bus, mut link: artery.redis.Link, mut place: Place) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { artery.redis.Problem } {
+    let .Some(seen) = place.seen else {
+        load(bus, mut link, mut place)?
+        return true
+    }
+    let args: Vec<str> = ["XREAD", "COUNT", PAGE, "BLOCK", "$WAIT_MS", "STREAMS", bus.stream(), "$seen-0"]
+    let reply = match command(mut link, args) {
+        .Ok(value) => value.clone()
+        .Err(problem) => fail problem.clone()
+    }
+    let page = read_reply(move reply)
+    if page.len() > 0 {
+        let last = page.items[page.len() - 1].id
+        let missed: u64 = bus.hub.with({ mut h => deliver(mut h, page, seen) })
+        if missed > 0 { let _ = bus.lost.fetch_add(missed, .Relaxed) }
+        place.seen = .Some(last)
+        return true
+    }
+    // Nothing came. A Redis that lost data looks the same as a quiet one, so ask.
+    let args = artery.redis.script(LOST, [bus.stream(), bus.counter()], ["$seen"])
+    let answer = match command(mut link, args) {
+        .Ok(value) => value.clone()
+        .Err(problem) => fail problem.clone()
+    }
+    if answer is .Null { return false }
+    let now_at = std.num.parse_u64(word(move answer)) ?? 0
+    bus.hub.with({ mut h => h.miss(h.last_id() + 1) })
+    let _ = bus.lost.fetch_add(1, .Relaxed)
+    place.seen = .Some(now_at)
+    true
+}
+
+/// Read the stream into this process until `stop` answers true, asked every quarter of a
+/// second, or until `Bus.stop`. `news` is called after something arrived. Run one in each
+/// process, on a thread of its own.
+///
+/// Under `serve_live_many` that thread is one of the crew's, which ask for one more:
+///
+/// ```blood
+/// fn work(seat: artery.server.Seat, bus: artery.broadcast.redis.Bus, ..) {
+///     if seat.number() == 0 {
+///         artery.broadcast.redis.follow(bus, { => seat.closing() }, { => seat.wake() })
+///     } else {
+///         attend(seat, ..)
+///     }
+/// }
+/// ```
+pub fn follow(bus: Bus, stop: () -> bool, news: () -> ())
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let link = artery.redis.Link.new(bus.settings.patient(WAIT_MS))
+    let place = Place { seen: .None }
+    while !bus.stopping.load(.Acquire) && !stop() {
+        let went: Result<bool, artery.redis.Problem> = try turn(bus, mut link, mut place)
+        bus.away.store(went.is_err(), .Relaxed)
+        match went {
+            .Ok(arrived) => if arrived { news() }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    link.close()
+}

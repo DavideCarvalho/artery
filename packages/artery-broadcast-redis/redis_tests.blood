@@ -1,0 +1,110 @@
+namespace artery.broadcast.redis
+
+// The reading of replies, without a server; then a follower on a real one when `REDIS_URL`
+// names one, under a prefix of its own. There is no default address. What several processes
+// see is proved by `examples/live/proof.py`.
+
+fn bulk(text: str) -> redis.Value {
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() { bytes.push(text.byte(i)) }
+    .Bulk(bytes)
+}
+
+fn raw(id: str, before: str, data: str) -> redis.Value {
+    let fields: Vec<redis.Value> = [bulk("p"), bulk(before), bulk("t"), bulk("a"), bulk("n"), bulk("x"), bulk("d"), bulk(data)]
+    .Array([bulk(id), .Array(move fields)])
+}
+
+test "a RESP2 reply to XREAD is read, and null is nothing" {
+    let entries: Vec<redis.Value> = [raw("7-0", "5", "seven"), raw("9-0", "7", "nine")]
+    let stream: Vec<redis.Value> = [bulk("events"), .Array(move entries)]
+    let found = read_reply(.Array([.Array(move stream)]))
+    assert found.len() == 2
+    assert found.items[0].id == 7 && found.items[0].before == 5 && found.items[0].data == "seven"
+    assert found.items[1].id == 9 && found.items[1].topic == "a" && found.items[1].name == "x"
+    assert read_reply(.Null).len() == 0
+}
+
+fn event(id: u64, before: u64) -> Entry { Entry { id, before, topic: "a", name: "", data: "$id" } }
+
+test "an entry that does not follow the last one drops the listeners and leaves a gap" {
+    let hub = artery.broadcast.Hub.new(artery.broadcast.Config {})
+    hub.miss(5)
+    assert hub.join("a", 1)
+    assert deliver(mut hub, [event(7, 5), event(9, 7)], 5) == 0
+    let batch = hub.take()
+    assert batch.deliveries.len() == 2 && batch.lagged.len() == 0
+    assert hub.replay(["a"], 5).complete
+    // 12 says it came after 11, which never arrived.
+    assert deliver(mut hub, [event(12, 11)], 9) == 1
+    let after = hub.take()
+    assert after.lagged == [1]
+    let replay = hub.replay(["a"], 9)
+    assert !replay.complete && replay.events.len() == 1
+}
+
+fn publish_some(count: u64) -> Vec<u64> needs { artery.broadcast.Broadcast } {
+    let ids: Vec<u64> = []
+    for i in 0..count { ids.push(artery.broadcast.Broadcast.publish("a", "", "$i")) }
+    ids
+}
+
+/// Follow until the hub has `upto`, or for two seconds.
+fn read_until(bus: Bus, upto: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let end = std.sys.Clock.now() + 2_000_000_000
+    follow(bus, { => bus.hub.with({ mut h => h.last_id() }) >= upto || std.sys.Clock.now() > end }, { => () })
+}
+
+fn round(bus: Bus, count: u64) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { Broadcast.Redis(bus) } { publish_some(count) }
+}
+
+/// The ids published, then what a reader that starts afterwards can give back from the first.
+fn published_then_read(url: str, prefix: str, keep: u64, count: u64) -> (u64, bool, u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new(url, prefix, artery.redis.Options {})
+    let .Ok(settings) = move made else { return (0, false, 0) }
+    let bus = Bus.new(settings, artery.broadcast.Config {}, Options { keep })
+    let ids = round(bus, count)
+    read_until(bus, ids.items[ids.len() - 1])
+    let replay: artery.broadcast.Replay = bus.hub.with({ mut h => h.replay(["a"], ids.items[0]) })
+    let ordered = loop (i: u64 = 1) {
+        if i >= ids.len() { break true }
+        if ids.items[i] <= ids.items[i - 1] { break false }
+        continue(i + 1)
+    }
+    bus.close()
+    (replay.events.len(), replay.complete && ordered, ids.items[0])
+}
+
+fn forget(url: str, prefix: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new(url, prefix, artery.redis.Options {})
+    let .Ok(settings) = move made else { return }
+    let link = artery.redis.Link.new(settings)
+    let gone = command(mut link, ["DEL", "${prefix}events", "${prefix}events:last"])
+    let went = gone.is_ok()
+    link.close()
+    assert went
+}
+
+fn follows(url: str) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let prefix: str = "artery-test:${std.sys.Clock.wall().ns}:"
+    let (read, whole, _) = published_then_read(url, prefix, 10_000, 20)
+    forget(url, prefix)
+    let (few, complete, first) = published_then_read(url, prefix, 10, 500)
+    forget(url, prefix)
+    read == 19 && whole && few < 499 && !complete && first > 0
+}
+
+test "a follower reads what was published, and says when some of it is gone" {
+    provide { std.sys.Host } {
+        let good = if std.sys.Env.var("REDIS_URL") is .Some(url) {
+            follows(url)
+        } else {
+            std.sys.Stdio.eprintln("skipped: set REDIS_URL to a Redis made for tests")
+            true
+        }
+        assert good
+    }
+}

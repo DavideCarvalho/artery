@@ -40,9 +40,16 @@ fn publish(request: artery.http.HttpRequest, token: str) -> artery.http.HttpResp
     if !std.crypto.ct_eq(request.header_or("authorization", ""), "Bearer $token") {
         return artery.http.HttpResponse.new().unauthorized("send the token as a bearer token")
     }
-    let id = artery.broadcast.publish(request.input_or("topic", ROOM), request.input_or("event", ""), request.raw() ?? "")
-    if id == 0 {
+    let topic = request.input_or("topic", ROOM)
+    let name = request.input_or("event", "")
+    let data: str = request.raw() ?? ""
+    if !artery.broadcast.accepts(artery.broadcast.Config {}, topic, name, data) {
         return artery.http.HttpResponse.new().unprocessable_entity("bad topic or event, or too much data")
+    }
+    let id = artery.broadcast.publish(topic, name, data)
+    if id == 0 {
+        // Only a broadcast among processes can be out of reach.
+        return artery.http.HttpResponse.new().status(503).text("try again in a moment")
     }
     artery.http.HttpResponse.new().json(Published { id })
 }
@@ -138,6 +145,40 @@ fn run(port: u16, page: str, token: str) -> Option<str> needs { std.sys.Host, st
     }
 }
 
+/// Several processes: events go through Redis, and each process hears all of them.
+fn run_shared(port: u16, page: str, token: str, url: str) -> Option<str> needs { std.sys.Host, std.tasks.Tasks } {
+    let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new(url, "live-example:", artery.redis.Options {})
+    let .Ok(settings) = move made else { return .Some("REDIS_URL is not a redis:// address") }
+    let keep = std.num.parse_u64(std.sys.Env.var("LIVE_KEEP") ?? "10000") ?? 10_000
+    let bus = artery.broadcast.redis.Bus.new(settings, artery.broadcast.Config {}, artery.broadcast.redis.Options { keep })
+    let failed: Option<str> = provide { Log } { over_redis(bus, port, page, token) }
+    bus.close()
+    failed
+}
+
+fn over_redis(bus: artery.broadcast.redis.Bus, port: u16, page: str, token: str) -> Option<str>
+    needs { std.sys.Host, std.tasks.Tasks, artery.diagnostics.Events } {
+    provide { artery.broadcast.redis.Broadcast.Redis(bus), ChatSite(page, token), ChatSockets } {
+        try {
+            // One more thread than answers requests: the first one reads Redis.
+            artery.server.serve_live_many(port, artery.server.Options {}, settings(), artery.server.Crew { threads: 9 }, { bound =>
+                std.sys.Stdio.eprintln("live: http://127.0.0.1:$bound")
+            }) { seat =>
+                if seat.number() == 0 {
+                    artery.broadcast.redis.follow(bus, { => seat.closing() }, { => seat.wake() })
+                } else {
+                    attend(seat, page, token)
+                }
+            }?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some("could not serve on port $port: $kind")
+            artery.server.CrewError.Threads { .. } => .Some("this machine cannot run that many threads")
+            artery.server.CrewError.Deserted => .Some("every thread stopped answering")
+        }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let token = std.sys.Env.var("LIVE_TOKEN") ?? ""
     if token.len() < 16 {
@@ -155,7 +196,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("live: cannot read $path: set LIVE_PAGE")
         return 2
     }
-    let failed: Option<str> = provide { std.tasks.PoolTasks } { run(port.to_u16(), page, token) }
+    let url: str = std.sys.Env.var("REDIS_URL") ?? ""
+    let failed: Option<str> = provide { std.tasks.PoolTasks } {
+        if url.is_empty() { run(port.to_u16(), page, token) } else { run_shared(port.to_u16(), page, token, url) }
+    }
     if failed is .Some(message) {
         std.sys.Stdio.eprintln("live: $message")
         return 1

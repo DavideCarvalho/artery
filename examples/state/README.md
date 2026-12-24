@@ -1,5 +1,10 @@
 # State among processes
 
+With `REDIS_URL` set, the four stores are in Redis
+([`artery.state.redis`](../../packages/artery-state-redis)) and the database keeps the app's
+tables. The controller is the same. `redis_proof.py BINARY PORT FOLDER` kills and hangs a Redis
+of its own.
+
 `controller.blood` uses a cache, a request limit, a lock and sessions from
 [`artery.state`](../../packages/artery-state), and runs as several processes on one database.
 

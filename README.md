@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-69 modules, written in Blood, released together and made to work together.
+72 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -66,6 +66,8 @@ packages/
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits
   artery-state/              artery.state               cache, limits, locks and sessions in SQLite or PostgreSQL
+  artery-redis/              artery.redis               a connection to Redis that comes back
+  artery-state-redis/        artery.state.redis         the same four stores in Redis
   artery-login/              artery.login               accounts: sign up, sign in, password reset
   artery-login-sql/          artery.login.sql           accounts in SQLite or PostgreSQL
   artery-login-oauth/        artery.login.oauth         sign in with Google, GitHub or OpenID Connect
@@ -84,6 +86,7 @@ packages/
   artery-payments-stripe/    artery.payments.stripe     Stripe, tested only against a fake
   artery-orm/                artery.orm                 models, relations, transactions and migrations on SQL
   artery-broadcast/          artery.broadcast           topics, permissions and replay
+  artery-broadcast-redis/    artery.broadcast.redis     publish in one process, heard in all
   artery-sse/                artery.sse                 server-sent events
   artery-websocket/          artery.websocket           WebSocket
   artery-api/                artery.api                 the libraries over REST and GraphQL
@@ -176,7 +179,10 @@ which includes every test that records events.
 | Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
-| Shared state | `artery.state` | 6 | 0, 6 refused | 0 | Redis, MySQL, a size limit for the cache |
+| Shared state | `artery.state` | 7 | not run | 0 | MySQL, a size limit for the cache |
+| Redis connection | `artery.redis` | 4 | not run | 0 | a pool, Cluster, Sentinel |
+| Shared state in Redis | `artery.state.redis` | 2 | not run | 0 | a queue (it stays in SQL), Cluster |
+| Broadcast over Redis | `artery.broadcast.redis` | 3 | not run | 0 | presence, a topic's own stream |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
 | Translations | `artery.i18n` | 18 | not run | 0 | languages other than English and Portuguese |
@@ -207,7 +213,7 @@ which includes every test that records events.
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Notifications | `artery.notify` | 0 | 0 | 0 | push to phones, SMS, chat apps |
 | Notifications in SQL | `artery.notify.sql` | 0 | 0 | 0 | text in each reader's language, digests |
-| Broadcast | `artery.broadcast` | 17 | 14, 3 refused | 0 | sharing between processes, presence |
+| Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
 | GraphQL | `artery.graphql` | 91 | 85, 6 refused | 0 | subscriptions, interfaces and unions from derives, uploads |
@@ -222,7 +228,7 @@ which includes every test that records events.
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
 | Durable in SQL | `artery.durable.sql` | 34 | 1, 33 refused | 0 | MySQL, a scheduler, renewing a lease during a step |
-| Controllers and inputs | `artery` | 48 | 47, 1 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
+| Controllers and inputs | `artery` | 49 | not run | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
 | Jobs in SQL | `artery.queue.sql` | 5 | 0, 5 refused | 0 | MySQL, cron expressions, a history of done jobs |
