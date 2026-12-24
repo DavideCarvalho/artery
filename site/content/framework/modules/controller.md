@@ -158,7 +158,8 @@ A browser form needs protection from other sites: see [`artery.web`](../artery-w
 An action may fail only with `artery.Failure`: `NotFound` (404), `Forbidden` (403),
 `Unauthorized` (401), `Conflict` (409), `Unprocessable` (422), `TooMany` (429), each with a
 `message` the caller reads (`TooMany` also takes `retry_after`, in seconds), and `Broken` (500), where the caller reads only "something went
-wrong". `or_broken` turns any failure of a call into `Broken`. It drops the cause, so log it
+wrong". `Unauthorized` and `Forbidden` also take `challenge`, sent as `WWW-Authenticate` when it
+is not empty. `or_broken` turns any failure of a call into `Broken`. It drops the cause, so log it
 inside the closure if you need it.
 
 Errors are `{"errors":[..]}`. A request that is not valid answers 422 with the problems of

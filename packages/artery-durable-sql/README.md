@@ -16,15 +16,15 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -75,25 +75,25 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.orm"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-orm" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-orm" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.mysql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-mysql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-mysql" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

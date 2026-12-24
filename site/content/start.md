@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
-cache, feature flags, durable workflows, media, a CMS, agents and more: 75 modules
+cache, feature flags, durable workflows, media, a CMS, agents and more: 76 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.22 and inherits its young
@@ -237,7 +237,15 @@ answers, and stops them from acting as your visitors.
 
 [Jobs](/docs/modules/queue/) are saved in your database, in the same transaction as your data, and
 run by workers. One that fails is tried again; `kill -9` loses none.
-@@CRON@@[Jobs in SQL](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
+Work with a time of its own takes one line in `workers.blood`, and runs once however many servers
+there are:
+
+```blood
+artery.queue.cron("0 8 * * mon-fri", "America/Sao_Paulo", SendDigest {})
+```
+
+[Durable workflows](/docs/modules/durable-sql/#schedules) take [cron](/docs/modules/cron/) too, for work
+of several steps. [Jobs in SQL](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
 the dashboard shows what failed, with a button to try again.
 
 ## Tell somebody
@@ -415,7 +423,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   75 modules in total
+  ...                   76 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

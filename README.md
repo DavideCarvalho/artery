@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-75 modules, written in Blood, released together and made to work together.
+76 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.18.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.19.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -256,7 +256,7 @@ which includes every test that records events.
 | Login | `artery.login` | 27 | 8, 19 refused | 0 | passkeys, "remember me" choices |
 | Login in SQL | `artery.login.sql` | 8 | 0, 8 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
-| **Total** | **75 modules** | **2,348** | **1,515, 833 refused** | **0** | |
+| **Total** | **76 modules** | **2,348** | **1,515, 833 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

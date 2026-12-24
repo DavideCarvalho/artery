@@ -8,9 +8,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.payments", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-payments" } }
-        Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.payments", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-payments" } }
+        Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
@@ -34,11 +34,11 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-orm" }, caps: [.Clock] }
-        Dep { name: "artery.payments", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-payments" } }
-        Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-orm" }, caps: [.Clock] }
+        Dep { name: "artery.payments", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-payments" } }
+        Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     grants: [

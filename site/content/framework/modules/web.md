@@ -113,7 +113,10 @@ reload.
 ## What is refused
 
 A `POST`, `PUT`, `PATCH`, `DELETE` or any method but `GET`, `HEAD` and `OPTIONS` is answered
-403 when it comes from another site:
+403 when it comes from another site. One kind is not looked at: a request with one
+`Authorization: Bearer` header and no `Cookie` header at all. A browser attaches no such header by
+itself, and a page of another site can only set it after a preflight this app allows, so a
+script or a phone app with a token passes, `forms()` included. With any cookie, the rules are:
 
 1. `Sec-Fetch-Site` of `same-origin` or `none` passes.
 2. Otherwise a request with no `Origin` passes only if it has no `Sec-Fetch-Site` either

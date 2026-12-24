@@ -49,6 +49,7 @@ const modules = [
   { id: 'resilience',folder: 'artery-resilience',      title: 'Resilience',       group: 'Resilience & state',    ns: 'artery.resilience',      blurb: 'Retry with backoff, circuit breakers, timeouts and bulkheads.' },
   { id: 'queue', folder: 'artery-queue', title: 'Jobs', group: 'Resilience & state', ns: 'artery.queue', blurb: 'Work done after the answer: jobs, retries and periodic work.' },
   { id: 'queue-sql', folder: 'artery-queue-sql', title: 'Jobs in SQL', group: 'Resilience & state', ns: 'artery.queue.sql', blurb: 'Jobs that wait in your database, and the workers that take them.' },
+  { id: 'cron', folder: 'artery-cron', title: 'Cron', group: 'Resilience & state', ns: 'artery.cron', blurb: 'When "0 8 * * mon-fri" comes next, in the time zone you say.' },
   { id: 'durable',   folder: 'artery-durable',         title: 'Durable workflows',group: 'Resilience & state',    ns: 'artery.durable',         blurb: 'Replayable steps, signals, timers and scheduled runs.' },
   // Web
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             group: 'Web',                   ns: 'artery.http',            blurb: 'Router, request, response and cookies.' },

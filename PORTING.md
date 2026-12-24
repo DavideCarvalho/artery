@@ -205,7 +205,7 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 
 ## Package deliverable checklist
 
-- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.18.0"`)
+- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.19.0"`)
 - [ ] implementation `.blood` file(s), `namespace` matching the package name
 - [ ] `<name>_tests.blood` with solid coverage (aim 10–30 tests)
 - [ ] `README.md`: source repo/files, ported API (signatures), behaviour notes,

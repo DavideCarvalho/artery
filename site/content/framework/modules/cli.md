@@ -4,7 +4,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.18.0     # that release
+sh tools/install.sh 0.19.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.
@@ -33,12 +33,14 @@ sees them.
 | `artery new <name> --postgres` | The same app on PostgreSQL |
 | `artery new <name> --mysql` | The same app on MySQL or MariaDB |
 | `artery new <name> --inertia react\|vue\|svelte` | An app with pages, with or without `--postgres` or `--mysql` |
+| `artery new <name> --redis` | Live messages through Redis, for several servers; goes with every option above |
 | `artery make:page <Folder/Name>` | `pages/<Folder/Name>.tsx`, `.vue` or `.svelte` |
 | `artery make:types` | `pages/types.ts`, from the structs of the props |
 | `artery build` | The program, `--release`, and the pages in `public/build` when there are pages |
 | `artery make:model <Name> field:type ...` | `models/<name>.blood` and a migration |
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood`, which asks the app's routes with `artery.testing` (in an app without its `Testing` bundle, the controller alone). With `--inertia`, the pages too |
+| `artery make:crud <Name> field:type ... --full-text` | The same, with a [full-text index](../artery-orm/README.md#full-text-search) on the `str` and `text` fields, which the list searches. It needs Artery 0.19 |
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
 | `artery make:notification <Name> field:type ...` | `notifications/<name>.blood` and its test; the first one wires notifications into the app, see [artery.notify.sql](../artery-notify-sql/README.md) |
 | `artery make:teams` | Teams with roles and invitations by e-mail: tables, `controllers/teams.blood`, `teams/`, messages, and with `--inertia` the pages and a switcher in the menu; see [artery.teams](../artery-teams/README.md) |
@@ -59,6 +61,10 @@ In an app without pages the routes are `GET` and `POST /posts`, and `GET`, `PUT`
 /posts/:id`. The list is 20 to a page, newest first: `?page=2`, and `?q=` searches the `str` and
 `text` fields (see [artery.orm](../artery-orm/README.md#a-list-with-pages-and-search) for what
 that costs). `PUT` replaces the whole row: an `Option` left out becomes empty.
+
+`search` finds text inside words too, and reads every row. With `--full-text` the list uses
+`matching` instead: whole words, without accents, best first, from an index made by the
+migration. See [full-text search](../artery-orm/README.md#full-text-search).
 
 ### With pages
 
@@ -86,7 +92,7 @@ in Vue and Svelte a field cannot be named like something the form has (`data`, `
 ### An app made before 0.14
 
 While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that
-list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.18.0` and run
+list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.19.0` and run
 `blood pkg lock` first to get paging and search.
 
 The pages also need the words and the look of a new app. Make one beside yours (`artery new
@@ -208,6 +214,16 @@ the one of `compose.yaml`. Each test works in temporary tables.
 drops it, so the account needs the rights of `mysql-init.sql`. `artery db:forget <number>`
 forgets a migration that stopped half way. Every `make:*` command writes for it.
 
+## With Redis
+
+`--redis` is for an app that will run as several processes: two servers, or `work` apart. What
+the app publishes goes through Redis (`artery.broadcast.redis`), so every open page hears it, in
+any order of the `make:*` commands that add live messages. It writes `redis.blood`, another
+`listen.blood`, `REDIS_URL` and `REDIS_PREFIX` in `settings.blood` and `.env.example`, a Redis in
+`compose.yaml` and a section in the app's README. Jobs, sessions and the limits on sign in stay
+in the database, which the processes already share. No cache, limiter or lock is added: a new app
+uses none. Its tests need no Redis. An app made without `--redis` is not changed by any command.
+
 ## On a server
 
 Every new app has a `Dockerfile`. [DEPLOY.md](DEPLOY.md) covers systemd, Docker, HTTPS with
@@ -292,6 +308,9 @@ The script copies every text file of the starter, and works out the `grants` an 
 this repository needs from the package manifests. For `--postgres` it also keeps the files of
 `tools/starter-postgres`, a `package.blood` with `sql.pg` for `sql.sqlite`, and a `Dockerfile`
 without the SQLite lines; `for_postgres` in `postgres.blood` rewrites the tests and migrations.
+For `--redis` it keeps the files of `tools/starter-redis` and the few lines that change in the
+others (`with_redis` in `redis_app.blood`); the servers of `make:notification` and `make:graphql`
+have `// if redis` parts.
 `--mysql` is made the same way from `tools/starter-mysql`, with `for_mysql`.
 Nothing builds those files here: after changing them or the starter, make an app with
 `artery new pgshop --from . --postgres` and run its tests. In the new app, `starter` becomes the app's
@@ -302,4 +321,4 @@ Their text is in `generate.blood`: change them together.
 
 ## Module layout
 
-Package `artery-cli` (implementation in `app.blood`, `build.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `graphql.blood`, `graphql_template.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `pages_dev.blood`, `postgres.blood`, `refusal.blood`, `teams.blood`, `teams_template.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).
+Package `artery-cli` (implementation in `app.blood`, `build.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `graphql.blood`, `graphql_template.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `pages_dev.blood`, `postgres.blood`, `redis_app.blood`, `redis_template.blood`, `refusal.blood`, `teams.blood`, `teams_template.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).

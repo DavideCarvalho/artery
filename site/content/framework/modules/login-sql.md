@@ -43,6 +43,19 @@ rest; a stop in between leaves rows that sign nobody in. If tables of yours refe
 
 The [program of artery.login](../artery-login/README.md#a-complete-program) is a complete one.
 
+## API tokens
+
+`artery.login.Tokens` also needs `SqlTokens` and its table, a migration of its own, again with
+**the next number your app has not used**:
+
+```blood
+for step in artery.login.sql.token_migrations(6, dialect) { all.push(step.clone()) }
+```
+
+It is `artery_api_tokens`, with a unique index on the account and a number from 1 to the limit:
+that is what keeps requests made at once from passing the limit. Deleting an account does not
+touch the table; its rows let nobody in and `sweep` removes them.
+
 ## Tests
 
 ```sh
@@ -55,7 +68,8 @@ PG_URL_SECURITY=postgres://user:password@localhost/scratch2 blood test packages/
 database. Without it they pass without doing anything.
 
 MySQL and MariaDB: `ARTERY_MYSQL_URL_LOGIN`, `ARTERY_MARIADB_URL_LOGIN`,
-`ARTERY_MYSQL_URL_SECURITY`, `ARTERY_MARIADB_URL_SECURITY`, each a database of its own,
+`ARTERY_MYSQL_URL_SECURITY`, `ARTERY_MARIADB_URL_SECURITY`, and for tokens `PG_URL_TOKENS`,
+`ARTERY_MYSQL_URL_TOKENS`, `ARTERY_MARIADB_URL_TOKENS`, each a database of its own,
 emptied by the tests. Threads race there; no run with `kill -9` was made for this package
 on MySQL.
 
@@ -65,4 +79,4 @@ was left wrong.
 
 ## Module layout
 
-Package `artery-login-sql` (implementation in `schema.blood`, `security.blood`, `store.blood`; tests in `contract_tests.blood`, `race_tests.blood`, `security_tests.blood`).
+Package `artery-login-sql` (implementation in `schema.blood`, `security.blood`, `store.blood`, `tokens.blood`; tests in `contract_tests.blood`, `race_tests.blood`, `security_tests.blood`, `tokens_tests.blood`).

@@ -23,6 +23,11 @@ bus.close()
 
 [`examples/live`](../../examples/live) does this when `REDIS_URL` is set.
 
+## In a new app
+
+`artery new shop --redis` wires all of this, and `make:notification` and `make:graphql` keep it:
+see [artery.cli](../artery-cli).
+
 ## How
 
 One Redis stream, `<prefix>events`, holds every topic, so there is one order and every process
@@ -55,7 +60,9 @@ a gap that is not there.
 - While Redis hangs, `publish` waits `timeout_ms` once, then fails at once for `cooldown_ms`.
   A client publishing over a socket, and `Sockets.message`, run on the server's loop: that wait
   holds every connection. Give the `Bus` settings with a shorter timeout if that matters.
-- `listeners(topic)` counts those of this process.
+- `listeners(topic)` counts those of this process, and so does `artery.broadcast.Topics`, which
+  the layer also provides for a program that looks for whom to tell (such as
+  `artery.notify.sql.watch`).
 - `Bus.reading()` is false while `follow` cannot read, and `Bus.gaps()` counts gaps. The layer
   publishes no diagnostics events of its own.
 - Maxmemory: use `noeviction`; an evicted stream is every event gone.
