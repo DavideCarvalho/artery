@@ -1,0 +1,159 @@
+namespace artery.mysql
+
+// The two ways of proving a password that this driver speaks, and the RSA that
+// `caching_sha2_password` wants on a connection that is not encrypted.
+// `mysql_clear_password` and every other plugin are refused.
+
+pub const NATIVE: str = "mysql_native_password"
+pub const CACHING_SHA2: str = "caching_sha2_password"
+
+/// What to send for `password` under `plugin`. Empty for an empty password, as both expect.
+pub fn proof(plugin: str, password: str, nonce: [u8]) -> Vec<u8> fails { Error } {
+    if plugin != NATIVE && plugin != CACHING_SHA2 {
+        fail Error.Auth { message: "the server asks for the plugin `$plugin`, which this driver does not speak" }
+    }
+    if password.is_empty() { return [] }
+    let out = std.bytes.Bytes.new()
+    if plugin == NATIVE {
+        // SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password)))
+        let first: [u8; 20] = std.crypto.sha1(password)
+        let second: [u8; 20] = std.crypto.sha1(first[0..20])
+        let mixed = std.bytes.Bytes.new()
+        mixed.push_bytes(nonce)
+        mixed.push_bytes(second[0..20])
+        let third: [u8; 20] = std.crypto.sha1(mixed.view_of())
+        for i in 0..20 { out.push_byte(first[i] ^ third[i]) }
+    } else {
+        // SHA256(password) XOR SHA256(SHA256(SHA256(password)) + nonce)
+        let first: [u8; 32] = std.crypto.sha256(password)
+        let second: [u8; 32] = std.crypto.sha256(first[0..32])
+        let mixed = std.bytes.Bytes.new()
+        mixed.push_bytes(second[0..32])
+        mixed.push_bytes(nonce)
+        let third: [u8; 32] = std.crypto.sha256(mixed.view_of())
+        for i in 0..32 { out.push_byte(first[i] ^ third[i]) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub struct RsaKey {
+    pub n: Vec<u8>
+    pub e: Vec<u8>
+}
+
+/// The most a PEM public key may be: an RSA-8192 one is about 1.4 KB.
+priv const MAX_PEM: u64 = 4_096
+
+/// One DER element: its tag, and where its content starts and ends.
+priv fn der(data: [u8], at: u64, want: u8) -> (u64, u64) fails { Error } {
+    let refused = Error.Auth { message: "the server's public key is not an RSA key" }
+    if at + 2 > data.len() || data[at] != want { fail refused }
+    let first = data[at + 1].to_u64()
+    let from = at + 2
+    let length = first
+    if first >= 128 {
+        let count = first - 128
+        if count == 0 || count > 2 || from + count > data.len() { fail refused }
+        length = 0
+        for i in 0..count { length = length * 256 + data[from + i].to_u64() }
+        from += count
+    }
+    if length > data.len() - from { fail refused }
+    (from, from + length)
+}
+
+/// The modulus and exponent of a `-----BEGIN PUBLIC KEY-----` (SubjectPublicKeyInfo).
+pub fn parse_public_key(pem: str) -> RsaKey fails { Error } {
+    let refused = Error.Auth { message: "the server's public key is not an RSA key" }
+    if pem.len() > MAX_PEM { fail refused }
+    let body = ""
+    let inside = false
+    for line in pem.lines() {
+        let text = line.trim()
+        if text.starts_with("-----BEGIN") {
+            inside = true
+        } else if text.starts_with("-----END") {
+            break
+        } else if inside {
+            std.text.push(mut body, text)
+        }
+    }
+    let read: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(body, std.enc.Base64.Standard)
+    let .Ok(decoded) = read else { fail refused }
+    let data = decoded.view_of()
+    let (info, info_end) = der(data, 0, 48)?
+    let (_, algorithm_end) = der(data, info, 48)?
+    let (bits, bits_end) = der(data, algorithm_end, 3)?
+    if bits_end > info_end || bits >= bits_end || data[bits] != 0 { fail refused }
+    let (key, _) = der(data, bits + 1, 48)?
+    let (n_from, n_to) = der(data, key, 2)?
+    let (e_from, e_to) = der(data, n_to, 2)?
+    let n = positive(data[n_from..n_to])
+    let e = positive(data[e_from..e_to])
+    // 2048 to 8192 bits, and an exponent that bounds the work a hostile key can ask.
+    if !tls.rsa_key_ok(n.view_of(), e.view_of()) { fail refused }
+    RsaKey { n, e }
+}
+
+/// A DER integer without the zero that keeps it positive.
+priv fn positive(data: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    while from < data.len() && data[from] == 0 { from += 1 }
+    let out: Vec<u8> = []
+    for i in from..data.len() { out.push(data[i]) }
+    out
+}
+
+/// MGF1 with SHA-1, XORed into `target`.
+priv fn mask(seed: [u8], mut target: [u8]) {
+    let at: u64 = 0
+    let counter: u32 = 0
+    while at < target.len() {
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(seed)
+        input.push_u32_be(counter)
+        let block: [u8; 20] = std.crypto.sha1(input.view_of())
+        let i: u64 = 0
+        while i < 20 && at < target.len() {
+            target[at] = target[at] ^ block[i]
+            at += 1
+            i += 1
+        }
+        counter += 1
+    }
+}
+
+/// RSAES-OAEP with SHA-1 (RFC 8017 7.1), which MySQL 8 expects. `seed` is 20 random bytes.
+pub fn oaep_encrypt(key: RsaKey, message: [u8], seed: [u8]) -> Vec<u8> fails { Error } {
+    let k = key.n.len()
+    if seed.len() != 20 || message.len() + 42 > k {
+        fail Error.Auth { message: "the password is too long for the server's key" }
+    }
+    let db: Vec<u8> = []
+    let empty: [u8; 0] = []
+    let label: [u8; 20] = std.crypto.sha1(empty[0..0])
+    for b in label[0..20] { db.push(b) }
+    for _ in 0..k - 42 - message.len() { db.push(0) }
+    db.push(1)
+    for i in 0..message.len() { db.push(message[i]) }
+    let hidden: Vec<u8> = []
+    for i in 0..seed.len() { hidden.push(seed[i]) }
+    mask(seed, mut db[0..db.len()])
+    mask(db.view_of(), mut hidden[0..20])
+    let em = std.bytes.Bytes.with_capacity(k)
+    em.push_byte(0)
+    em.push_bytes(hidden.view_of())
+    em.push_bytes(db.view_of())
+    let out = std.bytes.Bytes.with_capacity(k)
+    tls.rsa_modpow(em.view_of(), key.e.view_of(), key.n.view_of(), mut out)
+    em.zeroize()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The password with its zero, hidden in the nonce, as the server expects it inside RSA.
+pub fn scrambled(password: str, nonce: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..password.len() { out.push(password.byte(i) ^ nonce[i % nonce.len()]) }
+    out.push(nonce[password.len() % nonce.len()])
+    out
+}

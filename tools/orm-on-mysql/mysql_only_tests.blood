@@ -1,0 +1,208 @@
+namespace artery.orm
+
+// What only MySQL and MariaDB do differently. Run by `tools/orm-on-mysql.py`.
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "my_people")
+struct MyPerson {
+    id: i64 = 0
+    @sql.Table(sql_type: "VARCHAR(100)", unique)
+    email: str
+    rank: Option<i64> = .None
+    bio: str = ""
+}
+
+impl Model for MyPerson {}
+
+priv fn my_words(words: [str], list: [Migration]) -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        std.text.join(database_command(words, list, false)?, "\n")
+    } catch {
+        MigrationRefused { message } => message.clone()
+        _ => ?
+    }
+}
+
+priv fn my_migrate(list: [Migration]) -> str needs { sql.Db } fails { sql.Error } {
+    try {
+        std.text.join(migrate(list)?, ", ")
+    } catch {
+        MigrationRefused { message } => message.clone()
+        _ => ?
+    }
+}
+
+priv fn my_count(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?", [sql.text(table)])?
+}
+
+test "a migration that stops half way is written down, and says what to do" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let list = [raw(1, "half", up: "CREATE TABLE my_one (id INT); CREATE TABLE my_two (id NOPE)")]
+        let said = my_migrate(list)?
+        assert said.contains("stopped at statement 2 of 2") && said.contains("db:forget 1")
+        assert my_count("my_one")? == 1
+        assert my_words(["db:status"], list)?.contains("1  half  UNFINISHED at statement 2 of 2")
+        // It is not run again over what is there, and not forgotten by itself.
+        assert my_migrate(list)?.contains("marked unfinished")
+        let _ = sql.exec("DROP TABLE my_one", [])?
+        assert my_words(["db:forget", "1"], list)?.contains("forgot")
+        let fixed = [raw(1, "half", up: "CREATE TABLE my_one (id INT); CREATE TABLE my_two (id INT)")]
+        assert my_migrate(fixed)? == "1 half"
+        assert my_count("my_two")? == 1
+    }
+}
+
+test "a migration whose first statement fails leaves nothing to repair" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let wrong: Option<str> = try my_migrate([raw(1, "bad", up: "CREATE TABLE my_bad (id NOPE); CREATE TABLE my_other (id INT)")])
+        assert wrong.is_none()
+        assert my_count("schema_migrations_unfinished")? == 1
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM schema_migrations_unfinished", [])? == 0
+        assert my_migrate([raw(1, "bad", up: "CREATE TABLE my_bad (id INT)")])? == "1 bad"
+    }
+}
+
+test "rows of a migration that only writes rows are undone together" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let _ = sql.exec("CREATE TABLE my_rows (id INT PRIMARY KEY)", [])?
+        let list = [raw(1, "rows", up: "INSERT INTO my_rows VALUES (1); INSERT INTO my_rows VALUES (1) # twice; on purpose")]
+        let wrong: Option<str> = try my_migrate(list)
+        assert wrong.is_none()
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM my_rows", [])? == 0
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM schema_migrations_unfinished", [])? == 0
+    }
+}
+
+test "e-mails that differ in case or a space are different, and NULL sorts last" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        sql.exec_script(create_table<MyPerson>(1, "t", sql.Db.dialect()).up)?
+        let _ = create(MyPerson { email: "Ana@x.com", rank: .Some(2) })?
+        let _ = create(MyPerson { email: "ana@x.com" })?
+        let _ = create(MyPerson { email: "ana@x.com ", rank: .Some(1), bio: "it's \\ \"é 🩸" })?
+        let again: Option<MyPerson> = try create(MyPerson { email: "ana@x.com" })
+        assert again.is_none()
+        assert query<MyPerson>().where(sql.eq(sql.ident("email"), "ANA@X.COM")).count()? == 0
+        let up: Vec<i64> = query<MyPerson>().order_by(sql.asc(sql.ident("rank"))).pluck<MyPerson, i64>("id")?
+        assert up == [3, 1, 2]
+        let down: Vec<i64> = query<MyPerson>().order_by(sql.desc(sql.ident("rank"))).pluck<MyPerson, i64>("id")?
+        assert down == [1, 3, 2]
+        let found = find_by<MyPerson, str>("email", "ana@x.com ")?
+        assert found.is_some()
+        let person = query<MyPerson>().where(sql.eq(sql.ident("id"), 3i64)).first_or_fail()?
+        assert person.bio == "it's \\ \"é 🩸"
+        // Saving what is already there is not "not found".
+        assert save(person)?.id == 3
+        assert model_problems<MyPerson>()?.is_empty()
+    }
+}
+
+test "a library that does not run on MySQL is refused before anything changes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        let theirs: sql.Migration = sql.Migration { version: 2, name: "artery_payments", up: "CREATE TABLE payments_x (id TEXT PRIMARY KEY)" }
+        let list = with_library([theirs], [raw(1, "mine", up: "CREATE TABLE my_first (id INT)")])
+        assert my_migrate(list)?.contains("does not run on MySQL")
+        assert my_count("my_first")? == 0
+    }
+}
+
+// A deadlock made on purpose: two threads take the same two rows in opposite orders, and
+// neither goes on before the other has its first one.
+
+fn take_both(first: i64, second: i64, arrived: std.sync.Atomic<u64>, runs: std.sync.Atomic<u64>) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let _ = runs.fetch_add(1, .AcqRel)
+    provide { Atomic() } {
+        let _ = sql"UPDATE deadlocked SET n = n + 1 WHERE id = $first".exec()?
+        let _ = arrived.fetch_add(1, .AcqRel)
+        for _ in 0..500 {
+            if arrived.load(.Acquire) >= 2 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let _ = sql"UPDATE deadlocked SET n = n + 1 WHERE id = $second".exec()?
+    }
+}
+
+/// 1 when it got through.
+fn one_side(pool: artery.mysql.Pool, first: i64, second: i64, arrived: std.sync.Atomic<u64>, runs: std.sync.Atomic<u64>) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, artery.diagnostics.Events } {
+    provide { artery.mysql.Pooled(pool) } {
+        let ran: Result<(), sql.Error> = try again_when_busy({ => try take_both(first, second, arrived, runs) })
+        if ran.is_ok() { 1 } else { 0 }
+    }
+}
+
+/// The same inside a transaction of the caller's, which cannot be started over from here:
+/// 1 when it got through, 100 when it was told `Busy`.
+fn nested_side(pool: artery.mysql.Pool, first: i64, second: i64, arrived: std.sync.Atomic<u64>, runs: std.sync.Atomic<u64>) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, artery.diagnostics.Events } {
+    provide { artery.mysql.Pooled(pool) } {
+        let told: u64 = 0
+        let ended: Result<(), sql.Error> = try outer(first, second, arrived, runs, mut told)
+        if told == 100 { 100 } else if ended.is_ok() { 1 } else { 0 }
+    }
+}
+
+fn outer(first: i64, second: i64, arrived: std.sync.Atomic<u64>, runs: std.sync.Atomic<u64>, mut told: u64) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    provide { Atomic() } {
+        let ran: Result<(), sql.Error> = try again_when_busy({ => try take_both(first, second, arrived, runs) })
+        if ran is .Err(.Busy) { told = 100 }
+    }
+}
+
+fn collide(pool: artery.mysql.Pool, nested: bool) -> (u64, u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, artery.diagnostics.Events } {
+    let arrived = std.sync.Atomic.new<u64>(0)
+    let runs = std.sync.Atomic.new<u64>(0)
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for side in 0..2i64 {
+            tasks.push_linear(fork {
+                if nested {
+                    nested_side(pool, 1 + side, 2 - side, arrived, runs)
+                } else {
+                    one_side(pool, 1 + side, 2 - side, arrived, runs)
+                }
+            })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    (total, runs.load(.Acquire))
+}
+
+fn check_deadlocks() -> (bool, i64)
+    needs { std.sys.Host, std.tasks.Tasks, artery.diagnostics.Events } fails { sql.Error } {
+    let .Some(url) = std.sys.Env.var("ARTERY_ORM_DB") else { fail sql.Error.Usage }
+    let parsed: Option<artery.mysql.Config> = try artery.mysql.Config.from_url(url)
+    let .Some(config) = parsed else { fail sql.Error.Usage }
+    let pool = artery.mysql.Pool.open(config)?
+    defer pool.close()
+    provide { artery.mysql.Pooled(pool) } {
+        sql.exec_script("DROP TABLE IF EXISTS deadlocked")?
+        sql.exec_script("CREATE TABLE deadlocked (id BIGINT PRIMARY KEY, n BIGINT NOT NULL); INSERT INTO deadlocked VALUES (1, 0), (2, 0)")?
+    }
+    // Both get through: the one that lost ran twice.
+    let (got, runs) = collide(pool, false)
+    let alone = got == 2 && runs == 3
+    // One commits; the other tries once more, which cannot begin, is told `Busy`, and nothing of
+    // it is written.
+    let (got_nested, runs_nested) = collide(pool, true)
+    provide { artery.mysql.Pooled(pool) } {
+        let sum = sql.scalar<i64>("SELECT CAST(SUM(n) AS SIGNED) FROM deadlocked", [])?
+        sql.exec_script("DROP TABLE deadlocked")?
+        (alone && got_nested == 101 && runs_nested == 3, sum)
+    }
+}
+
+test "a transaction that loses a deadlock is run again, or told so inside another" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, artery.diagnostics.Events.Silent } {
+            let (right, written) = check_deadlocks()?
+            assert right
+            // Two rows from each of the two that got through alone, and from the one nested.
+            assert written == 6
+        }
+    }
+}

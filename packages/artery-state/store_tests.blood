@@ -472,9 +472,18 @@ test "memory: what is published" {
 }
 
 fn clean() -> () needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("DROP TABLE IF EXISTS artery_cache; DROP TABLE IF EXISTS artery_cache_tags; DROP TABLE IF EXISTS artery_limits; DROP TABLE IF EXISTS artery_locks; DROP TABLE IF EXISTS artery_state_sessions; DROP TABLE IF EXISTS schema_migrations")?
+    for table in ["artery_cache", "artery_cache_tags", "artery_limits", "artery_locks", "artery_state_sessions", "schema_migrations"] {
+        sql.exec_script("DROP TABLE IF EXISTS $table")?
+    }
     if sql.Db.dialect() == .Postgres { sql.exec_script("DROP SEQUENCE IF EXISTS artery_fence")? } else { sql.exec_script("DROP TABLE IF EXISTS artery_fence")? }
-    assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1
+    if sql.Db.dialect() == .Mysql {
+        // `sql.migrate` refuses MySQL, and these tables are made again for each case.
+        for step in migrations(1, .Mysql) {
+            for statement in step.up.split("; ") { sql.exec_script(statement)? }
+        }
+    } else {
+        assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1
+    }
 }
 
 fn count_rows(query: sql.Query) -> u64 needs { sql.Db } fails { sql.Error } {
@@ -549,6 +558,100 @@ test "PostgreSQL: the stores" {
             provide { artery.diagnostics.Events.Silent, sql.pg.Pooled(pool) } { on_database()? }
         }
         assert true
+    }
+}
+
+/// Sixteen threads at once on one server: the limit is exact and the lock excludes.
+fn hammer(pool: artery.mysql.Pool) -> u64
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..16 {
+            tasks.push_linear(fork { one_side(pool) })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+/// 1000 for each of 25 requests that the limit of 100 let through, 1 for each time the lock
+/// was taken and nobody else was inside, and 100000000 for anything else.
+fn one_side(pool: artery.mysql.Pool) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let out: u64 = 0
+    provide { artery.diagnostics.Events.Silent, artery.mysql.Pooled(pool) } {
+        provide { Limit.Sql, Lock.Sql, Cache.Sql } {
+            for i in 0..25u64 {
+                let ran: Result<u64, artery.Failure> = try turn(i)
+                match ran {
+                    .Ok(n) => out += n
+                    .Err(_) => out += 100_000_000
+                }
+            }
+        }
+    }
+    out
+}
+
+fn turn(i: u64) -> u64 needs { sql.Db, Limit, Lock, Cache, artery.diagnostics.Events } fails { artery.Failure } {
+    let out: u64 = 0
+    let asked: Result<(), artery.Failure> = try Limit.allow("shared", 100, 600)
+    if asked.is_ok() { out += 1000 }
+    let held = Lock.acquire("one at a time", 30, 30_000)?
+    let _ = artery.or_broken({ => try inside(i) })?
+    out += 1
+    let tags: Vec<str> = ["t"]
+    Cache.write("k${i % 3}", "v", 60_000, tags.view_of())?
+    if i % 5 == 0 { let _ = Cache.forget_tag("t")? }
+    let _ = Lock.release(held)?
+    out
+}
+
+/// Two writes that only come out right when nobody else is between them.
+fn inside(_i: u64) -> () needs { sql.Db } fails { sql.Error } {
+    let n = sql.scalar<i64>("SELECT n FROM live_count", [])?
+    let _ = sql.exec("UPDATE live_count SET n = ?", [sql.int(n + 1)])?
+}
+
+fn on_mysql(url: str) -> (u64, i64) needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.Failure, artery.mysql.Error } {
+    let config = artery.mysql.Config.from_url(url)?
+    config.max_size = 24
+    let pool = artery.mysql.Pool.open(config)?
+    defer pool.close()
+    provide { artery.diagnostics.Events.Silent, artery.mysql.Pooled(pool) } {
+        on_database()?
+        clean()?
+        sql.exec_script("DROP TABLE IF EXISTS live_count")?
+        sql.exec_script("CREATE TABLE live_count (n BIGINT NOT NULL)")?
+        sql.exec_script("INSERT INTO live_count VALUES (0)")?
+    }
+    let got = hammer(pool)
+    (got, count_and_drop(pool)?)
+}
+
+fn count_and_drop(pool: artery.mysql.Pool) -> i64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    provide { artery.mysql.Pooled(pool) } {
+        let n = sql.scalar<i64>("SELECT n FROM live_count", [])?
+        sql.exec_script("DROP TABLE live_count")?
+        n
+    }
+}
+
+/// `ARTERY_MYSQL_URL_STATE`, `ARTERY_MARIADB_URL_STATE`: each a database of this test's own.
+test "MySQL and MariaDB: the stores, and many threads at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["ARTERY_MYSQL_URL_STATE", "ARTERY_MARIADB_URL_STATE"] {
+            if std.sys.Env.var(name) is .Some(url) {
+                // 400 requests against a limit of 100, and 400 turns inside the lock.
+                let (got, inside_lock) = on_mysql(url)?
+                assert got == 100 * 1000 + 400
+                assert inside_lock == 400
+            } else {
+                assert std.sys.Env.var(name) is .None
+            }
+        }
     }
 }
 

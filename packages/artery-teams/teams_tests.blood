@@ -1,0 +1,420 @@
+namespace artery.teams
+
+const START_MS: u64 = 1_800_000_000_000
+
+layer Timed(at: std.sync.Atomic<u64>): std.sys.Clock {
+    fn now() -> u64 { at.load(.Relaxed) * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (at.load(.Relaxed) * 1_000_000).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+fn ana() -> artery.login.User { artery.login.User { id: 1, email: "ana@example.com" } }
+fn bia() -> artery.login.User { artery.login.User { id: 2, email: "bia@example.com" } }
+fn carl() -> artery.login.User { artery.login.User { id: 3, email: "carl@example.com" } }
+fn dora() -> artery.login.User { artery.login.User { id: 4, email: "dora@example.com" } }
+
+fn setup() -> Config { Config.new("https://app.example/") }
+
+fn token_of(invite: Invite) -> str {
+    let at: u64 = invite.link.find("#token=") ?? 0
+    invite.link[at + 7..invite.link.len()].clone()
+}
+
+/// Bring `who` in as `role`, invited by `by`.
+fn bring(by: artery.login.User, team: i64, who: artery.login.User, role: str)
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } fails { TeamError }
+{
+    let .Some(sent) = invite(by, team, who.email, role)? else { fail TeamError.Unavailable }
+    let _ = accept(who, token_of(sent))?
+}
+
+/// 0 when it worked, else which refusal.
+fn said(move result: Result<(), TeamError>) -> str {
+    match result {
+        .Ok(_) => "ok"
+        .Err(.NotFound) => "not found"
+        .Err(.Forbidden) => "forbidden"
+        .Err(.LastOwner) => "last owner"
+        .Err(.AlreadyMember) => "already"
+        .Err(.NoSuchMember) => "no member"
+        .Err(.UnknownRole) => "role"
+        .Err(.BadName) => "name"
+        .Err(.BadEmail) => "email"
+        .Err(.BadInvitation) => "invitation"
+        .Err(.WrongAccount) => "wrong account"
+        .Err(.TooMany { .. }) => "too many"
+        .Err(.TooManyPending) => "pending"
+        .Err(_) => "other"
+    }
+}
+
+fn found(user: artery.login.User, team: i64) -> str needs { TeamStore, Teams } {
+    let looked: Result<Team, TeamError> = try find(user, team)
+    match looked {
+        .Ok(t) => t.role.clone()
+        .Err(.NotFound) => "404"
+        .Err(_) => "?"
+    }
+}
+
+fn tried(what: str, user: artery.login.User, team: i64, other: u64, text: str) -> str
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock, std.sys.Random }
+{
+    let done: Result<(), TeamError> = try run(what, user, team, other, text)
+    said(move done)
+}
+
+fn run(what: str, user: artery.login.User, team: i64, other: u64, text: str) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } fails { TeamError }
+{
+    if what == "invite" {
+            let _ = invite(user, team, text, "member")?
+        } else if what == "invite admin" {
+            let _ = invite(user, team, text, "admin")?
+        } else if what == "invite owner" {
+            let _ = invite(user, team, text, "owner")?
+        } else if what == "accept" {
+            let _ = accept(user, text)?
+        } else if what == "look" {
+            let _ = look(text)?
+        } else if what == "leave" {
+            leave(user, team)?
+        } else if what == "remove" {
+            remove(user, team, other)?
+        } else if what == "role" {
+            set_role(user, team, other, text)?
+        } else if what == "hand over" {
+            hand_over(user, team, other)?
+        } else if what == "delete" {
+            delete(user, team)?
+        } else if what == "rename" {
+            rename(user, team, text)?
+        } else if what == "revoke" {
+            revoke(user, team, text)?
+        } else if what == "create" {
+            let _ = create(user, text)?
+        } else if what == "list" {
+            let _ = invitations(user, team)?
+        } else {
+            let _ = members(user, team)?
+        }
+}
+
+test "a team is seen only by who is in it" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_a_team_is_seen_only_by_who_is_in_it(at, store)? }
+}
+
+fn story_a_team_is_seen_only_by_who_is_in_it(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        let team = create(ana(), "  Acme  ")?
+        assert find(ana(), team)?.name == "Acme"
+        assert found(ana(), team) == "owner"
+        // Not theirs, and not there: the same answer.
+        assert found(bia(), team) == "404"
+        assert found(bia(), team + 100) == "404"
+        assert tried("list members", bia(), team, 0, "") == "not found"
+        assert tried("delete", bia(), team, 0, "") == "not found"
+        assert tried("invite", bia(), team, 0, "x@example.com") == "not found"
+    }
+}
+
+test "an invitation is hashed, works once, and only for its address" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_an_invitation_is_hashed_works_once_and_only_for_its_address(at, store)? }
+}
+
+fn story_an_invitation_is_hashed_works_once_and_only_for_its_address(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        let team = create(ana(), "Acme")?
+        let .Some(sent) = invite(ana(), team, "  Bia@Example.com ", "member")? else { fail TeamError.Unavailable }
+        assert sent.email == "bia@example.com"
+        assert sent.link.starts_with("https://app.example/invitation#token=ai_")
+        let token = token_of(sent)
+        let kept = TeamStore.invitations(team)?
+        assert kept.len() == 1 && kept[0].hash != token && kept[0].hash == artery.authkit.hash_opaque_token(token)
+        assert look(token)?.team_name == "Acme"
+        assert look(token)?.inviter_email == "ana@example.com"
+        assert tried("accept", carl(), team, 0, token) == "wrong account"
+        assert found(carl(), team) == "404"
+        assert accept(bia(), token)? == team
+        assert found(bia(), team) == "member"
+        assert tried("accept", bia(), team, 0, token) == "invitation"
+        assert tried("look", bia(), team, 0, token) == "invitation"
+        assert tried("look", bia(), team, 0, "ai_nothing") == "invitation"
+        assert TeamStore.invitations(team)?.is_empty()
+        assert tried("invite", ana(), team, 0, "bia@example.com") == "already"
+    }
+}
+
+test "asking again sends again: one row, and the newest link" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_asking_again_sends_again_one_row_and_the_newest_link(at, store)? }
+}
+
+fn story_asking_again_sends_again_one_row_and_the_newest_link(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        let team = create(ana(), "Acme")?
+        let .Some(first) = invite(ana(), team, "bia@example.com", "member")? else { fail TeamError.Unavailable }
+        let .Some(second) = invite(ana(), team, "bia@example.com", "admin")? else { fail TeamError.Unavailable }
+        assert TeamStore.invitations(team)?.len() == 1
+        assert tried("accept", bia(), team, 0, token_of(first)) == "invitation"
+        let _ = accept(bia(), token_of(second))?
+        assert found(bia(), team) == "admin"
+    }
+}
+
+test "it expires, can be taken back, and can be turned down" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_it_expires_can_be_taken_back_and_can_be_turned_down(at, store)? }
+}
+
+fn story_it_expires_can_be_taken_back_and_can_be_turned_down(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        let team = create(ana(), "Acme")?
+        let .Some(old) = invite(ana(), team, "bia@example.com", "member")? else { fail TeamError.Unavailable }
+        at.store(START_MS + 604_800_000, .Relaxed)
+        assert tried("accept", bia(), team, 0, token_of(old)) == "invitation"
+        assert invitations(ana(), team)?.is_empty()
+        let .Some(second) = invite(ana(), team, "bia@example.com", "member")? else { fail TeamError.Unavailable }
+        revoke(ana(), team, "BIA@example.com")?
+        assert tried("accept", bia(), team, 0, token_of(second)) == "invitation"
+        let .Some(third) = invite(ana(), team, "bia@example.com", "member")? else { fail TeamError.Unavailable }
+        decline(token_of(third))?
+        assert tried("accept", bia(), team, 0, token_of(third)) == "invitation"
+        assert found(bia(), team) == "404"
+    }
+}
+
+test "nobody gives or touches a role above their own" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_nobody_gives_or_touches_a_role_above_their_own(at, store)? }
+}
+
+fn story_nobody_gives_or_touches_a_role_above_their_own(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        let team = create(ana(), "Acme")?
+        bring(ana(), team, bia(), "admin")?
+        bring(ana(), team, carl(), "member")?
+        assert find(bia(), team)?.can("member") && find(bia(), team)?.can("admin") && !find(bia(), team)?.can("owner")
+        assert !find(carl(), team)?.can("admin")
+        assert !find(ana(), team)?.can("no such role")
+        assert tried("invite", carl(), team, 0, "x@example.com") == "forbidden"
+        assert tried("list", carl(), team, 0, "") == "forbidden"
+        assert tried("list members", carl(), team, 0, "") == "ok"
+        assert tried("rename", carl(), team, 0, "Other") == "forbidden"
+        assert tried("remove", carl(), team, 2, "") == "forbidden"
+        assert tried("role", carl(), team, 3, "admin") == "forbidden"
+        assert tried("invite owner", bia(), team, 0, "x@example.com") == "forbidden"
+        assert tried("role", bia(), team, 1, "member") == "forbidden"
+        assert tried("remove", bia(), team, 1, "") == "forbidden"
+        assert tried("role", bia(), team, 3, "owner") == "forbidden"
+        assert tried("delete", bia(), team, 0, "") == "forbidden"
+        assert tried("hand over", bia(), team, 3, "") == "forbidden"
+        assert tried("role", ana(), team, 3, "boss") == "role"
+        assert tried("role", ana(), team, 9, "admin") == "no member"
+        assert tried("role", bia(), team, 3, "admin") == "ok"
+        assert tried("rename", bia(), team, 0, "Other") == "ok"
+        assert found(carl(), team) == "admin"
+    }
+}
+
+test "a team keeps an owner" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_a_team_keeps_an_owner(at, store)? }
+    assert store.deleted() == [1]
+}
+
+fn story_a_team_keeps_an_owner(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        let team = create(ana(), "Acme")?
+        bring(ana(), team, bia(), "admin")?
+        assert tried("leave", ana(), team, 0, "") == "last owner"
+        assert tried("role", ana(), team, 1, "admin") == "last owner"
+        assert tried("remove", ana(), team, 1, "") == "last owner"
+        assert tried("hand over", ana(), team, 1, "") == "no member"
+        assert tried("hand over", ana(), team, 2, "") == "ok"
+        assert found(ana(), team) == "admin" && found(bia(), team) == "owner"
+        assert tried("leave", ana(), team, 0, "") == "ok"
+        assert found(ana(), team) == "404"
+        assert tried("leave", bia(), team, 0, "") == "last owner"
+        assert tried("delete", bia(), team, 0, "") == "ok"
+        assert found(bia(), team) == "404"
+        assert teams_of(bia())?.is_empty()
+    }
+}
+
+test "invitations of somebody who lost the right to send them stop working" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_invitations_of_somebody_who_lost_the_right_to_send_them_stop_working(at, store)? }
+}
+
+fn story_invitations_of_somebody_who_lost_the_right_to_send_them_stop_working(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        let team = create(ana(), "Acme")?
+        bring(ana(), team, bia(), "admin")?
+        let .Some(friend) = invite(bia(), team, "carl@example.com", "admin")? else { fail TeamError.Unavailable }
+        let .Some(ours) = invite(ana(), team, "dora@example.com", "member")? else { fail TeamError.Unavailable }
+        set_role(ana(), team, 2, "member")?
+        assert tried("accept", carl(), team, 0, token_of(friend)) == "invitation"
+        set_role(ana(), team, 2, "admin")?
+        let .Some(again) = invite(bia(), team, "carl@example.com", "member")? else { fail TeamError.Unavailable }
+        remove(ana(), team, 2)?
+        assert tried("accept", carl(), team, 0, token_of(again)) == "invitation"
+        // An owner's stay.
+        assert tried("accept", dora(), team, 0, token_of(ours)) == "ok"
+    }
+}
+
+test "names and addresses are checked" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_names_and_addresses_are_checked(at, store) }
+}
+
+fn story_names_and_addresses_are_checked(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        assert tried("create", ana(), 0, 0, "   ") == "name"
+        assert tried("create", ana(), 0, 0, "see https://evil.test") == "name"
+        assert tried("create", ana(), 0, 0, "two\nlines") == "name"
+        assert tried("create", ana(), 0, 0, "Ac\u{202e}me") == "name"
+        assert tried("create", ana(), 0, 0, "0123456789012345678901234567890123456789012345678901234567890") == "name"
+        assert tried("create", ana(), 0, 0, "Ação & Cia") == "ok"
+        assert tried("invite", ana(), 1, 0, "not an address") == "email"
+        assert tried("invite", ana(), 1, 0, "a@b.c\nBcc: x@y.z") == "email"
+    }
+}
+
+test "how many can be sent" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    let config = setup()
+    config.invitations_per_hour = 4
+    config.mails_per_address = 2
+    config.max_pending = 2
+    config.teams_per_hour = 2
+    provide { std.sys.Random.Live } { story_how_many_can_be_sent(at, store, config)? }
+}
+
+fn story_how_many_can_be_sent(at: std.sync.Atomic<u64>, store: MemoryTeams, config: Config) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(config.again()) } {
+        let team = create(ana(), "Acme")?
+        let other = create(ana(), "Other")?
+        assert tried("create", ana(), 0, 0, "Third") == "too many"
+        let first = invite(ana(), team, "bia@example.com", "member")?
+        assert first.is_some()
+        let .Some(second) = invite(ana(), team, "bia@example.com", "member")? else { fail TeamError.Unavailable }
+        // The third to one address is not sent, without a word, and the link sent stays.
+        assert invite(ana(), team, "bia@example.com", "member")?.is_none()
+        assert look(token_of(second))?.email == "bia@example.com"
+        // From another team too: it waits there with no e-mail.
+        assert invite(ana(), other, "bia@example.com", "member")?.is_none()
+        assert invitations(ana(), other)?.len() == 1
+        assert tried("invite", ana(), team, 0, "x@example.com") == "too many"
+        at.store(START_MS + 3_600_000, .Relaxed)
+        assert tried("invite", ana(), team, 0, "x@example.com") == "ok"
+        assert tried("invite", ana(), team, 0, "y@example.com") == "pending"
+        // Sending one that waits again is not another one waiting.
+        assert tried("invite", ana(), team, 0, "x@example.com") == "ok"
+    }
+}
+
+test "deleted accounts leave, and a team with no owner gets one or goes" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_deleted_accounts_leave_and_a_team_with_no_owner_gets_one_or_goes(at, store)? }
+    assert store.deleted() == [2]
+}
+
+fn story_deleted_accounts_leave_and_a_team_with_no_owner_gets_one_or_goes(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        let team = create(ana(), "Acme")?
+        bring(ana(), team, carl(), "member")?
+        at.store(START_MS + 1000, .Relaxed)
+        bring(ana(), team, bia(), "admin")?
+        let alone = create(dora(), "Alone")?
+        store.forget_account(1)
+        store.forget_account(4)
+        // The next look repairs it: the admin before the older member.
+        assert members(carl(), team)?.len() == 2
+        assert found(bia(), team) == "owner"
+        sweep()?
+        assert TeamStore.team(alone)?.is_none()
+    }
+}
+
+test "a removed member hears nothing more" {
+    let at = std.sync.Atomic.new(START_MS)
+    let store = MemoryTeams.new()
+    defer store.close()
+    provide { std.sys.Random.Live } { story_a_removed_member_hears_nothing_more(at, store)? }
+}
+
+fn story_a_removed_member_hears_nothing_more(at: std.sync.Atomic<u64>, store: MemoryTeams) needs { std.sys.Random } fails { TeamError } {
+    provide { artery.diagnostics.Events.Silent, Timed(at), TeamStore.Memory(store), Teams.With(setup()) } {
+        let team = create(ana(), "Acme")?
+        bring(ana(), team, bia(), "member")?
+        let topics: Vec<str> = provide { artery.broadcast.Broadcast.Recorded() } {
+            tell(team)?
+            remove(ana(), team, 2)?
+            tell(team)?
+            let heard: Vec<str> = []
+            for event in artery.broadcast.BroadcastLog.published() {
+                if event.data == "changed" { heard.push(event.topic.clone()) }
+            }
+            heard
+        }
+        assert topics == ["teams/1/1", "teams/1/2", "teams/1/1"]
+    }
+}
+
+test "only its owner may listen to a topic" {
+    let kept = rules(artery.broadcast.Rules.new())
+    assert kept.check(.Subscribe, .Some("2"), topic(1, 2)) is .Allow
+    assert kept.check(.Subscribe, .Some("3"), topic(1, 2)) is .Deny
+    assert kept.check(.Subscribe, .None, topic(1, 2)) is .Deny
+}
+
+test "an app's own roles" {
+    let config = setup()
+    assert config.valid() && config.origin == "https://app.example"
+    config.roles = ["owner", "admin", "editor", "member"]
+    assert config.valid()
+    assert at_least(config.roles.view_of(), "editor", "member") && !at_least(config.roles.view_of(), "member", "editor")
+    assert !at_least(config.roles.view_of(), "gone", "member")
+    config.roles = ["admin", "owner"]
+    assert !config.valid()
+    config.roles = ["owner", "member"]
+    assert !config.valid()
+    config.roles = ["owner", "admin", "admin"]
+    assert !config.valid()
+}
+
+test "the plain e-mail holds the link and escapes the name" {
+    let message = letter(Invite {
+        email: "bia@example.com", team_id: 1, team_name: "<b>Acme</b>", inviter_email: "ana@example.com"
+        role: "member", link: "https://app.example/invitation#token=ai_x"
+    }, "Shop")
+    assert message.kind == "teams.invitation"
+    assert message.text.contains("https://app.example/invitation#token=ai_x")
+    let html: str = message.html ?? ""
+    assert html.contains("&lt;b&gt;Acme") && !html.contains("<b>Acme")
+}

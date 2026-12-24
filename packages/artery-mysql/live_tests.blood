@@ -1,0 +1,499 @@
+namespace artery.mysql
+
+// Against real servers. Nothing is tried without an address: set ARTERY_MYSQL_URL and/or
+// ARTERY_MARIADB_URL (`mysql://user:password@127.0.0.1:PORT/database?ssl-mode=disabled`).
+// Each test drops and creates its own tables, `live_*`.
+
+priv struct Server {
+    name: str
+    config: Config
+}
+
+priv fn servers() -> Vec<Server> needs { std.sys.Env } fails { Error } {
+    let out: Vec<Server> = []
+    for name in ["ARTERY_MYSQL_URL", "ARTERY_MARIADB_URL"] {
+        if std.sys.Env.var(name) is .Some(url) {
+            out.push(Server { name: name.clone(), config: Config.from_url(url)? })
+        }
+    }
+    out
+}
+
+/// What went wrong, one line each. An `assert` cannot sit inside a layer with a pool.
+priv fn want(mut problems: Vec<str>, ok: bool, what: str) {
+    if !ok { problems.push(what.clone()) }
+}
+
+priv fn one(query: str, params: [sql.Val]) -> sql.Val needs { sql.Db } fails { sql.Error } {
+    let rows = sql.Db.run(.Auto, .Query, query, params, 0)?
+    let .Rows { rows: found } = rows else { fail sql.Error.Internal }
+    if found.items.len() != 1 { fail sql.Error.NotFound }
+    found.items[0].vals[0].clone()
+}
+
+priv fn error_of(query: str, params: [sql.Val]) -> Option<sql.Error> needs { sql.Db } {
+    let ran: Result<i64, sql.Error> = try sql.exec(query, params)
+    match ran {
+        .Ok(_) => .None
+        .Err(problem) => .Some(problem)
+    }
+}
+
+priv fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS live_child; DROP TABLE IF EXISTS live_types; DROP TABLE IF EXISTS live_rows")?
+    sql.exec_script(
+        "CREATE TABLE live_types (id BIGINT PRIMARY KEY AUTO_INCREMENT, big BIGINT, huge BIGINT UNSIGNED, small INT, tiny TINYINT, flag BOOLEAN, ratio DOUBLE, single_ratio FLOAT, money DECIMAL(38,10), name VARCHAR(100) CHARACTER SET utf8mb4, body LONGTEXT, raw LONGBLOB, short_raw VARBINARY(8), born DATE, seen DATETIME(6), stamp TIMESTAMP NULL, took TIME, doc JSON); CREATE TABLE live_rows (id INT PRIMARY KEY, label VARCHAR(20) NOT NULL UNIQUE, n INT, CHECK (n < 1000)); CREATE TABLE live_child (id INT PRIMARY KEY, row_id INT NOT NULL, FOREIGN KEY (row_id) REFERENCES live_rows (id))",
+    )?
+}
+
+priv fn types_case(mut problems: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    fresh()?
+    let raw: Vec<u8> = [0u8, 255u8, 39u8, 92u8, 0u8]
+    let params: Vec<sql.Val> = [
+        sql.int(std.i64.MIN), sql.int(std.i64.MAX), sql.int(-2147483648), sql.int(-128), sql.bool(true)
+        sql.real(0.1), sql.real(1.5), sql.text("-1234567890123456789012345678.0123456789")
+        sql.text("zé 🩸 ' \\ \" ;--"), sql.text(""), sql.bytes(raw.view_of()), sql.bytes(raw.view_of())
+        sql.text("2026-12-23"), sql.text("2026-12-23 21:05:09.123456"), sql.text("2026-12-23 21:05:09")
+        sql.text("-838:59:59"), sql.text("{\"a\": [1, null]}")
+    ]
+    let _ = sql.exec("INSERT INTO live_types (big, huge, small, tiny, flag, ratio, single_ratio, money, name, body, raw, short_raw, born, seen, stamp, took, doc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
+    let rows = sql.Db.run(.Auto, .Query, "SELECT big, huge, small, tiny, flag, ratio, single_ratio, money, name, body, raw, short_raw, born, seen, stamp, took, doc FROM live_types", [], 0)?
+    let .Rows { rows: found } = rows else { fail sql.Error.Internal }
+    let got: Vec<sql.Val> = found.items[0].vals.clone()
+    let expected: Vec<sql.Val> = [
+        .Int(std.i64.MIN), .Int(std.i64.MAX), .Int(-2147483648), .Int(-128), .Int(1)
+        .Real(0.1), .Real(1.5), .Text("-1234567890123456789012345678.0123456789")
+        .Text("zé 🩸 ' \\ \" ;--"), .Text(""), .Bytes(raw.clone()), .Bytes(raw.clone())
+        .Text("2026-12-23"), .Text("2026-12-23 21:05:09.123456"), .Text("2026-12-23 21:05:09")
+        .Text("-838:59:59")
+    ]
+    for i in 0..expected.len() {
+        want(mut problems, got[i] == expected[i], "column $i came back as ${got[i]}")
+    }
+    // MySQL writes JSON its own way; MariaDB keeps the text.
+    want(mut problems, got[16].as_str().is_some(), "JSON is not text: ${got[16]}")
+    // NULL in every nullable column.
+    let _ = sql.exec("INSERT INTO live_types (big) VALUES (?)", [sql.null()])?
+    let empty = sql.Db.run(.Auto, .Query, "SELECT big, huge, small, tiny, flag, ratio, single_ratio, money, name, body, raw, short_raw, born, seen, stamp, took, doc FROM live_types ORDER BY id DESC LIMIT ?", [sql.int(1)], 7)?
+    let .Rows { rows: nulls } = empty else { fail sql.Error.Internal }
+    for value in nulls.items[0].vals {
+        want(mut problems, value.is_null(), "expected NULL, got $value")
+    }
+    // An unsigned number above i64 is refused, not wrapped.
+    let _ = sql.exec("UPDATE live_types SET huge = 18446744073709551615", [])?
+    let over: Result<sql.Val, sql.Error> = try one("SELECT huge FROM live_types LIMIT 1", [])
+    want(mut problems, over == .Err(sql.Error.Decode), "u64 above i64 gave $over")
+    // UPDATE counts what it matched, also when nothing changes.
+    let matched = sql.exec("UPDATE live_types SET huge = huge", [])?
+    want(mut problems, matched == 2, "matched $matched rows")
+    want(mut problems, one("SELECT COUNT(*) FROM live_types", [])? == .Int(2), "count")
+    want(mut problems, one("SELECT CAST(COALESCE(SUM(small), 0) AS SIGNED) FROM live_types", [])? == .Int(-2147483648), "sum")
+}
+
+priv fn errors_case(mut problems: Vec<str>) -> () needs { sql.Db, Mysql } fails { sql.Error } {
+    fresh()?
+    let _ = sql.exec("INSERT INTO live_rows (id, label, n) VALUES (1, 'a', 1)", [])?
+    let cases: Vec<(str, sql.Error)> = [
+        ("INSERT INTO live_rows (id, label) VALUES (2, 'a')", .UniqueViolation)
+        ("INSERT INTO live_child (id, row_id) VALUES (1, 99)", .ForeignKeyViolation)
+        ("INSERT INTO live_rows (id, label) VALUES (3, NULL)", .Constraint)
+        ("INSERT INTO live_rows (id, label, n) VALUES (4, 'b', 1000)", .Constraint)
+        ("INSERT INTO live_rows (id, label) VALUES (5, 'much too long for the column')", .Constraint)
+        ("SELEC 1", .Syntax { at: 0 })
+    ]
+    for i in 0..cases.len() {
+        let got = error_of(cases[i].0, [])
+        want(mut problems, got == .Some(cases[i].1), "${cases[i].0} gave $got")
+    }
+    want(mut problems, Mysql.last_server_error().is_some(), "no server error was kept")
+    // A statement with a value too few, and the connection still works afterwards.
+    want(mut problems, error_of("SELECT ?", []) == .Some(sql.Error.Usage), "parameter count")
+    // Two statements in one are refused: only a script may.
+    want(mut problems, error_of("SELECT 1; DROP TABLE live_rows", []) == .Some(sql.Error.Syntax { at: 0 }), "stacked statements ran")
+    // LOAD DATA LOCAL is not something this client does.
+    want(mut problems, error_of("LOAD DATA LOCAL INFILE '/etc/hostname' INTO TABLE live_rows", []).is_some(), "local infile")
+    let local: Result<(), sql.Error> = try sql.exec_script("LOAD DATA LOCAL INFILE '/etc/hostname' INTO TABLE live_rows")
+    want(mut problems, local.is_err(), "local infile in a script")
+    want(mut problems, one("SELECT COUNT(*) FROM live_rows", [])? == .Int(1), "rows after the errors")
+    // A script that fails in the middle leaves single statements single.
+    let half: Result<(), sql.Error> = try sql.exec_script("SELECT 1; SELEC 2; SELECT 3")
+    want(mut problems, half.is_err(), "a bad script passed")
+    want(mut problems, error_of("SELECT 1; SELECT 2", []).is_some(), "multi statements stayed on")
+}
+
+priv fn insert_row(id: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let label = "row $id"
+    let _ = sql.exec("INSERT INTO live_rows (id, label) VALUES (?, ?)", [sql.int(id), sql.text(label)])?
+}
+
+priv fn count_rows() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM live_rows", [])?
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stop { Now }
+
+priv fn committed_then_undone() -> () needs { sql.Db } fails { sql.Error, Stop } {
+    sql.tx(|mut t: sql.Tx| -> () {
+        let _ = t.exec(sql"INSERT INTO live_rows (id, label) VALUES (1, 'kept')")?
+    })?
+    sql.tx(|mut t: sql.Tx| -> () {
+        let _ = t.exec(sql"INSERT INTO live_rows (id, label) VALUES (2, 'undone')")?
+        fail Stop.Now
+    })?
+}
+
+priv fn inner() -> () needs { sql.Db } fails { sql.Error, Stop } {
+    sql.savepoint<()>(|| {
+        insert_row(11)?
+        fail Stop.Now
+    })?
+}
+
+priv fn outer() -> () needs { sql.Db } fails { sql.Error, Stop } {
+    insert_row(10)?
+    let tried: Option<()> = try inner()
+    if tried.is_some() { fail Stop.Now }
+    insert_row(12)?
+}
+
+priv fn nested() -> () needs { sql.Db } fails { sql.Error, Stop } {
+    sql.tx(|mut t: sql.Tx| -> () {
+        provide { sql.InTx(t.id()) } { outer()? }
+    })?
+}
+
+/// DDL commits what came before it. The driver says so instead of going on as if a
+/// transaction were open.
+priv fn ddl_inside() -> () needs { sql.Db } fails { sql.Error } {
+    let id = sql.Db.begin(.Deferred)?
+    let _ = sql.Db.run(.In(id), .Exec, "INSERT INTO live_rows (id, label) VALUES (20, 'before ddl')", [], 0)?
+    let ran: Result<sql.BatchOut, sql.Error> = try sql.Db.run(.In(id), .Exec, "CREATE TABLE IF NOT EXISTS live_side (x INT)", [], 0)
+    if ran != .Err(sql.Error.Transaction) { fail sql.Error.Internal }
+    let after: Result<sql.BatchOut, sql.Error> = try sql.Db.run(.In(id), .Exec, "INSERT INTO live_rows (id, label) VALUES (21, 'after ddl')", [], 0)
+    if after != .Err(sql.Error.Transaction) { fail sql.Error.Internal }
+    let committed: Option<()> = try sql.Db.commit(id)
+    if committed.is_some() { fail sql.Error.Internal }
+    sql.exec_script("DROP TABLE live_side")?
+}
+
+priv fn transactions_case(mut problems: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    fresh()?
+    let ran: Option<()> = try committed_then_undone()
+    want(mut problems, ran.is_none(), "the failure was swallowed")
+    want(mut problems, count_rows()? == 1, "rollback left a row")
+    let deep: Option<()> = try nested()
+    want(mut problems, deep.is_some(), "nested transaction failed")
+    want(mut problems, count_rows()? == 3, "savepoint kept the wrong rows: ${count_rows()?}")
+    ddl_inside()?
+    want(mut problems, count_rows()? == 4, "rows around DDL: ${count_rows()?}")
+    // Another transaction holds the row: the wait ends and says to try again.
+    let holder = sql.Db.begin(.Immediate)?
+    let _ = sql.Db.run(.In(holder), .Exec, "UPDATE live_rows SET n = 1 WHERE id = 1", [], 0)?
+    let blocked = error_of("UPDATE live_rows SET n = 2 WHERE id = 1", [])
+    want(mut problems, blocked == .Some(sql.Error.Busy), "lock wait gave $blocked")
+    // READ COMMITTED: what is not committed is not seen.
+    want(mut problems, one("SELECT n FROM live_rows WHERE id = 1", [])? == .Null, "dirty read")
+    sql.Db.commit(holder)?
+    want(mut problems, one("SELECT n FROM live_rows WHERE id = 1", [])? == .Int(1), "commit lost")
+    let readonly = sql.Db.begin(.ReadOnly)?
+    let wrote: Result<sql.BatchOut, sql.Error> = try sql.Db.run(.In(readonly), .Exec, "DELETE FROM live_rows", [], 0)
+    want(mut problems, wrote.is_err(), "a read-only transaction wrote")
+    sql.Db.rollback(readonly)?
+}
+
+/// Sizes around the 16 MB where a message needs a second packet, and past it.
+priv fn large_case(mut problems: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS live_blob; CREATE TABLE live_blob (b LONGBLOB)")?
+    let sizes: [u64; 7] = [0, 65_536, 16_777_194, 16_777_197, 16_777_209, 16_777_215, 40_000_000]
+    for size in sizes {
+        let data = std.bytes.Bytes.with_capacity(size)
+        for i in 0..size { data.push_byte((i % 251).to_u8()) }
+        let _ = sql.exec("DELETE FROM live_blob", [])?
+        let _ = sql.exec("INSERT INTO live_blob VALUES (?)", [sql.bytes(data.view_of())])?
+        let back = one("SELECT b FROM live_blob", [])?
+        let same = back.as_bytes().is_some() && back == sql.bytes(data.view_of())
+        want(mut problems, same, "$size bytes did not come back")
+        want(mut problems, one("SELECT 1", [])? == .Int(1), "the connection is out of step after $size bytes")
+    }
+    sql.exec_script("DROP TABLE live_blob")?
+}
+
+/// Every execution of a cached statement, more shapes than the cache holds, and a table
+/// that changes under it.
+priv fn statements_case(mut problems: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS live_shape; CREATE TABLE live_shape (a INT); INSERT INTO live_shape VALUES (1)")?
+    for round in 0..3 {
+        for i in 0..80u64 {
+            let text = "SELECT ? + $i FROM live_shape"
+            let rows = sql.Db.run(.Auto, .Query, text, [sql.int(round.to_i64())], i + 1)?
+            let .Rows { rows: found } = rows else { fail sql.Error.Internal }
+            want(mut problems, found.items[0].vals[0] == .Int(round.to_i64() + i.to_i64()), "statement $i")
+        }
+    }
+    let before = sql.Db.run(.Auto, .Query, "SELECT * FROM live_shape", [], 1)?
+    sql.exec_script("ALTER TABLE live_shape ADD COLUMN b VARCHAR(5) NOT NULL DEFAULT 'x'")?
+    let after = sql.Db.run(.Auto, .Query, "SELECT * FROM live_shape", [], 1)?
+    let .Rows { rows: old } = before else { fail sql.Error.Internal }
+    let .Rows { rows: new } = after else { fail sql.Error.Internal }
+    want(mut problems, old.columns.len() == 1 && new.columns.len() == 2 && new.items[0].vals[1] == .Text("x"), "a changed table: ${new.columns}")
+    sql.exec_script("DROP TABLE live_shape")?
+}
+
+priv fn all_cases(mut problems: Vec<str>) -> () needs { sql.Db, Mysql } fails { sql.Error } {
+    types_case(mut problems)?
+    errors_case(mut problems)?
+    transactions_case(mut problems)?
+    statements_case(mut problems)?
+}
+
+priv fn run_on(server: Server, mut problems: Vec<str>)
+    -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    provide { Open(server.config.clone()) } { all_cases(mut problems)? }
+}
+
+test "types, errors, transactions and statements on every server given" {
+    provide { std.sys.Host } {
+        for server in servers()? {
+            let problems: Vec<str> = []
+            run_on(server, mut problems)?
+            for problem in problems { let _ = dbg("${server.name}: $problem") }
+            assert problems.is_empty()
+        }
+    }
+}
+
+priv fn large_on(server: Server, mut problems: Vec<str>)
+    -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    provide { Open(server.config.clone()) } { large_case(mut problems)? }
+}
+
+test "messages past 16 MB, both ways" {
+    provide { std.sys.Host } {
+        for server in servers()? {
+            let problems: Vec<str> = []
+            large_on(server, mut problems)?
+            for problem in problems { let _ = dbg("${server.name}: $problem") }
+            assert problems.is_empty()
+        }
+    }
+}
+
+priv fn slow(config: Config) -> (Option<sql.Error>, Option<sql.Error>, i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let pool = Pool.open(config)?
+    let first = sleep_and_see(pool)
+    pool.close()
+    first
+}
+
+priv fn sleep_and_see(pool: Pool) -> (Option<sql.Error>, Option<sql.Error>, i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let none: Vec<sql.Val> = []
+    let slept: Result<sql.BatchOut, sql.Error> = try pool.run(.Auto, .Query, "SELECT SLEEP(5)", none.view_of(), 0)
+    // The only connection went with the timeout; another one is made.
+    let after: Result<sql.BatchOut, sql.Error> = try pool.run(.Auto, .Query, "SELECT 1", none.view_of(), 0)
+    let held = pool.begin(.Deferred) ?? 0
+    let busy: Result<sql.BatchOut, sql.Error> = try pool.run(.Auto, .Query, "SELECT 1", none.view_of(), 0)
+    let _ = (try pool.rollback(held)).ok()
+    let first: Option<sql.Error> = match slept {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+    let second: Option<sql.Error> = match busy {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+    (first, second, if after.is_ok() { 1 } else { 0 })
+}
+
+test "a statement that takes too long, and a pool with nothing left" {
+    provide { std.sys.Host } {
+        for server in servers()? {
+            let config = server.config.clone()
+            config.query_timeout_ms = 1_500
+            config.max_size = 1
+            config.acquire_timeout_ms = 300
+            let (slept, waited, after) = slow(config)?
+            let _ = dbg("$slept $waited $after")
+            // MySQL's SLEEP answers 1 when the server's own limit stops it; MariaDB fails.
+            assert slept == .None || slept == .Some(sql.Error.Timeout)
+            assert waited == .Some(sql.Error.Timeout)
+            assert after == 1
+        }
+    }
+}
+
+priv fn login_as(config: Config) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let tried: Result<Conn, Error> = try connect(config)
+    match move tried {
+        .Ok(conn) => {
+            let version = conn.server_version()
+            conn.close()
+            "ok $version"
+        }
+        .Err(problem) => "$problem"
+    }
+}
+
+/// MySQL accounts for the two plugins and one without a password, when the caller names them.
+test "both plugins, RSA, TLS and the refusals" {
+    provide { std.sys.Host } {
+        for server in servers()? {
+            let base = server.config.clone()
+            let wrong = base.clone()
+            wrong.password = "not-it"
+            let answer = login_as(wrong)
+            assert answer.contains("1045")
+            assert !answer.contains("not-it")
+            let open = base.clone()
+            open.user = "artery_open"
+            open.password = ""
+            assert login_as(open).starts_with("ok ")
+            if server.name == "ARTERY_MYSQL_URL" && std.sys.Env.var("ARTERY_MYSQL_NATIVE") is .Some(password) {
+                let native = base.clone()
+                native.user = "artery_native"
+                native.password = password
+                assert login_as(native).starts_with("ok ")
+            }
+            if std.sys.Env.var("ARTERY_MYSQL_CA") is .Some(path) {
+                let ca = std.sys.Fs.read_text(path)?
+                let tls = base.clone()
+                tls.sslmode = .Require
+                tls.ssl_ca_pem = ca.clone()
+                let over_tls = login_as(tls)
+                let _ = dbg("${server.name} tls: $over_tls")
+                assert over_tls.starts_with("ok ")
+                // The certificate of another authority, and no authority of ours at all.
+                let strange = tls.clone()
+                strange.ssl_ca_pem = std.sys.Fs.read_text("$path.other")?
+                assert login_as(strange).contains("Tls")
+            }
+        }
+    }
+}
+
+/// Forgets what MySQL remembers of passwords, so that the next login proves it in full.
+priv fn forget_passwords(config: Config) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let conn = connect(config)?
+    let done: Result<(), Error> = try conn.simple("FLUSH PRIVILEGES")
+    conn.close()
+    done?
+}
+
+test "caching_sha2_password in full: with the server's RSA key, or over TLS" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARTERY_MYSQL_URL") is .Some(url) {
+            if std.sys.Env.var("ARTERY_MYSQL_CA") is .Some(path) {
+                let base = Config.from_url(url)?
+                let tls = base.clone()
+                tls.sslmode = .Require
+                tls.ssl_ca_pem = std.sys.Fs.read_text(path)?
+                let closed = base.clone()
+                closed.sslmode = .Disable
+                closed.allow_public_key_retrieval = false
+                let asking = closed.clone()
+                asking.allow_public_key_retrieval = true
+
+                forget_passwords(tls)?
+                let refused = login_as(closed)
+                assert refused.contains("needs TLS")
+                let by_rsa = login_as(asking)
+                assert by_rsa.starts_with("ok ")
+                // Now the server remembers: the short proof is enough, with no key at all.
+                assert login_as(closed).starts_with("ok ")
+
+                forget_passwords(tls)?
+                let wrong = asking.clone()
+                wrong.password = "not-it"
+                assert login_as(wrong).contains("1045")
+
+                forget_passwords(tls)?
+                assert login_as(tls).starts_with("ok ")
+            } else {
+                assert std.sys.Env.var("ARTERY_MYSQL_CA") is .None
+            }
+        } else {
+            assert std.sys.Env.var("ARTERY_MYSQL_URL") is .None
+        }
+    }
+}
+
+priv fn failure_of<T>(done: Result<T, sql.Error>) -> Option<sql.Error> {
+    match done {
+        .Ok(_) => .None
+        .Err(problem) => .Some(problem)
+    }
+}
+
+priv fn lock_one(pool: Pool, tx: u64, id: i64) -> Option<sql.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let params: Vec<sql.Val> = [sql.int(id)]
+    failure_of(try pool.run(.In(tx), .Exec, "UPDATE live_dead SET n = n + 1 WHERE id = ?", params.view_of(), 0))
+}
+
+priv fn begin_and_lock(pool: Pool, id: i64) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let tx = pool.begin(.Immediate)?
+    let _ = lock_one(pool, tx, id)
+    tx
+}
+
+/// The second transaction: holds row 2, then asks for row 1.
+priv fn other_side(pool: Pool, locked: std.sync.WaitFlag) -> Vec<Option<sql.Error>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let started: Option<u64> = try begin_and_lock(pool, 2)
+    locked.notify_all()
+    let .Some(tx) = started else { return [] }
+    let crossed = lock_one(pool, tx, 1)
+    let committed = failure_of(try pool.commit(tx))
+    [crossed, committed]
+}
+
+priv fn cross(pool: Pool) -> Vec<Option<sql.Error>>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let none: Vec<sql.Val> = []
+    let _ = pool.run(.Auto, .Exec, "DROP TABLE IF EXISTS live_dead", none.view_of(), 0)?
+    let _ = pool.run(.Auto, .Exec, "CREATE TABLE live_dead (id INT PRIMARY KEY, n INT NOT NULL)", none.view_of(), 0)?
+    let _ = pool.run(.Auto, .Exec, "INSERT INTO live_dead VALUES (1, 0), (2, 0)", none.view_of(), 0)?
+    let tx = begin_and_lock(pool, 1)?
+    let locked = std.sync.WaitFlag.new()
+    let joined: Result<Vec<Option<sql.Error>>, std.tasks.NoError> = scope {
+        let f = fork { other_side(pool, locked) }
+        let _ = locked.wait_timeout(5_000_000_000)
+        let mine = lock_one(pool, tx, 2)
+        // A transaction the server undid cannot be committed as if it had not.
+        let done = failure_of(try pool.commit(tx))
+        let theirs: Result<Vec<Option<sql.Error>>, std.tasks.NoError> = std.tasks.Task.join<Vec<Option<sql.Error>>, std.tasks.NoError>(move f)
+        match move theirs {
+            .Ok(other) => .Ok([mine, done, other[0], other[1]])
+            .Err(_) => .Ok([])
+        }
+    }
+    locked.close()
+    let _ = (try pool.run(.Auto, .Exec, "DROP TABLE live_dead", none.view_of(), 0)).ok()
+    match move joined {
+        .Ok(all) => move all
+        .Err(_) => []
+    }
+}
+
+priv fn deadlock_on(config: Config) -> Vec<Option<sql.Error>>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let pool = Pool.open(config)?
+    let out: Option<Vec<Option<sql.Error>>> = try cross(pool)
+    pool.close()
+    out ?? []
+}
+
+test "a deadlock undoes one transaction, which then cannot be used or committed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for server in servers()? {
+            let got = deadlock_on(server.config)?
+            let _ = dbg("${server.name}: $got")
+            assert got.len() == 4
+            // One of the two is the victim: its statement is Busy and its commit is refused.
+            let mine_lost = got[0] == .Some(sql.Error.Busy) && got[1] == .Some(sql.Error.Transaction) && got[2] == .None && got[3] == .None
+            let other_lost = got[2] == .Some(sql.Error.Busy) && got[3] == .Some(sql.Error.Transaction) && got[0] == .None && got[1] == .None
+            assert mine_lost || other_lost
+        }
+    }
+}

@@ -7,9 +7,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-queue" } }
-        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-queue" } }
+        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
@@ -321,6 +321,7 @@ Tables: `artery_jobs` and `artery_periods`.
 ```sh
 blood test packages/artery-queue-sql                      # SQLite
 PG_URL=postgres://... blood test packages/artery-queue-sql   # and PostgreSQL; drops its tables
+ARTERY_MYSQL_URL_QUEUE=mysql://... ARTERY_MARIADB_URL_QUEUE=mariadb://... blood test packages/artery-queue-sql
 ```
 
 Also tried with real processes: 3 workers of 3 threads and a process pushing in transactions,
@@ -328,6 +329,18 @@ killed with `kill -9` (now and then SIGTERM) every 30 to 250 ms, on SQLite and P
 committed job was lost, no job of a rolled back transaction ran, no job ran in two places at once,
 and no period pushed twice. With the database cut for up to 2.5 s and a 1 s lease, jobs longer
 than the lease did run twice at once, as said above.
+
+On MySQL 8.4 and on MariaDB 11.4, for 60 s each: two processes pushing a job with a row of
+their own in one transaction and three running them, one of the five killed with `kill -9`
+every 50 to 300 ms, and the database server killed once and started again. Of over 16 000
+jobs on each, none was lost or left behind; about 30 ran twice (delivery is at least once).
+
+Repeated for 90 s each with the driver that sends a deadlocked statement again, among
+processes also signing people up, notifying, using `artery.state` and saving chats: about
+470 `kill -9` on each server and one of the database. Of some 60 000 jobs on each, none was
+lost, none of a rolled back transaction ran, and 40 to 60 ran twice.
+
+On MySQL create the tables with `artery.orm.migrate`.
 
 ## Missing
 

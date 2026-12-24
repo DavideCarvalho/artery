@@ -1,6 +1,6 @@
 namespace artery.media.sql
 
-/// `artery.media.MediaRecords` over SQLite or PostgreSQL. Create the table with
+/// `artery.media.MediaRecords` over SQLite, PostgreSQL, MySQL or MariaDB. Create the table with
 /// `sql.migrate(migrations(first, dialect))`. Any number of threads and processes can share
 /// it, each with its own connection.
 ///
@@ -159,14 +159,75 @@ priv fn make_ready(id: str) -> artery.media.Activation needs { sql.Db } fails { 
     }
 }
 
+@derive(sql.Row)
+priv struct Place {
+    owner_type: str
+    owner_id: i64
+    collection: str
+    single: i64
+}
+
+@derive(sql.Row)
+priv struct Id {
+    id: str
+}
+
+/// Locks each row by its primary key, the lock every writer of a row takes first: locking
+/// through another index takes them the other way round, and MariaDB deadlocked on it. With
+/// `ready`, a row that stopped being ready while this waited is left out.
+priv fn locked(tx: sql.Tx, ids: Vec<Id>, ready: bool) -> Vec<Fields> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Fields> = []
+    for row in ids {
+        let id: str = row.id.clone()
+        let found = tx.query_opt<Fields>(sql"SELECT ${sql.unsafe_raw(COLUMNS)} FROM artery_media WHERE id = $id FOR UPDATE")?
+        if move found is .Some(f) {
+            if !ready || f.state == 2 { out.push(move f) }
+        }
+    }
+    out
+}
+
+/// Sets the state of each row and gives them back as they now are, which is what `RETURNING`
+/// does elsewhere. The rows were locked by the caller, so no other writer is between.
+priv fn marked(tx: sql.Tx, move rows: Vec<Fields>, keep_two: bool) -> Vec<Fields> needs { sql.Db } fails { sql.Error } {
+    for i in 0..rows.len() {
+        let state: i64 = if !keep_two { 4 } else if rows[i].state == 2 || rows[i].state == 4 { 4 } else { 3 }
+        let id: str = rows[i].id.clone()
+        let _ = tx.exec(sql"UPDATE artery_media SET state = $state WHERE id = $id")?
+        rows[i].state = state
+    }
+    rows
+}
+
+/// MySQL cannot update what a subquery reads and returns no rows: read the place of the new
+/// file, lock what holds it, and mark that.
+priv fn replace_mysql(tx: sql.Tx, id: str) -> Vec<Fields> needs { sql.Db } fails { sql.Error } {
+    let place = tx.query_one<Place>(sql"SELECT owner_type, owner_id, collection, single FROM artery_media WHERE id = $id")?
+    if place.single != 1 { return [] }
+    let ready = tx.query_as<Id>(sql"SELECT id FROM artery_media WHERE state = 2 AND id <> $id AND owner_type = ${place.owner_type} AND owner_id = ${place.owner_id} AND collection = ${place.collection}")?
+    marked(tx, locked(tx, ready, true)?, false)?
+}
+
+priv fn release_mysql(filter: sql.Query) -> Vec<Fields> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<Fields> {
+        let found = tx.query_as<Id>(sql"SELECT id FROM artery_media WHERE $filter ORDER BY id")?
+        marked(tx, locked(tx, found, false)?, true)?
+    })?
+}
+
 priv fn swap(id: str) -> Step needs { sql.Db } fails { sql.Error } {
+    let mysql = sql.Db.dialect() is .Mysql
     sql.tx_write { mut tx =>
         // Locks the row, so that a delete of its owner comes wholly before or after.
         let claimed = tx.exec(sql"UPDATE artery_media SET hold_ms = hold_ms WHERE id = $id AND state IN (0, 1)")?
         if claimed != 1 {
             Step.Gone
         } else {
-            let replaced: Vec<Fields> = tx.query_as<Fields>(sql"UPDATE artery_media SET state = 4 WHERE state = 2 AND id <> $id AND (owner_type, owner_id, collection) IN (SELECT owner_type, owner_id, collection FROM artery_media WHERE id = $id AND single = 1) RETURNING ${sql.unsafe_raw(COLUMNS)}")?
+            let replaced: Vec<Fields> = if mysql {
+                replace_mysql(tx, id)?
+            } else {
+                tx.query_as<Fields>(sql"UPDATE artery_media SET state = 4 WHERE state = 2 AND id <> $id AND (owner_type, owner_id, collection) IN (SELECT owner_type, owner_id, collection FROM artery_media WHERE id = $id AND single = 1) RETURNING ${sql.unsafe_raw(COLUMNS)}")?
+            }
             let _ = tx.exec(sql"UPDATE artery_media SET state = 2 WHERE id = $id")?
             Step.Ready { replaced }
         }
@@ -182,6 +243,11 @@ priv fn move_row(id: str, from: artery.media.RowState, to: artery.media.RowState
 }
 
 priv fn release_row(id: str) -> Option<artery.media.MediaRow> needs { sql.Db } fails { artery.media.RecordError } {
+    if sql.Db.dialect() is .Mysql {
+        let rows = done(try release_mysql(sql"id = $id"))?
+        if rows.is_empty() { return .None }
+        return .Some(row_of(rows[0]))
+    }
     let found = done(try sql"UPDATE artery_media SET state = CASE WHEN state IN (2, 4) THEN 4 ELSE 3 END WHERE id = $id RETURNING ${sql.unsafe_raw(COLUMNS)}".returning_opt<Fields>())?
     match found {
         .Some(f) => .Some(row_of(f))
@@ -191,6 +257,9 @@ priv fn release_row(id: str) -> Option<artery.media.MediaRow> needs { sql.Db } f
 
 priv fn release_rows(owner_type: str, owner_id: u64) -> Vec<artery.media.MediaRow> needs { sql.Db } fails { artery.media.RecordError } {
     let owner = owner_id.to_i64()
+    if sql.Db.dialect() is .Mysql {
+        return rows_of(done(try release_mysql(sql"owner_type = $owner_type AND owner_id = $owner"))?)
+    }
     rows_of(done(try sql"UPDATE artery_media SET state = CASE WHEN state IN (2, 4) THEN 4 ELSE 3 END WHERE owner_type = $owner_type AND owner_id = $owner RETURNING ${sql.unsafe_raw(COLUMNS)}".returning_all<Fields>())?)
 }
 

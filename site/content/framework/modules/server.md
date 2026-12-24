@@ -26,8 +26,8 @@ run `blood pkg lock`:
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
@@ -477,6 +477,15 @@ blood test packages/artery-server
 examples/config-server/try.sh   # a real server over HTTP
 examples/live/try.sh            # streams and sockets, with curl and Node
 ```
+
+## Connections the app drives
+
+A socket with `driven: true`, or a stream with `driven: true`, speaks a protocol of the app's.
+The server asks the `Site` again for each message, event and timer, with the request that opened
+the connection and `HttpRequest.turn` set; the answer is an `artery.websocket.Told`.
+`artery.graphql` uses it for subscriptions. The `Site` asked is the loop's, so under
+`serve_live_many` the path must be in `Realtime.socket_paths`. No topic rule is asked for the
+topics the app joins.
 
 ## Module layout
 

@@ -1,6 +1,6 @@
 Cache, rate limits, locks and sessions that every process of an app shares and that survive a
-restart. Each on SQLite, PostgreSQL, or in memory; [`artery.state.redis`](../artery-state-redis)
-has them in Redis.
+restart. Each on SQLite, PostgreSQL, MySQL, MariaDB, or in memory;
+[`artery.state.redis`](../artery-state-redis) has them in Redis.
 
 ```blood
 namespace shop
@@ -69,7 +69,7 @@ fn insert(text: str) -> () needs { sql.Db } fails { sql.Error } {
 ## Add it to an app
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.14.1 --name artery.state --path packages/artery-state
+blood pkg add github:DavideCarvalho/artery@v0.15.0 --name artery.state --path packages/artery-state
 ```
 
 It asks for `caps: [.Clock, .Random]` (time, and random session ids). `pkg add` prints the
@@ -231,6 +231,15 @@ PG_URL=postgres://user:password@127.0.0.1:5432/empty_database blood test package
 
 It drops and creates its tables. `examples/state/proof.py` runs four processes on one database
 and kills them with `-9`.
+
+MySQL and MariaDB: `ARTERY_MYSQL_URL_STATE`, `ARTERY_MARIADB_URL_STATE`, each a database of
+its own, emptied by the test. Create the tables with `artery.orm.migrate`. The server's clock
+counts, as on PostgreSQL. A key of the cache, the limits or the locks has at most 383
+characters there. Tested with 16 threads on one limit and one lock, and with three processes
+using the cache, a limit and a lock, killed with `kill -9` as described for
+[`artery.queue.sql`](../artery-queue-sql/README.md): no locked write was lost, no fence went
+back, and the limit was not passed. Timings beside PostgreSQL's are in
+[`artery.mysql`](../artery-mysql/README.md#how-fast).
 
 ## Module layout
 

@@ -55,7 +55,9 @@ let user = artery.login.require(ctx)?
 The app speaks English and Brazilian Portuguese: the words are in `messages/`, one file for each
 language. `artery.i18n.t("notes.saved", [])` says one in the language of the request, which is the
 person's choice (kept in a cookie, and in the account), else the browser's, else `APP_LOCALE`.
-`blood test` fails when a language lacks a key. In `public/` and `account-pages/`, the text after a
+`blood test` fails when a language lacks a key. To add a language, add its file,
+such as `messages/es.json`: the menu offers it. What artery itself says stays in English until
+the file has those keys, which `blood test --show-output -k "has no words for is listed"` lists. In `public/` and `account-pages/`, the text after a
 tag with `data-t="key"` is replaced as the page is sent. See
 [artery.i18n](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-i18n).
 

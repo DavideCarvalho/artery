@@ -3,7 +3,7 @@ import { useT } from './i18n'
 import { Head, Link, router, usePage } from '@inertiajs/vue3'
 import { computed, watchEffect } from 'vue'
 import Bell from './Bell.vue'
-import { languages } from './words'
+import { setLanguage, type Language } from './words'
 
 defineProps<{ title: string }>()
 
@@ -12,7 +12,7 @@ const user = computed(() => page.props.user as string | null)
 const message = computed(() => page.flash.message as string | undefined)
 // Inertia changes pages without loading the document again.
 watchEffect(() => {
-  document.documentElement.lang = page.props.locale as string
+  setLanguage(page.props.locale as string)
 })
 
 const t = useT()
@@ -27,7 +27,7 @@ const t = useT()
     <span v-if="user" class="who">
       <a v-if="page.props.account" href="/account">{{ user }}</a>
       <span v-else>{{ user }}</span>
-      <Bell />
+      <Bell :key="String(page.props.locale)" />
       <button @click="router.post('/auth/logout', {})">{{ t('pages.nav.sign_out') }}</button>
     </span>
     <span v-else class="who">
@@ -39,6 +39,6 @@ const t = useT()
   <h1>{{ title }}</h1>
   <slot />
   <p class="languages">
-    <button v-for="one in languages" :key="one.locale" :lang="one.locale" :aria-pressed="one.locale === page.props.locale" @click="router.post('/language', { locale: one.locale })">{{ one.name }}</button>
+    <button v-for="one in (page.props.languages as Language[])" :key="one.locale" :lang="one.locale" :aria-pressed="one.locale === page.props.locale" @click="router.post('/language', { locale: one.locale })">{{ one.name }}</button>
   </p>
 </template>

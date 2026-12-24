@@ -1,0 +1,340 @@
+namespace artery.mysql
+
+// Connections shared by threads, and the transactions that hold one each.
+
+/// An open transaction that no statement is using at this moment.
+priv struct Slot {
+    id: u64
+    conn: Conn
+}
+
+priv struct PoolState {
+    idle: Vec<Conn>
+    open: Vec<Slot>
+    last_error: Option<ServerError>
+}
+
+/// A bounded pool, safe to share between threads. Close it with `close` once nothing uses it.
+pub struct Pool {
+    priv config: Config
+    priv permits: std.sync.Shared<std.sync.Semaphore>
+    priv state: std.sync.Shared<std.sync.Mutex<PoolState>>
+}
+
+/// Opens no connection yet.
+pub fn Pool.open(config: Config) -> Pool fails { sql.Error } {
+    let checked: Result<(), Error> = try config.check()
+    if checked.is_err() { fail sql.Error.Usage }
+    let state = PoolState { idle: [], open: [], last_error: .None }
+    Pool {
+        config: config.clone()
+        permits: std.sync.Shared.new(std.sync.Semaphore.new(config.max_size))
+        state: std.sync.Shared.new_mutex(move state)
+    }
+}
+
+/// The last error the server answered, with its number and words. `sql.Error` carries neither.
+pub fn Pool.last_server_error(p: Pool) -> Option<ServerError> {
+    std.sync.Shared.with_mutex<PoolState, Option<ServerError>>(p.state, |mut st: PoolState| -> Option<ServerError> {
+        match st.last_error {
+            .Some(error) => .Some(error.clone())
+            .None => .None
+        }
+    })
+}
+
+priv fn Pool.note(p: Pool, problem: Error) -> sql.Error {
+    if problem is .Server { error } {
+        std.sync.Shared.with_mutex<PoolState, ()>(p.state, |mut st: PoolState| { st.last_error = .Some(error.clone()) })
+    }
+    problem.to_sql()
+}
+
+priv fn Pool.free_permit(p: Pool) {
+    std.sync.Shared.with<std.sync.Semaphore, ()>(p.permits, |s: std.sync.Semaphore| { s.release(1) })
+}
+
+priv fn Pool.take_permit(p: Pool) -> bool {
+    let wait = std.time.millis(p.config.acquire_timeout_ms.to_i64())
+    std.sync.Shared.with<std.sync.Semaphore, bool>(p.permits, |s: std.sync.Semaphore| -> bool {
+        s.acquire_timeout(1, wait)
+    })
+}
+
+priv fn pop_idle(mut st: PoolState) -> Option<Conn> { try st.idle.pop() }
+
+priv fn Pool.idle_one(p: Pool) -> Option<Conn> {
+    std.sync.Shared.with_mutex<PoolState, Option<Conn>>(p.state, |mut st: PoolState| -> Option<Conn> { pop_idle(mut st) })
+}
+
+/// A connection nobody else has: an idle one, or a new one. Give it back with `release`.
+pub fn Pool.acquire(p: Pool) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    if !p.take_permit() { fail sql.Error.Timeout }
+    loop {
+        match move p.idle_one() {
+            .None => break
+            .Some(conn) => {
+                let held = move conn
+                // Closed by the server while it waited: nothing was sent on it, so another
+                // takes its place.
+                if held.stale() {
+                    held.close()
+                } else {
+                    return held
+                }
+            }
+        }
+    }
+    let dialed: Result<Conn, Error> = try connect(p.config)
+    match move dialed {
+        .Ok(conn) => move conn
+        .Err(problem) => {
+            p.free_permit()
+            fail p.note(problem)
+        }
+    }
+}
+
+/// Puts a connection back. One that broke, or is still in a transaction, is closed.
+pub fn Pool.release(p: Pool, move conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if conn.is_broken() || conn.in_transaction() {
+        conn.close()
+    } else {
+        std.sync.Shared.with_mutex<PoolState, ()>(p.state, |mut st: PoolState| { st.idle.push(move conn) })
+    }
+    p.free_permit()
+}
+
+/// Closes a connection that must not be used again.
+priv fn Pool.discard(p: Pool, move conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    conn.close()
+    p.free_permit()
+}
+
+priv fn put_slot(mut st: PoolState, id: u64, move conn: Conn) {
+    st.open.push(Slot { id, conn })
+}
+
+priv fn take_slot(mut st: PoolState, id: u64) -> Option<Conn> {
+    for i in 0..st.open.len() {
+        if st.open[i].id == id {
+            let found: Option<Slot> = try st.open.swap_remove(i)
+            if move found is .Some(slot) {
+                let Slot { id: _, conn } = move slot
+                return .Some(move conn)
+            }
+        }
+    }
+    .None
+}
+
+/// The transaction's connection, out of the pool while a statement runs. It is not there
+/// when the transaction has ended: committed, rolled back, or undone by the server.
+priv fn Pool.take(p: Pool, id: u64) -> Conn fails { sql.Error } {
+    let taken: Option<Conn> = std.sync.Shared.with_mutex<PoolState, Option<Conn>>(p.state, |mut st: PoolState| -> Option<Conn> { take_slot(mut st, id) })
+    let .Some(conn) = move taken else { fail sql.Error.Transaction }
+    move conn
+}
+
+priv fn Pool.keep(p: Pool, id: u64, move conn: Conn) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.state, |mut st: PoolState| { put_slot(mut st, id, move conn) })
+}
+
+/// After a statement inside transaction `id`. The server may have ended it: a deadlock rolls
+/// it back, DDL commits it. The next statement would then run by itself, so the transaction is
+/// dropped here and every later use of it fails.
+priv fn Pool.after_step(p: Pool, id: u64, move conn: Conn, failed: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let held = move conn
+    if failed && !held.is_broken() {
+        // An error packet carries no status: ask.
+        let asked: Result<(), Error> = try held.ping()
+        let _ = asked.is_ok()
+    }
+    if held.is_broken() || !held.in_transaction() {
+        p.release(move held)
+        return false
+    }
+    p.keep(id, move held)
+    true
+}
+
+priv fn begin_sql(mode: sql.TxMode) -> str {
+    match mode {
+        // MySQL takes row locks as it goes and has no lock of the whole database.
+        .Deferred | .Immediate => "BEGIN"
+        .Exclusive => "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+        .ReadOnly => "START TRANSACTION READ ONLY"
+    }
+}
+
+priv fn start(mut c: Conn, mode: sql.TxMode) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.simple(begin_sql(mode))?
+    if mode is .Exclusive { c.simple("BEGIN")? }
+}
+
+pub fn Pool.begin(p: Pool, mode: sql.TxMode) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let conn = p.acquire()?
+    let started: Result<(), Error> = try start(mut conn, mode)
+    match started {
+        .Ok(_) => {
+            let id = std.sync.next_unique_id()
+            p.keep(id, move conn)
+            id
+        }
+        .Err(problem) => {
+            p.release(move conn)
+            fail p.note(problem)
+        }
+    }
+}
+
+pub fn Pool.commit(p: Pool, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let conn = p.take(id)?
+    let done: Result<(), Error> = try conn.simple("COMMIT")
+    p.release(move conn)
+    // A commit that lost its connection may or may not have happened.
+    if done is .Err(problem) { fail p.note(problem) }
+}
+
+pub fn Pool.rollback(p: Pool, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let conn = p.take(id)?
+    let done: Result<(), Error> = try conn.simple("ROLLBACK")
+    p.release(move conn)
+    if done is .Err(problem) { fail p.note(problem) }
+}
+
+priv fn out_of(kind: sql.BatchKind, move outcome: Outcome) -> sql.BatchOut fails { sql.Error } {
+    let Outcome { columns, rows, affected, result } = move outcome
+    if kind is .Exec {
+        // Rows of a statement run for its effect are counted, as PostgreSQL counts them.
+        let changes = if result { rows.len() } else { affected }
+        if changes > 9_223_372_036_854_775_807 { fail sql.Error.Decode }
+        return .Exec { changes: changes.to_i64() }
+    }
+    .Rows { rows: sql.Rows { columns, items: rows } }
+}
+
+/// How often a statement on its own is sent again after losing a deadlock.
+priv const DEADLOCK_TRIES: u64 = 5
+priv const ER_LOCK_DEADLOCK: u16 = 1213
+
+/// InnoDB picks a victim among statements that wait for each other, even single ones, which
+/// PostgreSQL almost never does. A victim outside a transaction did nothing: the server rolled
+/// it back whole, so sending it again cannot do it twice. A `CALL` may have committed part of
+/// its work before it lost, and is not sent again.
+priv fn run_alone(mut conn: Conn, text: str, params: [sql.Val], keep: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let again = !std.text.ascii_lower_str(text.trim().clone()).starts_with("call")
+    for _ in 1..DEADLOCK_TRIES {
+        let ran: Result<Outcome, Error> = try conn.run(text, params, keep)
+        let lost = match ran {
+            .Err(.Server { error }) => error.code == ER_LOCK_DEADLOCK && again
+            _ => false
+        }
+        if !lost {
+            match move ran {
+                .Ok(outcome) => return move outcome
+                .Err(problem) => fail problem.clone()
+            }
+        }
+    }
+    conn.run(text, params, keep)?
+}
+
+/// One statement, on its own connection or on a transaction's. Nothing that may have happened
+/// is sent twice.
+pub fn Pool.run(p: Pool, scope: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    match scope {
+        .Auto => {
+            let conn = p.acquire()?
+            let ran: Result<Outcome, Error> = try run_alone(mut conn, text, params, stmt_id != 0)
+            p.release(move conn)
+            match move ran {
+                .Ok(outcome) => out_of(kind, move outcome)?
+                .Err(problem) => fail p.note(problem)
+            }
+        }
+        .In(id) => {
+            let conn = p.take(id)?
+            let ran: Result<Outcome, Error> = try conn.run(text, params, stmt_id != 0)
+            let open = p.after_step(id, move conn, ran.is_err())
+            match move ran {
+                .Ok(outcome) => {
+                    // The statement ran, and ended the transaction by itself.
+                    if !open { fail sql.Error.Transaction }
+                    out_of(kind, move outcome)?
+                }
+                .Err(problem) => fail p.note(problem)
+            }
+        }
+    }
+}
+
+priv fn savepoint_text(op: sql.SavepointOp, seq: u64) -> str {
+    match op {
+        .Save => "SAVEPOINT sp_$seq"
+        .Release => "RELEASE SAVEPOINT sp_$seq"
+        .Rollback => "ROLLBACK TO SAVEPOINT sp_$seq"
+    }
+}
+
+pub fn Pool.savepoint(p: Pool, id: u64, op: sql.SavepointOp, seq: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    if seq == 0 { fail sql.Error.Usage }
+    let conn = p.take(id)?
+    let ran: Result<(), Error> = try conn.simple(savepoint_text(op, seq))
+    let open = p.after_step(id, move conn, ran.is_err())
+    if ran is .Err(problem) { fail p.note(problem) }
+    if !open { fail sql.Error.Transaction }
+}
+
+/// Several statements in one string, on their own connection. Not inside a transaction.
+pub fn Pool.script(p: Pool, text: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let conn = p.acquire()?
+    let ran: Result<(), Error> = try conn.script(text)
+    match ran {
+        // A script that left a transaction open is closed with its connection by `release`.
+        .Ok(_) => p.release(move conn)
+        .Err(problem) => {
+            // One that stopped half way may have left the session changed: it goes.
+            p.discard(move conn)
+            fail p.note(problem)
+        }
+    }
+}
+
+priv fn close_all(move conns: Vec<Conn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for conn in move conns { conn.close() }
+}
+
+priv fn trap_shared(bad: bool) requires !bad {}
+
+priv fn sole_state(move shared: std.sync.Shared<std.sync.Mutex<PoolState>>) -> PoolState {
+    loop (current: std.sync.Shared<std.sync.Mutex<PoolState>> = move shared) {
+        match move std.sync.Shared.try_unwrap_mutex<PoolState>(move current) {
+            .Ok(state) => break move state
+            .Err(still) => {
+                // Unreachable: the pool's state is never cloned.
+                trap_shared(true)
+                continue(move still)
+            }
+        }
+    }
+}
+
+/// Closes every connection. A transaction still open is rolled back by the server when its
+/// connection goes.
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Pool { permits, state, config: _ } = move p
+    std.sync.Shared.release<std.sync.Semaphore>(move permits)
+    let PoolState { idle, open, last_error: _ } = sole_state(move state)
+    close_all(move idle)
+    for slot in move open {
+        let Slot { id: _, conn } = move slot
+        conn.close()
+    }
+}

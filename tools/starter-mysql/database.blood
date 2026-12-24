@@ -1,0 +1,91 @@
+namespace starter
+
+// What depends on which database the app is on: MySQL or MariaDB.
+
+/// The database of `compose.yaml`, for development. Without TLS MySQL sends its public key to
+/// whoever asks for it, which is safe only on this machine.
+fn local_database() -> str {
+    "mysql://app:app@127.0.0.1:3306/app?ssl-mode=disabled&allow-public-key-retrieval=true"
+}
+
+/// DATABASE_URL: `mysql://user:password@host:port/name`. It holds a password: never print it.
+fn database() -> str needs { std.sys.Env } {
+    std.sys.Env.var("DATABASE_URL") ?? local_database()
+}
+
+/// At most `connections`.
+fn pooled(url: str, connections: u64) -> artery.mysql.Config fails { sql.Error } {
+    let parsed: Option<artery.mysql.Config> = try artery.mysql.Config.from_url(url)
+    let .Some(server) = parsed else { fail sql.Error.Usage }
+    let config = server.clone()
+    config.max_size = connections
+    config
+}
+
+/// Create and change the tables. A database that is still starting is waited for. False when
+/// the app should not start.
+fn prepare(config: Settings) -> bool needs { std.sys.Host } fails { sql.Error } {
+    let asked: Result<artery.mysql.Config, sql.Error> = try pooled(config.database, 1)
+    if asked.is_err() {
+        std.sys.Stdio.eprintln("DATABASE_URL is not a mysql:// address")
+        return false
+    }
+    for _ in 0..60 {
+        let ended: Result<bool, sql.Error> = try prepare_once(config)
+        match ended {
+            .Ok(ready) => return ready
+            .Err(.Connection) => std.sys.Clock.sleep(std.time.millis(500))
+            .Err(_) => break
+        }
+    }
+    // Once more, to fail with what is wrong.
+    prepare_once(config)?
+}
+
+fn prepare_once(config: Settings) -> bool needs { std.sys.Host } fails { sql.Error } {
+    // Two connections: a migration of rows holds one in a transaction.
+    provide { artery.mysql.Open(pooled(config.database, 2)?) } { migrate_tables(config)? }
+}
+
+/// `db:status` and the others: see db_commands.blood.
+fn run_command(words: [str], config: Settings) -> u8 needs { std.sys.Host } fails { sql.Error, artery.Failure, std.sys.IoError } {
+    provide { artery.diagnostics.Events.Silent, artery.mysql.Open(pooled(config.database, 2)?) } { run_database(words, config)? }
+}
+
+/// One thread of the server, with connections of its own: one, unless a request needs a
+/// second while it holds a transaction.
+fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+    needs { artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let ended: Result<(), sql.Error> = try attend(seat, app, hashing, config)
+    if ended.is_err() {
+        std.sys.Stdio.eprintln("a thread could not set up its database connection")
+    }
+}
+
+fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+    needs { artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { sql.Error } {
+    provide { artery.mysql.Open(pooled(config.database, 4)?) } { serve(seat, app, hashing, config) }
+}
+
+/// One thread of the workers, with connections of its own. One that cannot open them
+/// returns, and is run again.
+fn work_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let ended: Result<(), sql.Error> = try attend_jobs(seat, app, config)
+    let _ = ended.is_ok()
+}
+
+fn attend_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    provide { artery.mysql.Open(pooled(config.database, 4)?) } { serve_jobs(seat, app, config) }
+}
+
+fn tables_made(database: str) -> bool needs { std.sys.Host } {
+    let looked: Result<artery.queue.sql.Counts, sql.Error> = try count_jobs(database)
+    looked.is_ok()
+}
+
+fn count_jobs(database: str) -> artery.queue.sql.Counts needs { std.sys.Host } fails { sql.Error } {
+    provide { artery.mysql.Open(pooled(database, 1)?) } { artery.queue.sql.counts()? }
+}

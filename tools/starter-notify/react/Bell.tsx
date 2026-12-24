@@ -70,7 +70,7 @@ export default function Bell() {
               <li key={notice.id} className={notice.read_ms ? '' : 'unread'}>
                 <strong>{notice.title}</strong>
                 <p>{notice.body}</p>
-                <small>{new Date(notice.updated_ms).toLocaleString()}</small>{' '}
+                <small>{new Date(notice.updated_ms).toLocaleString(document.documentElement.lang || undefined)}</small>{' '}
                 {notice.link || !notice.read_ms ? (
                   <button type="button" onClick={() => follow(notice)}>{notice.link ? t('pages.bell.open') : t('pages.bell.read')}</button>
                 ) : null}

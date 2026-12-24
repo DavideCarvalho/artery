@@ -1,9 +1,9 @@
 namespace artery.state
 
-// The stores on SQLite and PostgreSQL. Each layer keeps the `sql.Db` it was provided with,
+// The stores on SQLite, PostgreSQL, MySQL and MariaDB. Each layer keeps the `sql.Db` it was provided with,
 // so a store call inside `artery.orm.Atomic` is not part of that transaction.
 //
-// Time is the database's on PostgreSQL: two machines whose clocks disagree still agree on
+// Time is the database's on PostgreSQL and MySQL: two machines whose clocks disagree still agree on
 // when a value, a window, a lease or a session ends. A SQLite file is on one machine, so
 // there it is that machine's clock, bound as a parameter: SQLite's own `'now'` does not
 // move under `sql.sqlite` in Blood 0.0.19.
@@ -21,10 +21,12 @@ fn stored<T>(run: () -> Result<T, sql.Error>) -> T needs { artery.diagnostics.Ev
     }
 }
 
-/// Epoch milliseconds. On PostgreSQL, read when the expression runs.
+/// Epoch milliseconds. On a server, read when the expression runs.
 fn db_now() -> sql.Query needs { sql.Db, std.sys.Clock } {
     if sql.Db.dialect() == .Postgres {
         sql.frag("CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)")
+    } else if sql.Db.dialect() == .Mysql {
+        sql.frag("CAST(UNIX_TIMESTAMP(SYSDATE(3)) * 1000 AS SIGNED)")
     } else {
         let ms = wall_ms()
         sql"$ms"
@@ -35,6 +37,8 @@ fn db_now() -> sql.Query needs { sql.Db, std.sys.Clock } {
 fn statement_now() -> sql.Query needs { sql.Db, std.sys.Clock } {
     if sql.Db.dialect() == .Postgres {
         sql.frag("CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT)")
+    } else if sql.Db.dialect() == .Mysql {
+        sql.frag("CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)")
     } else {
         let ms = wall_ms()
         sql"$ms"
@@ -65,6 +69,17 @@ fn random_hex() -> str needs { std.sys.Random } fails { artery.Failure } {
     }
 }
 
+/// `INSERT`, and false where a unique key already had the row: MySQL has no
+/// `ON CONFLICT DO NOTHING`, and its `INSERT IGNORE` would hide more than that.
+fn inserted(statement: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
+    let ran: Result<i64, sql.Error> = try statement.exec()
+    match ran {
+        .Ok(_) => true
+        .Err(.UniqueViolation) => false
+        .Err(problem) => fail problem
+    }
+}
+
 // ---- cache ----
 
 @derive(sql.Row)
@@ -89,12 +104,21 @@ fn sql_look(key: str) -> Option<CacheRow> needs { sql.Db, std.sys.Clock } fails 
 
 fn sql_claim_row(key: str, token: str, lease_ms: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = statement_now()
+    if sql.Db.dialect() == .Mysql {
+        if inserted(sql"INSERT INTO artery_cache (name, value, ready, fresh_until, stale_until, claim, claim_until) VALUES ($key, '', 0, 0, 0, $token, $now + $lease_ms)")? { return true }
+        let again = statement_now()
+        return sql"UPDATE artery_cache SET claim = $token, claim_until = $again + $lease_ms WHERE name = $key AND claim_until <= $again AND fresh_until <= $again".exec()? == 1
+    }
     sql"INSERT INTO artery_cache (name, value, ready, fresh_until, stale_until, claim, claim_until) VALUES ($key, '', 0, 0, 0, $token, $now + $lease_ms) ON CONFLICT (name) DO UPDATE SET claim = excluded.claim, claim_until = excluded.claim_until WHERE artery_cache.claim_until <= $now AND artery_cache.fresh_until <= $now".exec()? == 1
 }
 
 fn sql_tag(key: str, tags: [str]) -> () needs { sql.Db } fails { sql.Error } {
     for tag in tags {
         let name: str = tag.clone()
+        if sql.Db.dialect() == .Mysql {
+            let _ = inserted(sql"INSERT INTO artery_cache_tags (tag, name) VALUES ($name, $key)")?
+            continue
+        }
         let _ = sql"INSERT INTO artery_cache_tags (tag, name) VALUES ($name, $key) ON CONFLICT (tag, name) DO NOTHING".exec()?
     }
 }
@@ -142,6 +166,11 @@ fn sql_read(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql
 /// The row, with an empty claim: whoever was computing this key may not store over it.
 fn sql_write_row(key: str, value: str, ttl_ms: u64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = statement_now()
+    if sql.Db.dialect() == .Mysql {
+        // One statement, whether the key is there or not.
+        let _ = sql"INSERT INTO artery_cache (name, value, ready, fresh_until, stale_until, claim, claim_until) VALUES ($key, $value, 1, $now + $ttl_ms, $now + $ttl_ms, '', 0) ON DUPLICATE KEY UPDATE value = VALUES(value), ready = 1, fresh_until = VALUES(fresh_until), stale_until = VALUES(stale_until), claim = '', claim_until = 0".exec()?
+        return
+    }
     let _ = sql"INSERT INTO artery_cache (name, value, ready, fresh_until, stale_until, claim, claim_until) VALUES ($key, $value, 1, $now + $ttl_ms, $now + $ttl_ms, '', 0) ON CONFLICT (name) DO UPDATE SET value = excluded.value, ready = 1, fresh_until = excluded.fresh_until, stale_until = excluded.stale_until, claim = '', claim_until = 0".exec()?
 }
 
@@ -285,8 +314,42 @@ fn counted(row: CountRow) -> Counted {
     Counted { hits: row.hits, left_ms: if row.left_ms > 0 { row.left_ms.to_u64() } else { 0 } }
 }
 
+@derive(Copy, sql.Row)
+struct LimitRow {
+    hits: u64
+    reset_at: i64
+    now_ms: i64
+}
+
+/// The same rule as the statement below, in a transaction: MySQL has no `RETURNING`, and its
+/// `ON DUPLICATE KEY UPDATE` sees the columns it has just set. The first statement takes the
+/// row's lock whether it is new or not, so none of them can deadlock on it.
+fn count_mysql(key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64, first: u64) -> Counted
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> Counted {
+        let _ = t.exec(sql"INSERT INTO artery_limits (name, hits, reset_at) VALUES ($key, 0, 0) ON DUPLICATE KEY UPDATE hits = hits")?
+        // `SYSDATE` is read with the row, after any wait for its lock.
+        let held = t.query_one<LimitRow>(sql"SELECT hits, reset_at, CAST(UNIX_TIMESTAMP(SYSDATE(3)) * 1000 AS SIGNED) AS now_ms FROM artery_limits WHERE name = $key FOR UPDATE")?
+        let now = held.now_ms
+        let hits = held.hits + points
+        let reset = held.reset_at
+        if reset <= now {
+            hits = points
+            reset = now + first.to_i64()
+        } else if block_ms > 0 && held.hits <= limit && hits > limit {
+            reset = now + block_ms.to_i64()
+        }
+        let _ = t.exec(sql"UPDATE artery_limits SET hits = $hits, reset_at = $reset WHERE name = $key")?
+        counted(CountRow { hits, left_ms: reset - now })
+    })?
+}
+
 /// One statement: exact however many ask at once, and one round trip.
 fn sql_count(key: str, points: u64, limit: u64, window_ms: u64, block_ms: u64) -> Counted needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if sql.Db.dialect() == .Mysql {
+        let whole: u64 = if block_ms > 0 && points > limit { block_ms } else { window_ms }
+        return count_mysql(key, points, limit, window_ms, block_ms, whole)?
+    }
     let now = statement_now()
     let first: u64 = if block_ms > 0 && points > limit { block_ms } else { window_ms }
     let row = sql"INSERT INTO artery_limits (name, hits, reset_at) VALUES ($key, $points, $now + $first) ON CONFLICT (name) DO UPDATE SET hits = CASE WHEN artery_limits.reset_at <= $now THEN excluded.hits ELSE artery_limits.hits + excluded.hits END, reset_at = CASE WHEN artery_limits.reset_at <= $now THEN excluded.reset_at WHEN $block_ms > 0 AND artery_limits.hits <= $limit AND artery_limits.hits + excluded.hits > $limit THEN $now + $block_ms ELSE artery_limits.reset_at END RETURNING hits, reset_at - $now AS left_ms".query_opt<CountRow>()?
@@ -375,11 +438,37 @@ fn sql_take_sqlite(key: str, owner: str, lease_ms: u64) -> Option<u64>
     }
 }
 
+@derive(Copy, sql.Row)
+struct Lease {
+    expires_at: i64
+    now_ms: i64
+}
+
+/// The key's row is locked first, new or not, then the number is drawn: takers of one key
+/// wait for each other there, and the number only grows.
+fn sql_take_mysql(key: str, owner: str, lease_ms: u64) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> Option<u64> {
+        let _ = t.exec(sql"INSERT INTO artery_locks (name, owner, fence, expires_at) VALUES ($key, '', 0, 0) ON DUPLICATE KEY UPDATE fence = fence")?
+        let held = t.query_one<Lease>(sql"SELECT expires_at, CAST(UNIX_TIMESTAMP(SYSDATE(3)) * 1000 AS SIGNED) AS now_ms FROM artery_locks WHERE name = $key FOR UPDATE")?
+        if held.expires_at > held.now_ms {
+            Option<u64>.None
+        } else {
+            let _ = t.exec(sql"UPDATE artery_fence SET n = n + 1")?
+            let fence = t.scalar<u64>(sql"SELECT n FROM artery_fence")?
+            let until = held.now_ms + lease_ms.to_i64()
+            let _ = t.exec(sql"UPDATE artery_locks SET owner = $owner, fence = $fence, expires_at = $until WHERE name = $key")?
+            Option<u64>.Some(fence)
+        }
+    })?
+}
+
 fn sql_take(key: str, owner: str, lease_ms: u64) -> Option<u64>
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
     if sql_held(key)? { return .None }
     if sql.Db.dialect() == .Postgres {
         sql_take_postgres(key, owner, lease_ms)?
+    } else if sql.Db.dialect() == .Mysql {
+        sql_take_mysql(key, owner, lease_ms)?
     } else {
         sql_take_sqlite(key, owner, lease_ms)?
     }
@@ -458,7 +547,7 @@ pub fn guard(held: Held) -> () needs { sql.Db } fails { artery.Failure } {
 }
 
 fn sql_guard(key: str, owner: str) -> Option<u64> needs { sql.Db } fails { sql.Error } {
-    let row_lock = if sql.Db.dialect() == .Postgres { sql.frag("FOR UPDATE") } else { sql.frag("") }
+    let row_lock = if sql.Db.dialect() == .Postgres || sql.Db.dialect() == .Mysql { sql.frag("FOR UPDATE") } else { sql.frag("") }
     sql"SELECT fence FROM artery_locks WHERE name = $key AND owner = $owner $row_lock".scalar_opt<u64>()?
 }
 

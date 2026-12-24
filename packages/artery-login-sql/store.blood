@@ -64,8 +64,51 @@ priv fn token_row(found: Option<TokenFields>) -> Option<artery.login.TokenRow> {
     })
 }
 
+/// `INSERT`, and false where a unique key already had the row: MySQL has no
+/// `ON CONFLICT DO NOTHING`, and its `INSERT IGNORE` would hide more than that.
+fn inserted(statement: sql.Query) -> Result<bool, sql.Error> needs { sql.Db } {
+    let ran: Result<i64, sql.Error> = try statement.exec()
+    match ran {
+        .Ok(_) => .Ok(true)
+        .Err(.UniqueViolation) => .Ok(false)
+        .Err(problem) => .Err(problem)
+    }
+}
+
+/// The new id from MySQL, which has no `RETURNING`. `LAST_INSERT_ID()` belongs to a
+/// connection, so both statements run in one transaction.
+priv fn create_mysql(email: str, password_hash: str, now: i64) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    // A deadlock rolled the whole transaction back: nothing of it is left to repeat.
+    for _ in 0..4 {
+        let ended: Result<Option<u64>, sql.Error> = try create_once(email, password_hash, now)
+        match ended {
+            .Ok(made) => return made
+            .Err(problem) => if problem != .Busy { fail problem }
+        }
+    }
+    create_once(email, password_hash, now)?
+}
+
+priv fn create_once(email: str, password_hash: str, now: i64) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    let made: Option<i64> = sql.tx_write(|mut t: sql.Tx| -> Option<i64> {
+        let ran: Result<i64, sql.Error> = try t.exec(sql"INSERT INTO artery_users (email, password_hash, version, confirmed, created_ms) VALUES ($email, $password_hash, 1, 0, $now)")
+        match ran {
+            .Ok(_) => Option<i64>.Some(t.scalar<i64>(sql"SELECT LAST_INSERT_ID()")?)
+            .Err(.UniqueViolation) => Option<i64>.None
+            .Err(problem) => fail problem
+        }
+    })?
+    match made {
+        .Some(id) => .Some(id.to_u64())
+        .None => .None
+    }
+}
+
 priv fn create(email: str, password_hash: str, now_ms: u64) -> Option<u64> needs { sql.Db } fails { artery.login.StoreError } {
     let now = now_ms.to_i64()
+    if sql.Db.dialect() is .Mysql {
+        return done(try create_mysql(email, password_hash, now))?
+    }
     let row = done(try sql"INSERT INTO artery_users (email, password_hash, version, confirmed, created_ms) VALUES ($email, $password_hash, 1, 0, $now) ON CONFLICT (email) DO NOTHING RETURNING id".query_opt<IdRow>())?
     match row {
         .Some(found) => .Some(found.id.to_u64())
@@ -150,7 +193,33 @@ priv fn find_token(hash: str) -> Option<artery.login.TokenRow> needs { sql.Db } 
     token_row(done(try sql"SELECT hash, user_id, kind, version, created_ms, expires_ms FROM artery_login_tokens WHERE hash = $hash".query_opt<TokenFields>())?)
 }
 
+/// `DELETE ... RETURNING` for MySQL: the lock gives the row to one of two takers, and the
+/// other finds it gone when the first commits.
+priv fn take_mysql(hash: str) -> Option<TokenFields> needs { sql.Db } fails { sql.Error } {
+    for _ in 0..4 {
+        let ended: Result<Option<TokenFields>, sql.Error> = try take_once(hash)
+        match move ended {
+            .Ok(found) => return found
+            .Err(problem) => if problem != .Busy { fail problem }
+        }
+    }
+    take_once(hash)?
+}
+
+priv fn take_once(hash: str) -> Option<TokenFields> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> Option<TokenFields> {
+        let found = t.query_opt<TokenFields>(sql"SELECT hash, user_id, kind, version, created_ms, expires_ms FROM artery_login_tokens WHERE hash = $hash FOR UPDATE")?
+        if found.is_some() {
+            let _ = t.exec(sql"DELETE FROM artery_login_tokens WHERE hash = $hash")?
+        }
+        found
+    })?
+}
+
 priv fn remove_token(hash: str) -> Option<artery.login.TokenRow> needs { sql.Db } fails { artery.login.StoreError } {
+    if sql.Db.dialect() is .Mysql {
+        return token_row(done(try take_mysql(hash))?)
+    }
     // The database gives the row to one of two deletes.
     token_row(done(try sql"DELETE FROM artery_login_tokens WHERE hash = $hash RETURNING hash, user_id, kind, version, created_ms, expires_ms".query_opt<TokenFields>())?)
 }
@@ -167,6 +236,9 @@ priv fn write_limit(subject: str, source: str, data: str, version: u64, expires_
     let at = version.to_i64()
     let next = at + 1
     let expires = expires_ms.to_i64()
+    if at == 0 && sql.Db.dialect() is .Mysql {
+        return done(inserted(sql"INSERT INTO artery_login_limits (subject, source, data, version, expires_ms) VALUES ($subject, $source, $data, $next, $expires)"))?
+    }
     let changed = if at == 0 {
         done(try sql"INSERT INTO artery_login_limits (subject, source, data, version, expires_ms) VALUES ($subject, $source, $data, $next, $expires) ON CONFLICT (subject, source) DO NOTHING".exec())?
     } else {
@@ -186,8 +258,8 @@ priv fn drop_expired(now_ms: u64) -> () needs { sql.Db } fails { artery.login.St
     let _ = done(try sql"DELETE FROM artery_login_limits WHERE expires_ms <= $now".exec())?
 }
 
-/// `artery.login.LoginStore` over SQLite or PostgreSQL. Create the tables with
-/// `sql.migrate(migrations(first, dialect))`. Any number of threads and processes can share the
+/// `artery.login.LoginStore` over SQLite, PostgreSQL, MySQL or MariaDB. Create the tables with
+/// `sql.migrate(migrations(first, dialect))`, or on MySQL with `artery.orm.migrate`. Any number of threads and processes can share the
 /// database, each with its own connection.
 ///
 /// Do not provide it inside a transaction of your own: a link must be spent, and an attempt

@@ -80,4 +80,4 @@ blood test packages/artery-websocket
 
 ## Module layout
 
-Package `artery-websocket` (implementation in `conn.blood`, `frame.blood`, `handshake.blood`, `protocol.blood`; tests in `websocket_tests.blood`).
+Package `artery-websocket` (implementation in `conn.blood`, `driven.blood`, `frame.blood`, `handshake.blood`, `protocol.blood`; tests in `websocket_tests.blood`).

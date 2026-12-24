@@ -7,8 +7,9 @@ With --check nothing is written and the exit status is 1 when the copy is stale.
 The starter's file names are not used: every text file under it is copied.
 
 `artery new --postgres` writes the same files, except those of `postgres_template()`: the ones
-under tools/starter-postgres, and the package.blood and Dockerfile made here from the starter's.
-The rest of the difference (tests and migrations) is made by `for_postgres` in the CLI.
+under tools/starter-postgres, and the package.blood, Dockerfile and .env.example made here from
+the starter's. `--mysql` is the same with tools/starter-mysql. The rest of the difference (tests
+and migrations) is made by `for_postgres` and `for_mysql` in the CLI.
 """
 
 import json
@@ -19,12 +20,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 STARTER = ROOT / "examples" / "starter"
 POSTGRES = ROOT / "tools" / "starter-postgres"
+MYSQL = ROOT / "tools" / "starter-mysql"
 OUTPUT = ROOT / "packages" / "artery-cli" / "template.blood"
 INERTIA = ROOT / "tools" / "starter-inertia"
 INERTIA_OUTPUT = ROOT / "packages" / "artery-cli" / "inertia_template.blood"
 FRAMEWORKS = ("react", "vue", "svelte")
 NOTIFY = ROOT / "tools" / "starter-notify"
 NOTIFY_OUTPUT = ROOT / "packages" / "artery-cli" / "notify_template.blood"
+TEAMS = ROOT / "tools" / "starter-teams"
+TEAMS_OUTPUT = ROOT / "packages" / "artery-cli" / "teams_template.blood"
 # What an app with pages does not have: they are pages of the app instead.
 INERTIA_REMOVED = ["public/index.html", "public/login/index.html", "account-pages/login/index.html", "account-pages/providers.js"]
 # The one place the released version is written; the bundle is what a release is named after.
@@ -89,8 +93,10 @@ def grants_for(starter_manifest):
     for via, caps in re.findall(r"Grant\s*\{\s*via:\s*\[([^\]]*)\],\s*caps:\s*\[([^\]]*)\]", workspace):
         blood_grants.append((re.findall(r'"([^"]+)"', via), caps.strip()))
 
-    # `http` takes `tls`. workspace.blood cannot grant it: `artery.login.oauth` lists `tls` itself.
+    # `http` takes `tls` and `tls.io`. workspace.blood cannot grant them: members list both
+    # themselves (`artery.login.oauth`, `artery.mysql`).
     blood_grants.append((["http", "tls"], ".Fs"))
+    blood_grants.append((["http", "tls.io"], ".Fs, .Net"))
 
     found = {}
 
@@ -175,17 +181,36 @@ def raw(text):
     return "r" + "#" * hashes + '"' + text + '"' + "#" * hashes
 
 
-# What the PostgreSQL app depends on in place of `sql.sqlite`.
-PG_DEPS = [
-    'Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }',
-    'Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }',
-]
-def postgres_manifest(manifest):
+# What an app on a database server depends on in place of `sql.sqlite`, and the line of
+# .env.example that names its database.
+SERVERS = {
+    "postgres": {
+        "folder": POSTGRES,
+        "deps": [
+            'Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }',
+            'Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }',
+        ],
+        "url": "postgres://app:app@127.0.0.1:5432/app?sslmode=disable",
+    },
+    "mysql": {
+        "folder": MYSQL,
+        "deps": ['Dep { name: "artery.mysql", caps: [.Clock, .Fs, .Net, .Random] }'],
+        "url": "mysql://app:app@127.0.0.1:3306/app?ssl-mode=disabled&allow-public-key-retrieval=true",
+    },
+}
+
+
+def server_manifest(manifest, database):
     found = re.search(r'(?m)^([ \t]*)Dep \{ name: "sql\.sqlite".*\n', manifest)
     if not found:
         raise Stale("the starter's package.blood has no `sql.sqlite` line to replace")
-    pg = "".join(found.group(1) + dep + "\n" for dep in PG_DEPS)
-    return manifest[: found.start()] + pg + manifest[found.end() :]
+    lines = "".join(found.group(1) + dep + "\n" for dep in SERVERS[database]["deps"])
+    return manifest[: found.start()] + lines + manifest[found.end() :]
+
+
+def server_env(env, database):
+    url = SERVERS[database]["url"]
+    return changed(env, ".env.example", "# DATABASE=starter.db\n", f'# DATABASE_URL="{url}"\n# TEST_DATABASE_URL="{url}"\n')
 
 
 def without_sqlite(dockerfile):
@@ -195,13 +220,14 @@ def without_sqlite(dockerfile):
     return cut
 
 
-def postgres_files():
+def server_files(database):
     starter = dict(files())
     made = {
-        "package.blood": with_grants(postgres_manifest(starter["package.blood"])),
+        "package.blood": with_grants(server_manifest(starter["package.blood"], database)),
         "Dockerfile": without_sqlite(starter["Dockerfile"]),
+        ".env.example": server_env(starter[".env.example"], database),
     }
-    made.update(files(POSTGRES))
+    made.update(files(SERVERS[database]["folder"]))
     return sorted(made.items())
 
 
@@ -305,7 +331,7 @@ def inertia_manifest(manifest):
     return changed(manifest, "package.blood", line, line + '        Dep { name: "artery.inertia" }\n')
 
 
-def inertia_files(framework, postgres):
+def inertia_files(framework, database):
     starter = dict(files())
     made = inertia_changes(starter)
     made.update(files(INERTIA / "common"))
@@ -315,8 +341,8 @@ def inertia_files(framework, postgres):
     made["pages/types.ts"] = TYPES
     manifest = inertia_manifest(starter["package.blood"])
     dockerfile = inertia_dockerfile(starter["Dockerfile"])
-    if postgres:
-        manifest = postgres_manifest(manifest)
+    if database != "sqlite":
+        manifest = server_manifest(manifest, database)
         dockerfile = without_sqlite(dockerfile)
     made["package.blood"] = with_grants(manifest)
     made["Dockerfile"] = dockerfile
@@ -366,16 +392,38 @@ def generate_inertia():
         "",
     ]
     for framework in FRAMEWORKS:
-        for database, postgres in (("sqlite", False), ("postgres", True)):
-            name = f"inertia_{framework}_{database}"
-            out += listing(name, f"What `new --inertia {framework}` changes and adds, on {database}.", inertia_files(framework, postgres))
+        sqlite = inertia_files(framework, "sqlite")
+        out += listing(f"inertia_{framework}_sqlite", f"What `new --inertia {framework}` changes and adds, on sqlite.", sqlite)
+        for database in SERVERS:
+            # Only what differs from the list above, which is nearly nothing.
+            own = [entry for entry in inertia_files(framework, database) if entry not in sqlite]
+            out += listing(f"inertia_{framework}_{database}", f"What differs on {database}.", own)
     out += [
-        "fn inertia_template(framework: str, postgres: bool) -> Vec<TemplateFile> {",
+        "/// `base` with the files of `own` in place of its files of the same path.",
+        "fn over(base: Vec<TemplateFile>, own: Vec<TemplateFile>) -> Vec<TemplateFile> {",
+        "    let out: Vec<TemplateFile> = []",
+        "    for file in base {",
+        "        if !own.any({ other => other.path == file.path }) { out.push(TemplateFile { path: file.path.clone(), text: file.text.clone() }) }",
+        "    }",
+        "    for file in own { out.push(TemplateFile { path: file.path.clone(), text: file.text.clone() }) }",
+        "    out",
+        "}",
+        "",
+        "fn inertia_template(framework: str, database: Database) -> Vec<TemplateFile> {",
     ]
-    for framework in FRAMEWORKS[:-1]:
-        out.append(f'    if framework == "{framework}" {{ return if postgres {{ inertia_{framework}_postgres() }} else {{ inertia_{framework}_sqlite() }} }}')
-    last = FRAMEWORKS[-1]
-    out += [f"    if postgres {{ inertia_{last}_postgres() }} else {{ inertia_{last}_sqlite() }}", "}", ""]
+    for framework in FRAMEWORKS:
+        if framework != FRAMEWORKS[-1]:
+            out.append(f'    if framework == "{framework}" {{')
+        out += [
+            f"    return match database {{",
+            f"        .Sqlite => inertia_{framework}_sqlite()",
+            f"        .Postgres => over(inertia_{framework}_sqlite(), inertia_{framework}_postgres())",
+            f"        .Mysql => over(inertia_{framework}_sqlite(), inertia_{framework}_mysql())",
+            "    }",
+        ]
+        if framework != FRAMEWORKS[-1]:
+            out.append("    }")
+    out += ["}", ""]
     return "\n".join(out)
 
 
@@ -396,7 +444,7 @@ def generate():
     out = [
         "namespace artery.cli",
         "",
-        "// Written by tools/sync-starter.py from examples/starter and tools/starter-postgres.",
+        "// Written by tools/sync-starter.py from examples/starter and tools/starter-{postgres,mysql}.",
         "// Do not edit: change those.",
         "",
         "/// The release an app made by `artery new` depends on.",
@@ -412,7 +460,8 @@ def generate():
     ]
     plain = [(path, with_grants(text) if path == "package.blood" else text) for path, text in files()]
     out += listing("template", "The app `new` writes.", plain)
-    out += listing("postgres_template", "What `new --postgres` writes in place of those, or beside them.", postgres_files())
+    out += listing("postgres_template", "What `new --postgres` writes in place of those, or beside them.", server_files("postgres"))
+    out += listing("mysql_template", "The same for `new --mysql`.", server_files("mysql"))
     return "\n".join(out)
 
 
@@ -424,10 +473,32 @@ def generate_notify():
         "",
     ]
     common = dict(files(NOTIFY / "common"))
-    for name, path in (("notify_listen", "listen.blood"), ("notify_listen_postgres", "listen_postgres.blood"), ("notify_setup", "setup.blood"), ("notify_script", "notifications.ts"), ("notify_style", "bell.css")):
+    for name, path in (("notify_listen", "listen.blood"), ("notify_listen_postgres", "listen_postgres.blood"), ("notify_listen_mysql", "listen_mysql.blood"), ("notify_setup", "setup.blood"), ("notify_script", "notifications.ts"), ("notify_style", "bell.css")):
         out += ["fn %s() -> str {" % name, "    " + raw(common[path]), "}", ""]
     for framework, path in (("react", "Bell.tsx"), ("vue", "Bell.vue"), ("svelte", "Bell.svelte")):
         out += ["fn notify_bell_%s() -> str {" % framework, "    " + raw(dict(files(NOTIFY / framework))[path]), "}", ""]
+    return "\n".join(out)
+
+
+def generate_teams():
+    """What `make:teams` writes: one function for each file of tools/starter-teams."""
+    out = [
+        "namespace artery.cli",
+        "",
+        "// Written by tools/sync-starter.py from tools/starter-teams. Do not edit: change those.",
+        "",
+    ]
+    common = dict(files(TEAMS / "common"))
+    for path in sorted(common):
+        out += ["fn teams_%s() -> str {" % re.sub(r"[^a-z0-9]", "_", path.lower()), "    " + raw(common[path]), "}", ""]
+    pages = ("TeamSwitcher", "Index", "Show", "Invitation")
+    for framework, extension in (("react", "tsx"), ("vue", "vue"), ("svelte", "svelte")):
+        found = dict(files(TEAMS / framework))
+        out += ["fn teams_pages_%s() -> Vec<TemplateFile> {" % framework, "    ["]
+        for page in pages:
+            path = f"{page}.{extension}"
+            out += ["        TemplateFile {", "            path: %s" % json.dumps("pages/Teams/" + path), "            text: " + raw(found[path]), "        },"]
+        out += ["    ]", "}", ""]
     return "\n".join(out)
 
 
@@ -436,7 +507,7 @@ def main(arguments):
         print("usage: sync-starter.py [--check]", file=sys.stderr)
         return 2
     try:
-        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify())]
+        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify()), (TEAMS_OUTPUT, generate_teams())]
     except (Stale, OSError, KeyError) as problem:
         print(f"sync-starter: {problem}", file=sys.stderr)
         return 1

@@ -1,0 +1,105 @@
+namespace artery.mysql
+
+priv fn hex(data: [u8]) -> str {
+    let out = ""
+    for b in data { std.text.push(mut out, std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    out
+}
+
+priv fn nonce20() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..20 { out.push((i + 1).to_u8()) }
+    out
+}
+
+// The expected values were computed apart from this code, with Python's hashlib.
+test "the two password proofs" {
+    let nonce = nonce20()
+    assert hex(proof(NATIVE, "secret", nonce.view_of())?.view_of()) == "b32bb3a583e1340c0a1108d58b1be49781ad8c2f"
+    assert hex(proof(CACHING_SHA2, "secret", nonce.view_of())?.view_of()) == "746ebe205d56a0707acb3e796e834e0dd7b1d61743b26bd5202c7a623230c7c9"
+    assert proof(CACHING_SHA2, "", nonce.view_of())?.is_empty()
+    assert (try proof("mysql_clear_password", "secret", nonce.view_of())).is_err()
+}
+
+test "length-encoded integers and their refusals" {
+    let cases: [u64; 6] = [0, 250, 251, 65_535, 65_536, 16_777_216]
+    for n in cases {
+        let out = std.bytes.Bytes.new()
+        push_lenenc(mut out, n)
+        let r = Reader.new(std.bytes.Bytes.into_vec(move out))
+        assert r.lenenc()? == .Some(n)
+        assert r.remaining() == 0
+    }
+    let null = Reader.new([251u8])
+    assert null.lenenc()?.is_none()
+    let marker = Reader.new([255u8])
+    assert (try marker.lenenc()).is_err()
+    let short = Reader.new([252u8, 1u8])
+    assert (try short.lenenc()).is_err()
+    // A string that says it is longer than the packet reserves nothing and fails.
+    let long = Reader.new([254u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8])
+    assert (try long.string()).is_err()
+}
+
+priv fn row_of(kind: u8, charset: u16, flags: u16, body: [u8]) -> Vec<sql.Val> fails { Error } {
+    let payload: Vec<u8> = [0u8, 0u8]
+    for b in body { payload.push(b) }
+    let columns: Vec<Column> = [Column { name: "c", charset, kind, flags }]
+    parse_row(payload, columns.view_of())?
+}
+
+test "values of the binary protocol at their limits" {
+    let all_ones: [u8; 8] = [255; 8]
+    assert row_of(8, 63, 0, all_ones[0..8])?[0] == .Int(-1)
+    assert (try row_of(8, 63, 32, all_ones[0..8])).is_err()
+    assert row_of(1, 63, 0, all_ones[0..1])?[0] == .Int(-1)
+    assert row_of(1, 63, 32, all_ones[0..1])?[0] == .Int(255)
+    assert row_of(3, 63, 32, all_ones[0..4])?[0] == .Int(4_294_967_295)
+    let date: [u8; 12] = [11, 0xea, 7, 12, 23, 21, 5, 9, 1, 0, 0, 0]
+    assert row_of(12, 63, 0, date[0..12])?[0] == .Text("2026-12-23 21:05:09.000001")
+    let zero: [u8; 1] = [0]
+    assert row_of(10, 63, 0, zero[0..1])?[0] == .Text("0000-00-00")
+    let time: [u8; 9] = [8, 1, 34, 0, 0, 0, 22, 59, 59]
+    assert row_of(11, 63, 0, time[0..9])?[0] == .Text("-838:59:59")
+    let bytes: [u8; 3] = [2, 0xff, 0]
+    assert row_of(252, 63, 0, bytes[0..3])?[0] is .Bytes(_)
+    assert (try row_of(252, 45, 0, bytes[0..3])).is_err()
+    let null_row: Vec<u8> = [0u8, 4u8]
+    let columns: Vec<Column> = [Column { name: "c", charset: 45, kind: 8, flags: 0 }]
+    assert parse_row(null_row, columns.view_of())?[0] == .Null
+}
+
+test "values travel typed, outside the SQL" {
+    let params: Vec<sql.Val> = [.Null, .Int(-2), .Text("a'; DROP"), .Bool(true)]
+    let out = execute(7, params.view_of(), 1_000)?
+    // header 10, null bitmap 1, "types follow" 1, four types 8, values 8 + 9 + 1
+    assert out.len() == 10 + 1 + 1 + 8 + 8 + 9 + 1
+    assert out.byte(10) == 1
+    assert (try execute(7, params.view_of(), 8)).is_err()
+}
+
+test "the driver never offers to send local files" {
+    let flags = client_flags(0xffff_ffffu32, Asking { tls: true, database: true })
+    assert flags & 128 == 0 // CLIENT_LOCAL_FILES
+    assert flags & 65_536 == 0 // CLIENT_MULTI_STATEMENTS
+}
+
+test "a URL, and a password that stays out of sight" {
+    let config = Config.from_url("mysql://app:p%40ss@db.example:3307/blog?ssl-mode=required")?
+    assert config.host == "db.example"
+    assert config.port == 3307
+    assert config.password == "p@ss"
+    assert config.database == "blog"
+    assert config.sslmode == .Require
+    assert !"$config".contains("p@ss")
+    assert Config.from_url("mariadb://root@127.0.0.1")?.port == 3306
+    assert (try Config.from_url("postgres://a@b/c")).is_err()
+    assert (try Config.from_url("mysql://app:secret@host/db?bogus=1")).is_err()
+}
+
+test "public keys that are not ones are refused" {
+    assert (try parse_public_key("")).is_err()
+    assert (try parse_public_key("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n")).is_err()
+    // A sequence that says it is longer than what follows.
+    assert (try parse_public_key("-----BEGIN PUBLIC KEY-----\nMIL//w==\n-----END PUBLIC KEY-----\n")).is_err()
+}

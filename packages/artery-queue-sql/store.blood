@@ -26,6 +26,7 @@ struct Taken {
 /// `until`. With `early`, delays and backoffs are not waited for.
 fn take_from(queue: str, owner: str, now: i64, until: i64, early: bool) -> Option<Taken>
     needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() == .Mysql { return taken_of(artery.orm.again_when_busy({ => try take_mysql(queue, owner, now, until, early) })?) }
     let in_queue = if queue.is_empty() { sql.frag("") } else { sql"AND queue = $queue" }
     let due = if early { sql"AND (owner = '' OR due_at <= $now)" } else { sql"AND due_at <= $now" }
     let postgres = sql.Db.dialect() == .Postgres
@@ -38,6 +39,28 @@ fn take_from(queue: str, owner: str, now: i64, until: i64, early: bool) -> Optio
     let due_again = if early { sql"AND (owner = '' OR due_at <= $now)" } else { sql"AND due_at <= $now" }
     let in_queue_again = if queue.is_empty() { sql.frag("") } else { sql"AND queue = $queue" }
     let row = sql"UPDATE artery_jobs SET fence = fence + 1, stalls = stalls + 1, due_at = $until, owner = $owner WHERE id = (SELECT id FROM artery_jobs WHERE failed_at IS NULL $due_again $in_queue_again ORDER BY priority DESC, due_at, id LIMIT 1 $lock) RETURNING id, queue, name, payload, failures, tries, stalls, fence".query_opt<JobRow>()?
+    taken_of(row)
+}
+
+/// MySQL has no `RETURNING` and cannot update what a subquery reads: the row is locked, and
+/// others skip it, then it is changed and read, in one transaction.
+priv fn take_mysql(queue: str, owner: str, now: i64, until: i64, early: bool) -> Option<JobRow>
+    needs { sql.Db } fails { sql.Error } {
+    let in_queue = if queue.is_empty() { sql.frag("") } else { sql"AND queue = $queue" }
+    let due = if early { sql"AND (owner = '' OR due_at <= $now)" } else { sql"AND due_at <= $now" }
+    sql.tx_write(|mut t: sql.Tx| -> Option<JobRow> {
+        let next: Option<u64> = t.scalar_opt<u64>(sql"SELECT id FROM artery_jobs WHERE failed_at IS NULL $due $in_queue ORDER BY priority DESC, due_at, id LIMIT 1 FOR UPDATE SKIP LOCKED")?
+        match next {
+            .Some(id) => {
+                let _ = t.exec(sql"UPDATE artery_jobs SET fence = fence + 1, stalls = stalls + 1, due_at = $until, owner = $owner WHERE id = $id")?
+                t.query_opt<JobRow>(sql"SELECT id, queue, name, payload, failures, tries, stalls, fence FROM artery_jobs WHERE id = $id")?
+            }
+            .None => Option<JobRow>.None
+        }
+    })?
+}
+
+priv fn taken_of(row: Option<JobRow>) -> Option<Taken> {
     match row {
         .Some(found) => .Some(Taken {
             claim: artery.queue.Claim {
@@ -243,7 +266,8 @@ fn read_board(action: artery.queue.BoardAction) -> artery.queue.Board needs { sq
     let limit = artery.queue.BOARD_LIMIT
     // Failed first, newest first: they are what somebody came to see.
     add_rows(mut board.jobs, "failed", sql"SELECT id, queue, name, failures, error, failed_at AS at_ms FROM artery_jobs WHERE failed_at IS NOT NULL ORDER BY failed_at DESC, id DESC LIMIT $limit".query_as<BoardRow>()?)
-    add_rows(mut board.jobs, "running", sql"SELECT id, queue, name, failures, error, CAST(0 AS BIGINT) AS at_ms FROM artery_jobs WHERE failed_at IS NULL AND owner <> '' ORDER BY id LIMIT $limit".query_as<BoardRow>()?)
+    let zero = if sql.Db.dialect() is .Mysql { sql"CAST(0 AS SIGNED)" } else { sql"CAST(0 AS BIGINT)" }
+    add_rows(mut board.jobs, "running", sql"SELECT id, queue, name, failures, error, $zero AS at_ms FROM artery_jobs WHERE failed_at IS NULL AND owner <> '' ORDER BY id LIMIT $limit".query_as<BoardRow>()?)
     add_rows(mut board.jobs, "waiting", sql"SELECT id, queue, name, failures, error, due_at AS at_ms FROM artery_jobs WHERE failed_at IS NULL AND owner = '' ORDER BY due_at, id LIMIT $limit".query_as<BoardRow>()?)
     board
 }

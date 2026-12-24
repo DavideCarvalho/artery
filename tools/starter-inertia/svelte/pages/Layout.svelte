@@ -3,13 +3,15 @@
   import { Link, page, router } from '@inertiajs/svelte'
   import type { Snippet } from 'svelte'
   import Bell from './Bell.svelte'
-  import { languages } from './words'
+  import { setLanguage, type Language } from './words'
 
   let { title, children }: { title: string; children: Snippet } = $props()
 
+  const languages = $derived(page.props.languages as Language[])
+
   // Inertia changes pages without loading the document again.
   $effect(() => {
-    document.documentElement.lang = page.props.locale as string
+    setLanguage(page.props.locale as string)
   })
 </script>
 
@@ -22,7 +24,7 @@
   {#if page.props.user}
     <span class="who">
       {#if page.props.account}<a href="/account">{page.props.user}</a>{:else}<span>{page.props.user}</span>{/if}
-      <Bell />
+      {#key page.props.locale}<Bell />{/key}
       <button onclick={() => router.post('/auth/logout', {})}>{t('pages.nav.sign_out')}</button>
     </span>
   {:else}

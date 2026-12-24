@@ -67,12 +67,26 @@ fn permitted(rules: artery.broadcast.Rules, action: artery.broadcast.Action, pri
     }
 }
 
+/// A connection the app drives: what to ask it again with, and what it last answered.
+struct Talk {
+    request: artery.http.HttpRequest
+    state: str
+    /// When a `tick` is due.
+    wake: Option<u64> = .None
+}
+
+/// How long a driven socket may go before the app is asked about it the first time.
+const FIRST_TICK_MS: u64 = 10_000
+
+/// How often a driven stream is asked about.
+const STREAM_TICK_MS: u64 = 30_000
+
 /// What the request side hands to the loop that owns the connections.
 enum Arrival {
     /// An event stream whose head has been written.
-    Streaming { conn: http.ConnId, topics: Vec<str>, after: u64, resumed: bool, retry_ms: u64 }
+    Streaming { conn: http.ConnId, topics: Vec<str>, after: u64, resumed: bool, retry_ms: u64, talk: Option<Talk> }
     /// An upgraded connection, with the bytes that came after the request.
-    Upgraded { fd: i32, early: std.bytes.Bytes, topics: Vec<str>, principal: str, after: Option<u64> }
+    Upgraded { fd: i32, early: std.bytes.Bytes, topics: Vec<str>, principal: str, after: Option<u64>, talk: Option<Talk> }
     /// The server's HTTP side closed an event stream.
     Gone { conn: u64 }
 }
@@ -82,6 +96,7 @@ struct Upgrading {
     topics: Vec<str>
     principal: str
     after: Option<u64>
+    talk: Option<Talk>
 }
 
 struct GateState {
@@ -130,16 +145,23 @@ fn carried_head(status: u16, response: artery.http.HttpResponse, skip_type: bool
 }
 
 /// Judge a request for a stream and, when it may have one, note it for the loop.
-/// `resume` is the id the client has seen, `mark` where a new listener starts.
-fn open_stream(live: Realtime, conn: http.ConnId, get: bool, stream: artery.sse.Stream, move head: http.ResponseHead, resume: Option<u64>, mark: u64, state: std.sync.Mutex<GateState>) -> http.Outcome needs { Sockets, artery.diagnostics.Events } {
-    if !get {
+/// `resume` is the id the client has seen, `mark` where a new listener starts. `asked` is
+/// the request of a stream the app drives.
+fn open_stream(live: Realtime, conn: http.ConnId, get: bool, stream: artery.sse.Stream, move head: http.ResponseHead, resume: Option<u64>, mark: u64, state: std.sync.Mutex<GateState>, asked: Option<artery.http.HttpRequest>) -> http.Outcome needs { Sockets, artery.diagnostics.Events } {
+    let talk: Option<Talk> = match asked {
+        .Some(request) => .Some(Talk { request: request.clone(), state: stream.state.clone() })
+        .None => .None
+    }
+    // A driven stream may be opened with any method, and its topics are the app's choice.
+    let driven = talk.is_some()
+    if !get && !driven {
         return status_reply(405, "a stream is opened with GET")
     }
-    if stream.topics.len() == 0 || stream.topics.len() > live.max_topics {
+    if (stream.topics.len() == 0 && !driven) || stream.topics.len() > live.max_topics {
         return status_reply(400, "too few or too many topics")
     }
     for topic in stream.topics {
-        if !permitted(live.rules, .Subscribe, stream.principal, topic) {
+        if !driven && !permitted(live.rules, .Subscribe, stream.principal, topic) {
             artery.broadcast.denied(topic)
             return status_reply(403, "topic not allowed")
         }
@@ -148,12 +170,13 @@ fn open_stream(live: Realtime, conn: http.ConnId, get: bool, stream: artery.sse.
         return status_reply(503, "too many streams")
     }
     let resumed = resume.is_some()
-    let after = resume ?? mark
+    // A driven stream has its own ids, or none: it never resumes.
+    let after = if driven { mark } else { resume ?? mark }
     let topics = stream.topics.clone()
     let retry_ms = stream.retry_ms
     state.with({ mut s =>
         s.streams.insert(conn.raw())
-        s.arrivals.push(Arrival.Streaming { conn, topics: topics.clone(), after, resumed, retry_ms })
+        s.arrivals.push(Arrival.Streaming { conn, topics: topics.clone(), after, resumed, retry_ms, talk: talk.clone() })
     })
     http.Outcome.Sse {
         head: move head
@@ -186,7 +209,8 @@ fn open_socket(live: Realtime, meta: http.RequestMeta, request: artery.http.Http
     let topics = socket.topics.clone()
     let principal = socket.principal.clone()
     let after = socket.after
-    state.with({ mut s => s.upgrading.insert(slot, Upgrading { conn, topics: topics.clone(), principal: principal.clone(), after }) })
+    let talk: Option<Talk> = if socket.driven { .Some(Talk { request: request.clone(), state: "" }) } else { .None }
+    state.with({ mut s => s.upgrading.insert(slot, Upgrading { conn, topics: topics.clone(), principal: principal.clone(), after, talk: talk.clone() }) })
     let head = carried_head(101, response, true)
     head.headers.set("Upgrade", "websocket") ?? ()
     head.headers.set("Connection", "Upgrade") ?? ()
@@ -212,7 +236,8 @@ layer Gateway(live: Realtime): http.Exchange, Inbox needs { Site, Sockets, arter
             let head = carried_head(response.get_status(), response, false)
             let resume = artery.sse.resume_after(request)
             let mark = artery.broadcast.Broadcast.last_id()
-            return open_stream(live, meta.conn_id, request.method() == "GET", stream, move head, resume, mark, state)
+            let asked: Option<artery.http.HttpRequest> = if stream.driven { .Some(request.clone()) } else { .None }
+            return open_stream(live, meta.conn_id, request.method() == "GET", stream, move head, resume, mark, state, asked)
         }
         if artery.websocket.requested(response) is .Some(socket) {
             return open_socket(live, meta, request, response, socket, state)
@@ -235,7 +260,7 @@ layer Gateway(live: Realtime): http.Exchange, Inbox needs { Site, Sockets, arter
         state.with({ mut s =>
             let early = std.bytes.Bytes.new()
             early.push_bytes(buffered.view_of())
-            s.arrivals.push(Arrival.Upgraded { fd, early, topics: waiting.topics.clone(), principal: waiting.principal.clone(), after: waiting.after })
+            s.arrivals.push(Arrival.Upgraded { fd, early, topics: waiting.topics.clone(), principal: waiting.principal.clone(), after: waiting.after, talk: waiting.talk.clone() })
         })
         .None
     }
@@ -257,7 +282,11 @@ layer Gateway(live: Realtime): http.Exchange, Inbox needs { Site, Sockets, arter
 
     fn admit(conn: http.ConnId, move ask: StreamAsk) -> http.Outcome {
         let StreamAsk { get, stream, head, resume, mark, parting } = move ask
-        match open_stream(live, conn, get, stream, move head, resume, mark, state) {
+        // A thread does not keep the request, and only the loop can ask it again.
+        if stream.driven {
+            return status_reply(500, "add the path of this stream to Realtime.socket_paths, so that the loop answers it")
+        }
+        match open_stream(live, conn, get, stream, move head, resume, mark, state, .None) {
             .Sse { head, config } => if state.with({ mut s => s.stopping }) {
                 state.with({ mut s =>
                     let _ = s.streams.remove(conn.raw())

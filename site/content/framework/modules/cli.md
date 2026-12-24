@@ -4,7 +4,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.14.1     # that release
+sh tools/install.sh 0.15.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.
@@ -31,7 +31,8 @@ sees them.
 | --- | --- |
 | `artery new <name>` | A folder with a working app, then `blood pkg lock` |
 | `artery new <name> --postgres` | The same app on PostgreSQL |
-| `artery new <name> --inertia react\|vue\|svelte` | An app with pages, with or without `--postgres` |
+| `artery new <name> --mysql` | The same app on MySQL or MariaDB |
+| `artery new <name> --inertia react\|vue\|svelte` | An app with pages, with or without `--postgres` or `--mysql` |
 | `artery make:page <Folder/Name>` | `pages/<Folder/Name>.tsx`, `.vue` or `.svelte` |
 | `artery make:types` | `pages/types.ts`, from the structs of the props |
 | `artery build` | The program, `--release`, and the pages in `public/build` when there are pages |
@@ -40,6 +41,7 @@ sees them.
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood`, which asks the app's routes with `artery.testing` (in an app without its `Testing` bundle, the controller alone). With `--inertia`, the pages too |
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
 | `artery make:notification <Name> field:type ...` | `notifications/<name>.blood` and its test; the first one wires notifications into the app, see [artery.notify.sql](../artery-notify-sql/README.md) |
+| `artery make:teams` | Teams with roles and invitations by e-mail: tables, `controllers/teams.blood`, `teams/`, messages, and with `--inertia` the pages and a switcher in the menu; see [artery.teams](../artery-teams/README.md) |
 | `artery make:email <Name> field:type ...` | `emails/<name>.blood`, a function that makes the e-mail, and its test. Types: `str`, `i64`, `bool`, `f64` |
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
 | `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |
@@ -83,7 +85,7 @@ in Vue and Svelte a field cannot be named like something the form has (`data`, `
 ### An app made before 0.14
 
 While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that
-list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.14.1` and run
+list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.15.0` and run
 `blood pkg lock` first to get paging and search.
 
 The pages also need the words and the look of a new app. Make one beside yours (`artery new
@@ -187,6 +189,14 @@ only up to 2^53. `artery dev` writes it again after each build when the file exi
 for development, and `POSTGRES.md`. Its tests need a PostgreSQL server: `TEST_DATABASE_URL`, or
 the one of `compose.yaml`. Each test works in temporary tables.
 
+## On MySQL and MariaDB
+
+`--mysql` writes the same app with `artery.mysql`: `DATABASE_URL`, a `compose.yaml` with MySQL
+(or MariaDB, by changing the image), and `MYSQL.md`. Its tests need a server:
+`TEST_DATABASE_URL`, or the one of `compose.yaml`. Each test makes a database of its own and
+drops it, so the account needs the rights of `mysql-init.sql`. `artery db:forget <number>`
+forgets a migration that stopped half way. Every `make:*` command writes for it.
+
 ## On a server
 
 Every new app has a `Dockerfile`. [DEPLOY.md](DEPLOY.md) covers systemd, Docker, HTTPS with
@@ -271,6 +281,7 @@ The script copies every text file of the starter, and works out the `grants` an 
 this repository needs from the package manifests. For `--postgres` it also keeps the files of
 `tools/starter-postgres`, a `package.blood` with `sql.pg` for `sql.sqlite`, and a `Dockerfile`
 without the SQLite lines; `for_postgres` in `postgres.blood` rewrites the tests and migrations.
+`--mysql` is made the same way from `tools/starter-mysql`, with `for_mysql`.
 Nothing builds those files here: after changing them or the starter, make an app with
 `artery new pgshop --from . --postgres` and run its tests. In the new app, `starter` becomes the app's
 name wherever it stands as a whole word, comments included.
@@ -280,4 +291,4 @@ Their text is in `generate.blood`: change them together.
 
 ## Module layout
 
-Package `artery-cli` (implementation in `app.blood`, `build.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `pages_dev.blood`, `postgres.blood`, `refusal.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).
+Package `artery-cli` (implementation in `app.blood`, `build.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `pages_dev.blood`, `postgres.blood`, `refusal.blood`, `teams.blood`, `teams_template.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).

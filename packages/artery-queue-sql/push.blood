@@ -47,13 +47,47 @@ fn push_new(job: artery.queue.NewJob) -> Option<u64>
     let queue = job.queue
     let priority = job.priority
     let tries = job.tries.to_u64()
-    let made = sql"INSERT INTO artery_jobs (queue, name, payload, priority, due_at, created_at, unique_key, failures, tries, stalls, fence, owner, failed_at, error) VALUES ($queue, $name, $payload, $priority, $due, $now, $key, 0, $tries, 0, 0, '', NULL, '') ON CONFLICT (unique_key) DO NOTHING RETURNING id".scalar_opt<u64>()?
+    let made: Option<u64> = if sql.Db.dialect() is .Mysql {
+        push_mysql(sql"INSERT INTO artery_jobs (queue, name, payload, priority, due_at, created_at, unique_key, failures, tries, stalls, fence, owner, failed_at, error) VALUES ($queue, $name, $payload, $priority, $due, $now, $key, 0, $tries, 0, 0, '', NULL, '')")?
+    } else {
+        sql"INSERT INTO artery_jobs (queue, name, payload, priority, due_at, created_at, unique_key, failures, tries, stalls, fence, owner, failed_at, error) VALUES ($queue, $name, $payload, $priority, $due, $now, $key, 0, $tries, 0, 0, '', NULL, '') ON CONFLICT (unique_key) DO NOTHING RETURNING id".scalar_opt<u64>()?
+    }
     if made is .Some(id) {
         artery.diagnostics.emit("queue", "pushed", .Some(now.to_u64())) { =>
             [artery.diagnostics.uint("id", id), artery.diagnostics.text("name", job.name), artery.diagnostics.text("queue", job.queue)]
         }
     }
     made
+}
+
+/// The insert and its id on one connection: the caller's transaction, or one of its own.
+/// `.None` where the unique key is held, the only unique thing about a job being added.
+priv fn push_mysql(insert: sql.Query) -> Option<u64> needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    artery.orm.again_when_busy({ => try insert_job(insert.clone()) })?
+}
+
+priv fn insert_job(insert: sql.Query) -> Option<u64> needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let ran: Result<i64, sql.Error> = try insert.exec()
+        match ran {
+            .Ok(_) => Option<u64>.Some(sql"SELECT LAST_INSERT_ID()".scalar<u64>()?)
+            .Err(.UniqueViolation) => Option<u64>.None
+            .Err(problem) => fail problem
+        }
+    }
+}
+
+/// `ON CONFLICT DO UPDATE .. WHERE`: 1 when this call takes the period.
+priv fn claim_period(key: str, period: u64, next: i64, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if !(sql.Db.dialect() is .Mysql) {
+        return sql"INSERT INTO artery_periods (name, every_ms, next_at) VALUES ($key, $period, $next) ON CONFLICT (name) DO UPDATE SET next_at = excluded.next_at WHERE artery_periods.next_at <= $now".exec()?
+    }
+    let ran: Result<i64, sql.Error> = try sql"INSERT INTO artery_periods (name, every_ms, next_at) VALUES ($key, $period, $next)".exec()
+    match ran {
+        .Ok(_) => 1
+        .Err(.UniqueViolation) => sql"UPDATE artery_periods SET next_at = $next WHERE name = $key AND next_at <= $now".exec()?
+        .Err(problem) => fail problem
+    }
 }
 
 /// Push `every.job` when its period has come and no worker has done it for this period.
@@ -66,7 +100,7 @@ fn fire(every: artery.queue.Every) -> Option<u64>
     provide { artery.orm.Atomic() } {
         // A period that was changed: do not wait out the old, longer one.
         let _ = sql"UPDATE artery_periods SET every_ms = $period, next_at = CASE WHEN next_at > $next THEN $next ELSE next_at END WHERE name = $key AND every_ms <> $period".exec()?
-        let mine = sql"INSERT INTO artery_periods (name, every_ms, next_at) VALUES ($key, $period, $next) ON CONFLICT (name) DO UPDATE SET next_at = excluded.next_at WHERE artery_periods.next_at <= $now".exec()?
+        let mine = claim_period(key, period, next, now)?
         if mine == 1 {
             let job = every.job
             // One waiting at a time: a period that finds the last job still there is skipped.

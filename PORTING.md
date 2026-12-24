@@ -64,6 +64,9 @@ semantics** faithfully, do not invent a different behaviour.
    borrowed parameter needs `.clone()`, or return `view str` when lifetime is
    obvious. `Vec.push` takes ownership (`push(x)` / `push(x.clone())`).
 
+A closure parameter cannot name the error it fails with (`() -> T fails sql.Error` is refused):
+it forwards `fails E`, or returns a `Result<T, sql.Error>` when the function must look at it.
+
 Traps met by `artery.state`:
 
 - The failures a closure forwards are not a generic parameter: write `fn f<T>(body: () -> T fails E)
@@ -195,7 +198,7 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 
 ## Package deliverable checklist
 
-- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.14.1"`)
+- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.15.0"`)
 - [ ] implementation `.blood` file(s), `namespace` matching the package name
 - [ ] `<name>_tests.blood` with solid coverage (aim 10–30 tests)
 - [ ] `README.md`: source repo/files, ported API (signatures), behaviour notes,

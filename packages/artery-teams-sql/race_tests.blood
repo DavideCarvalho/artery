@@ -1,0 +1,195 @@
+namespace artery.teams.sql
+
+// The same things from many threads at once, each with a connection of its own.
+
+/// One thing done by one person. 1 when it was done, 0 when the rules refused it, 100 when a
+/// team would have lost its last owner, 1000 for anything else.
+fn once(what: str, user: u64, team: i64, key: str) -> u64
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+{
+    provide { artery.diagnostics.Events.Silent } {
+        provide { SqlTeams, artery.teams.Teams.With(generous()) } { answer(what, user, team, key) }
+    }
+}
+
+fn generous() -> artery.teams.Config {
+    let c = config()
+    c.invitations_per_hour = 7
+    c.teams_per_hour = 1000
+    c
+}
+
+fn answer(what: str, user: u64, team: i64, key: str) -> u64
+    needs { artery.teams.TeamStore, artery.teams.Teams, artery.diagnostics.Events, std.sys.Clock, std.sys.Random }
+{
+    let done: Result<(), artery.teams.TeamError> = try act(what, user, team, key)
+    match done {
+        .Ok(_) => 1
+        .Err(.BadInvitation) | .Err(.NotFound) | .Err(.Forbidden) | .Err(.NoSuchMember) | .Err(.TooMany { .. }) => 0
+        .Err(.LastOwner) => 100
+        .Err(_) => 1000
+    }
+}
+
+fn act(what: str, user: u64, team: i64, key: str) -> ()
+    needs { artery.teams.TeamStore, artery.teams.Teams, artery.diagnostics.Events, std.sys.Clock, std.sys.Random }
+    fails { artery.teams.TeamError }
+{
+    let email: str = if user == 1 { "ana@example.com" } else if user == 2 { "bia@example.com" } else { "carl@example.com" }
+    let who = artery.login.User { id: user, email }
+    if what == "accept" {
+        let _ = artery.teams.accept(who, key)?
+    } else if what == "leave" {
+        artery.teams.leave(who, team)?
+    } else if what == "demote" {
+        artery.teams.set_role(who, team, if user == 1 { 2 } else { 1 }, "member")?
+    } else if what == "delete" {
+        artery.teams.delete(who, team)?
+    } else {
+        let _ = artery.teams.invite(who, team, key, "member")?
+    }
+}
+
+/// Threads at once, and their answers added up. `second` is done by every other thread, as
+/// user `other`. `path` is a SQLite file, or `""` for the `Db` there is.
+fn crowd(path: str, what: str, second: str, user: u64, other: u64, team: i64, key: str, threads: u64) -> u64
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+{
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for i in 0..threads {
+            if i % 2 == 0 {
+                tasks.push_linear(fork { if path.is_empty() { once(what, user, team, key) } else { own_file(path, what, user, team, key) } })
+            } else {
+                tasks.push_linear(fork { if path.is_empty() { once(second, other, team, key) } else { own_file(path, second, other, team, key) } })
+            }
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+fn own_file(path: str, what: str, user: u64, team: i64, key: str) -> u64
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs }
+{
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try opened(path, what, user, team, key)
+        match ended {
+            .Ok(n) => return n
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    1000
+}
+
+fn opened(path: str, what: str, user: u64, team: i64, key: str) -> u64
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error }
+{
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { once(what, user, team, key) }
+}
+
+fn two_owners(n: str) -> (i64, str)
+    needs { sql.Db, artery.teams.TeamStore, artery.teams.Teams, artery.diagnostics.Events, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, artery.teams.TeamError }
+{
+    let team = artery.teams.create(artery.login.User { id: 1, email: "ana@example.com" }, "Race $n")?
+    let token = asked(artery.login.User { id: 1, email: "ana@example.com" }, team, "bia@example.com", "owner")?
+    let _ = sql"DELETE FROM artery_team_counters".exec()?
+    (team, token)
+}
+
+fn owners_of(team: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    number(sql"SELECT count(*) FROM artery_team_members WHERE team_id = $team AND role = 'owner'")?
+}
+
+fn races(path: str) -> ()
+    needs { sql.Db, artery.teams.TeamStore, artery.teams.Teams, artery.diagnostics.Events, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.teams.TeamError }
+{
+    for round in 0..5 {
+        let (team, token) = two_owners("$round")?
+        // One link from twelve threads at once: one gets in.
+        assert crowd(path, "accept", "accept", 2, 2, team, token, 12) == 1
+        assert owners_of(team)? == 2
+        // The two owners leave at the same moment, many times over: one goes. A thread of the
+        // one who has gone finds no team, and one of the one left is told why it stays.
+        let left = crowd(path, "leave", "leave", 1, 2, team, "", 12)
+        assert left % 100 == 1 && left < 1000
+        assert owners_of(team)? == 1
+
+        let (next, second) = two_owners("$round again")?
+        assert crowd(path, "accept", "accept", 2, 2, next, second, 2) == 1
+        // Each owner demotes the other at once: one of them does.
+        let demoted = crowd(path, "demote", "demote", 1, 2, next, "", 12)
+        assert demoted < 1000 && demoted >= 1
+        assert owners_of(next)? == 1
+
+        // The same invitation asked for by twelve at once: one row, and the hour's limit holds.
+        let invited = crowd(path, "invite", "invite", 1, 1, team, "carl@example.com", 12)
+        let by: u64 = if owners_of(team)? == 1 && artery.teams.TeamStore.role_of(team, 1)?.is_some() { 1 } else { 2 }
+        let many = if by == 1 { invited } else { crowd(path, "invite", "invite", 2, 2, team, "carl@example.com", 12) }
+        assert many == 7
+        assert number(sql"SELECT count(*) FROM artery_team_invitations WHERE team_id = $team")? == 1
+        let _ = sql"DELETE FROM artery_team_counters".exec()?
+
+        // Deleting and accepting at once: nobody is left in a team that is gone.
+        let (last, third) = two_owners("$round last")?
+        let ended = crowd(path, "accept", "delete", 2, 1, last, third, 8)
+        assert ended < 1000 && ended >= 1
+        assert number(sql"SELECT count(*) FROM artery_team_members WHERE team_id = $last")? == 0
+        assert number(sql"SELECT count(*) FROM artery_team_invitations WHERE team_id = $last")? == 0
+    }
+    // One job for each team deleted, and no team anywhere without an owner.
+    assert told()?.len() == 5
+    assert number(sql"SELECT count(*) FROM artery_teams t WHERE NOT EXISTS (SELECT 1 FROM artery_team_members m WHERE m.team_id = t.id AND m.role = 'owner')")? == 0
+}
+
+fn run_races(path: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.teams.TeamError }
+{
+    provide { artery.diagnostics.Events.Silent } {
+        provide { SqlTeams, artery.teams.Teams.With(generous()) } { races(path)? }
+    }
+}
+
+fn migrated(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { clean()? }
+}
+
+fn on_file(path: str) -> ()
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.teams.TeamError }
+{
+    migrated(path)?
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { run_races(path)? }
+}
+
+test "SQLite: one link, one winner, and an owner always stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-teams-race")?
+        defer { dir.close() ?? () }
+        on_file("${dir.path()}/teams.db")?
+    }
+}
+
+// One test, because both need the same tables of one database, and tests run at once.
+test "PostgreSQL: the story of a team, then the same races" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks } {
+                provide { sql.pg.Pooled(pool), artery.diagnostics.Events.Silent } {
+                    clean()?
+                    run_story()?
+                    clean()?
+                }
+                provide { sql.pg.Pooled(pool) } { run_races("")? }
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL") is .None
+        }
+    }
+}

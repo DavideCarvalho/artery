@@ -1,0 +1,492 @@
+namespace artery.teams
+
+// The rules. Every change reads the team's version first, then what it decides on, and writes
+// only if the version is still that: two at once cannot both pass a check that one of them
+// makes false, such as "there is another owner".
+
+/// The settings, for the functions of this package.
+pub service Teams {
+    fn config() -> Config
+}
+
+pub layer Teams.With(move settings: Config): Teams {
+    fn config() -> Config { settings.again() }
+}
+
+/// How often a change is tried again when others change the same team.
+const TRIES: u64 = 64
+
+const HOUR_MS: u64 = 3_600_000
+const DAY_MS: u64 = 86_400_000
+/// How far in the future a row may be made, between machines whose clocks differ.
+const SKEW_MS: u64 = 300_000
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+/// A team as one of its members sees it at one version.
+struct State {
+    team: TeamRow
+    /// Those with an account.
+    members: Vec<MemberRow>
+    /// Theirs who asks.
+    role: str
+}
+
+fn present(rows: Vec<MemberRow>) -> Vec<MemberRow> {
+    let out: Vec<MemberRow> = []
+    for row in rows {
+        if !row.gone { out.push(copy_member(row)) }
+    }
+    out
+}
+
+fn copy_member(m: MemberRow) -> MemberRow {
+    MemberRow { user_id: m.user_id, email: m.email.clone(), role: m.role.clone(), since_ms: m.since_ms, gone: m.gone }
+}
+
+fn member_of(members: [MemberRow], user_id: u64) -> Option<MemberRow> {
+    for one in members {
+        if one.user_id == user_id { return .Some(copy_member(one)) }
+    }
+    .None
+}
+
+fn owners(members: [MemberRow]) -> u64 {
+    let count: u64 = 0
+    for one in members {
+        if one.role == "owner" { count += 1 }
+    }
+    count
+}
+
+/// The team as `user_id` may see it. The version is read before the members.
+fn load(team_id: i64, user_id: u64) -> State
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    for _ in 0..TRIES {
+        let .Some(team) = TeamStore.team(team_id)? else { fail TeamError.NotFound }
+        let rows = TeamStore.members(team_id)?
+        let members = present(rows)
+        let .Some(me) = member_of(members.view_of(), user_id) else { fail TeamError.NotFound }
+        // Its owners' accounts were deleted: put that right before anything is decided.
+        if owners(members.view_of()) == 0 {
+            repair(team_id)?
+            continue
+        }
+        return State { team, members, role: me.role.clone() }
+    }
+    fail TeamError.Changed
+}
+
+/// Remove members whose account is gone. With nobody left the team goes; with no owner left,
+/// the member of the highest role who has been there longest becomes one.
+fn repair(team_id: i64) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let roles = Teams.config().roles
+    for _ in 0..TRIES {
+        let .Some(team) = TeamStore.team(team_id)? else { return }
+        let rows = TeamStore.members(team_id)?
+        let changes: Vec<Change> = []
+        let left: Vec<MemberRow> = []
+        for row in rows {
+            if row.gone { changes.push(Change.Leave { user_id: row.user_id }) } else { left.push(copy_member(row)) }
+        }
+        if left.is_empty() {
+            changes = [Change.Delete]
+        } else if owners(left.view_of()) == 0 {
+            let best = 0
+            for i in 1..left.len() {
+                let higher = rank(roles.view_of(), left[i].role) < rank(roles.view_of(), left[best].role)
+                let older = rank(roles.view_of(), left[i].role) == rank(roles.view_of(), left[best].role)
+                    && left[i].since_ms < left[best].since_ms
+                if higher || older { best = i }
+            }
+            changes.push(Change.Role { user_id: left[best].user_id, role: "owner" })
+        }
+        if changes.is_empty() { return }
+        if TeamStore.commit(team_id, team.version, changes)? {
+            note("repaired", team_id, now_ms())
+            return
+        }
+    }
+    fail TeamError.Changed
+}
+
+fn clean_name(raw: str) -> str fails { TeamError } {
+    let name: str = raw.trim().clone()
+    let count: u64 = 0
+    for c: u32 in name.chars() {
+        // What shows as nothing, or turns the text round, would let a name pass for another.
+        if c < 32 || (c >= 127 && c <= 160) || (c >= 8203 && c <= 8207) || (c >= 8232 && c <= 8238)
+            || (c >= 8288 && c <= 8297) || c == 65279 || c == 65533 || (c >= 55296 && c <= 57343) {
+            fail TeamError.BadName
+        }
+        count += 1
+    }
+    // The name goes into an e-mail to a stranger: no link may ride in it.
+    if count == 0 || count > 60 || name.contains("://") { fail TeamError.BadName }
+    name
+}
+
+fn count(subject: str, window_ms: u64, most: u64, now: u64) -> () needs { TeamStore } fails { TeamError } {
+    if TeamStore.hit(subject, window_ms, now)? > most { fail TeamError.TooMany { retry_after: window_ms / 1000 } }
+}
+
+fn note(event: str, team_id: i64, now: u64) needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("teams", event, .Some(now)) { => [artery.diagnostics.uint("team_id", team_id.to_u64())] }
+}
+
+// ---------------------------------------------------------------------------
+// Making and reading
+
+/// A new team, with `user` as its owner. Answers its id.
+pub fn create(user: artery.login.User, name: str) -> i64
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let called = clean_name(name)?
+    let now = now_ms()
+    count("made/${user.id}", HOUR_MS, Teams.config().teams_per_hour, now)?
+    let id = TeamStore.create(called, MemberRow { user_id: user.id, email: user.email.clone(), role: "owner", since_ms: now })?
+    note("created", id, now)
+    id
+}
+
+/// The teams of `user`.
+pub fn teams_of(user: artery.login.User) -> Vec<TeamOf> needs { TeamStore } fails { TeamError } {
+    TeamStore.teams_of(user.id)?
+}
+
+/// Team `team_id` as `user` is in it, or `NotFound`.
+pub fn find(user: artery.login.User, team_id: i64) -> Team
+    needs { TeamStore, Teams } fails { TeamError }
+{
+    let .Some(role) = TeamStore.role_of(team_id, user.id)? else { fail TeamError.NotFound }
+    let .Some(team) = TeamStore.team(team_id)? else { fail TeamError.NotFound }
+    Team { id: team.id, name: team.name.clone(), role, roles: Teams.config().roles }
+}
+
+/// Who is in the team, the highest roles first. Any member may see it.
+pub fn members(user: artery.login.User, team_id: i64) -> Vec<Member>
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let at = load(team_id, user.id)?
+    let roles = Teams.config().roles
+    let out: Vec<Member> = []
+    for place in 0..=roles.len() {
+        for one in at.members {
+            if rank(roles.view_of(), one.role) == place {
+                out.push(Member { user_id: one.user_id, email: one.email.clone(), role: one.role.clone(), since_ms: one.since_ms })
+            }
+        }
+    }
+    out
+}
+
+/// The invitations that wait. For an admin.
+pub fn invitations(user: artery.login.User, team_id: i64) -> Vec<Invitation>
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let at = load(team_id, user.id)?
+    admin(at)?
+    let now = now_ms()
+    let out: Vec<Invitation> = []
+    for row in TeamStore.invitations(team_id)? {
+        if row.expires_ms > now {
+            out.push(Invitation { email: row.email.clone(), role: row.role.clone(), expires_ms: row.expires_ms })
+        }
+    }
+    out
+}
+
+fn admin(at: State) -> () needs { Teams } fails { TeamError } {
+    if !at_least(Teams.config().roles.view_of(), at.role, "admin") { fail TeamError.Forbidden }
+}
+
+// ---------------------------------------------------------------------------
+// Invitations
+
+/// Ask `email` to join with `role`. Asking again sends again, and only the newest link works.
+///
+/// The answer is what to put in the e-mail, which the caller sends. `.None` when nothing is to
+/// be sent: the address had `mails_per_address` today. Whether the address has an account is
+/// neither looked at nor told.
+pub fn invite(user: artery.login.User, team_id: i64, email: str, role: str) -> Option<Invite>
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } fails { TeamError }
+{
+    let config = Teams.config()
+    let .Some(address) = artery.login.email_address(email) else { fail TeamError.BadEmail }
+    if rank(config.roles.view_of(), role) >= config.roles.len() { fail TeamError.UnknownRole }
+    let token: str = try { artery.authkit.generate_opaque_token("ai_")? } catch {
+        std.os.Errno { .. } => fail TeamError.Unavailable
+    }
+    let now = now_ms()
+    let counted = false
+    let may_mail = false
+    for _ in 0..TRIES {
+        let at = load(team_id, user.id)?
+        admin(at)?
+        // Nobody gives a role above their own.
+        if !at_least(config.roles.view_of(), at.role, role) { fail TeamError.Forbidden }
+        for one in at.members {
+            if one.email == address { fail TeamError.AlreadyMember }
+        }
+        let waiting = false
+        let pending: u64 = 0
+        for row in TeamStore.invitations(team_id)? {
+            if row.email == address { waiting = true } else if row.expires_ms > now { pending += 1 }
+        }
+        if !waiting && pending >= config.max_pending { fail TeamError.TooManyPending }
+        // Counted once, however often the write is tried.
+        if !counted {
+            count("by/${user.id}", HOUR_MS, config.invitations_per_hour, now)?
+            count("team/$team_id", DAY_MS, config.team_invitations_per_day, now)?
+            let to = artery.authkit.hash_opaque_token(address)
+            may_mail = TeamStore.hit("to/$to", DAY_MS, now)? <= config.mails_per_address
+            counted = true
+        }
+        // Past the address's limit a link already sent is left to work.
+        if !may_mail && waiting {
+            note("mail_limited", team_id, now)
+            return .None
+        }
+        let row = InviteRow {
+            team_id, email: address.clone(), hash: artery.authkit.hash_opaque_token(token), role: role.clone()
+            invited_by: user.id, created_ms: now, expires_ms: now + config.invitation_sec * 1000
+        }
+        if !TeamStore.commit(team_id, at.team.version, [Change.Invite { row: move row }])? { continue }
+        note("invited", team_id, now)
+        if !may_mail { return .None }
+        return .Some(Invite {
+            email: address.clone(), team_id, team_name: at.team.name.clone(), inviter_email: user.email.clone()
+            role: role.clone(), link: "${config.origin}${config.invitation_path}#token=$token"
+        })
+    }
+    fail TeamError.Changed
+}
+
+/// Take back the invitation of an address. For an admin who could have sent it.
+pub fn revoke(user: artery.login.User, team_id: i64, email: str) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let config = Teams.config()
+    let .Some(address) = artery.login.email_address(email) else { fail TeamError.BadEmail }
+    for _ in 0..TRIES {
+        let at = load(team_id, user.id)?
+        admin(at)?
+        for row in TeamStore.invitations(team_id)? {
+            if row.email == address && !at_least(config.roles.view_of(), at.role, row.role) { fail TeamError.Forbidden }
+        }
+        if TeamStore.commit(team_id, at.team.version, [Change.Uninvite { email: address.clone() }])? {
+            note("revoked", team_id, now_ms())
+            return
+        }
+    }
+    fail TeamError.Changed
+}
+
+/// The invitation of `token` while it works.
+fn live(token: str, now: u64) -> InviteRow needs { TeamStore } fails { TeamError } {
+    if token.len() > 128 { fail TeamError.BadInvitation }
+    let .Some(row) = TeamStore.invitation(artery.authkit.hash_opaque_token(token))? else { fail TeamError.BadInvitation }
+    if now >= row.expires_ms || row.created_ms > now + SKEW_MS { fail TeamError.BadInvitation }
+    row
+}
+
+/// What the link of an invitation shows, to whoever holds it, signed in or not.
+pub fn look(token: str) -> Preview
+    needs { TeamStore, std.sys.Clock } fails { TeamError }
+{
+    let row = live(token, now_ms())?
+    let .Some(team) = TeamStore.team(row.team_id)? else { fail TeamError.BadInvitation }
+    let inviter: str = ""
+    for one in TeamStore.members(row.team_id)? {
+        if one.user_id == row.invited_by && !one.gone { inviter = one.email.clone() }
+    }
+    Preview { team_id: row.team_id, team_name: team.name.clone(), email: row.email.clone(), role: row.role.clone(), inviter_email: inviter }
+}
+
+/// Join with the link's token. The account's address must be the invited one. Answers the team.
+/// Of two requests with one link, one gets in.
+pub fn accept(user: artery.login.User, token: str) -> i64
+    needs { TeamStore, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let now = now_ms()
+    for _ in 0..TRIES {
+        let first = live(token, now)?
+        if first.email != user.email { fail TeamError.WrongAccount }
+        let team_id = first.team_id
+        let .Some(team) = TeamStore.team(team_id)? else { fail TeamError.BadInvitation }
+        let members = TeamStore.members(team_id)?
+        // Again, after the version was read: one that was revoked or used since lets nobody in.
+        let row = live(token, now)?
+        let changes: Vec<Change> = [Change.Uninvite { email: row.email.clone() }]
+        // Somebody already in keeps their role: the link only goes.
+        if member_of(members.view_of(), user.id).is_none() {
+            changes.push(Change.Join { member: MemberRow { user_id: user.id, email: user.email.clone(), role: row.role.clone(), since_ms: now } })
+        }
+        if TeamStore.commit(team_id, team.version, changes)? {
+            note("joined", team_id, now)
+            return team_id
+        }
+    }
+    fail TeamError.Changed
+}
+
+/// Turn an invitation down. Holding the link is enough: it only takes the invitation away.
+pub fn decline(token: str) -> ()
+    needs { TeamStore, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let now = now_ms()
+    for _ in 0..TRIES {
+        let first = live(token, now)?
+        let .Some(team) = TeamStore.team(first.team_id)? else { fail TeamError.BadInvitation }
+        let row = live(token, now)?
+        if TeamStore.commit(row.team_id, team.version, [Change.Uninvite { email: row.email.clone() }])? {
+            note("declined", row.team_id, now)
+            return
+        }
+    }
+    fail TeamError.Changed
+}
+
+// ---------------------------------------------------------------------------
+// Members
+
+/// The invitations somebody may no longer keep waiting when they go from `user_id`'s role to
+/// `role`, `""` for gone: theirs that they could not send now, and, for one who goes, any to
+/// their own address.
+fn dropped(roles: [str], team_id: i64, user_id: u64, email: str, role: str) -> Vec<Change>
+    needs { TeamStore } fails { TeamError }
+{
+    let out: Vec<Change> = []
+    for row in TeamStore.invitations(team_id)? {
+        let theirs = row.invited_by == user_id
+            && (!at_least(roles, role, "admin") || !at_least(roles, role, row.role))
+        if theirs || (role.is_empty() && row.email == email) { out.push(Change.Uninvite { email: row.email.clone() }) }
+    }
+    out
+}
+
+/// Give a member another role. An admin changes those at their own level or below, to a role
+/// that is not above theirs.
+pub fn set_role(user: artery.login.User, team_id: i64, member: u64, role: str) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let roles = Teams.config().roles
+    if rank(roles.view_of(), role) >= roles.len() { fail TeamError.UnknownRole }
+    for _ in 0..TRIES {
+        let at = load(team_id, user.id)?
+        admin(at)?
+        let .Some(them) = member_of(at.members.view_of(), member) else { fail TeamError.NoSuchMember }
+        if !at_least(roles.view_of(), at.role, them.role) || !at_least(roles.view_of(), at.role, role) {
+            fail TeamError.Forbidden
+        }
+        if them.role == "owner" && role != "owner" && owners(at.members.view_of()) < 2 { fail TeamError.LastOwner }
+        let changes = dropped(roles.view_of(), team_id, member, them.email, role)?
+        changes.push(Change.Role { user_id: member, role: role.clone() })
+        if TeamStore.commit(team_id, at.team.version, changes)? {
+            note("role_changed", team_id, now_ms())
+            return
+        }
+    }
+    fail TeamError.Changed
+}
+
+/// Put a member out. An admin removes those at their own level or below. They lose access at
+/// their next request.
+pub fn remove(user: artery.login.User, team_id: i64, member: u64) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    take_out(user, team_id, member, "removed")?
+}
+
+/// Go. The last owner cannot: hand the team over, or delete it.
+pub fn leave(user: artery.login.User, team_id: i64) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    take_out(user, team_id, user.id, "left")?
+}
+
+fn take_out(user: artery.login.User, team_id: i64, member: u64, event: str) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let roles = Teams.config().roles
+    for _ in 0..TRIES {
+        let at = load(team_id, user.id)?
+        if member != user.id { admin(at)? }
+        let .Some(them) = member_of(at.members.view_of(), member) else { fail TeamError.NoSuchMember }
+        if member != user.id && !at_least(roles.view_of(), at.role, them.role) { fail TeamError.Forbidden }
+        if them.role == "owner" && owners(at.members.view_of()) < 2 { fail TeamError.LastOwner }
+        let changes = dropped(roles.view_of(), team_id, member, them.email, "")?
+        changes.push(Change.Leave { user_id: member })
+        if TeamStore.commit(team_id, at.team.version, changes)? {
+            note(event, team_id, now_ms())
+            return
+        }
+    }
+    fail TeamError.Changed
+}
+
+/// An owner makes `member` the owner and becomes an admin, in one step.
+pub fn hand_over(user: artery.login.User, team_id: i64, member: u64) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let roles = Teams.config().roles
+    for _ in 0..TRIES {
+        let at = load(team_id, user.id)?
+        if at.role != "owner" { fail TeamError.Forbidden }
+        if member == user.id || member_of(at.members.view_of(), member).is_none() { fail TeamError.NoSuchMember }
+        let changes = dropped(roles.view_of(), team_id, user.id, user.email, "admin")?
+        changes.push(Change.Role { user_id: member, role: "owner" })
+        changes.push(Change.Role { user_id: user.id, role: "admin" })
+        if TeamStore.commit(team_id, at.team.version, changes)? {
+            note("handed_over", team_id, now_ms())
+            return
+        }
+    }
+    fail TeamError.Changed
+}
+
+/// Change the name. For an admin.
+pub fn rename(user: artery.login.User, team_id: i64, name: str) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    let called = clean_name(name)?
+    for _ in 0..TRIES {
+        let at = load(team_id, user.id)?
+        admin(at)?
+        if TeamStore.commit(team_id, at.team.version, [Change.Rename { name: called.clone() }])? {
+            note("renamed", team_id, now_ms())
+            return
+        }
+    }
+    fail TeamError.Changed
+}
+
+/// Delete the team. For an owner. The store tells the app, which then deletes its rows.
+pub fn delete(user: artery.login.User, team_id: i64) -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    for _ in 0..TRIES {
+        let at = load(team_id, user.id)?
+        if at.role != "owner" { fail TeamError.Forbidden }
+        if TeamStore.commit(team_id, at.team.version, [Change.Delete])? {
+            note("deleted", team_id, now_ms())
+            return
+        }
+    }
+    fail TeamError.Changed
+}
+
+/// Now and then, from a job: deleted accounts leave their teams, a team with no owner gets
+/// one, and old invitations and counters go.
+pub fn sweep() -> ()
+    needs { TeamStore, Teams, artery.diagnostics.Events, std.sys.Clock } fails { TeamError }
+{
+    for id in TeamStore.orphaned()? { repair(id)? }
+    TeamStore.purge(now_ms())?
+}
