@@ -583,7 +583,8 @@ def redis_edits(database):
     else:
         redis = dict(files(REDIS))["compose.yaml"]
         service = redis[redis.index("  redis:") :]
-        edits.append(("compose.yaml", "\nvolumes:\n  data:\n", service + "\nvolumes:\n  data:\n", 1))
+        # Whole lines only: what comes before is not the same in the two files.
+        edits.append(("compose.yaml", "volumes:\n  data:\n", service + "\nvolumes:\n  data:\n", 1))
     return edits
 
 
@@ -610,6 +611,9 @@ def check_redis(database, manifest):
             if path not in app or (old and app[path].count(old) != times):
                 raise Stale(f"{path}: expected {times} of `{old.strip()}` to change for `--redis` ({database}, {pages})")
             app[path] = app[path].replace(old, new) if old else app[path] + new
+        lines = app["compose.yaml"].split("\n") if "compose.yaml" in app else ["  redis:", "volumes:"]
+        if lines.count("  redis:") != 1 or lines.count("volumes:") != 1:
+            raise Stale(f"compose.yaml for `--redis` is not one line for each thing ({database}, {pages})")
         whole = starter["package.blood"]
         if pages:
             whole = inertia_manifest(whole)
