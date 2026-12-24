@@ -1,0 +1,242 @@
+namespace artery.teams.sql
+
+@derive(sql.Row)
+priv struct TeamFields {
+    id: i64
+    name: str
+    version: i64
+}
+
+@derive(sql.Row)
+priv struct MemberFields {
+    user_id: i64
+    email: str
+    role: str
+    since_ms: i64
+    gone: i64
+}
+
+@derive(sql.Row)
+priv struct RoleField {
+    role: str
+}
+
+@derive(sql.Row)
+priv struct TeamOfFields {
+    id: i64
+    name: str
+    role: str
+}
+
+@derive(sql.Row)
+priv struct InviteFields {
+    team_id: i64
+    email: str
+    hash: str
+    role: str
+    invited_by: i64
+    created_ms: i64
+    expires_ms: i64
+}
+
+/// Runs a query and drops the cause of a failure: it may hold what was being written.
+priv fn done<T>(move result: Result<T, sql.Error>) -> T fails { artery.teams.TeamError } {
+    match move result {
+        .Ok(value) => value
+        .Err(_) => fail artery.teams.TeamError.Unavailable
+    }
+}
+
+priv fn invite_row(f: InviteFields) -> artery.teams.InviteRow {
+    artery.teams.InviteRow {
+        team_id: f.team_id, email: f.email.clone(), hash: f.hash.clone(), role: f.role.clone()
+        invited_by: f.invited_by.to_u64(), created_ms: f.created_ms.to_u64(), expires_ms: f.expires_ms.to_u64()
+    }
+}
+
+priv fn join(team_id: i64, user_id: u64, role: str, since_ms: u64) -> () needs { sql.Db } fails { sql.Error } {
+    let user = user_id.to_i64()
+    let since = since_ms.to_i64()
+    let _ = sql"INSERT INTO artery_team_members (team_id, user_id, role, since_ms) VALUES ($team_id, $user, $role, $since) ON CONFLICT (team_id, user_id) DO NOTHING".exec()?
+}
+
+priv fn create_team(name: str, owner: artery.teams.MemberRow) -> i64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let now = owner.since_ms.to_i64()
+    provide { artery.orm.Atomic() } {
+        let id = sql"INSERT INTO artery_teams (name, version, created_ms) VALUES ($name, 1, $now) RETURNING id".scalar<i64>()?
+        join(id, owner.user_id, owner.role, owner.since_ms)?
+        id
+    }
+}
+
+priv fn change(team_id: i64, one: artery.teams.Change) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error }
+{
+    match one {
+        .Rename { name } => {
+            let _ = sql"UPDATE artery_teams SET name = $name WHERE id = $team_id".exec()?
+        }
+        .Join { member } => join(team_id, member.user_id, member.role, member.since_ms)?
+        .Role { user_id, role } => {
+            let user = user_id.to_i64()
+            let _ = sql"UPDATE artery_team_members SET role = $role WHERE team_id = $team_id AND user_id = $user".exec()?
+        }
+        .Leave { user_id } => {
+            let user = user_id.to_i64()
+            let _ = sql"DELETE FROM artery_team_members WHERE team_id = $team_id AND user_id = $user".exec()?
+        }
+        .Invite { row } => {
+            let by = row.invited_by.to_i64()
+            let created = row.created_ms.to_i64()
+            let expires = row.expires_ms.to_i64()
+            let _ = sql"INSERT INTO artery_team_invitations (team_id, email, hash, role, invited_by, created_ms, expires_ms) VALUES ($team_id, ${row.email}, ${row.hash}, ${row.role}, $by, $created, $expires) ON CONFLICT (team_id, email) DO UPDATE SET hash = excluded.hash, role = excluded.role, invited_by = excluded.invited_by, created_ms = excluded.created_ms, expires_ms = excluded.expires_ms".exec()?
+        }
+        .Uninvite { email } => {
+            let _ = sql"DELETE FROM artery_team_invitations WHERE team_id = $team_id AND email = $email".exec()?
+        }
+        .Delete => {
+            let _ = sql"DELETE FROM artery_team_invitations WHERE team_id = $team_id".exec()?
+            let _ = sql"DELETE FROM artery_team_members WHERE team_id = $team_id".exec()?
+            let _ = sql"DELETE FROM artery_teams WHERE id = $team_id".exec()?
+            // In this transaction: no commit, no job.
+            let _ = artery.queue.sql.push_with(TeamDeleted { team_id }, artery.queue.Options { tries: 20 })?
+        }
+    }
+}
+
+/// The compare-and-swap. The first statement takes the team's row (PostgreSQL) or the database
+/// (SQLite), so of two changes to one team the second finds another version.
+priv fn apply(team_id: i64, version: u64, changes: [artery.teams.Change]) -> bool
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error }
+{
+    let at = version.to_i64()
+    provide { artery.orm.Atomic() } {
+        let taken = sql"UPDATE artery_teams SET version = version + 1 WHERE id = $team_id AND version = $at".exec()?
+        if taken == 1 {
+            for one in changes { change(team_id, one)? }
+        }
+        taken == 1
+    }
+}
+
+priv fn committed(team_id: i64, version: u64, changes: [artery.teams.Change]) -> bool
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { artery.teams.TeamError }
+{
+    let ended: Result<bool, sql.Error> = try apply(team_id, version, changes)
+    match ended {
+        .Ok(did) => did
+        // Somebody else is writing: nothing was done, and the rules look again.
+        .Err(.Busy) => false
+        .Err(_) => fail artery.teams.TeamError.Unavailable
+    }
+}
+
+priv fn counted(subject: str, window_ms: u64, now_ms: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let now = now_ms.to_i64()
+    let since = now - window_ms.to_i64()
+    // One statement, so that a hundred at once are counted as a hundred.
+    let hits = sql"INSERT INTO artery_team_counters (subject, started_ms, hits) VALUES ($subject, $now, 1) ON CONFLICT (subject) DO UPDATE SET hits = CASE WHEN artery_team_counters.started_ms <= $since THEN 1 ELSE artery_team_counters.hits + 1 END, started_ms = CASE WHEN artery_team_counters.started_ms <= $since THEN $now ELSE artery_team_counters.started_ms END RETURNING hits".scalar<i64>()?
+    hits.to_u64()
+}
+
+priv fn members_of(team_id: i64) -> Vec<artery.teams.MemberRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<artery.teams.MemberRow> = []
+    for f in sql"SELECT m.user_id, COALESCE(u.email, '') AS email, m.role, m.since_ms, CASE WHEN u.id IS NULL THEN 1 ELSE 0 END AS gone FROM artery_team_members m LEFT JOIN artery_users u ON u.id = m.user_id WHERE m.team_id = $team_id ORDER BY m.since_ms, m.user_id".query_as<MemberFields>()? {
+        out.push(artery.teams.MemberRow {
+            user_id: f.user_id.to_u64(), email: f.email.clone(), role: f.role.clone()
+            since_ms: f.since_ms.to_u64(), gone: f.gone != 0
+        })
+    }
+    out
+}
+
+priv fn found_team(id: i64) -> Option<artery.teams.TeamRow> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT id, name, version FROM artery_teams WHERE id = $id".query_opt<TeamFields>()?
+    let .Some(f) = found else { return .None }
+    .Some(artery.teams.TeamRow { id: f.id, name: f.name.clone(), version: f.version.to_u64() })
+}
+
+priv fn role_in(team_id: i64, user_id: u64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let user = user_id.to_i64()
+    let found = sql"SELECT role FROM artery_team_members WHERE team_id = $team_id AND user_id = $user".query_opt<RoleField>()?
+    let .Some(f) = found else { return .None }
+    .Some(f.role.clone())
+}
+
+priv fn belonging(user_id: u64) -> Vec<artery.teams.TeamOf> needs { sql.Db } fails { sql.Error } {
+    let user = user_id.to_i64()
+    let out: Vec<artery.teams.TeamOf> = []
+    for f in sql"SELECT t.id, t.name, m.role FROM artery_team_members m JOIN artery_teams t ON t.id = m.team_id WHERE m.user_id = $user ORDER BY t.id".query_as<TeamOfFields>()? {
+        out.push(artery.teams.TeamOf { id: f.id, name: f.name.clone(), role: f.role.clone() })
+    }
+    out
+}
+
+priv fn waiting(team_id: i64) -> Vec<artery.teams.InviteRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<artery.teams.InviteRow> = []
+    for f in sql"SELECT team_id, email, hash, role, invited_by, created_ms, expires_ms FROM artery_team_invitations WHERE team_id = $team_id ORDER BY created_ms, email".query_as<InviteFields>()? {
+        out.push(invite_row(f))
+    }
+    out
+}
+
+priv fn by_hash(hash: str) -> Option<artery.teams.InviteRow> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT team_id, email, hash, role, invited_by, created_ms, expires_ms FROM artery_team_invitations WHERE hash = $hash".query_opt<InviteFields>()?
+    let .Some(f) = found else { return .None }
+    .Some(invite_row(f))
+}
+
+@derive(Copy, sql.Row)
+priv struct IdField {
+    id: i64
+}
+
+priv fn with_gone_members() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for f in sql"SELECT DISTINCT m.team_id AS id FROM artery_team_members m LEFT JOIN artery_users u ON u.id = m.user_id WHERE u.id IS NULL".query_as<IdField>()? {
+        out.push(f.id)
+    }
+    out
+}
+
+priv fn drop_old(now_ms: u64) -> () needs { sql.Db } fails { sql.Error } {
+    let now = now_ms.to_i64()
+    // The longest window is a day.
+    let old = now - 172_800_000
+    let _ = sql"DELETE FROM artery_team_invitations WHERE expires_ms <= $now".exec()?
+    let _ = sql"DELETE FROM artery_team_counters WHERE started_ms <= $old".exec()?
+}
+
+/// `artery.teams.TeamStore` over SQLite or PostgreSQL, beside the tables of `artery.login.sql`
+/// (the address of a member is read from `artery_users`) and of `artery.queue.sql`. Create them
+/// with `sql.migrate(migrations(first, dialect))`. Any number of threads and processes can share
+/// the database, each with its own connection.
+pub layer SqlTeams: artery.teams.TeamStore needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    fn create(name: str, owner: artery.teams.MemberRow) -> i64 fails { artery.teams.TeamError } {
+        done(try create_team(name, owner))?
+    }
+    fn team(id: i64) -> Option<artery.teams.TeamRow> fails { artery.teams.TeamError } { done(try found_team(id))? }
+    fn members(team_id: i64) -> Vec<artery.teams.MemberRow> fails { artery.teams.TeamError } {
+        done(try members_of(team_id))?
+    }
+    fn role_of(team_id: i64, user_id: u64) -> Option<str> fails { artery.teams.TeamError } {
+        done(try role_in(team_id, user_id))?
+    }
+    fn teams_of(user_id: u64) -> Vec<artery.teams.TeamOf> fails { artery.teams.TeamError } {
+        done(try belonging(user_id))?
+    }
+    fn invitations(team_id: i64) -> Vec<artery.teams.InviteRow> fails { artery.teams.TeamError } {
+        done(try waiting(team_id))?
+    }
+    fn invitation(hash: str) -> Option<artery.teams.InviteRow> fails { artery.teams.TeamError } {
+        done(try by_hash(hash))?
+    }
+    fn commit(team_id: i64, version: u64, changes: Vec<artery.teams.Change>) -> bool fails { artery.teams.TeamError } {
+        committed(team_id, version, changes.view_of())?
+    }
+    fn hit(subject: str, window_ms: u64, now_ms: u64) -> u64 fails { artery.teams.TeamError } {
+        done(try counted(subject, window_ms, now_ms))?
+    }
+    fn orphaned() -> Vec<i64> fails { artery.teams.TeamError } { done(try with_gone_members())? }
+    fn purge(now_ms: u64) -> () fails { artery.teams.TeamError } { done(try drop_old(now_ms))? }
+}

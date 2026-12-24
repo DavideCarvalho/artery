@@ -25,6 +25,8 @@ INERTIA_OUTPUT = ROOT / "packages" / "artery-cli" / "inertia_template.blood"
 FRAMEWORKS = ("react", "vue", "svelte")
 NOTIFY = ROOT / "tools" / "starter-notify"
 NOTIFY_OUTPUT = ROOT / "packages" / "artery-cli" / "notify_template.blood"
+TEAMS = ROOT / "tools" / "starter-teams"
+TEAMS_OUTPUT = ROOT / "packages" / "artery-cli" / "teams_template.blood"
 # What an app with pages does not have: they are pages of the app instead.
 INERTIA_REMOVED = ["public/index.html", "public/login/index.html", "account-pages/login/index.html", "account-pages/providers.js"]
 # The one place the released version is written; the bundle is what a release is named after.
@@ -433,12 +435,34 @@ def generate_notify():
     return "\n".join(out)
 
 
+def generate_teams():
+    """What `make:teams` writes: one function for each file of tools/starter-teams."""
+    out = [
+        "namespace artery.cli",
+        "",
+        "// Written by tools/sync-starter.py from tools/starter-teams. Do not edit: change those.",
+        "",
+    ]
+    common = dict(files(TEAMS / "common"))
+    for path in sorted(common):
+        out += ["fn teams_%s() -> str {" % re.sub(r"[^a-z0-9]", "_", path.lower()), "    " + raw(common[path]), "}", ""]
+    pages = ("TeamSwitcher", "Index", "Show", "Invitation")
+    for framework, extension in (("react", "tsx"), ("vue", "vue"), ("svelte", "svelte")):
+        found = dict(files(TEAMS / framework))
+        out += ["fn teams_pages_%s() -> Vec<TemplateFile> {" % framework, "    ["]
+        for page in pages:
+            path = f"{page}.{extension}"
+            out += ["        TemplateFile {", "            path: %s" % json.dumps("pages/Teams/" + path), "            text: " + raw(found[path]), "        },"]
+        out += ["    ]", "}", ""]
+    return "\n".join(out)
+
+
 def main(arguments):
     if arguments not in ([], ["--check"]):
         print("usage: sync-starter.py [--check]", file=sys.stderr)
         return 2
     try:
-        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify())]
+        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify()), (TEAMS_OUTPUT, generate_teams())]
     except (Stale, OSError, KeyError) as problem:
         print(f"sync-starter: {problem}", file=sys.stderr)
         return 1

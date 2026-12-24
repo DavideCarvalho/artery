@@ -1,0 +1,235 @@
+namespace artery.teams
+
+/// Teams in memory, for tests and trying things out. Make one before the server starts and give
+/// it to `TeamStore.Memory` on each thread. It is all lost when the process stops.
+pub struct MemoryTeams {
+    state: std.sync.Mutex<Tables>
+}
+
+/// Drop it. Call it when the threads that use it have stopped.
+pub fn MemoryTeams.close(move teams: MemoryTeams) {
+    let MemoryTeams { state } = move teams
+    let _ = state.into_inner()
+}
+
+struct Kept {
+    name: str
+    version: u64
+    members: Vec<MemberRow>
+    invitations: Vec<InviteRow>
+}
+
+@derive(Copy)
+struct Counter {
+    started_ms: u64
+    count: u64
+}
+
+struct Tables {
+    teams: Map<i64, Kept>
+    next_id: i64
+    counters: Map<str, Counter>
+    /// Accounts that were deleted.
+    gone: Set<u64>
+    deleted: Vec<i64>
+}
+
+pub fn MemoryTeams.new() -> MemoryTeams {
+    MemoryTeams { state: std.sync.Mutex.new(Tables { teams: Map.new(), next_id: 0, counters: Map.new(), gone: Set.new(), deleted: [] }) }
+}
+
+/// Say that an account was deleted, which a database knows by itself.
+pub fn MemoryTeams.forget_account(m: MemoryTeams, user_id: u64) {
+    m.state.with({ mut t => let _ = t.gone.insert(user_id) })
+}
+
+/// The teams that were deleted, which a database store tells with a job.
+pub fn MemoryTeams.deleted(m: MemoryTeams) -> Vec<i64> {
+    m.state.with({ mut t => t.deleted.clone() })
+}
+
+fn copy_invite(r: InviteRow) -> InviteRow {
+    InviteRow {
+        team_id: r.team_id, email: r.email.clone(), hash: r.hash.clone(), role: r.role.clone()
+        invited_by: r.invited_by, created_ms: r.created_ms, expires_ms: r.expires_ms
+    }
+}
+
+fn Tables.members_of(t: Tables, id: i64) -> Vec<MemberRow> {
+    let out: Vec<MemberRow> = []
+    if t.teams.get_view(id) is .Some(team) {
+        for one in team.members {
+            let row = copy_member(one)
+            row.gone = t.gone.contains(row.user_id)
+            out.push(move row)
+        }
+    }
+    out
+}
+
+priv fn Kept.apply(mut k: Kept, change: Change) {
+    match change {
+        .Rename { name } => k.name = name.clone()
+        .Join { member } => k.members.push(copy_member(member))
+        .Role { user_id, role } => {
+            for one in mut k.members {
+                if one.user_id == user_id { one.role = role.clone() }
+            }
+        }
+        .Leave { user_id } => {
+            let left: Vec<MemberRow> = []
+            for one in k.members {
+                if one.user_id != user_id { left.push(copy_member(one)) }
+            }
+            k.members = left
+        }
+        .Invite { row } => {
+            k.drop_invitation(row.email)
+            k.invitations.push(copy_invite(row))
+        }
+        .Uninvite { email } => k.drop_invitation(email)
+        .Delete => {}
+    }
+}
+
+priv fn Kept.drop_invitation(mut k: Kept, email: str) {
+    let left: Vec<InviteRow> = []
+    for one in k.invitations {
+        if one.email != email { left.push(copy_invite(one)) }
+    }
+    k.invitations = left
+}
+
+fn Tables.commit(mut t: Tables, id: i64, version: u64, changes: [Change]) -> bool {
+    let found = t.teams.remove(id)
+    let .Some(team) = move found else { return false }
+    if team.version != version {
+        t.teams.insert(id, move team)
+        return false
+    }
+    for change in changes {
+        if change is .Delete {
+            t.deleted.push(id)
+            return true
+        }
+        team.apply(change)
+    }
+    team.version += 1
+    t.teams.insert(id, move team)
+    true
+}
+
+/// `TeamStore` over `MemoryTeams`.
+pub layer TeamStore.Memory(at: MemoryTeams): TeamStore {
+    fn create(name: str, owner: MemberRow) -> i64 fails { TeamError } {
+        at.state.with({ mut t =>
+            t.next_id += 1
+            let id = t.next_id
+            t.teams.insert(id, Kept { name: name.clone(), version: 1, members: [copy_member(owner)], invitations: [] })
+            id
+        })
+    }
+
+    fn team(id: i64) -> Option<TeamRow> fails { TeamError } {
+        at.state.with({ mut t =>
+            match t.teams.get_view(id) {
+                .Some(k) => Option<TeamRow>.Some(TeamRow { id, name: k.name.clone(), version: k.version })
+                .None => Option<TeamRow>.None
+            }
+        })
+    }
+
+    fn members(team_id: i64) -> Vec<MemberRow> fails { TeamError } {
+        at.state.with({ mut t => t.members_of(team_id) })
+    }
+
+    fn role_of(team_id: i64, user_id: u64) -> Option<str> fails { TeamError } {
+        at.state.with({ mut t =>
+            let found: Option<str> = .None
+            for one in t.members_of(team_id) {
+                if one.user_id == user_id && !one.gone { found = .Some(one.role.clone()) }
+            }
+            found
+        })
+    }
+
+    fn teams_of(user_id: u64) -> Vec<TeamOf> fails { TeamError } {
+        at.state.with({ mut t =>
+            let out: Vec<TeamOf> = []
+            for id in 1..=t.next_id {
+                if t.teams.get_view(id) is .Some(k) {
+                    for one in k.members {
+                        if one.user_id == user_id { out.push(TeamOf { id, name: k.name.clone(), role: one.role.clone() }) }
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    fn invitations(team_id: i64) -> Vec<InviteRow> fails { TeamError } {
+        at.state.with({ mut t =>
+            let out: Vec<InviteRow> = []
+            if t.teams.get_view(team_id) is .Some(k) {
+                for one in k.invitations { out.push(copy_invite(one)) }
+            }
+            out
+        })
+    }
+
+    fn invitation(hash: str) -> Option<InviteRow> fails { TeamError } {
+        at.state.with({ mut t =>
+            let found: Option<InviteRow> = .None
+            for id in 1..=t.next_id {
+                if t.teams.get_view(id) is .Some(k) {
+                    for one in k.invitations {
+                        if one.hash == hash { found = .Some(copy_invite(one)) }
+                    }
+                }
+            }
+            found
+        })
+    }
+
+    fn commit(team_id: i64, version: u64, changes: Vec<Change>) -> bool fails { TeamError } {
+        at.state.with({ mut t => t.commit(team_id, version, changes.view_of()) })
+    }
+
+    fn hit(subject: str, window_ms: u64, now_ms: u64) -> u64 fails { TeamError } {
+        at.state.with({ mut t =>
+            let started: u64 = now_ms
+            let count: u64 = 0
+            if t.counters.get_view(subject) is .Some(c) && c.started_ms + window_ms > now_ms {
+                started = c.started_ms
+                count = c.count
+            }
+            t.counters.insert(subject.clone(), Counter { started_ms: started, count: count + 1 })
+            count + 1
+        })
+    }
+
+    fn orphaned() -> Vec<i64> fails { TeamError } {
+        at.state.with({ mut t =>
+            let out: Vec<i64> = []
+            for id in 1..=t.next_id {
+                if t.members_of(id).any({ m => m.gone }) { out.push(id) }
+            }
+            out
+        })
+    }
+
+    fn purge(now_ms: u64) -> () fails { TeamError } {
+        at.state.with({ mut t =>
+            for id in 1..=t.next_id {
+                if t.teams.remove(id) is .Some(k) {
+                    let left: Vec<InviteRow> = []
+                    for one in k.invitations {
+                        if one.expires_ms > now_ms { left.push(copy_invite(one)) }
+                    }
+                    k.invitations = left
+                    t.teams.insert(id, move k)
+                }
+            }
+        })
+    }
+}

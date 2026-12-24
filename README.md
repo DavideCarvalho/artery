@@ -82,6 +82,8 @@ packages/
   artery-queue-sql/          artery.queue.sql           jobs in a database, workers, retries, periodic jobs
   artery-notify/             artery.notify              what a notification says, in the app and by e-mail
   artery-notify-sql/         artery.notify.sql          notifications in a database: bell, e-mail, live updates
+  artery-teams/              artery.teams               teams with roles, invitations by e-mail
+  artery-teams-sql/          artery.teams.sql           teams in SQLite or PostgreSQL
   artery-payments-sql/       artery.payments.sql        charges, refunds and renewals that survive a crash
   artery-payments-stripe/    artery.payments.stripe     Stripe, tested only against a fake
   artery-orm/                artery.orm                 models, relations, transactions and migrations on SQL
@@ -214,6 +216,8 @@ which includes every test that records events.
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Notifications | `artery.notify` | 2 | 2 | 0 | push to phones, SMS, chat apps |
 | Notifications in SQL | `artery.notify.sql` | 13 | 0, 13 refused | 0 | text in each reader's language, digests |
+| Teams | `artery.teams` | 14 | 3, 11 refused | 0 | a team-scoped `make:crud`, MySQL |
+| Teams in SQL | `artery.teams.sql` | 4 | 1, 3 refused | 0 | MySQL |
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
