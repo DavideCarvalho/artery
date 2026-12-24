@@ -1,5 +1,5 @@
 Files that stay. An app keeps them in a folder of its server or in S3, R2 or anything that
-speaks S3, and the records in SQLite or PostgreSQL. The controller is the same either way:
+speaks S3, and the records in SQLite, PostgreSQL, MySQL or MariaDB. The controller is the same either way:
 
 ```blood
 @derive(Copy, artery.Input)

@@ -8,15 +8,15 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -30,7 +30,7 @@ Package {
 ```
 
 Then run `blood pkg lock`. For PostgreSQL, use `sql.pg` in place of `sql.sqlite`, with the grants
-of Blood's `sql.pg`. **Blood's cryptography and TLS are unaudited**: do not rely on them for a
+of Blood's `sql.pg`; for MySQL and MariaDB see [below](#mysql-and-mariadb). **Blood's cryptography and TLS are unaudited**: do not rely on them for a
 connection that crosses a network you do not trust. To serve HTTP from the same program, add
 `artery.server` as its README says.
 
@@ -54,6 +54,132 @@ provide { std.sys.Clock.Live, artery.diagnostics.Events.Silent } {
     }
 }
 ```
+
+## MySQL and MariaDB
+
+Tested on MySQL 8.4.10 and MariaDB 11.4.14, with [`artery.mysql`](../artery-mysql). Make the
+tables with `artery.orm.migrate`: `sql.migrate` refuses MySQL. The `package.blood`:
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep {
+            name: "artery.diagnostics"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-diagnostics" }
+        }
+        Dep {
+            name: "artery.durable"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-durable" }
+        }
+        Dep {
+            name: "artery.durable.sql"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-durable-sql" }
+            caps: [.Clock]
+        }
+        Dep {
+            name: "artery.orm"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-orm" }
+            caps: [.Clock]
+        }
+        Dep {
+            name: "artery.mysql"
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-mysql" }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    grants: [
+        Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
+        Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+A whole program. Give it an empty database in `DATABASE_URL`, such as
+`mysql://app:secret@127.0.0.1:3306/shop?ssl-mode=disabled` (or `mariadb://`):
+
+```blood
+namespace app
+
+fn greet(mut ctx: artery.durable.WorkflowCtx, order: u64) -> str fails { artery.durable.WorkflowError } {
+    ctx.step<str, artery.durable.WorkflowError>("hello", { => "order $order" })?
+}
+
+fn perform(claim: artery.durable.sql.Claim) -> artery.durable.RunResult
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, artery.durable.sql.Stop }
+    fails { sql.Error, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
+    artery.durable.sql.SqlStore.new().work_claim<u64, str>(claim, { mut ctx, order => try greet(mut ctx, order) })?
+}
+
+fn start_and_work()
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events, artery.durable.sql.Stop }
+    fails { sql.Error, artery.orm.MigrationRefused } {
+    let tables = artery.durable.sql.migrations(1, sql.Db.dialect())
+    let _ = artery.orm.migrate(artery.orm.with_library(tables, []))?
+    let store = artery.durable.sql.SqlStore.new()
+    let _ = store.start_with_key<u64>("greet", 7, artery.durable.sql.now_ms(), "order-7")?
+    let config = artery.durable.sql.Worker { name: "w1", until_idle: true }
+    let done = store.work(config, { claim => try perform(claim) })
+    std.sys.Stdio.eprintln("executed ${done.executed}")
+}
+
+fn run(url: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, artery.diagnostics.Events, artery.durable.sql.Stop }
+    fails { sql.Error, artery.mysql.Error, artery.orm.MigrationRefused } {
+    provide { artery.mysql.Open(artery.mysql.Config.from_url(url)?) } { start_and_work()? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, artery.durable.sql.Stop.Manual } {
+        let url = std.sys.Env.var("DATABASE_URL") ?? ""
+        let ran: Option<()> = try run(url)
+        if ran.is_some() { 0 } else { 1 }
+    }
+}
+```
+
+For processes that serve and work, open the database this way in the `main` of
+[Roles](#roles). Threads can share one `artery.mysql.Pool` with `artery.mysql.Pooled(pool)`.
+`ON CONFLICT` in your own SQL, as in `charge` below, is `INSERT IGNORE` or
+`ON DUPLICATE KEY UPDATE` there.
+
+**Lengths.** Three values are indexed, and MySQL indexes text of a length only:
+
+| Value | Most characters | A longer one |
+| --- | ---: | --- |
+| workflow name | 191 | `start` fails `sql.Error.Constraint` |
+| idempotency key | 512 | `start_with_key` fails `sql.Error.Constraint` |
+| signal name | 191 | `signal` fails `WorkflowError.InvalidInput` |
+
+`start` also publishes the event `value_too_long` with the field and the limit. A wait for a
+longer signal name can never be signalled there. SQLite and PostgreSQL take any length. Inputs,
+results, errors and step names are `LONGTEXT`; one statement holds at most `max_packet` of
+`artery.mysql` (64 MB) and the server's `max_allowed_packet`. Text is compared byte by byte, as
+on the others: `order-7`, `Order-7` and `order-7 ` are three keys.
+
+**What differs.**
+
+- A transaction of the store that MySQL ends to break a deadlock is run again, up to five times;
+  no step executes again for it. **Inside a transaction of yours** it cannot be: it fails
+  `sql.Error.Busy`, and yours is over.
+- The store counts on `READ COMMITTED`, which `artery.mysql` sets.
+- Claims use `FOR UPDATE SKIP LOCKED` and lock only the runs they take. With several workflow
+  names, `claim_due_for` makes one more query for each.
+- A migration stopped half way shows in `db:status`. The tables' migration finishes when run
+  again after `db:forget`; the second migration is one statement, which happens or does not.
+
+**Speed.** Runs of five trivial steps, one commit each, on one busy 8-CPU machine over TCP
+without TLS, binary log off: the median of three. Read the differences roughly; single results
+varied by half.
+
+| | PostgreSQL 16 | MySQL 8.4 | MariaDB 11.4 |
+| --- | ---: | ---: | ---: |
+| claims a second, one at a time | 540 | 580 | 480 |
+| claims a second, 50 at a time | 11,000 | 8,000 | 7,000 |
+| steps a second, one worker | 490 | 290 | 300 |
+| steps a second, four workers | 1,400 | 700 | 1,100 |
 
 ## A worker
 
@@ -304,7 +430,8 @@ For anything that matters under load, run `api` and `worker` processes.
 
 ## Several workers
 
-Start as many as you like, on one machine or several (on several, use PostgreSQL). Workers may
+Start as many as you like, on one machine or several (on several, use a server: PostgreSQL,
+MySQL or MariaDB). Workers may
 take different `workflows`; a backlog of one workflow costs the claims of the others nothing.
 Make sure every workflow has a worker: one that none takes waits forever.
 
@@ -393,7 +520,7 @@ a crash repeats up to the 10 steps since the last commit.
 
 | Function | What it does |
 | --- | --- |
-| `migrations(first, dialect)`, `MIGRATION_COUNT` | The tables, for `sql.migrate` |
+| `migrations(first, dialect)`, `MIGRATION_COUNT` | The tables, for `sql.migrate` (MySQL: `artery.orm.migrate`) |
 | `first_migration(version, dialect)`, `upgrade_migration(version)` | The same two, one by one |
 | `work(config, handle)`, `work_with_jobs(config, handle, job)` | The worker loop; answers `Worked` |
 | `work_claim(claim, body)` | `run_claimed_with` that stops between steps when `Stop` is requested |
@@ -439,10 +566,17 @@ artery.durable.call_durable_tool(store.snapshot(request)?, request)
 
 ```sh
 blood test packages/artery-durable-sql --engine native
+# The same checks on servers, each in a database of its own, whose tables are dropped:
+PG_URL=postgres://... ARTERY_MYSQL_URL_DURABLE=mysql://... ARTERY_MARIADB_URL_DURABLE=mariadb://... \
+    blood test packages/artery-durable-sql --engine native --timeout 300
 ```
 
-The same tests were run on PostgreSQL. MySQL is not supported. `examples/orders/try.sh` runs an
-API and two workers and kills one.
+`examples/orders/try.sh` runs an API and two workers and kills one.
+
+On MySQL 8.4 and MariaDB 11.4, with real processes: 3 starting, signalling and cancelling
+thousands of runs, 5 workers, one process killed with `kill -9` or SIGTERM every 0.15 to 0.6
+seconds, also with half of their connections cut now and then. No run was lost, no committed
+step ran again, and no run completed twice.
 
 ## Missing
 
@@ -451,4 +585,4 @@ one process. Stopping cannot interrupt a step.
 
 ## Module layout
 
-Package `artery-durable-sql` (implementation in `execute.blood`, `role.blood`, `rows.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `loop_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).
+Package `artery-durable-sql` (implementation in `execute.blood`, `mysql.blood`, `role.blood`, `rows.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `limits_tests.blood`, `loop_tests.blood`, `server_tests.blood`, `sqlite_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).

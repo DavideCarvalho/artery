@@ -26,6 +26,9 @@ artery make:notification CommentAdded post_id:i64 author:str
 artery make:teams
 # teams, roles and invitations by e-mail
 
+artery make:graphql Post
+# /graphql, which tells open pages what changed
+
 artery new shop --postgres      # or --mysql
 artery new shop --inertia react`
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'

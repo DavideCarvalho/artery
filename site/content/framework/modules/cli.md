@@ -4,7 +4,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.15.0     # that release
+sh tools/install.sh 0.16.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.
@@ -42,6 +42,7 @@ sees them.
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
 | `artery make:notification <Name> field:type ...` | `notifications/<name>.blood` and its test; the first one wires notifications into the app, see [artery.notify.sql](../artery-notify-sql/README.md) |
 | `artery make:teams` | Teams with roles and invitations by e-mail: tables, `controllers/teams.blood`, `teams/`, messages, and with `--inertia` the pages and a switcher in the menu; see [artery.teams](../artery-teams/README.md) |
+| `artery make:graphql <Model>` | `graphql/<names>.blood` and its test, for a model that exists; the first one wires `/graphql` into the app (below) |
 | `artery make:email <Name> field:type ...` | `emails/<name>.blood`, a function that makes the e-mail, and its test. Types: `str`, `i64`, `bool`, `f64` |
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
 | `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |
@@ -85,7 +86,7 @@ in Vue and Svelte a field cannot be named like something the form has (`data`, `
 ### An app made before 0.14
 
 While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that
-list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.15.0` and run
+list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.16.0` and run
 `blood pkg lock` first to get paging and search.
 
 The pages also need the words and the look of a new app. Make one beside yours (`artery new
@@ -97,6 +98,16 @@ the `artery:nav` comment of `pages/Layout`.
 The plural adds `s`, turns a final consonant and `y` into `ies`, and adds `es` after `s`, `x`,
 `ch` and `sh`. For anything else say it: `artery make:model Person name:str --plural people`.
 `make:controller` takes the plural from the model's table name.
+
+### GraphQL
+
+```sh
+artery make:graphql Post
+```
+
+For a model that exists: a GraphQL controller with queries, mutations and the subscription
+`postChanged` in `graphql/posts.blood`, its test, and, the first time, `/graphql` wired into
+the app. See "In an app" in the README of [artery.graphql](../artery-graphql).
 
 ## `artery dev`
 
@@ -291,4 +302,4 @@ Their text is in `generate.blood`: change them together.
 
 ## Module layout
 
-Package `artery-cli` (implementation in `app.blood`, `build.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `pages_dev.blood`, `postgres.blood`, `refusal.blood`, `teams.blood`, `teams_template.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).
+Package `artery-cli` (implementation in `app.blood`, `build.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `graphql.blood`, `graphql_template.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `pages_dev.blood`, `postgres.blood`, `refusal.blood`, `teams.blood`, `teams_template.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).
