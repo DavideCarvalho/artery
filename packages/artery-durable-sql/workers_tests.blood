@@ -82,67 +82,81 @@ fn expect_once(executed: [str], total: u64) {
     assert seen.len() == total
 }
 
+fn check_four_workers_over_two_hundred_runs_execute_each_step_once() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.tasks.Tasks }
+    fails { sql.Error } {
+    prepare_db()?
+    let store = SqlStore.new()
+    for i in 0..200 { let _ = store.start<u64>("three", i, now_ms())? }
+    let all: Vec<str> = []
+    let busy: u64 = 0
+    scope {
+        let a = fork { three_task("a") }
+        let b = fork { three_task("b") }
+        let c = fork { three_task("c") }
+        let d = fork { three_task("d") }
+        for task_result in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c), std.tasks.Task.join(move d)] {
+            match task_result {
+                .Ok(keys) => {
+                    if !keys.is_empty() { busy += 1 }
+                    for key in keys { all.push(key.clone()) }
+                }
+                .Err(_) => assert false
+            }
+        }
+    }
+    expect_once(all, 600)
+    assert unfinished()? == 0 && busy >= 1
+    let _ = dbg(busy)
+}
+
 test "four workers over two hundred runs execute each step once" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
-            prepare_db()?
-            let store = SqlStore.new()
-            for i in 0..200 { let _ = store.start<u64>("three", i, now_ms())? }
-            let all: Vec<str> = []
-            let busy: u64 = 0
-            scope {
-                let a = fork { three_task("a") }
-                let b = fork { three_task("b") }
-                let c = fork { three_task("c") }
-                let d = fork { three_task("d") }
-                for task_result in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c), std.tasks.Task.join(move d)] {
-                    match task_result {
-                        .Ok(keys) => {
-                            if !keys.is_empty() { busy += 1 }
-                            for key in keys { all.push(key.clone()) }
-                        }
-                        .Err(_) => assert false
-                    }
-                }
-            }
-            expect_once(all, 600)
-            assert unfinished()? == 0 && busy >= 1
-            let _ = dbg(busy)
+            check_four_workers_over_two_hundred_runs_execute_each_step_once()?
         }
     }
+}
+
+fn check_signals_racing_workers_are_never_lost() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.tasks.Tasks }
+    fails { sql.Error, StoreError } {
+    prepare_db()?
+    let store = SqlStore.new()
+    for i in 0..100 { let _ = store.start<u64>("approval", i, now_ms())? }
+    let all: Vec<str> = []
+    let delivered: u64 = 0
+    scope {
+        let signals = fork { signal_task(100) }
+        let a = fork { approval_task("a") }
+        let b = fork { approval_task("b") }
+        let c = fork { approval_task("c") }
+        let ended = std.tasks.Task.join(move signals)
+        let others = [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c)]
+        match ended {
+            .Ok(count) => delivered = count
+            .Err(_) => assert false
+        }
+        for task_result in others {
+            match task_result {
+                .Ok(keys) => for key in keys { all.push(key.clone()) }
+                .Err(_) => assert false
+            }
+        }
+    }
+    expect_once(all, 200)
+    assert unfinished()? == 0
+    for run in store.list_runs(artery.durable.RunFilter.all())? {
+        let .Some(input) = artery.durable.decode_json<u64>(run.input_json) else { assert false }
+        assert run.output_json == "${input + 1000}"
+    }
+    let _ = dbg(delivered)
 }
 
 test "signals racing workers are never lost" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
-            prepare_db()?
-            let store = SqlStore.new()
-            for i in 0..100 { let _ = store.start<u64>("approval", i, now_ms())? }
-            let all: Vec<str> = []
-            let delivered: u64 = 0
-            scope {
-                let signals = fork { signal_task(100) }
-                let a = fork { approval_task("a") }
-                let b = fork { approval_task("b") }
-                let c = fork { approval_task("c") }
-                match std.tasks.Task.join(move signals) {
-                    .Ok(count) => delivered = count
-                    .Err(_) => assert false
-                }
-                for task_result in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c)] {
-                    match task_result {
-                        .Ok(keys) => for key in keys { all.push(key.clone()) }
-                        .Err(_) => assert false
-                    }
-                }
-            }
-            expect_once(all, 200)
-            assert unfinished()? == 0
-            for run in store.list_runs(artery.durable.RunFilter.all())? {
-                let .Some(input) = artery.durable.decode_json<u64>(run.input_json) else { assert false }
-                assert run.output_json == "${input + 1000}"
-            }
-            let _ = dbg(delivered)
+            check_signals_racing_workers_are_never_lost()?
         }
     }
 }
@@ -262,102 +276,122 @@ fn direct_task(id: str) -> Vec<str> needs { sql.Db, std.sys.Clock, artery.diagno
     wf.executed.clone()
 }
 
+fn check_starting_one_key_at_once_gives_one_run_and_one_signal_is_buffered_once() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.tasks.Tasks }
+    fails { sql.Error, StoreError } {
+    prepare_db()?
+    let store = SqlStore.new()
+    for round in 0..20 {
+        let ids: Set<str> = Set.new()
+        let buffered: u64 = 0
+        scope {
+            let a = fork { keyed_start() }
+            let b = fork { keyed_start() }
+            let c = fork { keyed_start() }
+            let d = fork { keyed_start() }
+            for started in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c), std.tasks.Task.join(move d)] {
+                match started {
+                    .Ok(id) => { let _ = ids.insert(id.clone()) }
+                    .Err(_) => assert false
+                }
+            }
+        }
+        assert ids.len() == 1
+        let id = store.start<u64>("approval", round, now_ms())?
+        scope {
+            let a = fork { signal_once(id) }
+            let b = fork { signal_once(id) }
+            let c = fork { signal_once(id) }
+            let d = fork { signal_once(id) }
+            for sent in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c), std.tasks.Task.join(move d)] {
+                match sent {
+                    .Ok(first) => if first { buffered += 1 }
+                    .Err(_) => assert false
+                }
+            }
+        }
+        assert buffered == 1
+    }
+    assert store.list_runs(artery.durable.RunFilter.with_workflow("three"))?.len() == 1
+}
+
 test "starting one key at once gives one run, and one signal is buffered once" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
-            prepare_db()?
-            let store = SqlStore.new()
-            for round in 0..20 {
-                let ids: Set<str> = Set.new()
-                let buffered: u64 = 0
-                scope {
-                    let a = fork { keyed_start() }
-                    let b = fork { keyed_start() }
-                    let c = fork { keyed_start() }
-                    let d = fork { keyed_start() }
-                    for started in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c), std.tasks.Task.join(move d)] {
-                        match started {
-                            .Ok(id) => { let _ = ids.insert(id.clone()) }
-                            .Err(_) => assert false
-                        }
-                    }
-                }
-                assert ids.len() == 1
-                let id = store.start<u64>("approval", round, now_ms())?
-                scope {
-                    let a = fork { signal_once(id) }
-                    let b = fork { signal_once(id) }
-                    let c = fork { signal_once(id) }
-                    let d = fork { signal_once(id) }
-                    for sent in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c), std.tasks.Task.join(move d)] {
-                        match sent {
-                            .Ok(first) => if first { buffered += 1 }
-                            .Err(_) => assert false
-                        }
-                    }
-                }
-                assert buffered == 1
-            }
-            assert store.list_runs(artery.durable.RunFilter.with_workflow("three"))?.len() == 1
+            check_starting_one_key_at_once_gives_one_run_and_one_signal_is_buffered_once()?
         }
     }
+}
+
+fn check_cancels_racing_workers_leave_every_run_finished_and_no_step_run_twice() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.tasks.Tasks }
+    fails { sql.Error, StoreError } {
+    prepare_db()?
+    let store = SqlStore.new()
+    for i in 0..100 { let _ = store.start<u64>("three", i, now_ms())? }
+    let all: Vec<str> = []
+    let cancelled: u64 = 0
+    scope {
+        let canceller = fork { cancel_task(100) }
+        let a = fork { stubborn_task("a") }
+        let b = fork { stubborn_task("b") }
+        let c = fork { stubborn_task("c") }
+        let ended = std.tasks.Task.join(move canceller)
+        let others = [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c)]
+        match ended {
+            .Ok(count) => cancelled = count
+            .Err(_) => assert false
+        }
+        for worked in others {
+            match worked {
+                .Ok(keys) => for key in keys { all.push(key.clone()) }
+                .Err(_) => assert false
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for key in all { assert seen.insert(key.clone()) }
+    let completed = store.list_runs(artery.durable.RunFilter.with_status(.Completed))?
+    assert completed.len() + store.list_runs(artery.durable.RunFilter.with_status(.Cancelled))?.len() == 100
+    assert store.list_runs(artery.durable.RunFilter.with_status(.Cancelled))?.len() == cancelled
+    for run in completed { assert run.steps.len() == 3 }
+    let _ = dbg(cancelled)
 }
 
 test "cancels racing workers leave every run finished and no step run twice" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
-            prepare_db()?
-            let store = SqlStore.new()
-            for i in 0..100 { let _ = store.start<u64>("three", i, now_ms())? }
-            let all: Vec<str> = []
-            let cancelled: u64 = 0
-            scope {
-                let canceller = fork { cancel_task(100) }
-                let a = fork { stubborn_task("a") }
-                let b = fork { stubborn_task("b") }
-                let c = fork { stubborn_task("c") }
-                match std.tasks.Task.join(move canceller) {
-                    .Ok(count) => cancelled = count
+            check_cancels_racing_workers_leave_every_run_finished_and_no_step_run_twice()?
+        }
+    }
+}
+
+fn check_two_direct_runs_of_one_run_do_not_both_execute_a_step() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.tasks.Tasks }
+    fails { sql.Error } {
+    prepare_db()?
+    let store = SqlStore.new()
+    for i in 0..30 {
+        let id = store.start<u64>("three", i, now_ms())?
+        let all: Vec<str> = []
+        scope {
+            let a = fork { direct_task(id) }
+            let b = fork { direct_task(id) }
+            for worked in [std.tasks.Task.join(move a), std.tasks.Task.join(move b)] {
+                match worked {
+                    .Ok(keys) => for key in keys { all.push(key.clone()) }
                     .Err(_) => assert false
                 }
-                for worked in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c)] {
-                    match worked {
-                        .Ok(keys) => for key in keys { all.push(key.clone()) }
-                        .Err(_) => assert false
-                    }
-                }
             }
-            let seen: Set<str> = Set.new()
-            for key in all { assert seen.insert(key.clone()) }
-            let completed = store.list_runs(artery.durable.RunFilter.with_status(.Completed))?
-            assert completed.len() + store.list_runs(artery.durable.RunFilter.with_status(.Cancelled))?.len() == 100
-            assert store.list_runs(artery.durable.RunFilter.with_status(.Cancelled))?.len() == cancelled
-            for run in completed { assert run.steps.len() == 3 }
-            let _ = dbg(cancelled)
         }
+        expect_once(all, 3)
     }
 }
 
 test "two direct runs of one run do not both execute a step" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
-            prepare_db()?
-            let store = SqlStore.new()
-            for i in 0..30 {
-                let id = store.start<u64>("three", i, now_ms())?
-                let all: Vec<str> = []
-                scope {
-                    let a = fork { direct_task(id) }
-                    let b = fork { direct_task(id) }
-                    for worked in [std.tasks.Task.join(move a), std.tasks.Task.join(move b)] {
-                        match worked {
-                            .Ok(keys) => for key in keys { all.push(key.clone()) }
-                            .Err(_) => assert false
-                        }
-                    }
-                }
-                expect_once(all, 3)
-            }
+            check_two_direct_runs_of_one_run_do_not_both_execute_a_step()?
         }
     }
 }

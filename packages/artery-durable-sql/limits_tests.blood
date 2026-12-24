@@ -1,0 +1,263 @@
+namespace artery.durable.sql
+
+/// `count` times `letter`.
+fn many(letter: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { std.text.push(mut out, letter) }
+    out
+}
+
+/// Whether starting it was refused, as a value too long is.
+fn start_refused(workflow: str, key: str) -> bool needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    try {
+        let _ = SqlStore.new().start_with_key<u64>(workflow, 1, 0, key)?
+        false
+    } catch {
+        sql.Error.Constraint => true
+        _ => ?
+    }
+}
+
+fn signal_refused(run_id: str, name: str) -> bool
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    try {
+        let _ = SqlStore.new().signal<u64>(run_id, name, 1, 0)?
+        false
+    } catch {
+        artery.durable.WorkflowError.InvalidInput { .. } => true
+        _ => ?
+    }
+}
+
+/// MySQL and MariaDB index text of a length only; the others take any.
+fn check_a_value_too_long_is_refused_before_the_database_sees_it() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_db()?
+    let limited = sql.Db.dialect() is .Mysql
+    // Characters, not bytes: these are two bytes each.
+    assert !start_refused(many("é", 191), many("é", 512))?
+    assert start_refused(many("w", 192), "")? == limited
+    assert start_refused("w", many("k", 513))? == limited
+    // MySQL would cut the space off and say nothing.
+    assert start_refused("${many("w", 191)} ", "other")? == limited
+    let id = SqlStore.new().start<u64>("w", 1, 0)?
+    assert !signal_refused(id, many("é", 191))?
+    assert signal_refused(id, many("s", 192))? == limited
+    // Looking for something too long finds nothing and is no error.
+    assert SqlStore.new().get_run(many("r", 500))?.is_none()
+    assert SqlStore.new().claim_due_for("w", [many("w", 500)], 5, 1000)?.is_empty()
+    // Any length of what is not looked for.
+    let long = many("x", 70_000)
+    let big = SqlStore.new().start<str>("w", long.clone(), 0)?
+    let .Some(run) = SqlStore.new().get_run(big)? else { assert false }
+    assert run.input_json.len() == long.len() + 2
+}
+
+/// A letter in another case, an accent or a space at the end is another value.
+fn check_keys_names_and_workflows_are_compared_byte_by_byte() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_db()?
+    // What the store reads after taking a lock is what was last committed.
+    if sql.Db.dialect() is .Mysql { assert sql"SELECT @@transaction_isolation".scalar<str>()? == "READ-COMMITTED" }
+    let store = SqlStore.new()
+    let ids: Set<str> = Set.new()
+    for key in ["a", "A", "a ", "á"] {
+        assert ids.insert(store.start_with_key<u64>(key, 1, 0, key)?)
+    }
+    let claimed = store.claim_due_for("w", ["a"], 10, 60_000)?
+    assert claimed.len() == 1 && claimed[0].workflow == "a"
+    let id = store.start<u64>("x", 1, 0)?
+    for name in ["go", "Go", "go ", "gó"] {
+        assert store.signal<u64>(id, name, 1, 0)? == .Buffered
+    }
+    assert store.get_run("RUN-1")?.is_none() && store.get_run("run-1 ")?.is_none()
+}
+
+/// Several workers claim runs of several workflows until none is left.
+fn claimer(name: str) -> Vec<str> needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let got: Vec<str> = []
+    try {
+        let idle: u64 = 0
+        while idle < 3 {
+            let claims = SqlStore.new().claim_due_for(name, ["one", "two", "three"], 5, 60_000)?
+            if claims.is_empty() { idle += 1 }
+            for claim in claims { got.push(claim.run_id.clone()) }
+        }
+    } catch {
+        _ => assert false
+    }
+    got
+}
+
+fn check_workers_of_several_workflows_claim_every_run_once() -> ()
+    needs { sql.Db, std.sys.Clock, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_db()?
+    let store = SqlStore.new()
+    for i in 0..300 {
+        let _ = store.start<u64>(if i % 3 == 0 { "one" } else if i % 3 == 1 { "two" } else { "three" }, i, now_ms())?
+    }
+    let seen: Set<str> = Set.new()
+    scope {
+        let a = fork { claimer("a") }
+        let b = fork { claimer("b") }
+        let c = fork { claimer("c") }
+        let d = fork { claimer("d") }
+        for claimed in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c), std.tasks.Task.join(move d)] {
+            match claimed {
+                .Ok(ids) => for id in ids { assert seen.insert(id.clone()) }
+                .Err(_) => assert false
+            }
+        }
+    }
+    assert seen.len() == 300
+}
+
+/// Every other transaction is ended as MySQL ends one to break a deadlock.
+layer Deadlocked(): sql.Db needs { sql.Db } {
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(id: u64) fails { sql.Error } {
+        if done.fetch_add(1, .SeqCst) % 2 == 0 { fail sql.Error.Busy }
+        sql.Db.commit(id)?
+    }
+    fn rollback(id: u64) fails { sql.Error } { sql.Db.rollback(id)? }
+    fn run_savepoint(scope: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(scope, op, seq)? }
+}
+
+/// MySQL and MariaDB only: every operation of the store is run again, and no step with it.
+fn check_a_deadlock_is_run_again_and_no_step_with_it() -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    if !(sql.Db.dialect() is .Mysql) { return }
+    prepare_db()?
+    let store = SqlStore.new()
+    let wf = three_wf()
+    provide { Deadlocked() } {
+        let id = store.start_with_key<u64>("three", 1, 0, "k")?
+        assert store.start_with_key<u64>("three", 1, 0, "k")? == id
+        let claims = store.claim_due("w", 5, 60_000)?
+        assert claims.len() == 1
+        assert store.release(claims[0])?
+        let again = store.claim_due("w", 5, 60_000)?
+        assert again.len() == 1
+        assert store.run_claimed<u64, u64, ThreeWf>(again[0], mut wf)?.output_json == "9"
+        assert store.signal<u64>(id, "go", 1, 0)? == .Stale
+        let direct = store.start<u64>("three", 1, 0)?
+        assert store.run<u64, u64, ThreeWf>(direct, mut wf)?.output_json == "9"
+        let other = store.start<u64>("three", 1, 0)?
+        assert store.signal<u64>(other, "go", 1, 0)? == .Buffered
+        assert store.cancel(other, 1)?.status == .Cancelled
+        assert store.get_run(other)?.is_some()
+        assert store.delete_run(other)?
+        assert store.prune(now_ms())? == 2
+    }
+    assert wf.executed.len() == 6
+}
+
+/// MySQL and MariaDB commit each change to the schema at once: the migration of the tables,
+/// stopped half way, is finished by running it again.
+fn check_a_migration_stopped_half_way_is_finished_by_running_it_again() -> ()
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error } {
+    if !(sql.Db.dialect() is .Mysql) { return }
+    empty_db()?
+    // What a process that stopped after three statements leaves.
+    let statements = first_migration(1, .Mysql).up.split("; ")
+    for i in 0..3 {
+        sql.exec_script(statements[i])?
+    }
+    assert apply(migrations(1, .Mysql))? == 2
+    assert SqlStore.new().start<u64>("w", 1, 0)? == "run-1"
+}
+
+/// Removes finished runs again and again while others are being executed. Answers how many.
+fn pruner(total: u64) -> u64 needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let gone: u64 = 0
+    try {
+        let idle: u64 = 0
+        while gone < total && idle < 5_000 {
+            let removed = SqlStore.new().prune(now_ms() + 1)?
+            gone += removed
+            if removed == 0 {
+                idle += 1
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+        }
+    } catch {
+        _ => assert false
+    }
+    gone
+}
+
+fn check_pruning_while_workers_execute_loses_no_run_and_leaves_nothing() -> ()
+    needs { sql.Db, std.sys.Clock, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_db()?
+    let store = SqlStore.new()
+    for i in 0..150 { let _ = store.start<u64>("three", i, now_ms())? }
+    let all: Vec<str> = []
+    let gone: u64 = 0
+    scope {
+        let p = fork { pruner(150) }
+        let a = fork { three_task("a") }
+        let b = fork { three_task("b") }
+        let c = fork { three_task("c") }
+        let pruned = std.tasks.Task.join(move p)
+        let worked = [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c)]
+        match pruned {
+            .Ok(count) => gone = count
+            .Err(_) => assert false
+        }
+        for one in worked {
+            match one {
+                .Ok(keys) => for key in keys { all.push(key.clone()) }
+                .Err(_) => assert false
+            }
+        }
+    }
+    expect_once(all, 450)
+    assert gone == 150
+    for table in ["durable_runs", "durable_steps", "durable_signals", "durable_events"] {
+        let name = sql.ident(table)
+        assert sql"SELECT COUNT(*) FROM $name".scalar<u64>()? == 0
+    }
+}
+
+test "a value too long is refused only where the database has a limit" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Live } { check_a_value_too_long_is_refused_before_the_database_sees_it()? }
+    }
+}
+
+test "keys, names and workflows are compared byte by byte" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        provide { std.sys.Clock.Live } { check_keys_names_and_workflows_are_compared_byte_by_byte()? }
+    }
+}
+
+test "workers of several workflows claim every run once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+            check_workers_of_several_workflows_claim_every_run_once()?
+        }
+    }
+}
+
+test "pruning while workers execute loses no run and leaves nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+            check_pruning_while_workers_execute_loses_no_run_and_leaves_nothing()?
+        }
+    }
+}

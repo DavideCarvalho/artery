@@ -143,8 +143,8 @@ a value, so think before you log them.
 
 ## What runs on it
 
-`artery.orm`, `login.sql`, `queue.sql`, `state`, `media.sql`, `notify.sql` and `chat.sql`.
-`config.sql`, `authz.sql`, `flags.sql`, `durable.sql` and `payments.sql` refuse it.
+`artery.orm`, `login.sql`, `queue.sql`, `state`, `media.sql`, `notify.sql`, `durable.sql` and
+`chat.sql`. `config.sql`, `authz.sql`, `flags.sql` and `payments.sql` refuse it.
 
 ## How fast
 

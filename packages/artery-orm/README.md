@@ -76,8 +76,8 @@ and MariaDB 11.4. What differs:
 - `create` and `save` are two statements in one transaction: MySQL has no `RETURNING`.
 - `raw` SQL is yours: keys are not `TEXT`, and a column's `REFERENCES` is ignored by MySQL
   (write `FOREIGN KEY (...) REFERENCES ...`).
-- The migrations of `artery.config.sql`, `authz.sql`, `flags.sql`, `durable.sql` and
-  `payments.sql` are refused: those libraries do not run on MySQL yet.
+- The migrations of `artery.config.sql`, `authz.sql`, `flags.sql` and `payments.sql` are
+  refused: those libraries do not run on MySQL yet.
 
 `artery new <name> --mysql` writes an app set up for this.
 

@@ -1,5 +1,5 @@
 /// Orders that survive their process: a durable workflow, permissions and a feature flag,
-/// all in one SQLite file. One binary is the API, the worker or both. See README.md.
+/// all in one SQLite file, or in a MySQL or MariaDB database. One binary is the API, the worker or both. See README.md.
 namespace artery.examples.orders
 
 const FLAGS: str = "{\"schemaVersion\":1,\"version\":\"1\",\"flags\":{\"express\":{\"variants\":{\"on\":true,\"off\":false},\"offVariant\":\"off\",\"fallthrough\":{\"variant\":\"on\"},\"enabled\":false}}}"
@@ -36,10 +36,15 @@ fn read_settings() -> Settings needs { std.sys.Env } fails { Refused } {
     }
 }
 
+/// `DATABASE` is the path of a SQLite file, or the URL of a server.
+fn on_server(database: str) -> bool {
+    database.starts_with("mysql://") || database.starts_with("mariadb://")
+}
+
 /// The tables of the three libraries and of this program, in one list of versions. An
 /// application upgraded from artery 0.7.0 orders its list differently: see
 /// `artery.durable.sql`.
-fn migrate() -> () needs { sql.Db } fails { sql.Error } {
+fn migrate() -> () needs { sql.Db } fails { sql.Error, artery.orm.MigrationRefused } {
     let dialect = sql.Db.dialect()
     let all = artery.durable.sql.migrations(1, dialect)
     let next = 1 + artery.durable.sql.MIGRATION_COUNT
@@ -47,17 +52,27 @@ fn migrate() -> () needs { sql.Db } fails { sql.Error } {
     next += artery.authz.sql.MIGRATION_COUNT
     for one in artery.flags.sql.migrations(next, dialect) { all.push(one.clone()) }
     next += artery.flags.sql.MIGRATION_COUNT
+    // A key of MySQL takes text of a length only, and `sql.migrate` refuses it.
+    let server = dialect is .Mysql
     all.push(sql.Migration {
         version: next
         name: "orders"
-        up: "CREATE TABLE charges (id TEXT PRIMARY KEY, order_id BIGINT NOT NULL); CREATE TABLE work (order_id BIGINT NOT NULL, step TEXT NOT NULL)"
+        up: if server {
+            "CREATE TABLE charges (id VARCHAR(64) PRIMARY KEY, order_id BIGINT NOT NULL); CREATE TABLE work (order_id BIGINT NOT NULL, step VARCHAR(16) NOT NULL)"
+        } else {
+            "CREATE TABLE charges (id TEXT PRIMARY KEY, order_id BIGINT NOT NULL); CREATE TABLE work (order_id BIGINT NOT NULL, step TEXT NOT NULL)"
+        }
     })
-    let _ = sql.migrate(all)?
+    if server {
+        let _ = artery.orm.migrate(artery.orm.with_library(all, []))?
+    } else {
+        let _ = sql.migrate(all)?
+    }
 }
 
 /// Run once before the processes start: two migrators at once are not safe.
 fn setup() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
-    fails { sql.Error, artery.flags.sql.StoreError, artery.authz.AuthzError } {
+    fails { sql.Error, artery.orm.MigrationRefused, artery.flags.sql.StoreError, artery.authz.AuthzError } {
     migrate()?
     let authz = artery.authz.sql.SqlAuthz.new()
     authz.sync_role_permissions("manager", ["orders.approve"])?
@@ -78,8 +93,18 @@ fn express(on: bool) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Eve
 
 /// One thread of the API: it has a connection to the database of its own, for as long
 /// as the server runs.
-fn attend(seat: artery.server.Seat, database: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn attend(seat: artery.server.Seat, database: str) -> ()
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     provide { artery.diagnostics.Events.Silent } {
+        if on_server(database) {
+            let done: Option<()> = try {
+                provide { artery.mysql.Open(artery.mysql.Config.from_url(database)?) } {
+                    provide { Shop } { seat.attend() }
+                }
+            }
+            if done is .None { say("a thread of the API could not use the database") }
+            return
+        }
         // Opening fails `Busy` while another connection is opening the same file.
         let attempts: u64 = 0
         while attempts < 100 {
@@ -116,7 +141,7 @@ fn watch(over: std.sync.Atomic<bool>) -> () needs { std.sys.Clock, artery.durabl
 
 /// Serve the API until asked to stop, a few requests at once.
 fn serve(database: str, port: u16) -> ()
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, artery.durable.sql.Stop }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, artery.durable.sql.Stop }
     fails { std.sys.IoError, Refused } {
     let over = std.sync.Atomic.new(false)
     scope {
@@ -140,7 +165,7 @@ fn serve(database: str, port: u16) -> ()
 /// What each role runs. `Standalone` is the API with the worker in a task of its own, so
 /// that a slow step holds up no answer.
 fn run(settings: Settings) -> ()
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, artery.diagnostics.Events, artery.durable.sql.Stop }
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, artery.diagnostics.Events, artery.durable.sql.Stop }
     fails { std.sys.IoError, Refused } {
     match settings.role {
         .Api => serve(settings.database, settings.port)?
@@ -159,7 +184,7 @@ fn run(settings: Settings) -> ()
 }
 
 fn command(args: [str]) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
-    fails { sql.Error, Refused, artery.flags.sql.StoreError, artery.authz.AuthzError } {
+    fails { sql.Error, Refused, artery.orm.MigrationRefused, artery.flags.sql.StoreError, artery.authz.AuthzError } {
     if args.len() == 1 && args[0] == "setup" {
         setup()?
     } else if args.len() == 2 && args[0] == "express" {
@@ -170,11 +195,25 @@ fn command(args: [str]) -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.
 }
 
 pub fn main() -> u8 needs { std.sys.Host }
-    fails { sql.Error, std.sys.IoError, artery.flags.sql.StoreError, artery.authz.AuthzError } {
+    fails { sql.Error, std.sys.IoError, artery.mysql.Error, artery.orm.MigrationRefused, artery.flags.sql.StoreError, artery.authz.AuthzError } {
     try {
         let args = std.os.args()
         let settings = read_settings()?
         provide { artery.diagnostics.Events.Silent } {
+            if on_server(settings.database) {
+                provide { artery.mysql.Open(artery.mysql.Config.from_url(settings.database)?) } {
+                    if args.is_empty() {
+                        if settings.role == .Standalone { setup()? }
+                        // Before any task starts, so that every thread leaves the signals to it.
+                        provide { artery.durable.sql.Stop.OnSignals } {
+                            provide { std.tasks.PoolTasks } { run(settings)? }
+                        }
+                    } else {
+                        command(args)?
+                    }
+                }
+                return 0
+            }
             // Opening fails `Busy` while another process is opening the same file.
             let attempts: u64 = 0
             while attempts < 100 {

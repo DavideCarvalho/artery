@@ -15,6 +15,9 @@ pub struct Claim {
     pub attempts: u32
 }
 
+@derive(Copy, sql.Row)
+struct DueAt { due_at: i64 }
+
 @derive(sql.Row)
 struct DueRow {
     id: str
@@ -33,14 +36,16 @@ struct Taking {
 }
 
 /// Hand out up to `limit` runs that are due: pending, with a due timer, or whose
-/// lease ended. Each goes to one worker. One query and one for each claim.
+/// lease ended. Each goes to one worker. One query, on SQLite up to three, and one for each
+/// claim.
 pub fn SqlStore.claim_due(_s: SqlStore, worker: str, limit: u64, lease_ms: i64) -> Vec<Claim>
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
     claims_of(claim_where(worker, [], limit, lease_ms)?)
 }
 
 /// `claim_due` for runs of the named workflows only; no name, every workflow. One query
-/// for each name and one for each claim.
+/// for each name and one for each claim; on SQLite two more for each name, on MySQL
+/// one more when there are several.
 pub fn SqlStore.claim_due_for(_s: SqlStore, worker: str, workflows: [str], limit: u64, lease_ms: i64) -> Vec<Claim>
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
     claims_of(claim_where(worker, workflows, limit, lease_ms)?)
@@ -59,10 +64,29 @@ fn claims_of(taken: [Taking]) -> Vec<Claim> {
 /// each a range of `durable_runs_workflow_due`, so that a backlog of one workflow costs
 /// a worker of another nothing.
 fn due_rows(workflows: [str], now: i64, limit: u64) -> Vec<DueRow> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Mysql {
+        let names: Vec<str> = []
+        for name in workflows {
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+        if names.is_empty() { return mysql_due(.None, now, limit, [])? }
+        if names.len() == 1 { return mysql_due(.Some(names[0].clone()), now, limit, [])? }
+        return mysql_due_of(names.view_of(), now, limit)?
+    }
     let lock = match sql.Db.dialect() {
         // Workers skip the rows another one is claiming instead of waiting for them.
         .Postgres => sql.frag("FOR UPDATE SKIP LOCKED")
         _ => sql.frag("")
+    }
+    if sql.Db.dialect() is .Sqlite {
+        if workflows.is_empty() { return sqlite_due(.None, now, limit)? }
+        let found: Vec<DueRow> = []
+        let seen: Set<str> = Set.new()
+        for name in workflows {
+            if seen.insert(name.clone()) { for row in sqlite_due(.Some(name.clone()), now, limit)? { found.push(row.clone()) } }
+        }
+        found.sort_by { a, b => if a.due_at == b.due_at { a.ordinal.cmp(b.ordinal) } else { a.due_at.cmp(b.due_at) } }
+        return found
     }
     if workflows.is_empty() {
         return sql"SELECT id, workflow, fence, attempts, due_at, ordinal, stalls FROM durable_runs WHERE due_at <= $now ORDER BY due_at, ordinal LIMIT $limit $lock".query_as<DueRow>()?
@@ -80,7 +104,35 @@ fn due_rows(workflows: [str], now: i64, limit: u64) -> Vec<DueRow> needs { sql.D
     found
 }
 
+/// The oldest due runs of one workflow, or of any, on SQLite. Blood's SQLite follows an index
+/// for one `ORDER BY` column and reads every due run for two, so a long queue would make each
+/// claim slow while it holds the one write lock: ask where the last one is due first.
+fn sqlite_due(workflow: Option<str>, now: i64, limit: u64) -> Vec<DueRow> needs { sql.Db } fails { sql.Error } {
+    let of = match workflow {
+        .Some(name) => sql"workflow = $name AND"
+        .None => sql.frag("")
+    }
+    let times = sql"SELECT due_at FROM durable_runs WHERE $of due_at <= $now ORDER BY due_at LIMIT $limit".query_as<DueAt>()?
+    if times.is_empty() { return [] }
+    let last = times[times.len() - 1].due_at
+    let found: Vec<DueRow> = []
+    if times[0].due_at < last {
+        // Fewer than `limit`, and all of them are among the oldest.
+        found = sql"SELECT id, workflow, fence, attempts, due_at, ordinal, stalls FROM durable_runs WHERE $of due_at < $last ORDER BY due_at, ordinal".query_as<DueRow>()?
+    }
+    let left = limit - found.len()
+    for row in sql"SELECT id, workflow, fence, attempts, due_at, ordinal, stalls FROM durable_runs WHERE $of due_at = $last ORDER BY ordinal LIMIT $left".query_as<DueRow>()? {
+        found.push(row.clone())
+    }
+    found
+}
+
 fn claim_where(worker: str, workflows: [str], limit: u64, lease_ms: i64) -> Vec<Taking>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    artery.orm.again_when_busy({ => try claim_once(worker, workflows, limit, lease_ms) })?
+}
+
+fn claim_once(worker: str, workflows: [str], limit: u64, lease_ms: i64) -> Vec<Taking>
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
     let now = now_ms()
     let until = now + lease_ms
@@ -147,6 +199,16 @@ fn released(loaded: Loaded) -> Held {
 /// held.
 pub fn SqlStore.release(_s: SqlStore, claim: Claim) -> bool
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    retried<bool>({ => try {
+        Result<bool, sql.Error>.Ok(give_back(claim)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+fn give_back(claim: Claim) -> bool needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
     provide { artery.orm.Atomic() } {
         if !lock_run(claim.run_id)? {
             false
@@ -173,6 +235,18 @@ enum Taken {
 /// Claim one run for a direct call. A run the library would leave as it is is
 /// answered without claiming it.
 fn SqlStore.take(s: SqlStore, run_id: str) -> Taken
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    retried<Taken>({ => try {
+        Result<Taken, sql.Error>.Ok(take_once(s, run_id)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+fn take_once(s: SqlStore, run_id: str) -> Taken
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     let now = now_ms()
@@ -307,6 +381,18 @@ enum Begun {
 fn open<In: std.Json>(claim: Claim, is_resume: bool) -> (Begun, Vec<artery.durable.SignalRecord>)
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    retried<(Begun, Vec<artery.durable.SignalRecord>)>({ => try {
+        Result<(Begun, Vec<artery.durable.SignalRecord>), sql.Error>.Ok(open_once<In>(claim, is_resume)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+fn open_once<In: std.Json>(claim: Claim, is_resume: bool) -> (Begun, Vec<artery.durable.SignalRecord>)
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     let now = now_ms()
     provide { artery.orm.Atomic() } {
         let _ = lock_claimed(claim)?
@@ -353,6 +439,19 @@ fn take_late_signal(mut turn: artery.durable.Turn, run: artery.durable.RunRecord
 /// Commit what one slice did, if the claim is still held. Three queries and the writes:
 /// the run, each new or changed step, each new event and each consumed signal.
 fn commit(claim: Claim, run: artery.durable.RunRecord, mut turn: artery.durable.Turn, stopping: bool) -> Slice
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    // A commit that lost a deadlock is written again: the step has already happened.
+    retried<Slice>({ => try {
+        Result<Slice, sql.Error>.Ok(commit_once(claim, run, mut turn, stopping)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+fn commit_once(claim: Claim, run: artery.durable.RunRecord, mut turn: artery.durable.Turn, stopping: bool) -> Slice
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     let now = now_ms()

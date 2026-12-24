@@ -234,7 +234,7 @@ which includes every test that records events.
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
-| Durable in SQL | `artery.durable.sql` | 34 | 1, 33 refused | 0 | MySQL, a scheduler, renewing a lease during a step |
+| Durable in SQL | `artery.durable.sql` | 41 | 1, 40 refused | 0 | a scheduler, renewing a lease during a step |
 | Controllers and inputs | `artery` | 49 | 48, 1 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
@@ -254,7 +254,7 @@ which includes every test that records events.
 | Login | `artery.login` | 27 | 6, 21 refused | 0 | passkeys, "remember me" choices |
 | Login in SQL | `artery.login.sql` | 8 | 0, 8 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
-| **Total** | **75 modules** | **2,306** | **1,483, 823 refused** | **0** | |
+| **Total** | **75 modules** | **2,313** | **1,483, 830 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

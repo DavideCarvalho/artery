@@ -2,10 +2,12 @@
 # Builds the example, starts one API and two workers, kills one worker in the middle of a
 # step, stops another politely and checks how the orders end.
 # Usage: examples/orders/try.sh   (from the workspace root; needs curl)
+# ORDERS_DATABASE=mysql://... (or mariadb://) runs it on a server instead of a SQLite file.
+# Give it an empty database.
 set -u
 work=$(mktemp -d)
 orders=$work/orders
-export DATABASE=$work/orders.db PACK_MS=2000
+export DATABASE=${ORDERS_DATABASE:-$work/orders.db} PACK_MS=2000
 failed=0
 
 expect() { # name, wanted, got

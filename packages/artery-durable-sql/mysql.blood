@@ -1,0 +1,124 @@
+namespace artery.durable.sql
+
+// What MySQL and MariaDB need that PostgreSQL and SQLite do not.
+
+// The most characters of the three values that are indexed, on MySQL and MariaDB.
+const WORKFLOW_CHARS: u64 = 191
+const SIGNAL_CHARS: u64 = 191
+const KEY_CHARS: u64 = 512
+
+/// Whether MySQL would not keep all of `text`. Counted here, before the database: it cuts
+/// spaces off the end of a value without an error.
+fn too_long(text: str, most: u64) -> bool needs { sql.Db } {
+    if !(sql.Db.dialect() is .Mysql) { return false }
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count > most
+}
+
+/// Refuse to start a run with a value too long. The failure of `start` has no words, so
+/// the event says which value.
+fn check_start(workflow: str, key: str) needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    if too_long(workflow, WORKFLOW_CHARS) { refuse_long("workflow", WORKFLOW_CHARS)? }
+    if too_long(key, KEY_CHARS) { refuse_long("idempotency_key", KEY_CHARS)? }
+}
+
+fn refuse_long(field: str, most: u64) needs { artery.diagnostics.Events } fails { sql.Error } {
+    artery.diagnostics.emit("durable", "value_too_long", .None) { =>
+        [artery.diagnostics.text("field", field), artery.diagnostics.uint("limit", most)]
+    }
+    fail sql.Error.Constraint
+}
+
+/// Run a transaction of the store again when MySQL or MariaDB ended it to break a deadlock,
+/// as `artery.orm.again_when_busy` does, for one that can fail in other ways too: `body`
+/// answers the failures of the database as a value and lets the others through.
+fn retried<T>(body: () -> Result<T, sql.Error> from {} fails E) -> T needs { sql.Db } fails { sql.Error, E } {
+    let mysql = sql.Db.dialect() is .Mysql
+    let tries: u64 = 1
+    loop {
+        match move body()? {
+            .Ok(value) => return move value
+            .Err(problem) => {
+                // The caller's transaction is gone, so no other could begin inside it.
+                if tries > 1 && problem == .Transaction { fail sql.Error.Busy }
+                if !mysql || problem != .Busy || tries == 5 { fail problem }
+                tries += 1
+            }
+        }
+    }
+}
+
+/// The oldest due runs of one workflow, or of any, locked for the transaction, leaving out
+/// `taken`. MySQL locks every row a query reads before it sorts, so the index that already
+/// has the order is named: then only the rows answered are locked.
+fn mysql_due(workflow: Option<str>, now: i64, limit: u64, taken: [str]) -> Vec<DueRow> needs { sql.Db } fails { sql.Error } {
+    let index = match workflow {
+        .Some(_) => sql.frag("durable_runs_workflow_due")
+        .None => sql.frag("durable_runs_due")
+    }
+    let of = match workflow {
+        .Some(name) => sql"workflow = $name AND"
+        .None => sql.frag("")
+    }
+    let but = if taken.is_empty() {
+        sql.frag("")
+    } else {
+        let ids: Vec<str> = []
+        for id in taken { ids.push(id.clone()) }
+        let list = sql.list(ids)
+        sql"AND id NOT IN $list"
+    }
+    sql"SELECT id, workflow, fence, attempts, due_at, ordinal, stalls FROM durable_runs FORCE INDEX ($index) WHERE $of due_at <= $now $but ORDER BY due_at, ordinal LIMIT $limit FOR UPDATE SKIP LOCKED".query_as<DueRow>()?
+}
+
+/// Where a run of the workflow `name` stands in the queue.
+@derive(Copy, sql.Row)
+struct Place {
+    due_at: i64
+    ordinal: i64
+}
+
+@derive(Copy)
+struct Wanted {
+    due_at: i64
+    ordinal: i64
+    name: u64
+}
+
+/// The oldest due runs of several workflows. Locking `limit` runs of each would hold back
+/// runs that are not taken, so they are first looked at without a lock, and each workflow
+/// is then asked for its own share.
+fn mysql_due_of(names: [str], now: i64, limit: u64) -> Vec<DueRow> needs { sql.Db } fails { sql.Error } {
+    let wanted: Vec<Wanted> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        for place in sql"SELECT due_at, ordinal FROM durable_runs FORCE INDEX (durable_runs_workflow_due) WHERE workflow = $name AND due_at <= $now ORDER BY due_at, ordinal LIMIT $limit".query_as<Place>()? {
+            wanted.push(Wanted { due_at: place.due_at, ordinal: place.ordinal, name: i })
+        }
+    }
+    wanted.sort_by { a, b => if a.due_at == b.due_at { a.ordinal.cmp(b.ordinal) } else { a.due_at.cmp(b.due_at) } }
+    let found: Vec<DueRow> = []
+    let taken: Vec<str> = []
+    for i in 0..names.len() {
+        let share: u64 = 0
+        for at in 0..std.num.min<u64>(limit, wanted.len()) {
+            if wanted[at].name == i { share += 1 }
+        }
+        if share > 0 { keep(mut found, mut taken, mysql_due(.Some(names[i].clone()), now, share, taken.view_of())?) }
+    }
+    // Another worker was taking some of those: fill up with what comes after them.
+    for name in names {
+        if found.len() >= limit { break }
+        keep(mut found, mut taken, mysql_due(.Some(name.clone()), now, limit - found.len(), taken.view_of())?)
+    }
+    found.sort_by { a, b => if a.due_at == b.due_at { a.ordinal.cmp(b.ordinal) } else { a.due_at.cmp(b.due_at) } }
+    found
+}
+
+fn keep(mut found: Vec<DueRow>, mut taken: Vec<str>, move rows: Vec<DueRow>) {
+    for row in rows {
+        taken.push(row.id.clone())
+        found.push(DueRow { id: row.id.clone(), workflow: row.workflow.clone(), fence: row.fence, attempts: row.attempts, due_at: row.due_at, ordinal: row.ordinal, stalls: row.stalls })
+    }
+}
