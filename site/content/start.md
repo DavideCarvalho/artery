@@ -42,7 +42,8 @@ and a folder for your pages. E-mails are printed in the terminal until you give 
 
 `artery dev` builds the app again each time you save, and the one from before keeps answering
 until the new one is ready. Its data is in SQLite; `artery new shop --postgres` uses PostgreSQL,
-and `--mysql` MySQL or MariaDB.
+and `--mysql` MySQL or MariaDB. Add `--redis` when several servers will run the app, so that what
+happens on one shows at once on the pages of all.
 
 For pages in React, Vue or Svelte, add `--inertia react` (or `vue`, `svelte`) and run
 `npm install` once. `artery dev` then runs Vite too: a change to a page shows at once, and a
@@ -56,7 +57,7 @@ artery make:job SendWelcome email:str
 ```
 
 The first writes the model, its table, a controller, a test and a list 20 to a page with `?q=` to
-search. In an app with pages it writes the screens too: list, form, and one to read. See
+search (`--full-text` makes it an [index](/docs/modules/orm/#full-text-search)). In an app with pages it writes the screens too: list, form, and one to read. See
 [Command line](/docs/modules/cli/).
 
 ## Change a table
@@ -86,7 +87,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -119,7 +120,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.18.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.19.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -140,7 +141,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.18.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> **What 0.19.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite, PostgreSQL, MySQL or MariaDB. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
@@ -198,21 +199,45 @@ A new app has buttons for [Google and GitHub](/docs/modules/login-oauth/), a sec
 of sessions, and pages to change the e-mail or delete the account. They are off until you put
 their keys in `.env`.
 
+### Let a phone app or a script in
+
+A person makes API tokens on the account page, or with `/auth/tokens`. A route takes them by naming
+what the token must be able to do:
+
+```blood
+let user = artery.login.require_ability(ctx, "notes:write")?
+```
+
+It takes who is signed in too. Routes that ask with `require` never take a token.
+
+## Find by words
+
+`matching` finds rows by the words somebody typed, best first, using an index of the database:
+`acao` finds `ação`, and the last word may be half typed.
+
+```blood
+Post.query().matching(query.q).newest_page(query.page, 20)?
+```
+
+One line of a migration makes the index: `t.full_text(["title", "body"])`. See
+[Full-text search](/docs/modules/orm/#full-text-search).
+
 ## Receive files and answer other sites
 
 A `files` parameter takes uploads, checked for size before your code runs.
 [Media](/docs/modules/media/) keeps them, in a folder or in S3: `Media.attach("users", user.id, "avatar", files.photo)?`.
 [Thumbnails](/docs/modules/media-images/) makes smaller sizes in the background, and the place
 where a photo was taken is removed from it.
- `artery.server.Folder`
-serves a folder. [CORS and CSRF](/docs/modules/web/) says which other sites may read your
+
+Large files go in pieces and [go on where they stopped](/docs/modules/media/#uploads-that-resume)
+after a lost connection, with `tus-js-client` in the page. `artery.server.Folder` serves a folder. [CORS and CSRF](/docs/modules/web/) says which other sites may read your
 answers, and stops them from acting as your visitors.
 
 ## Work after the answer
 
 [Jobs](/docs/modules/queue/) are saved in your database, in the same transaction as your data, and
 run by workers. One that fails is tried again; `kill -9` loses none.
-[Jobs in SQL](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
+@@CRON@@[Jobs in SQL](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
 the dashboard shows what failed, with a button to try again.
 
 ## Tell somebody
