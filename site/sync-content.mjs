@@ -101,7 +101,7 @@ const modules = [
   { id: 'ai-openai', folder: 'artery-ai-openai',       title: 'OpenAI',           group: 'AI',                    ns: 'artery.ai.openai',       blurb: 'OpenAI models, and any server that speaks the same format.' },
   { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'AI',                    ns: 'artery.agent',           blurb: 'The agent loop, with budgets, approvals and guardrails.' },
   { id: 'chat',      folder: 'artery-chat',            title: 'Chat',             group: 'AI',                    ns: 'artery.chat',            blurb: 'The server of useChat: streamed answers, and actions that ask first.' },
-  { id: 'chat-sql',  folder: 'artery-chat-sql',        title: 'Chat in SQL',      group: 'AI',                    ns: 'artery.chat.sql',        blurb: 'Chats that outlive the process, in SQLite, PostgreSQL, MySQL or MariaDB.' },
+  { id: 'chat-sql',  folder: 'artery-chat-sql',        title: 'Chat in SQL',      group: 'AI',                    ns: 'artery.chat.sql',        blurb: 'Chats that outlive the app, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   // Ops
   { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },
 ]
