@@ -493,6 +493,11 @@ the connection and `HttpRequest.turn` set; the answer is an `artery.websocket.To
 `serve_live_many` the path must be in `Realtime.socket_paths`. No topic rule is asked for the
 topics the app joins.
 
+For a client that comes back, the app answers a `Told.resume` instead of a `join`: the server
+sends a `resumed` turn that says where it goes on and whether there is a gap, then the missed
+events. A driven stream does the same from `Last-Event-ID`, so its events should have the
+`Turn.id` as their `id:`.
+
 ## Module layout
 
 Package `artery-server` (implementation in `crew.blood`, `folder.blood`, `gateway.blood`, `live.blood`, `live_many.blood`, `server.blood`, `turns.blood`, `until.blood`; tests in `bytes_tests.blood`, `crew_tests.blood`, `folder_tests.blood`, `live_many_tests.blood`, `live_tests.blood`, `server_tests.blood`).

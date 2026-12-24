@@ -496,3 +496,8 @@ the connection and `HttpRequest.turn` set; the answer is an `artery.websocket.To
 `artery.graphql` uses it for subscriptions. The `Site` asked is the loop's, so under
 `serve_live_many` the path must be in `Realtime.socket_paths`. No topic rule is asked for the
 topics the app joins.
+
+For a client that comes back, the app answers a `Told.resume` instead of a `join`: the server
+sends a `resumed` turn that says where it goes on and whether there is a gap, then the missed
+events. A driven stream does the same from `Last-Event-ID`, so its events should have the
+`Turn.id` as their `id:`.
