@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.16.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.17.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -222,13 +222,13 @@ which includes every test that records events.
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
-| GraphQL | `artery.graphql` | 100 | 90, 10 refused | 0 | interfaces and unions from derives, uploads, the single connection mode of graphql-sse |
+| GraphQL | `artery.graphql` | 105 | 90, 15 refused | 0 | interfaces and unions from derives, uploads, the single connection mode of graphql-sse |
 | Library API | `artery.api` | 18 | 17, 1 refused | 0 | writes, CORS, an OpenAPI page |
 | MCP | `artery.mcp` | 55 | 53, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| Server | `artery.server` | 29 | 3, 26 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
+| Server | `artery.server` | 31 | 5, 26 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
 | ORM | `artery.orm` | 109 | 11, 98 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | MySQL and MariaDB | `artery.mysql` | 23 | 6, 17 refused | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
 | Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
@@ -254,7 +254,7 @@ which includes every test that records events.
 | Login | `artery.login` | 27 | 6, 21 refused | 0 | passkeys, "remember me" choices |
 | Login in SQL | `artery.login.sql` | 8 | 0, 8 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
-| **Total** | **75 modules** | **2,341** | **1,492, 849 refused** | **0** | |
+| **Total** | **75 modules** | **2,348** | **1,494, 854 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
