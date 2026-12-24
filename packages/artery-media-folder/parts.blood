@@ -1,0 +1,159 @@
+namespace artery.media.folder
+
+// Uploads that arrive in pieces. Each one grows in `<root>/.uploads/<id>` and is renamed to its
+// key when the last piece is in. The dot keeps the folder out of `list` and out of addresses.
+//
+// One writer at a time is a lock on that file (`flock`), which the system lets go when a
+// process dies. Several servers on one folder must share it and the lock must hold between
+// them: a local disk, or a network disk that does that.
+
+/// The `Parts` of a folder. Give it the `Config` of `FolderDisk`.
+pub layer FolderParts(config: Config): artery.media.Parts needs { std.sys.Fs, artery.media.UploadRecords } {
+    fn least() -> u64 { 0 }
+    fn append(row: artery.media.UploadRow, step: artery.media.UploadStep, data: Vec<u8>) -> artery.media.Appended
+        fails { artery.media.DiskError }
+    {
+        add_piece(config, row, step, data)?
+    }
+    fn finish(row: artery.media.UploadRow) -> () fails { artery.media.DiskError } { join(config, row)? }
+    fn abort(id: str, key: str) -> () fails { artery.media.DiskError } { drop_data(config, id)? }
+    fn leftovers() -> Vec<artery.media.Leftover> fails { artery.media.DiskError } { started(config)? }
+}
+
+priv const UPLOADS: str = ".uploads"
+
+priv fn data_path(config: Config, id: str) -> str fails { artery.media.DiskError } {
+    if !artery.media.is_name(id) { fail artery.media.DiskError.BadKey }
+    "${config.root}/$UPLOADS/$id"
+}
+
+priv fn io<T>(move result: Result<T, std.sys.IoError>, what: str) -> T fails { artery.media.DiskError } {
+    match move result {
+        .Ok(value) => value
+        .Err(e) => fail unavailable("$what: ${e.kind}")
+    }
+}
+
+/// The open file, locked. `None` when another writer holds it, or there is none to open.
+priv enum Held {
+    Locked { fd: std.os.Fd }
+    Taken
+    Absent
+}
+
+/// With `wait` it waits for the lock, which is only ever held for one write or one rename.
+priv fn hold(path: str, create: bool, wait: bool, mode: u32) -> Held needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let how: std.sys.OpenHow = if create { .ReadWriteCreateNoFollow } else { .ReadWriteNoFollow }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, mode)
+    match move opened {
+        .Ok(fd) => {
+            let locked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, if wait { .Exclusive } else { .ExclusiveNonBlocking })
+            match locked {
+                .Ok(_) => .Locked { fd: move fd }
+                .Err(e) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    if e.kind is .WouldBlock { .Taken } else { fail unavailable("cannot lock a file: ${e.kind}") }
+                }
+            }
+        }
+        .Err(e) => if e.kind is .NotFound { .Absent } else { fail unavailable("cannot open a file: ${e.kind}") }
+    }
+}
+
+priv fn add_piece(config: Config, row: artery.media.UploadRow, step: artery.media.UploadStep, data: Vec<u8>) -> artery.media.Appended
+    needs { std.sys.Fs, artery.media.UploadRecords } fails { artery.media.DiskError }
+{
+    let path = data_path(config, row.id)?
+    if step.at == 0 {
+        io(try std.sys.Fs.make_dir_all(config.root), "cannot make the folder")?
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode("${config.root}/$UPLOADS", 448)
+        if made is .Err(e) && !(e.kind is .Exists) { fail unavailable("cannot make a folder: ${e.kind}") }
+    }
+    // The file keeps its mode when it is renamed: as `put` would have made it.
+    let mode: u32 = if artery.media.is_public_key(row.key) { 420 } else { 384 }
+    match hold(path, step.at == 0, false, mode)? {
+        .Taken => .Busy
+        // Removed, or lost with the disk: what the record says settles which.
+        .Absent => if still_at(row.id, step.at)? { fail artery.media.DiskError.Missing } else { .Moved }
+        .Locked { fd } => {
+            defer { std.sys.Fs.close_quiet(move fd) }
+            write_piece(path, fd, row.id, step, data)?
+        }
+    }
+}
+
+/// Whether the upload is open and has received `at` bytes: the record is what counts.
+priv fn still_at(id: str, at: u64) -> bool needs { artery.media.UploadRecords } fails { artery.media.DiskError } {
+    let found: Result<Option<artery.media.UploadRow>, artery.media.RecordError> = try artery.media.UploadRecords.row(id)
+    let .Ok(row) = move found else { fail unavailable("the database is unavailable") }
+    let .Some(now) = move row else { return false }
+    now.state == .Open && now.received == at
+}
+
+/// Under the lock. The bytes are on the disk before the record says they are: cut short in
+/// between, the record still says `at`, and the next piece overwrites what is past it.
+priv fn write_piece(path: str, fd: std.os.Fd, id: str, step: artery.media.UploadStep, data: Vec<u8>) -> artery.media.Appended
+    needs { std.sys.Fs, artery.media.UploadRecords } fails { artery.media.DiskError }
+{
+    if !still_at(id, step.at)? {
+        // A writer that came late may have made an empty file of an upload that is over.
+        if io(try std.sys.Fs.size(fd), "cannot look at a file")? == 0 {
+            let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+            let _ = gone.is_ok()
+        }
+        return .Moved
+    }
+    if io(try std.sys.Fs.size(fd), "cannot look at a file")? < step.at { fail artery.media.DiskError.Missing }
+    io(try std.sys.Fs.truncate(fd, step.at), "cannot write a file")?
+    let wrote: u64 = io(try std.sys.Fs.write_at(fd, step.at, data.view_of()), "cannot write a file")?
+    if wrote != data.len() { fail unavailable("a short write") }
+    io(try std.sys.Fs.sync(fd, .Stable), "cannot save a file")?
+    let done: Result<bool, artery.media.RecordError> = try artery.media.UploadRecords.commit(id, step)
+    match done {
+        .Ok(true) => .Kept
+        .Ok(false) => .Moved
+        .Err(_) => fail unavailable("the database is unavailable")
+    }
+}
+
+priv fn join(config: Config, row: artery.media.UploadRow) -> () needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let path = data_path(config, row.id)?
+    match hold(path, false, true, 384)? {
+        .Taken => fail unavailable("the upload is being finished")
+        .Absent => there(config, row)?
+        .Locked { fd } => {
+            defer { std.sys.Fs.close_quiet(move fd) }
+            if io(try std.sys.Fs.size(fd), "cannot look at a file")? != row.size { return there(config, row)? }
+            let .Some((folder, name)) = folder_of(config, row.key, true)? else { fail unavailable("no folder") }
+            let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(path, "$folder/$name")
+            // Renamed by another between the open and here.
+            if renamed is .Err(e) && !(e.kind is .NotFound) { fail unavailable("cannot move a file: ${e.kind}") }
+            io(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)), "cannot save a folder")?
+            there(config, row)?
+        }
+    }
+}
+
+priv fn there(config: Config, row: artery.media.UploadRow) -> () needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let found = open_file(config, row.key)?
+    let .Some((_, stat)) = found else { fail artery.media.DiskError.Missing }
+    if stat.len != row.size { fail artery.media.DiskError.Missing }
+}
+
+priv fn drop_data(config: Config, id: str) -> () needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove(data_path(config, id)?)
+    if gone is .Err(e) && !(e.kind is .NotFound) { fail unavailable("cannot delete a file: ${e.kind}") }
+}
+
+priv fn started(config: Config) -> Vec<artery.media.Leftover> needs { std.sys.Fs } fails { artery.media.DiskError } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list("${config.root}/$UPLOADS")
+    let entries: Vec<std.sys.DirEntry> = match move listed {
+        .Ok(entries) => entries
+        .Err(e) => if e.kind is .NotFound { [] } else { fail unavailable("cannot list a folder: ${e.kind}") }
+    }
+    let out: Vec<artery.media.Leftover> = []
+    for entry in entries {
+        if entry.kind == .File && artery.media.is_name(entry.name) { out.push(artery.media.Leftover { id: entry.name.clone(), key: "" }) }
+    }
+    out
+}

@@ -1,0 +1,185 @@
+namespace artery.media.s3
+
+// Uploads that arrive in pieces, as multipart uploads: one part for each piece. S3 takes no
+// part under 5 MiB but the last, so a smaller piece is refused.
+//
+// Part numbers only rise: each try takes a new one from the record. Of two requests writing
+// the same bytes, the part of the one that wins the record is listed at the end, and the
+// bucket drops the other.
+
+/// The `Parts` of a bucket. Give it the `Config` of `S3Disk`, and an HTTP client.
+pub layer S3Parts(config: Config): artery.media.Parts needs { http.Client, std.sys.Clock, artery.media.UploadRecords } {
+    fn least() -> u64 { LEAST_PART }
+    fn append(row: artery.media.UploadRow, step: artery.media.UploadStep, data: Vec<u8>) -> artery.media.Appended
+        fails { artery.media.DiskError }
+    {
+        add_part(config, row, step, data)?
+    }
+    fn finish(row: artery.media.UploadRow) -> () fails { artery.media.DiskError } { join_parts(config, row)? }
+    fn abort(id: str, key: str) -> () fails { artery.media.DiskError } { abort_parts(config, key)? }
+    fn leftovers() -> Vec<artery.media.Leftover> fails { artery.media.DiskError } { unfinished(config)? }
+}
+
+priv const LEAST_PART: u64 = 5_242_880
+
+/// The most parts S3 gives one upload.
+priv const MOST_PARTS: u64 = 10_000
+
+priv fn add_part(c: Config, row: artery.media.UploadRow, step: artery.media.UploadStep, data: Vec<u8>) -> artery.media.Appended
+    needs { http.Client, std.sys.Clock, artery.media.UploadRecords } fails { artery.media.DiskError }
+{
+    checked(row.key)?
+    let numbered: Result<u64, artery.media.RecordError> = try artery.media.UploadRecords.reserve(row.id)
+    let .Ok(number) = move numbered else { fail unavailable("the database is unavailable") }
+    if number > MOST_PARTS { fail unavailable("more pieces than a multipart upload takes: use a larger chunkSize") }
+    let started = step.handle.is_empty()
+    let handle: str = if started { begin_parts(c, row.key)? } else { step.handle.clone() }
+    let query: Vec<(str, str)> = [("partNumber", "$number"), ("uploadId", handle.clone())]
+    let sent = send(c, Call { method: http.Method.Put, key: row.key.clone(), query, body: data.clone() })?
+    // The bucket gave the upload up, as a rule that expires unfinished ones does.
+    if sent.status == 404 && code_of(sent.body.view_of()) == "NoSuchUpload" {
+        // Another request finished it meanwhile: this one only lost.
+        if !still_at(row.id, step.at)? { return .Moved }
+        fail artery.media.DiskError.Missing
+    }
+    if sent.status != 200 || sent.etag.is_empty() { fail refusal(sent) }
+    let commit = artery.media.UploadStep {
+        at: step.at, received: step.received, first_bytes: step.first_bytes.clone(), mime_type: step.mime_type.clone()
+        key: step.key.clone(), handle: handle.clone(), pieces: "${step.pieces}$number ${sent.etag}\n", expires_ms: step.expires_ms
+    }
+    let done: Result<bool, artery.media.RecordError> = try artery.media.UploadRecords.commit(row.id, commit)
+    match done {
+        .Ok(true) => .Kept
+        .Ok(false) => {
+            if started { abort_one(c, row.key, handle) }
+            .Moved
+        }
+        .Err(_) => fail unavailable("the database is unavailable")
+    }
+}
+
+priv fn still_at(id: str, at: u64) -> bool needs { artery.media.UploadRecords } fails { artery.media.DiskError } {
+    let found: Result<Option<artery.media.UploadRow>, artery.media.RecordError> = try artery.media.UploadRecords.row(id)
+    let .Ok(row) = move found else { fail unavailable("the database is unavailable") }
+    let .Some(now) = move row else { return false }
+    now.state == .Open && now.received == at
+}
+
+priv fn begin_parts(c: Config, key: str) -> str needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    let headers: Vec<(str, str)> = [("content-type", artery.media.content_type_of_key(key)), ("content-disposition", artery.media.disposition_of_key(key))]
+    let answer = send(c, Call { method: http.Method.Post, key: key.clone(), query: [("uploads", "")], headers })?
+    if answer.status != 200 { fail refusal(answer) }
+    let .Some((id, _)) = element(text_of(answer.body.view_of()), "UploadId", 0) else { fail unavailable("no upload id") }
+    id.clone()
+}
+
+/// Best effort: what stays is aborted when the upload ends or is swept.
+priv fn abort_one(c: Config, key: str, handle: str) needs { http.Client, std.sys.Clock } {
+    let abort: Result<Answer, artery.media.DiskError> = try send(c, Call { method: http.Method.Delete, key: key.clone(), query: [("uploadId", handle.clone())] })
+    let _ = abort.is_ok()
+}
+
+priv fn holds_object(c: Config, key: str, size: u64) -> bool needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    let .Some(found) = info(c, key)? else { return false }
+    found.size == size
+}
+
+priv fn join_parts(c: Config, row: artery.media.UploadRow) -> () needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    // Put together by an earlier try.
+    if holds_object(c, row.key, row.size)? { return }
+    if row.handle.is_empty() { fail artery.media.DiskError.Missing }
+    let list = std.bytes.Bytes.new()
+    list.push_str("<CompleteMultipartUpload>")
+    for line in row.pieces.split("\n") {
+        if line.is_empty() { continue }
+        let at: u64 = line.find(" ") ?? 0
+        let etag: str = line[at + 1..line.len()].clone()
+        let tag: str = etag.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
+        list.push_str("<Part><PartNumber>${line[0..at].clone()}</PartNumber><ETag>$tag</ETag></Part>")
+    }
+    list.push_str("</CompleteMultipartUpload>")
+    let done: Result<(), artery.media.DiskError> = try complete(c, row.key, row.handle, std.bytes.Bytes.into_vec(move list), row.size)
+    if done is .Err(why) {
+        // Another request may have put it together at the same moment.
+        if holds_object(c, row.key, row.size)? { return }
+        if why is .Unavailable { why: said } && said.contains("NoSuchUpload") { fail artery.media.DiskError.Missing }
+        done?
+    }
+}
+
+priv struct Open {
+    key: str
+    handle: str
+}
+
+/// The unfinished multipart uploads whose key begins with `prefix`, the config's included.
+priv fn open_uploads(c: Config, prefix: str) -> Vec<Open> needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    let out: Vec<Open> = []
+    let key_marker = ""
+    let id_marker = ""
+    for _ in 0..1000 {
+        let query: Vec<(str, str)> = [("uploads", "")]
+        if !prefix.is_empty() { query.push(("prefix", prefix.clone())) }
+        if !key_marker.is_empty() {
+            query.push(("key-marker", key_marker.clone()))
+            query.push(("upload-id-marker", id_marker.clone()))
+        }
+        let answer = send(c, Call { method: http.Method.Get, query, most: 4_194_304 })?
+        if answer.status != 200 { fail refusal(answer) }
+        let text = text_of(answer.body.view_of())
+        if !text.contains("<ListMultipartUploadsResult") { fail unavailable("not a list of uploads") }
+        let at: u64 = 0
+        loop {
+            let .Some((block, end)) = element(text, "Upload", at) else { break }
+            at = end
+            // `element` undid one escaping for the whole block; a key of ours has none.
+            let .Some((key, _)) = element(block, "Key", 0) else { continue }
+            let .Some((handle, _)) = element(block, "UploadId", 0) else { continue }
+            if key.starts_with(prefix) { out.push(Open { key: key.clone(), handle: handle.clone() }) }
+        }
+        let more: str = match element(text, "IsTruncated", 0) {
+            .Some((value, _)) => value.clone()
+            .None => "false"
+        }
+        if more != "true" { return out }
+        let next: str = match element(text, "NextKeyMarker", 0) {
+            .Some((value, _)) => value.clone()
+            .None => ""
+        }
+        let next_id: str = match element(text, "NextUploadIdMarker", 0) {
+            .Some((value, _)) => value.clone()
+            .None => ""
+        }
+        if next.is_empty() || (next == key_marker && next_id == id_marker) { fail unavailable("a list that does not move") }
+        key_marker = next
+        id_marker = next_id
+    }
+    fail unavailable("a list without an end")
+}
+
+priv fn abort_parts(c: Config, key: str) -> () needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    checked(key)?
+    let full = "${c.prefix}$key"
+    for open in open_uploads(c, full)? {
+        if open.key != full { continue }
+        let answer = send(c, Call { method: http.Method.Delete, key: key.clone(), query: [("uploadId", open.handle.clone())] })?
+        if answer.status != 204 && answer.status != 200 && code_of(answer.body.view_of()) != "NoSuchUpload" { fail refusal(answer) }
+    }
+}
+
+/// Only those with the name of an upload: `<id>` or `<id>.<extension>`, 32 hex digits.
+priv fn unfinished(c: Config) -> Vec<artery.media.Leftover> needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    let out: Vec<artery.media.Leftover> = []
+    let seen: Set<str> = Set.new()
+    for open in open_uploads(c, c.prefix)? {
+        let key: str = open.key[c.prefix.len()..open.key.len()].clone()
+        if !artery.media.is_key(key) { continue }
+        let parts = key.split("/")
+        let name: str = parts[parts.len() - 1].clone()
+        let dot: u64 = name.find(".") ?? name.len()
+        if dot != 32 { continue }
+        let id: str = name[0..dot].clone()
+        if seen.insert(id.clone()) { out.push(artery.media.Leftover { id, key }) }
+    }
+    out
+}

@@ -1,0 +1,286 @@
+namespace artery.media.tus
+
+// tus 1.0.0 (https://tus.io/protocols/resumable-upload) over `artery.media.Resumable`: core,
+// creation, creation-with-upload, termination, expiration and checksum. The browser's side is
+// `tus-js-client`.
+
+/// What the browser asks to send, for the app to say where it goes.
+pub struct Asked {
+    /// Who is signed in: what you gave to `answer`.
+    pub person: u64
+    /// `filename` of the metadata, `""` without one.
+    pub name: str
+    /// `filetype` of the metadata, `""` without one.
+    pub content_type: str
+    pub size: u64
+    /// Everything the client put in `metadata`. It is what the browser says: check it.
+    pub metadata: Map<str, str>
+}
+
+pub fn Asked.get(a: Asked, key: str) -> str { a.metadata.get_cloned(key) ?? "" }
+
+/// What the answer to `request` is, or `None` when its path is not `path` or below it. Put it
+/// in your `Site` before the router:
+///
+/// ```
+/// if artery.media.tus.answer("/uploads", request, signed_in, { asked =>
+///     .Some(artery.media.Place { owner_type: "users", owner_id: asked.person, collection: "videos" })
+/// }) is .Some(found) { return found }
+/// ```
+///
+/// `person` is who is signed in, and `None` answers 401: an upload belongs to the one who
+/// started it, and anyone else gets 404. `place` says where a new one goes; `None` refuses it
+/// with 403.
+pub fn answer(path: str, request: artery.http.HttpRequest, person: Option<u64>, place: Asked -> Option<artery.media.Place>)
+    -> Option<artery.http.HttpResponse> needs { artery.media.Resumable }
+{
+    let base: str = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let full: str = request.pathname()
+    let id = ""
+    if full != base {
+        if !full.starts_with("$base/") { return .None }
+        id = full[base.len() + 1..full.len()].clone()
+    }
+    let method: str = request.intended()
+    if method == "POST" {
+        if request.header("x-http-method-override") is .Some(other) { method = upper(other) }
+    }
+    // A plain `OPTIONS` asks what the server can do. A browser's preflight is `artery.web`'s.
+    if method == "OPTIONS" { return .Some(abilities()) }
+    let parts = id.split("/")
+    let media = parts.len() == 2 && parts[1] == "media"
+    // The one route that is not tus: the file of a finished upload, as JSON.
+    if media && method == "GET" {
+        let upload: str = parts[0].clone()
+        let .Some(who) = person else { return .Some(said(401, "sign in first")) }
+        return .Some(file_of(who, upload))
+    }
+    if request.header("tus-resumable") != .Some("1.0.0") {
+        return .Some(said(412, "send Tus-Resumable: 1.0.0").header("tus-version", "1.0.0"))
+    }
+    let .Some(who) = person else { return .Some(said(401, "sign in first")) }
+    if parts.len() > 1 { return .Some(said(404, "no such upload")) }
+    let response = if id.is_empty() {
+        if method == "POST" { created(base, request, who, place) } else { not_allowed("OPTIONS, POST") }
+    } else if method == "HEAD" {
+        looked(who, id)
+    } else if method == "PATCH" {
+        pieced(request, who, id)
+    } else if method == "DELETE" {
+        cancelled(who, id)
+    } else {
+        not_allowed("OPTIONS, HEAD, PATCH, DELETE")
+    }
+    .Some(response)
+}
+
+/// The media id, when `response` is the answer that finished an upload: the moment to queue
+/// the sizes of a picture. It may answer again for the same file, when an answer was lost.
+pub fn finished(response: artery.http.HttpResponse) -> Option<str> {
+    if response.get_status() == 200 { return .None }
+    response.get_header("media-id")
+}
+
+/// The request headers a page of another site sends: give them to `artery.web.Cors.headers`,
+/// with yours.
+pub fn request_headers() -> Vec<str> {
+    ["content-type", "tus-resumable", "upload-length", "upload-offset", "upload-metadata", "upload-checksum", "x-http-method-override", "x-request-id", "x-csrf-token", "authorization"]
+}
+
+/// What that page must be able to read: give it to `artery.web.Cors.expose`.
+pub fn response_headers() -> Vec<str> {
+    ["location", "tus-resumable", "tus-version", "tus-extension", "tus-max-size", "tus-checksum-algorithm", "upload-offset", "upload-length", "upload-metadata", "upload-expires", "media-id"]
+}
+
+priv fn upper(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { out.push_byte(std.text.ascii_upper(text.byte(i))) }
+    out.view_of().to_str() ?? ""
+}
+
+priv fn bare(status: u16) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(status)
+        .header("tus-resumable", "1.0.0")
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+}
+
+priv fn said(status: u16, message: str) -> artery.http.HttpResponse { bare(status).text(message) }
+
+priv fn not_allowed(methods: str) -> artery.http.HttpResponse { said(405, "method not allowed").header("allow", methods) }
+
+priv fn abilities() -> artery.http.HttpResponse needs { artery.media.Resumable } {
+    let limits = artery.media.Resumable.limits()
+    bare(204)
+        .header("tus-version", "1.0.0")
+        .header("tus-extension", "creation,creation-with-upload,termination,expiration,checksum")
+        .header("tus-checksum-algorithm", "sha1,sha256")
+        .header("tus-max-size", "${limits.max_size}")
+}
+
+priv fn refusal(why: artery.media.UploadError) -> artery.http.HttpResponse {
+    match why {
+        .Missing => said(404, "no such upload")
+        .Expired => said(410, "this upload is over; start again")
+        .Offset { at } => said(409, "the upload is at $at")
+        .Busy => said(423, "another request is writing this upload")
+        .TooLarge => said(413, "the file is too large")
+        .TooSmall { least } => said(400, "send at least $least bytes in each request but the last: set chunkSize")
+        .Refused { why: reason } => said(422, reason)
+        .TooMany => said(429, "too many unfinished uploads")
+        .Unavailable => said(500, "something broke")
+    }
+}
+
+priv fn number(request: artery.http.HttpRequest, name: str) -> Option<u64> {
+    let .Some(text) = request.header(name) else { return .None }
+    if text.is_empty() || text.len() > 18 { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    .Some(std.num.parse_u64(text) ?? 0)
+}
+
+/// `filename d29y,is_confidential`: keys, each with its value in base64 or without one.
+/// `None` when it is not that.
+priv fn metadata_of(text: str) -> Option<Map<str, str>> {
+    let out: Map<str, str> = Map.new()
+    if text.is_empty() { return .Some(out) }
+    if text.len() > 4096 { return .None }
+    for pair in text.split(",") {
+        let words = pair.trim().split(" ")
+        if words.len() > 2 { return .None }
+        let key: str = words[0].clone()
+        if key.is_empty() || out.contains(key) { return .None }
+        let value = ""
+        if words.len() == 2 {
+            let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(words[1]).view_of(), .Standard)
+            let .Ok(bytes) = move decoded else { return .None }
+            let .Some(found) = text_in(bytes.view_of()) else { return .None }
+            value = found
+        }
+        out.insert(key, value)
+    }
+    .Some(out)
+}
+
+priv fn text_in(bytes: [u8]) -> Option<str> {
+    try { std.bytes.to_str(bytes)? }
+}
+
+priv fn expiry(move response: artery.http.HttpResponse, progress: artery.media.Progress) -> artery.http.HttpResponse {
+    let out = response.header("upload-offset", "${progress.received}")
+    if progress.done { return out.header("media-id", progress.id) }
+    out.header("upload-expires", artery.http.http_date(progress.expires_ms / 1000))
+}
+
+/// Whether the body is what `Upload-Checksum` says: `sha1 <base64>`. `None` when the header
+/// cannot be read; an absent one passes.
+priv fn intact(request: artery.http.HttpRequest, body: Vec<u8>) -> Option<bool> {
+    let .Some(header) = request.header("upload-checksum") else { return .Some(true) }
+    let words = header.trim().split(" ")
+    if words.len() != 2 { return .None }
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(words[1]).view_of(), .Standard)
+    let .Ok(sum) = move decoded else { return .None }
+    let kind: str = words[0].clone()
+    let real = std.bytes.Bytes.new()
+    if kind == "sha1" {
+        let hash = std.crypto.sha1(body.view_of())
+        for i in 0..20 { real.push_byte(hash[i]) }
+    } else if kind == "sha256" {
+        let hash = std.crypto.sha256(body.view_of())
+        for i in 0..32 { real.push_byte(hash[i]) }
+    } else {
+        return .None
+    }
+    let expected = std.bytes.Bytes.into_vec(move real)
+    .Some(sum == expected)
+}
+
+priv fn piece_type(request: artery.http.HttpRequest) -> bool {
+    request.content_type() == .Some("application/offset+octet-stream")
+}
+
+priv fn created(base: str, request: artery.http.HttpRequest, person: u64, place: Asked -> Option<artery.media.Place>) -> artery.http.HttpResponse
+    needs { artery.media.Resumable }
+{
+    if request.header("upload-defer-length").is_some() { return said(400, "the length must be said at once") }
+    let .Some(size) = number(request, "upload-length") else { return said(400, "Upload-Length is needed") }
+    let sent: str = request.header("upload-metadata") ?? ""
+    let .Some(metadata) = metadata_of(sent) else { return said(400, "Upload-Metadata cannot be read") }
+    let asked = Asked {
+        person, name: metadata.get_cloned("filename") ?? "", content_type: metadata.get_cloned("filetype") ?? "", size, metadata
+    }
+    let .Some(there) = place(asked) else { return said(403, "not allowed") }
+    let first = request.body_bytes()
+    if !first.is_empty() && !piece_type(request) { return said(415, "send application/offset+octet-stream") }
+    match intact(request, first) {
+        .Some(true) => {}
+        .Some(false) => return said(460, "the checksum does not match")
+        .None => return said(400, "Upload-Checksum cannot be read")
+    }
+    let least = artery.media.Resumable.limits().least_piece
+    if !first.is_empty() && first.len() < least && first.len() < size {
+        return refusal(.TooSmall { least })
+    }
+    let made: Result<artery.media.Progress, artery.media.UploadError> = try artery.media.Resumable.create(person, there, asked.name, asked.content_type, size, sent)
+    let progress: artery.media.Progress = match move made {
+        .Ok(progress) => progress
+        .Err(why) => return refusal(why)
+    }
+    let location = "$base/${progress.id}"
+    if first.is_empty() { return expiry(bare(201).header("location", location), progress) }
+    let kept: Result<artery.media.Progress, artery.media.UploadError> = try artery.media.Resumable.append(person, progress.id, 0, first)
+    match move kept {
+        .Ok(now) => expiry(bare(201).header("location", location), now)
+        // The upload is there and empty: the client goes on from 0, unless the file was refused.
+        .Err(why) => match why {
+            .Refused { .. } | .TooLarge => refusal(why)
+            _ => expiry(bare(201).header("location", location), progress)
+        }
+    }
+}
+
+priv fn looked(person: u64, id: str) -> artery.http.HttpResponse needs { artery.media.Resumable } {
+    let found: Result<artery.media.Progress, artery.media.UploadError> = try artery.media.Resumable.progress(person, id)
+    let progress: artery.media.Progress = match move found {
+        .Ok(progress) => progress
+        .Err(why) => return refusal(why)
+    }
+    // 204 says this request made the file: see `finished`.
+    let out = expiry(bare(if progress.finished { 204 } else { 200 }), progress).header("upload-length", "${progress.size}")
+    if progress.metadata.is_empty() { return out }
+    out.header("upload-metadata", progress.metadata)
+}
+
+priv fn pieced(request: artery.http.HttpRequest, person: u64, id: str) -> artery.http.HttpResponse needs { artery.media.Resumable } {
+    if !piece_type(request) { return said(415, "send application/offset+octet-stream") }
+    let .Some(at) = number(request, "upload-offset") else { return said(400, "Upload-Offset is needed") }
+    let body = request.body_bytes()
+    match intact(request, body) {
+        .Some(true) => {}
+        .Some(false) => return said(460, "the checksum does not match")
+        .None => return said(400, "Upload-Checksum cannot be read")
+    }
+    let kept: Result<artery.media.Progress, artery.media.UploadError> = try artery.media.Resumable.append(person, id, at, body)
+    match move kept {
+        .Ok(progress) => expiry(bare(204), progress)
+        .Err(why) => refusal(why)
+    }
+}
+
+priv fn cancelled(person: u64, id: str) -> artery.http.HttpResponse needs { artery.media.Resumable } {
+    let done: Result<(), artery.media.UploadError> = try artery.media.Resumable.cancel(person, id)
+    match done {
+        .Ok(_) => bare(204)
+        .Err(why) => refusal(why)
+    }
+}
+
+priv fn file_of(person: u64, id: str) -> artery.http.HttpResponse needs { artery.media.Resumable } {
+    let found: Result<artery.media.Stored, artery.media.UploadError> = try artery.media.Resumable.file(person, id)
+    match move found {
+        .Ok(file) => bare(200).json(file)
+        .Err(why) => refusal(why)
+    }
+}

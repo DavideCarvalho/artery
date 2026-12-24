@@ -20,6 +20,21 @@ else. It answers one `Range`, and sends `nosniff`, `Content-Disposition` and a `
 
 In the dependency list: `Dep { name: "artery.media.folder", caps: [.Clock, .Fs] }`.
 
+## Uploads that resume
+
+`artery.media.folder.FolderParts(folder)` beside `FolderDisk` takes a file in pieces
+([how](../artery-media#uploads-that-resume)). Each upload grows in `<root>/.uploads/<id>`, is
+flushed before its offset is told, and is renamed to its key when the last piece is in. `.uploads`
+is never served and `list` does not see it.
+
+One writer at a time holds a lock (`flock`) on the file; the system lets it go when a process
+dies, so `kill -9` leaves nothing locked. What counts is the offset in the database: what a
+crash left past it is cut off by the next piece.
+
+**Several servers may share the folder and the database.** The folder must then be one that
+keeps `flock` between them: one machine's disk, or a network disk that does. Not tried on a
+network disk.
+
 ## Safety
 
 - Keys come from the library and are still checked: no `..`, no dot files, no odd bytes.
@@ -32,8 +47,8 @@ In the dependency list: `Dep { name: "artery.media.folder", caps: [.Clock, .Fs] 
 
 ## Limits
 
-One server: machines do not share a folder unless you mount one. A file is read whole into
-memory for each request. Uploads straight from the browser do not exist here. `sweep` walks the
+Machines do not share a folder unless you mount one. A file is read whole into memory for each
+request that downloads it, however large (a `Range` reads only the range, and a `<video>` or `<audio>` gets 8 MiB at a time). Uploads straight from the browser do not exist here. `sweep` walks the
 whole tree each time.
 
 **Back the folder up together with the database.**

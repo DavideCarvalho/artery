@@ -1,0 +1,621 @@
+namespace artery.media
+
+// Files sent a piece at a time, which go on where they stopped. The protocol a browser speaks
+// is `artery.media.tus`; this is what it does.
+//
+// Every operation takes the person who asks. Another person's upload is as if there was none.
+
+/// Where a finished upload goes. The app decides it when the upload is created, from who is
+/// signed in: never from what the browser says without checking it.
+pub struct Place {
+    pub owner_type: str
+    pub owner_id: u64
+    pub collection: str
+}
+
+@derive(Copy)
+pub struct UploadSettings {
+    /// How long an upload is kept after its last piece.
+    pub expires_seconds: u64 = 86_400
+    /// Unfinished uploads one person may have at once.
+    pub max_open: u64 = 100
+    /// A picture whose metadata is removed is read into memory, so a larger one is refused.
+    pub max_cleaned_bytes: u64 = 67_108_864
+}
+
+/// How far an upload is.
+pub struct Progress {
+    /// The upload's id, which is also the id of the file it becomes.
+    pub id: str
+    pub size: u64
+    /// Bytes that are kept.
+    pub received: u64
+    /// What the browser said about the file, as it said it.
+    pub metadata: str
+    pub expires_ms: u64
+    /// The file is there: `Media.find(id)`.
+    pub done: bool
+    /// This call made the file.
+    pub finished: bool = false
+}
+
+@derive(Eq, Show)
+pub enum UploadError {
+    /// No such upload, or it is another person's.
+    Missing
+    Expired
+    /// The piece does not begin where the upload is, which is `at`.
+    Offset { at: u64 }
+    /// Another request is writing this upload.
+    Busy
+    TooLarge
+    /// This disk takes pieces of at least `least` bytes, but for the last.
+    TooSmall { least: u64 }
+    Refused { why: str }
+    /// The person has too many unfinished uploads.
+    TooMany
+    Unavailable
+}
+
+/// The largest file any collection takes, and the smallest piece the disk does.
+@derive(Copy)
+pub struct UploadLimits {
+    pub max_size: u64
+    pub least_piece: u64
+}
+
+@derive(Copy)
+pub struct UploadSweep {
+    /// Also remove data that has no record. Only say so when the disk and the database belong
+    /// together: against another database it removes uploads under way. On a bucket it also
+    /// gives up every unfinished multipart upload below the prefix that has no record.
+    pub delete_unrecorded: bool = false
+}
+
+@derive(std.Json, Show)
+pub struct SweptUploads {
+    /// Uploads nobody finished in time, removed.
+    pub abandoned: u64
+    /// Records of finished uploads that are no longer needed, removed. The files stay.
+    pub forgotten: u64
+    /// Data without a record. Removed only with `delete_unrecorded`.
+    pub unrecorded: Vec<str>
+    /// What could not be done this time. Run it again.
+    pub failed: u64
+}
+
+pub service Resumable {
+    fn limits() -> UploadLimits
+    /// Ask for room. Nothing of the file is kept yet.
+    fn create(person: u64, place: Place, name: str, content_type: str, size: u64, metadata: str) -> Progress fails { UploadError }
+    fn progress(person: u64, id: str) -> Progress fails { UploadError }
+    /// Keep a piece that begins at `at`. The last one makes the file.
+    fn append(person: u64, id: str, at: u64, data: Vec<u8>) -> Progress fails { UploadError }
+    fn cancel(person: u64, id: str) -> () fails { UploadError }
+    /// The file of a finished upload.
+    fn file(person: u64, id: str) -> Stored fails { UploadError }
+    /// Give up every unfinished upload going to an owner. Call it beside `Media.delete_owner`.
+    fn cancel_owner(owner_type: str, owner_id: u64) -> u64 fails { UploadError }
+    fn sweep_uploads(options: UploadSweep) -> SweptUploads fails { UploadError }
+}
+
+// ---- what is written down ----
+
+@derive(Copy, Eq, Show)
+pub enum UploadState {
+    Open
+    Done
+    Cancelled
+}
+
+pub struct UploadRow {
+    pub id: str
+    pub holder: u64
+    pub owner_type: str
+    pub owner_id: u64
+    pub collection: str
+    pub name: str
+    pub mime_type: str
+    pub size: u64
+    pub received: u64
+    /// The first bytes of the file in hex, to see what it really is.
+    pub first_bytes: str
+    /// Where the pieces become one object.
+    pub key: str
+    /// What the disk calls the upload: the `UploadId` of S3, `""` for a folder.
+    pub handle: str
+    /// The pieces the disk wants named at the end: `number etag` lines on S3.
+    pub pieces: str
+    pub state: UploadState
+    pub metadata: str
+    pub created_ms: u64
+    pub expires_ms: u64
+}
+
+pub fn UploadRow.copy_of(r: UploadRow) -> UploadRow {
+    UploadRow {
+        id: r.id.clone(), holder: r.holder, owner_type: r.owner_type.clone(), owner_id: r.owner_id
+        collection: r.collection.clone(), name: r.name.clone(), mime_type: r.mime_type.clone(), size: r.size
+        received: r.received, first_bytes: r.first_bytes.clone(), key: r.key.clone(), handle: r.handle.clone()
+        pieces: r.pieces.clone(), state: r.state, metadata: r.metadata.clone(), created_ms: r.created_ms
+        expires_ms: r.expires_ms
+    }
+}
+
+/// What one kept piece changes. `UploadRecords.commit` writes it only while the upload is
+/// open and has received `at` bytes.
+pub struct UploadStep {
+    pub at: u64
+    pub received: u64
+    pub first_bytes: str
+    pub mime_type: str
+    pub key: str
+    pub handle: str
+    pub pieces: str
+    pub expires_ms: u64
+}
+
+/// The records of uploads. `artery.media.sql.SqlUploads` keeps them in a database.
+///
+/// As with `MediaRecords`: a record is written before any byte of its upload, and removed
+/// after the last.
+pub service UploadRecords {
+    fn add(row: UploadRow) -> () fails { RecordError }
+    fn row(id: str) -> Option<UploadRow> fails { RecordError }
+    fn commit(id: str, step: UploadStep) -> bool fails { RecordError }
+    /// A number no other call for this upload was given, higher than those before.
+    fn reserve(id: str) -> u64 fails { RecordError }
+    /// Move from `from` to `to`, only if it is still in `from`.
+    fn mark(id: str, from: UploadState, to: UploadState) -> bool fails { RecordError }
+    fn remove(id: str) -> () fails { RecordError }
+    /// Open uploads of a person that have not expired.
+    fn open_count(holder: u64, now_ms: u64) -> u64 fails { RecordError }
+    fn owned(owner_type: str, owner_id: u64) -> Vec<UploadRow> fails { RecordError }
+    /// Rows with an id after `after`, in order of id.
+    fn page(after: str, limit: u64) -> Vec<UploadRow> fails { RecordError }
+}
+
+// ---- where the pieces are kept ----
+
+@derive(Copy)
+pub enum Appended {
+    Kept
+    /// The upload is no longer at `step.at`.
+    Moved
+    /// Another request is writing it.
+    Busy
+}
+
+pub struct Leftover {
+    pub id: str
+    pub key: str
+}
+
+/// A disk that takes a file in pieces: `artery.media.folder.FolderParts`,
+/// `artery.media.s3.S3Parts`. Beside `Disk`, not part of it.
+pub service Parts {
+    /// The least bytes of a piece that is not the last.
+    fn least() -> u64
+    /// Keep the bytes from `step.at` and `UploadRecords.commit` the step, as one thing: of
+    /// two requests at once one wins, and the bytes are never mixed.
+    fn append(row: UploadRow, step: UploadStep, data: Vec<u8>) -> Appended fails { DiskError }
+    /// Make the pieces the object at `row.key`. Doing it again succeeds. `Missing` when there
+    /// are neither pieces nor object.
+    fn finish(row: UploadRow) -> () fails { DiskError }
+    /// Drop the pieces of an upload, never a finished object. What is not there is fine.
+    fn abort(id: str, key: str) -> () fails { DiskError }
+    /// Every upload that has data, finished or not.
+    fn leftovers() -> Vec<Leftover> fails { DiskError }
+}
+
+// ---- the work ----
+
+/// `Resumable` over `Parts`, `UploadRecords` and what `Media` uses. Give it the same
+/// `MediaSettings` as `MediaLive`.
+pub layer ResumableLive(settings: MediaSettings, uploads: UploadSettings): Resumable
+    needs { Parts, UploadRecords, Disk, MediaRecords, artery.diagnostics.Events }
+{
+    fn limits() -> UploadLimits {
+        let most: u64 = 0
+        for rule in settings.collections { most = std.num.max<u64>(most, size_limit(rule)) }
+        UploadLimits { max_size: most, least_piece: Parts.least() }
+    }
+    fn create(person: u64, place: Place, name: str, content_type: str, size: u64, metadata: str) -> Progress fails { UploadError } {
+        begin(settings, uploads, person, place, name, content_type, size, metadata)?
+    }
+    fn progress(person: u64, id: str) -> Progress fails { UploadError } { look_up(settings, person, id)? }
+    fn append(person: u64, id: str, at: u64, data: Vec<u8>) -> Progress fails { UploadError } {
+        keep_piece(settings, uploads, person, id, at, data)?
+    }
+    fn cancel(person: u64, id: str) -> () fails { UploadError } { give_up(person, id)? }
+    fn file(person: u64, id: str) -> Stored fails { UploadError } { finished_file(settings, person, id)? }
+    fn cancel_owner(owner_type: str, owner_id: u64) -> u64 fails { UploadError } { give_up_owner(owner_type, owner_id)? }
+    fn sweep_uploads(options: UploadSweep) -> SweptUploads fails { UploadError } { sweep_them(options)? }
+}
+
+priv fn upload_broke(why: str) -> UploadError needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("media", "failed", .None) { => [artery.diagnostics.text("reason", why)] }
+    .Unavailable
+}
+
+priv fn kept<T>(move result: Result<T, RecordError>) -> T needs { artery.diagnostics.Events } fails { UploadError } {
+    match move result {
+        .Ok(value) => value
+        .Err(_) => fail upload_broke("the database is unavailable")
+    }
+}
+
+priv fn written<T>(move result: Result<T, DiskError>) -> T needs { artery.diagnostics.Events } fails { UploadError } {
+    match move result {
+        .Ok(value) => value
+        .Err(error) => match error {
+            .Unavailable { why } => fail upload_broke(why)
+            .Missing => fail upload_broke("the data of an upload is gone")
+            .BadKey => fail upload_broke("disk refused a key")
+            .TooLarge => fail upload_broke("an object is larger than its record")
+            .Unsupported => fail upload_broke("the disk cannot do this")
+        }
+    }
+}
+
+priv fn turned_away(row_owner: str, collection: str, size: u64, why: Refused) -> UploadError needs { artery.diagnostics.Events } {
+    rejected(row_owner, collection, size, why)
+    if why == .TooLarge { .TooLarge } else { .Refused { why: why.message() } }
+}
+
+priv fn rule_named(settings: MediaSettings, collection: str) -> MediaCollection fails { UploadError } {
+    for rule in settings.collections {
+        if rule.name == collection && is_name(collection) { return rule.clone() }
+    }
+    fail UploadError.Refused { why: "there is no such collection" }
+}
+
+priv fn cleans(rule: MediaCollection, mime: str) -> bool { !rule.keep_metadata && is_picture(mime) }
+
+/// Where the pieces become one object. A picture to be cleaned is put together where nothing
+/// is served from.
+priv fn assembly_key(rule: MediaCollection, owner_type: str, owner_id: u64, id: str, mime: str) -> str {
+    if cleans(rule, mime) { "private/incoming/$id" } else { object_key(rule.public, owner_type, owner_id, rule.name, id, mime) }
+}
+
+priv fn progress_of(row: UploadRow) -> Progress {
+    Progress {
+        id: row.id.clone(), size: row.size, received: row.received, metadata: row.metadata.clone()
+        expires_ms: row.expires_ms, done: row.state == .Done
+    }
+}
+
+priv fn begin(settings: MediaSettings, uploads: UploadSettings, person: u64, place: Place, name: str, content_type: str, size: u64, metadata: str) -> Progress
+    needs { UploadRecords, MediaRecords, artery.diagnostics.Events } fails { UploadError }
+{
+    if !is_name(place.owner_type) || place.owner_type == "incoming" { fail upload_broke("not an owner type: ${place.owner_type}") }
+    let rule = rule_named(settings, place.collection)?
+    if size == 0 { fail turned_away(place.owner_type, place.collection, size, .Empty) }
+    if size > size_limit(rule) { fail turned_away(place.owner_type, place.collection, size, .TooLarge) }
+    let claimed: str = if content_type.is_empty() { "application/octet-stream" } else { content_type.clone() }
+    let declared: str = match resolve_declared_mime(claimed, name, rule.accepts_mime_types) {
+        .Some(m) => ascii_type(m)
+        .None => fail turned_away(place.owner_type, place.collection, size, .Type)
+    }
+    if !rule.accepts_mime_types.is_empty() && !mime_allowed(rule.accepts_mime_types, declared) {
+        fail turned_away(place.owner_type, place.collection, size, .Type)
+    }
+    if cleans(rule, declared) && size > uploads.max_cleaned_bytes {
+        fail turned_away(place.owner_type, place.collection, size, .TooLarge)
+    }
+    let now = MediaRecords.now_ms()
+    if kept(try UploadRecords.open_count(person, now))? >= uploads.max_open { fail UploadError.TooMany }
+    let id = kept(try MediaRecords.new_id())?
+    let row = UploadRow {
+        id: id.clone(), holder: person, owner_type: place.owner_type.clone(), owner_id: place.owner_id
+        collection: place.collection.clone(), name: artery.http.safe_file_name(name), mime_type: declared.clone(), size
+        received: 0, first_bytes: "", key: assembly_key(rule, place.owner_type, place.owner_id, id, declared)
+        handle: "", pieces: "", state: .Open, metadata: metadata.clone(), created_ms: now
+        expires_ms: now + uploads.expires_seconds * 1000
+    }
+    let out = progress_of(row)
+    kept(try UploadRecords.add(row))?
+    out
+}
+
+/// The upload, when it is this person's and has not expired.
+priv fn held_by(person: u64, id: str) -> UploadRow needs { UploadRecords, MediaRecords, artery.diagnostics.Events } fails { UploadError } {
+    if id.len() != 32 { fail UploadError.Missing }
+    let .Some(row) = kept(try UploadRecords.row(id))? else { fail UploadError.Missing }
+    if row.holder != person || row.state == .Cancelled { fail UploadError.Missing }
+    if row.expires_ms <= MediaRecords.now_ms() { fail UploadError.Expired }
+    row
+}
+
+priv fn look_up(settings: MediaSettings, person: u64, id: str) -> Progress
+    needs { Parts, UploadRecords, Disk, MediaRecords, artery.diagnostics.Events } fails { UploadError }
+{
+    let row = held_by(person, id)?
+    let out = progress_of(row)
+    // Every byte arrived, and what comes after was cut short: do it now.
+    if row.state == .Open && row.received == row.size {
+        make_file(settings, row)?
+        out.done = true
+        out.finished = true
+    }
+    out
+}
+
+priv fn hex_of(data: [u8]) -> str { std.enc.hex_str(data) }
+
+priv fn bytes_of_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 {
+        out.push((nibble(text.byte(i * 2)) << 4) | nibble(text.byte(i * 2 + 1)))
+    }
+    out
+}
+
+priv fn nibble(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else { c - 'a' + 10 } }
+
+priv fn keep_piece(settings: MediaSettings, uploads: UploadSettings, person: u64, id: str, at: u64, data: Vec<u8>) -> Progress
+    needs { Parts, UploadRecords, Disk, MediaRecords, artery.diagnostics.Events } fails { UploadError }
+{
+    let row = held_by(person, id)?
+    if at != row.received { fail UploadError.Offset { at: row.received } }
+    let count = data.len()
+    if count > row.size - row.received { fail UploadError.TooLarge }
+    if row.state == .Done || count == 0 {
+        let out = progress_of(row)
+        if row.received == row.size {
+            if row.state == .Open { make_file(settings, row)? }
+            out.done = true
+            out.finished = true
+        }
+        return out
+    }
+    let received = at + count
+    let least = Parts.least()
+    if received < row.size && count < least { fail UploadError.TooSmall { least } }
+    let rule = rule_named(settings, row.collection)?
+    let first: str = row.first_bytes.clone()
+    let mime: str = row.mime_type.clone()
+    let key: str = row.key.clone()
+    // The first bytes say what the file is: looked at as soon as there are enough of them.
+    if at < SIGNATURE_HEAD_BYTES {
+        let more = std.num.min<u64>(count, SIGNATURE_HEAD_BYTES - at)
+        std.text.push(mut first, hex_of(data.view_of()[0..more]))
+        if received >= std.num.min<u64>(SIGNATURE_HEAD_BYTES, row.size) {
+            let head = bytes_of_hex(first)
+            let checked: Result<str, Refused> = try check_file(rule, row.name, row.mime_type, row.size, head.view_of())
+            let refusal: Option<Refused> = match checked {
+                .Ok(found) => if cleans(rule, found) && row.size > uploads.max_cleaned_bytes {
+                    .Some(Refused.TooLarge)
+                } else {
+                    // Once a bucket was told the key, the type it was told stays.
+                    if row.handle.is_empty() && found != mime {
+                        mime = found.clone()
+                        key = assembly_key(rule, row.owner_type, row.owner_id, row.id, mime)
+                    }
+                    Option<Refused>.None
+                }
+                .Err(why) => .Some(why)
+            }
+            if refusal is .Some(why) {
+                forget(row)
+                fail turned_away(row.owner_type, row.collection, row.size, why)
+            }
+        }
+    }
+    let expires = MediaRecords.now_ms() + uploads.expires_seconds * 1000
+    let step = UploadStep {
+        at, received, first_bytes: first.clone(), mime_type: mime.clone(), key: key.clone()
+        handle: row.handle.clone(), pieces: row.pieces.clone(), expires_ms: expires
+    }
+    let before = UploadRow { key: key.clone(), mime_type: mime.clone(), ..row.copy_of() }
+    match written(try Parts.append(before, step, data))? {
+        .Kept => {}
+        .Busy => fail UploadError.Busy
+        .Moved => {
+            let now = held_by(person, id)?
+            fail UploadError.Offset { at: now.received }
+        }
+    }
+    let after = held_by(person, id)?
+    let out = progress_of(after)
+    if after.state == .Open && after.received == after.size {
+        make_file(settings, after)?
+        out.done = true
+        out.finished = true
+    }
+    out
+}
+
+/// The pieces become a file, with the checks of `attach`. Safe to do again after a crash, and
+/// twice at once: the media row has the upload's id, so there is one file whatever happens.
+priv fn make_file(settings: MediaSettings, row: UploadRow) -> ()
+    needs { Parts, UploadRecords, Disk, MediaRecords, artery.diagnostics.Events } fails { UploadError }
+{
+    let rule = rule_named(settings, row.collection)?
+    let clean = cleans(rule, row.mime_type)
+    let before = kept(try MediaRecords.row(row.id))?
+    if before is .Some(found) {
+        if found.state == .Ready { return settled(row)? }
+        if found.state == .Cancelled || found.state == .Deleting {
+            forget(row)
+            fail UploadError.Missing
+        }
+    }
+    // The first bytes of a small file were looked at when the last piece came, and again here:
+    // the collection may have changed since.
+    let head = bytes_of_hex(row.first_bytes)
+    let checked: Result<str, Refused> = try check_file(rule, row.name, row.mime_type, row.size, head.view_of())
+    if checked is .Err(why) {
+        forget(row)
+        fail turned_away(row.owner_type, row.collection, row.size, why)
+    }
+    let final_key: str = object_key(rule.public, row.owner_type, row.owner_id, row.collection, row.id, row.mime_type)
+    let media = MediaRow {
+        id: row.id.clone(), owner_type: row.owner_type.clone(), owner_id: row.owner_id, collection: row.collection.clone()
+        name: row.name.clone(), mime_type: row.mime_type.clone(), size: row.size, public: rule.public, single: rule.single
+        key: if clean { final_key.clone() } else { row.key.clone() }
+        staging: if clean { row.key.clone() } else { "" }
+        state: .Pending, created_ms: MediaRecords.now_ms(), hold_ms: 0
+    }
+    if before.is_none() {
+        let added: Result<(), RecordError> = try MediaRecords.add(media.copy_of())
+        // Another request making the same file added it first.
+        if added.is_err() && kept(try MediaRecords.row(row.id))?.is_none() { fail upload_broke("the database is unavailable") }
+    }
+    let joined: Result<(), DiskError> = try Parts.finish(row)
+    if joined is .Err(why) {
+        if is_ready(row.id)? { return settled(row)? }
+        if why == .Missing {
+            discard(media)
+            forget(row)
+            fail UploadError.Expired
+        }
+        written(move joined)?
+    }
+    if clean {
+        let got: Result<Vec<u8>, DiskError> = try Disk.get(row.key, row.size)
+        if got is .Err(_) {
+            if is_ready(row.id)? { return settled(row)? }
+        }
+        let data = written(move got)?
+        let looked: Result<str, Refused> = try check_file(rule, row.name, row.mime_type, data.len(), data.view_of()[0..std.num.min<u64>(data.len(), SIGNATURE_HEAD_BYTES)])
+        let damage: Option<Refused> = match looked {
+            .Ok(_) => if data.len() != row.size { .Some(Refused.Content) }
+                else if strip_metadata(row.mime_type, mut data) == .Damaged { .Some(Refused.Damaged) }
+                else { Option<Refused>.None }
+            .Err(why) => .Some(why)
+        }
+        if damage is .Some(why) {
+            discard(media)
+            forget(row)
+            fail turned_away(row.owner_type, row.collection, row.size, why)
+        }
+        written(try Disk.put(media.key, data, content_type_of_key(media.key)))?
+    }
+    for _ in 0..100 {
+        match kept(try MediaRecords.activate(row.id))? {
+            .Done { replaced } => {
+                artery.diagnostics.emit("media", "attached", .None) { => row_fields(media) }
+                for old in replaced { drop_with_sizes(settings, old) }
+                if clean {
+                    let gone: Result<(), DiskError> = try Disk.delete(media.staging)
+                    let _ = gone.is_ok()
+                }
+                return settled(row)?
+            }
+            .Gone => {
+                if is_ready(row.id)? { return settled(row)? }
+                // Its owner was deleted while it was being made.
+                discard(media)
+                forget(row)
+                fail UploadError.Missing
+            }
+            .Busy => {}
+        }
+    }
+    fail UploadError.Busy
+}
+
+priv fn is_ready(id: str) -> bool needs { MediaRecords, artery.diagnostics.Events } fails { UploadError } {
+    let .Some(found) = kept(try MediaRecords.row(id))? else { return false }
+    found.state == .Ready
+}
+
+priv fn settled(row: UploadRow) -> () needs { Parts, UploadRecords, artery.diagnostics.Events } fails { UploadError } {
+    let _ = kept(try UploadRecords.mark(row.id, .Open, .Done))?
+    // What a lost request may have started beside this one.
+    let gone: Result<(), DiskError> = try Parts.abort(row.id, row.key)
+    let _ = gone.is_ok()
+}
+
+/// The pieces, then the record. What fails is left to `sweep_uploads`.
+priv fn forget(row: UploadRow) needs { Parts, UploadRecords } {
+    let marked: Result<bool, RecordError> = try UploadRecords.mark(row.id, .Open, .Cancelled)
+    let _ = marked.is_ok()
+    let gone: Result<(), DiskError> = try Parts.abort(row.id, row.key)
+    if gone.is_err() { return }
+    let removed: Result<(), RecordError> = try UploadRecords.remove(row.id)
+    let _ = removed.is_ok()
+}
+
+/// `forget`, and the media row a finish that was cut short left.
+priv fn drop_upload(row: UploadRow) needs { Parts, UploadRecords, Disk, MediaRecords } {
+    if row.state != .Done {
+        let found: Result<Option<MediaRow>, RecordError> = try MediaRecords.row(row.id)
+        if found is .Ok(media) {
+            if media is .Some(half) {
+                if half.state != .Ready { discard(half) }
+            }
+        }
+    }
+    forget(row)
+}
+
+priv fn give_up(person: u64, id: str) -> () needs { Parts, UploadRecords, Disk, MediaRecords, artery.diagnostics.Events } fails { UploadError } {
+    let row = held_by(person, id)?
+    drop_upload(row)
+}
+
+priv fn finished_file(settings: MediaSettings, person: u64, id: str) -> Stored
+    needs { UploadRecords, Disk, MediaRecords, artery.diagnostics.Events } fails { UploadError }
+{
+    let row = held_by(person, id)?
+    if row.state != .Done { fail UploadError.Missing }
+    let found: Result<Option<Stored>, artery.Failure> = try find_ready(settings, id)
+    match move found {
+        .Ok(file) => {
+            let .Some(out) = move file else { fail UploadError.Missing }
+            out
+        }
+        .Err(_) => fail UploadError.Unavailable
+    }
+}
+
+priv fn give_up_owner(owner_type: str, owner_id: u64) -> u64
+    needs { Parts, UploadRecords, Disk, MediaRecords, artery.diagnostics.Events } fails { UploadError }
+{
+    let rows = kept(try UploadRecords.owned(owner_type, owner_id))?
+    let count: u64 = 0
+    for row in rows {
+        if row.state == .Open { count += 1 }
+        drop_upload(row.copy_of())
+    }
+    count
+}
+
+priv fn sweep_them(options: UploadSweep) -> SweptUploads
+    needs { Parts, UploadRecords, Disk, MediaRecords, artery.diagnostics.Events } fails { UploadError }
+{
+    let out = SweptUploads { abandoned: 0, forgotten: 0, unrecorded: [], failed: 0 }
+    let now = MediaRecords.now_ms()
+    let after = ""
+    loop {
+        let rows = kept(try UploadRecords.page(after, 200))?
+        let count = rows.len()
+        for row in rows {
+            after = row.id.clone()
+            // A minute more: a request that started just before may still be at work.
+            if row.state != .Cancelled && row.expires_ms + 60_000 > now { continue }
+            drop_upload(row.copy_of())
+            if kept(try UploadRecords.row(row.id))?.is_some() {
+                out.failed += 1
+            } else if row.state == .Done {
+                out.forgotten += 1
+            } else {
+                out.abandoned += 1
+            }
+        }
+        if count < 200 { break }
+    }
+    let found = written(try Parts.leftovers())?
+    for left in found {
+        // Asked after listing: a record is always there before its data.
+        if kept(try UploadRecords.row(left.id))?.is_some() { continue }
+        out.unrecorded.push(left.id.clone())
+        if options.delete_unrecorded {
+            let gone: Result<(), DiskError> = try Parts.abort(left.id, left.key)
+            if gone.is_err() { out.failed += 1 }
+        }
+    }
+    out
+}

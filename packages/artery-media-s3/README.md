@@ -28,6 +28,19 @@ Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
 
 Blood's TLS is early and unaudited, and speaks 1.3 only.
 
+## Uploads that resume
+
+`artery.media.s3.S3Parts(config)` beside `S3Disk` takes a file in pieces
+([how](../artery-media#uploads-that-resume)), as a multipart upload with a part for each piece.
+**S3 takes no part under 5 MiB but the last**, so a smaller piece is refused (400): set
+`chunkSize` to 5 MiB or more, and `max_body` above it. An upload takes at most 10,000 parts,
+tries that failed among them: with 8 MiB pieces, some 80 GiB. A picture is put together under
+`private/incoming/`, cleaned, and written to its place; other files are completed where they are
+served from, after their first bytes were checked on the way through.
+
+The key also needs `s3:ListBucketMultipartUploads` and `s3:AbortMultipartUpload`. **The multipart
+side has only run against the fake server of `testing/`**, not a real one.
+
 ## The bucket
 
 - Keys begin `public/` or `private/`. Set `prefix: "shop/"` to share a bucket.
@@ -35,8 +48,9 @@ Blood's TLS is early and unaudited, and speaks 1.3 only.
   `arn:aws:s3:::my-bucket/public/*` (never the whole bucket), or set `public_url` to a CDN or
   R2 public domain that serves it. R2 needs `public_url`. A CDN must not serve `private/`.
 - For uploads from the browser, a CORS rule: `PUT`, header `content-type`, your origin.
-- Add a lifecycle rule that aborts unfinished multipart uploads: a killed process leaves them,
-  and `sweep` cannot see them.
+- Add a lifecycle rule that aborts unfinished multipart uploads: a killed process leaves them.
+  `sweep` does not see them; `sweep_uploads` sees those of uploads that resume. Give the rule
+  more days than an upload may take.
 - The key needs get, put, delete and list on the bucket. Without list, a missing object reads
   as 403.
 - Turn versioning off, or deleted files stay as old versions.

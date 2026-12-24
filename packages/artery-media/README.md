@@ -99,6 +99,112 @@ The browser writes to a place nothing is served from. `confirm` copies the objec
 the copy, which the signed address cannot write to. The bucket needs a CORS rule that allows
 `PUT` with `content-type` from your site.
 
+## Uploads that resume
+
+Large files, sent a piece at a time, going on where they stopped. The server side is
+[tus 1.0.0](https://tus.io/protocols/resumable-upload); the browser's is
+[`tus-js-client`](https://github.com/tus/tus-js-client). One call in your `Site`, before the
+router, is the whole protocol:
+
+```blood
+if artery.media.tus.answer("/uploads", request, signed_in, { asked =>
+    .Some(artery.media.Place { owner_type: "users", owner_id: asked.person, collection: "videos" })
+}) is .Some(found) { return found }
+```
+
+```js
+new tus.Upload(file, {
+    endpoint: '/uploads',
+    chunkSize: 8 * 1024 * 1024,
+    metadata: { filename: file.name, filetype: file.type },
+    onAfterResponse: (req, res) => { media = res.getHeader('Media-Id') || media },
+}).start()
+```
+
+`signed_in` is an `Option<u64>`, the user of the request. With `artery.login`:
+
+```blood
+let signed_in: Option<u64> = artery.login.current(artery.http.HttpContext.new(request)).map { move user => user.id }
+```
+
+`None` answers 401. The upload
+belongs to that person: anybody else who has its address gets 404. The function you pass decides
+where the file goes, from `asked.person`, `asked.name`, `asked.content_type`, `asked.size` and
+`asked.get("key")` (the client's `metadata`). **What `asked` says of the file is what the browser
+says: never take an owner or a collection from it without checking.** `.None` answers 403.
+
+**Set `chunkSize`.** Without it the client sends the whole file in one request, which the server
+refuses over `max_body`. Keep `chunkSize` under `artery.server.Options { max_body }` (1 MiB
+unless you say), and at least 5 MiB on S3:
+
+```blood
+artery.server.Options { max_body: 9_000_000 }   // for chunkSize: 8 * 1024 * 1024
+```
+
+A piece is held in memory, never the file. A piece that is cut off keeps nothing and is sent
+again.
+
+It needs the disk that takes pieces and the table of uploads, beside what `Media` needs, and the
+same `MediaSettings` for both:
+
+```blood
+provide { artery.diagnostics.Events.Silent, artery.media.folder.FolderDisk(folder), artery.media.sql.SqlRecords, artery.media.sql.SqlUploads } {
+    provide { artery.media.folder.FolderParts(folder), artery.media.MediaLive(settings) } {
+        provide { artery.media.ResumableLive(settings, artery.media.UploadSettings {}) } { .. }
+    }
+}
+```
+
+The table is `artery.media.sql.upload_migrations` ([media-sql](../artery-media-sql)). On S3,
+`artery.media.s3.S3Parts(config)` instead of `FolderParts`.
+
+**At the end** the checks are those of `attach`: the first bytes against the type (refused as
+soon as 189 bytes are in), a picture's metadata removed, a `single` collection replaced, the
+`media:attached` event. Nothing is served before that. The file's id is the upload's, the last
+part of its address; the last answer says it in `Media-Id`, and `GET /uploads/<id>/media`
+answers the `Stored` as JSON (send `Tus-Resumable` or not). For sizes of pictures, queue the job
+when a file is finished:
+
+```blood
+if artery.media.tus.answer("/uploads", request, signed_in, { asked => place_for(asked) }) is .Some(found) {
+    if artery.media.tus.finished(found) is .Some(id) { resize_later(id) }
+    return found
+}
+```
+
+`finished` may say the same file twice, when an answer was lost.
+
+**Limits**, `UploadSettings`: an upload is kept `expires_seconds` (a day) after its last piece;
+`max_open` (100) unfinished ones per person, then 429; a picture whose metadata is removed is
+read into memory, so over `max_cleaned_bytes` (64 MiB) it is refused. A file over the
+collection's limit is refused when the upload is created.
+
+**Ending and cleaning.** `upload.abort(true)` ends an unfinished upload. Ending a finished one
+keeps the file: delete it with `Media.delete`. Where you delete an owner, call
+`artery.media.Resumable.cancel_owner(owner_type, owner_id)` beside `Media.delete_owner`. Run this
+with `Media.sweep`:
+
+```blood
+let report = artery.media.Resumable.sweep_uploads(artery.media.UploadSweep {})?
+```
+
+It removes expired uploads and their pieces (the files of finished ones stay). Data that has no
+record is listed, and removed only with `delete_unrecorded: true`.
+
+**Protocol**: core, `creation`, `creation-with-upload`, `termination`, `expiration`, `checksum`
+(`sha1`, `sha256`), `X-HTTP-Method-Override`. Not: `creation-defer-length`, `concatenation`.
+Errors: 409 wrong offset, 423 another request is writing, 410 expired, 413 too large, 422
+refused, 460 checksum, 412 another version.
+
+**Same site.** Nothing to do with `artery.web`, unless you use `Web.forms()`: then give the
+client `headers: { 'x-csrf-token': token }`. **From another site**:
+
+```blood
+let cors = artery.web.Cors.new(["https://app.example"])?
+    .headers(artery.media.tus.request_headers())
+    .expose(artery.media.tus.response_headers())
+```
+
 ## Sizes of pictures
 
 A collection can ask for them, `conversions: [artery.media.thumb(320, 320)]`, and
@@ -155,7 +261,8 @@ the database let a call down (the caller only sees 500).
 ## Not done
 
 Streaming
-(a file is held in memory, at most `max_file_size`), Range requests to S3, resumable uploads.
+(a file sent with `attach` is held in memory, at most `max_file_size`; large ones go with
+[uploads that resume](#uploads-that-resume)), Range requests to S3.
 
 ---
 
@@ -626,11 +733,11 @@ media record and publish nothing; neither does using `MemoryDisk` or `MemoryStor
 The following parts of `@adonis-agora/media` are intentionally left out of this
 Blood port:
 
-- Google Drive, Lucid, TUS and HLS. (S3 and uploads over HTTP are above.)
+- Google Drive, Lucid and HLS. (S3, tus and uploads over HTTP are above.)
 - Dashboard, federation, Telescope integration and the Adonis provider.
 - `sharp` / native image processing, transforms, metadata stripping, `prefix`
   and multi-artifact (`files`) conversion outputs.
-- Access control, tenancy and resumable uploads.
+- Access control and tenancy.
 - Async/streaming variants of any operation.
 
 ## Tests
