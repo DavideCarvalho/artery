@@ -39,7 +39,7 @@ const modules = [
   { id: 'cache',     folder: 'artery-cache',           title: 'Cache',            group: 'Resilience & state',    ns: 'artery.cache',           blurb: 'In-memory cache with tags, TTL and stampede-safe gets.' },
   { id: 'lock',      folder: 'artery-lock',            title: 'Lock',             group: 'Resilience & state',    ns: 'artery.lock',            blurb: 'Named mutexes and leases with TTL and ownership tokens.' },
   { id: 'limiter',   folder: 'artery-limiter',         title: 'Rate limiter',     group: 'Resilience & state',    ns: 'artery.limiter',         blurb: 'Fixed-window limits, penalties and multi-limiters.' },
-  { id: 'state', folder: 'artery-state', title: 'Shared state', group: 'Resilience & state', ns: 'artery.state', blurb: 'Cache, limits, locks and sessions that survive a restart and that every server shares.' },
+  { id: 'state', folder: 'artery-state', title: 'Shared state', group: 'Resilience & state', ns: 'artery.state', blurb: 'Cache, limits, locks and sessions that every server shares.' },
   { id: 'session',   folder: 'artery-session',         title: 'Session',          group: 'Resilience & state',    ns: 'artery.session',         blurb: 'Session store, rotation, flash data and cookie binding.' },
   { id: 'resilience',folder: 'artery-resilience',      title: 'Resilience',       group: 'Resilience & state',    ns: 'artery.resilience',      blurb: 'Retry with backoff, circuit breakers, timeouts and bulkheads.' },
   { id: 'queue', folder: 'artery-queue', title: 'Jobs', group: 'Resilience & state', ns: 'artery.queue', blurb: 'Work done after the answer: jobs, retries and periodic work.' },
