@@ -1,0 +1,452 @@
+namespace artery.media
+
+// A photograph says where it was taken, with what and when. None of that is kept.
+//
+// The bytes are overwritten where they are and never moved: the file keeps its length, so the
+// size on the record, a signed upload and the copy on the disk all still agree.
+
+/// What stripping made of a file.
+@derive(Copy, Eq, Show)
+pub enum Cleaned {
+    /// Nothing to remove, or a type this does not know.
+    Untouched
+    Removed
+    /// Too damaged to walk through, and it holds what looks like metadata: not to be kept.
+    Damaged
+}
+
+/// Remove what a JPEG, PNG, GIF or WebP says besides its picture: EXIF (with the place), XMP,
+/// IPTC, comments, and whatever follows the end of the picture, where phones put a second one.
+/// What is needed to show it stays: its size, colours, colour profile, frames and which way up.
+pub fn strip_metadata(mime: str, mut data: Vec<u8>) -> Cleaned {
+    let walked: Result<bool, Lost> = if mime == "image/jpeg" {
+        try clean_jpeg(mut data)
+    } else if mime == "image/png" {
+        try clean_png(mut data)
+    } else if mime == "image/webp" {
+        try clean_webp(mut data)
+    } else if mime == "image/gif" {
+        try clean_gif(mut data)
+    } else {
+        return .Untouched
+    }
+    match walked {
+        .Ok(changed) => if changed { .Removed } else { .Untouched }
+        .Err(lost) => if tells(data.view_of(), lost.at) { .Damaged } else { .Untouched }
+    }
+}
+
+/// Which way up the picture is, as EXIF counts it: 1 to 8, 1 when it does not say.
+pub fn orientation_of(data: [u8]) -> u8 {
+    if data.len() > 3 && data[0] == 0xff && data[1] == 0xd8 { return jpeg_orientation(data) }
+    if starts(data, 0, b"\x89PNG\r\n\x1a\n") { return png_orientation(data) }
+    if starts(data, 0, b"RIFF") && starts(data, 8, b"WEBP") { return webp_orientation(data) }
+    1
+}
+
+/// Where a walk gave up.
+@derive(Copy)
+priv struct Lost { at: u64 }
+
+priv fn starts(data: [u8], at: u64, what: [u8]) -> bool {
+    if at > data.len() || what.len() > data.len() - at { return false }
+    for i in 0..what.len() {
+        if data[at + i] != what[i] { return false }
+    }
+    true
+}
+
+priv fn names(data: [u8], at: u64, name: str) -> bool {
+    if at > data.len() || name.len() > data.len() - at { return false }
+    for i in 0..name.len() {
+        if data[at + i] != name.byte(i) { return false }
+    }
+    true
+}
+
+priv fn holds(data: [u8], from: u64, what: [u8]) -> bool {
+    if from >= data.len() { return false }
+    for i in from..data.len() {
+        if starts(data, i, what) { return true }
+    }
+    false
+}
+
+/// Whether what could not be walked has a mark of metadata in it.
+priv fn tells(data: [u8], from: u64) -> bool {
+    holds(data, from, b"Exif\x00") || holds(data, from, b"<x:xmpmeta") || holds(data, from, b"eXIf")
+}
+
+/// Zero `from..to`. True when something was not zero already.
+priv fn blank(mut data: Vec<u8>, from: u64, to: u64) -> bool {
+    let changed = false
+    for i in from..to {
+        if data[i] != 0 {
+            data[i] = 0
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Write `what` at `at`. True when something differed.
+priv fn overwrite(mut data: Vec<u8>, at: u64, what: [u8]) -> bool {
+    let changed = false
+    for i in 0..what.len() {
+        if data[at + i] != what[i] {
+            data[at + i] = what[i]
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn be16(data: [u8], at: u64) -> u64 { (data[at].to_u64() << 8) | data[at + 1].to_u64() }
+priv fn be32(data: [u8], at: u64) -> u64 { (be16(data, at) << 16) | be16(data, at + 2) }
+priv fn le32(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+// ---- TIFF, the inside of EXIF ----
+
+priv fn short(data: [u8], at: u64, little: bool) -> u64 {
+    if little { data[at].to_u64() | (data[at + 1].to_u64() << 8) } else { be16(data, at) }
+}
+
+/// The orientation in `data[at..end]`, which starts `II` or `MM`.
+priv fn tiff_orientation(data: [u8], at: u64, end: u64) -> u8 {
+    if end > data.len() || at + 8 > end { return 1 }
+    let little = data[at] == 'I'
+    if !little && data[at] != 'M' { return 1 }
+    let ifd = at + (if little { le32(data, at + 4) } else { be32(data, at + 4) })
+    if ifd + 2 > end { return 1 }
+    let count = short(data, ifd, little)
+    for i in 0..count {
+        let entry = ifd + 2 + i * 12
+        if entry + 12 > end { return 1 }
+        if short(data, entry, little) == 0x0112 {
+            let value = short(data, entry + 8, little)
+            return if value >= 1 && value <= 8 { value.to_u8() } else { 1 }
+        }
+    }
+    1
+}
+
+/// An EXIF that says which way up and nothing else: 26 bytes of TIFF.
+priv fn tiff_of(orientation: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01" { out.push(b) }
+    out.push(0)
+    out.push(orientation)
+    for _ in 0..6 { out.push(0) }
+    out
+}
+
+priv const TIFF_BYTES: u64 = 26
+
+// ---- JPEG ----
+
+/// The end of the entropy data that starts at `at`: the next marker that is not part of it.
+priv fn end_of_scan(data: [u8], from: u64) -> u64 fails { Lost } {
+    let at = from
+    while at + 1 < data.len() {
+        if data[at] == 0xff {
+            let next = data[at + 1]
+            if next != 0 && next != 0xff && !(next >= 0xd0 && next <= 0xd7) { return at }
+        }
+        at += 1
+    }
+    fail Lost { at: from }
+}
+
+priv fn clean_jpeg(mut data: Vec<u8>) -> bool fails { Lost } {
+    let changed = false
+    let turned = false
+    let at: u64 = 2
+    loop {
+        if at + 2 > data.len() || data[at] != 0xff { fail Lost { at } }
+        let marker = data[at + 1]
+        if marker == 0xff { at += 1; continue }
+        if marker == 0xd9 {
+            if blank(mut data, at + 2, data.len()) { changed = true }
+            return changed
+        }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { at += 2; continue }
+        if at + 4 > data.len() { fail Lost { at } }
+        let length = be16(data.view_of(), at + 2)
+        if length < 2 || at + 2 + length > data.len() { fail Lost { at } }
+        let from = at + 4
+        let to = at + 2 + length
+        if marker == 0xda {
+            at = end_of_scan(data.view_of(), to)?
+            continue
+        }
+        let gone = if marker == 0xe1 {
+            let exif = starts(data.view_of(), from, b"Exif\x00\x00")
+            let way: u8 = if exif { tiff_orientation(data.view_of(), from + 6, to) } else { 1 }
+            if way != 1 && !turned && to - from >= 6 + TIFF_BYTES {
+                // Keep the one thing a viewer needs.
+                turned = true
+                let small = tiff_of(way)
+                if overwrite(mut data, from + 6, small.view_of()) { changed = true }
+                if blank(mut data, from + 6 + TIFF_BYTES, to) { changed = true }
+                false
+            } else {
+                true
+            }
+        } else if marker == 0xe0 {
+            !starts(data.view_of(), from, b"JFIF\x00")
+        } else if marker == 0xe2 {
+            !starts(data.view_of(), from, b"ICC_PROFILE\x00")
+        } else if marker == 0xee {
+            !starts(data.view_of(), from, b"Adobe")
+        } else {
+            (marker >= 0xe3 && marker <= 0xef) || marker == 0xfe
+        }
+        if gone {
+            // It becomes an empty comment of the same length.
+            if data[at + 1] != 0xfe { data[at + 1] = 0xfe; changed = true }
+            if blank(mut data, from, to) { changed = true }
+        }
+        at = to
+    }
+}
+
+priv fn jpeg_orientation(data: [u8]) -> u8 {
+    let at: u64 = 2
+    while at + 4 <= data.len() && data[at] == 0xff {
+        let marker = data[at + 1]
+        if marker == 0xff { at += 1; continue }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { at += 2; continue }
+        if marker == 0xda || marker == 0xd9 { break }
+        let length = be16(data, at + 2)
+        if length < 2 || at + 2 + length > data.len() { break }
+        if marker == 0xe1 && starts(data, at + 4, b"Exif\x00\x00") {
+            let way = tiff_orientation(data, at + 10, at + 2 + length)
+            if way != 1 { return way }
+        }
+        at += 2 + length
+    }
+    1
+}
+
+// ---- PNG ----
+
+priv const PNG_KEPT: [str; 17] = [
+    "IHDR", "PLTE", "IDAT", "IEND", "tRNS", "gAMA", "cHRM", "sRGB", "iCCP", "sBIT", "bKGD", "pHYs", "cICP",
+    "acTL", "fcTL", "fdAT", "juNk",
+]
+
+priv fn png_kept(data: [u8], at: u64) -> bool {
+    for name in PNG_KEPT {
+        if names(data, at, name) { return true }
+    }
+    // A chunk a reader must know (a capital first): dropping it would break the picture.
+    data[at] >= 'A' && data[at] <= 'Z'
+}
+
+priv fn seal(mut data: Vec<u8>, from: u64, to: u64) {
+    let crc = std.hash.crc32(data.view_of()[from..to])
+    data[to] = (crc >> 24).to_u8()
+    data[to + 1] = ((crc >> 16) & 255).to_u8()
+    data[to + 2] = ((crc >> 8) & 255).to_u8()
+    data[to + 3] = (crc & 255).to_u8()
+}
+
+priv fn clean_png(mut data: Vec<u8>) -> bool fails { Lost } {
+    let changed = false
+    let at: u64 = 8
+    loop {
+        if at + 12 > data.len() { fail Lost { at } }
+        let length = be32(data.view_of(), at)
+        if length > data.len() - at - 12 { fail Lost { at } }
+        let from = at + 8
+        let to = from + length
+        if starts(data.view_of(), at + 4, b"eXIf") {
+            let way = tiff_orientation(data.view_of(), from, to)
+            if way != 1 && length >= TIFF_BYTES {
+                let small = tiff_of(way)
+                let new = overwrite(mut data, from, small.view_of())
+                if blank(mut data, from + TIFF_BYTES, to) || new {
+                    seal(mut data, at + 4, to)
+                    changed = true
+                }
+            } else {
+                drop_chunk(mut data, at, from, to)
+                changed = true
+            }
+        } else if !png_kept(data.view_of(), at + 4) {
+            drop_chunk(mut data, at, from, to)
+            changed = true
+        }
+        if starts(data.view_of(), at + 4, b"IEND") {
+            if blank(mut data, to + 4, data.len()) { changed = true }
+            return changed
+        }
+        at = to + 4
+    }
+}
+
+priv fn drop_chunk(mut data: Vec<u8>, at: u64, from: u64, to: u64) {
+    let _ = overwrite(mut data, at + 4, b"juNk")
+    let _ = blank(mut data, from, to)
+    seal(mut data, at + 4, to)
+}
+
+priv fn png_orientation(data: [u8]) -> u8 {
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let length = be32(data, at)
+        if length > data.len() - at - 12 { break }
+        if starts(data, at + 4, b"eXIf") { return tiff_orientation(data, at + 8, at + 8 + length) }
+        at += 12 + length
+    }
+    1
+}
+
+// ---- WebP ----
+
+priv const WEBP_KEPT: [str; 8] = ["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF", "ICCP", "JUNK"]
+
+priv fn webp_kept(data: [u8], at: u64) -> bool {
+    for name in WEBP_KEPT {
+        if names(data, at, name) { return true }
+    }
+    false
+}
+
+/// The chunks of `from..end`. `frame`: inside one frame of an animation.
+priv fn clean_chunks(mut data: Vec<u8>, from: u64, end: u64, frame: bool, mut turned: bool) -> bool fails { Lost } {
+    let changed = false
+    let at = from
+    while at < end {
+        if at + 8 > end { fail Lost { at } }
+        let length = le32(data.view_of(), at + 4)
+        if length > end - at - 8 { fail Lost { at } }
+        let body = at + 8
+        if starts(data.view_of(), at, b"EXIF") {
+            let tiff = if starts(data.view_of(), body, b"Exif\x00\x00") { body + 6 } else { body }
+            let way = tiff_orientation(data.view_of(), tiff, body + length)
+            if way != 1 && !frame && length >= TIFF_BYTES {
+                turned = true
+                let small = tiff_of(way)
+                if overwrite(mut data, body, small.view_of()) { changed = true }
+                if blank(mut data, body + TIFF_BYTES, body + length) { changed = true }
+            } else {
+                let _ = overwrite(mut data, at, b"JUNK")
+                let _ = blank(mut data, body, body + length)
+                changed = true
+            }
+        } else if !webp_kept(data.view_of(), at) {
+            let _ = overwrite(mut data, at, b"JUNK")
+            let _ = blank(mut data, body, body + length)
+            changed = true
+        } else if starts(data.view_of(), at, b"ANMF") && !frame && length >= 16 {
+            if clean_chunks(mut data, body + 16, body + length, true, mut turned)? { changed = true }
+        } else if starts(data.view_of(), at, b"JUNK") {
+            if blank(mut data, body, body + length) { changed = true }
+        }
+        at = body + length + length % 2
+    }
+    changed
+}
+
+priv fn clean_webp(mut data: Vec<u8>) -> bool fails { Lost } {
+    if data.len() < 12 { fail Lost { at: 0 } }
+    let said = le32(data.view_of(), 4)
+    if said < 4 || said > data.len() - 8 { fail Lost { at: 12 } }
+    let end = 8 + said
+    let turned = false
+    let changed = clean_chunks(mut data, 12, end, false, mut turned)?
+    // VP8X says which extras there are: bit 3 is EXIF, bit 2 XMP.
+    if data.len() >= 30 && starts(data.view_of(), 12, b"VP8X") {
+        let flags = data[20]
+        let now = if turned { (flags & 0xfb) | 0x08 } else { flags & 0xf3 }
+        if now != flags { data[20] = now; changed = true }
+    }
+    if blank(mut data, end, data.len()) { changed = true }
+    changed
+}
+
+priv fn webp_orientation(data: [u8]) -> u8 {
+    let at: u64 = 12
+    while at + 8 <= data.len() {
+        let length = le32(data, at + 4)
+        if length > data.len() - at - 8 { break }
+        if starts(data, at, b"EXIF") {
+            let tiff = if starts(data, at + 8, b"Exif\x00\x00") { at + 14 } else { at + 8 }
+            return tiff_orientation(data, tiff, at + 8 + length)
+        }
+        at += 8 + length + length % 2
+    }
+    1
+}
+
+// ---- GIF ----
+
+/// Past the sub-blocks that start at `at` and end with an empty one.
+priv fn after_blocks(data: [u8], from: u64) -> u64 fails { Lost } {
+    let at = from
+    while at < data.len() {
+        let length = data[at].to_u64()
+        at += 1
+        if length == 0 { return at }
+        at += length
+    }
+    fail Lost { at: from }
+}
+
+/// Make `from..to`, which ends a list of sub-blocks, into sub-blocks of zeros of the same
+/// length, so that nothing of what was there stays, not even in the lengths.
+priv fn blank_blocks(mut data: Vec<u8>, from: u64, to: u64) -> bool {
+    let changed = false
+    let at = from
+    // The last byte is the empty block.
+    while at + 1 < to {
+        let left = to - 1 - at
+        // Never leave a single byte: a block takes two at least.
+        let take: u64 = if left <= 256 { left - 1 } else if left == 257 { 254 } else { 255 }
+        if data[at] != take.to_u8() { data[at] = take.to_u8(); changed = true }
+        if blank(mut data, at + 1, at + 1 + take) { changed = true }
+        at += 1 + take
+    }
+    if at < to && data[at] != 0 { data[at] = 0; changed = true }
+    changed
+}
+
+priv fn clean_gif(mut data: Vec<u8>) -> bool fails { Lost } {
+    if data.len() < 13 { fail Lost { at: 0 } }
+    let changed = false
+    let at: u64 = 13
+    if data[10] & 0x80 != 0 { at += 3u64 << ((data[10] & 7).to_u64() + 1) }
+    loop {
+        if at >= data.len() { fail Lost { at: 13 } }
+        let kind = data[at]
+        if kind == 0x3b {
+            if blank(mut data, at + 1, data.len()) { changed = true }
+            return changed
+        }
+        if kind == 0x2c {
+            if at + 10 > data.len() { fail Lost { at } }
+            let flags = data[at + 9]
+            at += 10
+            if flags & 0x80 != 0 { at += 3u64 << ((flags & 7).to_u64() + 1) }
+            at = after_blocks(data.view_of(), at + 1)?
+        } else if kind == 0x21 {
+            if at + 2 > data.len() { fail Lost { at } }
+            let label = data[at + 1]
+            let end = after_blocks(data.view_of(), at + 2)?
+            if label == 0xfe || label == 0x01 {
+                if end - at - 2 >= 3 && blank_blocks(mut data, at + 2, end) { changed = true }
+            } else if label == 0xff {
+                // `NETSCAPE2.0` says how often it repeats; the others are notes.
+                let looping = starts(data.view_of(), at + 3, b"NETSCAPE2.0") || starts(data.view_of(), at + 3, b"ANIMEXTS1.0")
+                    || starts(data.view_of(), at + 3, b"ICCRGBG1012")
+                if !looping && data[at + 2] == 11 && end >= at + 17 && blank_blocks(mut data, at + 14, end) { changed = true }
+            }
+            at = end
+        } else {
+            fail Lost { at }
+        }
+    }
+}

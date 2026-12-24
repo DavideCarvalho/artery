@@ -37,6 +37,8 @@ fn forget(tx: u64, user_id: u64) -> () needs { sql.Db } fails { sql.Error } {
 }
 ```
 
+The number it answers counts records, the sizes of pictures among them.
+
 The files disappear from the app with the commit, or not at all. Their objects are removed by
 the next `sweep`.
 

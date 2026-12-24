@@ -99,6 +99,30 @@ The browser writes to a place nothing is served from. `confirm` copies the objec
 the copy, which the signed address cannot write to. The bucket needs a CORS rule that allows
 `PUT` with `content-type` from your site.
 
+## Sizes of pictures
+
+A collection can ask for them, `conversions: [artery.media.thumb(320, 320)]`, and
+[`artery.media.images`](../artery-media-images) makes them in a job. A `Stored` then has
+`sizes`, `url_of("thumb")` and `size_of("thumb")`. Deleting or replacing a file deletes its
+sizes, and `sweep` removes sizes whose picture is gone or whose name the collection no longer
+asks for.
+
+## What a photograph says about itself
+
+**JPEG, PNG, GIF and WebP files are cleaned before they are kept**, also those a browser sends
+straight to the bucket: EXIF (with the place it was taken and the camera), XMP, IPTC, comments,
+and anything after the end of the picture, where phones put a second image or a clip. What is
+needed to show the picture stays, including which way up it is and its colour profile.
+
+The bytes are overwritten with zeros, not cut out, so the file keeps its size. A file too
+damaged to walk through that holds metadata is refused (422).
+
+`keep_metadata: true` on a collection keeps files exactly as sent. **HEIC, AVIF, TIFF, video
+and other types are never cleaned**: do not accept them in a public collection if where they
+were made is private. Files kept by an earlier version are not cleaned.
+
+This changes what 0.13 did: it kept the bytes as sent.
+
 ## A crash, a failure, and `sweep`
 
 A record is written before its object and removed after it. So a crash leaves at worst a record
@@ -130,7 +154,7 @@ the database let a call down (the caller only sees 500).
 
 ## Not done
 
-Image conversions for stored files (the in-memory library below has the hooks), streaming
+Streaming
 (a file is held in memory, at most `max_file_size`), Range requests to S3, resumable uploads.
 
 ---
@@ -147,8 +171,9 @@ are the ones `Media` uses, which gained one field: `public`.
 | --- | --- |
 | `package.blood` | Package manifest (`artery.media`, `0.13.0`). |
 | `disk.blood`, `service.blood`, `records.blood`, `live.blood` | `Disk`, `Media`, `MediaRecords` and `MediaLive`. |
+| `clean.blood` | `strip_metadata` and `orientation_of`. |
 | `fakes.blood` | `MemoryFiles` and `MemoryRecords`, for the tests of an app. |
-| `live_tests.blood` | 6 tests of `MediaLive`, with a disk that fails. |
+| `live_tests.blood` | 7 tests of `MediaLive`, with a disk that fails. |
 | `media.blood` | The in-memory library: errors, MIME/content tables, magic-byte verification, sanitizer, layouts, collections, disks, store, library, manager, attachments. |
 | `media_tests.blood` | 38 tests covering policies, storage, conversions and attachments. |
 | `events_tests.blood` | 4 tests covering the published events (native engine only). |

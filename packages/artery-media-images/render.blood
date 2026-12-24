@@ -1,0 +1,294 @@
+namespace artery.media.images
+
+// The sizes of a picture, from its bytes. Nothing here touches a disk or a database.
+
+/// The bounds of a picture. Both are asked of its header, before anything is decoded.
+@derive(Copy)
+pub struct Limits {
+    /// A 50 megapixel camera fits. Four bytes each are 200 MB.
+    pub max_pixels: u64 = 50_000_000
+    /// A progressive JPEG keeps every coefficient at once, whatever size is wanted: 3 bytes a
+    /// pixel with its colour halved both ways (50 megapixels fit), 6 with all of it (33).
+    pub max_coefficient_bytes: u64 = 200_000_000
+}
+
+/// Why no sizes can be made of a picture. None of these gets better with another try.
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    /// Not a JPEG, PNG, GIF or WebP.
+    NotAPicture
+    Damaged
+    /// More pixels than `Limits` allows.
+    TooLarge
+}
+
+pub fn Problem.message(p: Problem) -> str {
+    match p {
+        .NotAPicture => "not a picture this can resize"
+        .Damaged => "the picture is damaged"
+        .TooLarge => "the picture has too many pixels"
+    }
+}
+
+/// The JPEG quality when a size does not say.
+pub const DEFAULT_QUALITY: u32 = 82
+
+/// What is cut from the picture, as it is looked at, and what that becomes.
+@derive(Copy, Eq, Show)
+priv struct Plan {
+    crop_w: u64
+    crop_h: u64
+    out_w: u64
+    out_h: u64
+}
+
+/// Never larger than the picture; a side of 0 is free.
+priv fn plan(preset: artery.media.ConversionPreset, w: u64, h: u64) -> Plan {
+    let want_w: u64 = preset.width ?? 0
+    let want_h: u64 = preset.height ?? 0
+    if preset.fit == "cover" && want_w > 0 && want_h > 0 {
+        let too_wide = w * want_h > h * want_w
+        let crop_w = if too_wide { std.num.max<u64>(1, h * want_w / want_h) } else { w }
+        let crop_h = if too_wide { h } else { std.num.max<u64>(1, w * want_h / want_w) }
+        if crop_w >= want_w && crop_h >= want_h { return Plan { crop_w, crop_h, out_w: want_w, out_h: want_h } }
+        return Plan { crop_w, crop_h, out_w: crop_w, out_h: crop_h }
+    }
+    // Inside the box: the side that shrinks more decides.
+    let by_width = want_w > 0 && want_w < w && (want_h == 0 || want_h >= h || want_w * h <= want_h * w)
+    let by_height = !by_width && want_h > 0 && want_h < h
+    let out_w = if by_width { want_w } else if by_height { std.num.max<u64>(1, (w * want_h + h / 2) / h) } else { w }
+    let out_h = if by_width { std.num.max<u64>(1, (h * want_w + w / 2) / w) } else if by_height { want_h } else { h }
+    Plan { crop_w: w, crop_h: h, out_w, out_h }
+}
+
+/// In eighths: the least a JPEG can be decoded at and still be half again as large as every
+/// size taken from it. Less memory, and the resize still has something to smooth.
+priv fn jpeg_scale(plans: [Plan]) -> u32 {
+    for scale in [1u32, 2, 4] {
+        let enough = for p in plans {
+            if scale.to_u64() * p.crop_w * 2 < 24 * p.out_w || scale.to_u64() * p.crop_h * 2 < 24 * p.out_h { break false }
+        } else { true }
+        if enough { return scale }
+    }
+    8
+}
+
+priv fn not_read(error: image.Error) -> Problem {
+    match error {
+        .PixelLimit { .. } => .TooLarge
+        _ => .Damaged
+    }
+}
+
+priv fn read_image<T>(move result: Result<T, image.Error>) -> T fails { Problem } {
+    match move result {
+        .Ok(value) => value
+        .Err(error) => fail not_read(error)
+    }
+}
+
+/// The bytes a progressive JPEG's coefficients take, from its frame header; 0 for one that
+/// is not progressive.
+priv fn coefficient_bytes(data: [u8]) -> u64 {
+    let at: u64 = 2
+    while at + 4 <= data.len() && data[at] == 0xff {
+        let marker = data[at + 1]
+        if marker == 0xff { at += 1; continue }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { at += 2; continue }
+        if marker == 0xc0 || marker == 0xc1 || marker == 0xda || marker == 0xd9 { return 0 }
+        if marker == 0xc2 {
+            if at + 10 > data.len() { return 0 }
+            let h = (data[at + 5].to_u64() << 8) | data[at + 6].to_u64()
+            let w = (data[at + 7].to_u64() << 8) | data[at + 8].to_u64()
+            let components = data[at + 9].to_u64()
+            if components > 4 || at + 10 + components * 3 > data.len() { return 0 }
+            let most_across: u64 = 1
+            let most_down: u64 = 1
+            let blocks: u64 = 0
+            for i in 0..components {
+                let sampling = data[at + 11 + i * 3].to_u64()
+                most_across = std.num.max<u64>(most_across, sampling >> 4)
+                most_down = std.num.max<u64>(most_down, sampling & 15)
+                blocks += (sampling >> 4) * (sampling & 15)
+            }
+            // Two bytes a sample.
+            return w * h / (most_across * most_down) * blocks * 2
+        }
+        at += 2 + ((data[at + 2].to_u64() << 8) | data[at + 3].to_u64())
+    }
+    0
+}
+
+/// The header of a picture, refused when it claims more pixels than `limits`. Cheap.
+pub fn inspect(data: [u8], limits: Limits) -> image.Header fails { Problem } {
+    let kind = artery.media.detect_mime_type(data) ?? ""
+    if !(kind == "image/jpeg" || kind == "image/png" || kind == "image/webp" || kind == "image/gif") {
+        fail Problem.NotAPicture
+    }
+    let caps = image.Caps { max_pixels: limits.max_pixels, max_chunks: image.DEFAULT_MAX_CHUNKS }
+    let header = read_image(try image.inspect(data, caps))?
+    if kind == "image/jpeg" && coefficient_bytes(data) > limits.max_coefficient_bytes {
+        fail Problem.TooLarge
+    }
+    header
+}
+
+/// Every size of one picture, decoded once. The way up of a photograph is applied; an
+/// animation gives its first frame.
+pub fn render(data: [u8], presets: [artery.media.ConversionPreset], limits: Limits) -> Vec<artery.media.NewSize> fails { Problem } {
+    let out: Vec<artery.media.NewSize> = []
+    let header = inspect(data, limits)?
+    if presets.len() == 0 { return out }
+    let way = artery.media.orientation_of(data)
+    // On its side: width and height are exchanged when looked at.
+    let sideways = way >= 5
+    let stored_w = header.w.to_u64()
+    let stored_h = header.h.to_u64()
+    let seen_w = if sideways { stored_h } else { stored_w }
+    let seen_h = if sideways { stored_w } else { stored_h }
+    let plans: Vec<Plan> = []
+    for preset in presets { plans.push(plan(preset, seen_w, seen_h)) }
+
+    let caps = image.Caps { max_pixels: limits.max_pixels, max_chunks: image.DEFAULT_MAX_CHUNKS }
+    let picture: image.Image = if header.format == .Jpeg {
+        let options = image.JpegOptions { scale: jpeg_scale(plans.view_of()), conversion: .Pillow }
+        read_image(try image.jpeg_decode_with(data, caps, options))?
+    } else {
+        read_image(try image.decode(data, caps))?
+    }
+    let profile: Vec<u8> = if header.format == .Jpeg && header.channels == 3 { colour_profile(data) } else { [] }
+
+    for i in 0..presets.len() {
+        let p = plans[i]
+        // The crop is from the middle, so turning it only exchanges its sides.
+        let crop_w = if sideways { p.crop_h } else { p.crop_w }
+        let crop_h = if sideways { p.crop_w } else { p.crop_h }
+        let out_w = if sideways { p.out_h } else { p.out_w }
+        let out_h = if sideways { p.out_w } else { p.out_h }
+        let w = picture.w.to_u64()
+        let h = picture.h.to_u64()
+        let cut_w = std.num.min<u64>(w, std.num.max<u64>(1, crop_w * w / stored_w))
+        let cut_h = std.num.min<u64>(h, std.num.max<u64>(1, crop_h * h / stored_h))
+        let small: image.Image = if cut_w == w && cut_h == h {
+            read_image(try image.resize_with_cap(picture, out_w.to_u32(), out_h.to_u32(), limits.max_pixels))?
+        } else {
+            let cut = middle(picture, cut_w, cut_h)
+            read_image(try image.resize_with_cap(cut, out_w.to_u32(), out_h.to_u32(), limits.max_pixels))?
+        }
+        let turned = upright(move small, way)
+        out.push(encode(presets[i], move turned, header.format, profile.view_of())?)
+    }
+    out
+}
+
+/// The `w` by `h` pixels at the middle.
+priv fn middle(source: image.Image, w: u64, h: u64) -> image.Image {
+    let left = (source.w.to_u64() - w) / 2
+    let top = (source.h.to_u64() - h) / 2
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w * h * 4)
+    for y in 0..h {
+        let start = ((top + y) * source.w.to_u64() + left) * 4
+        pixels.push_bytes(source.pixels.view_of()[start..start + w * 4])
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+/// Turn and mirror as EXIF's orientation says.
+priv fn upright(move source: image.Image, way: u8) -> image.Image {
+    if way <= 1 || way > 8 { return source }
+    let w = source.w.to_u64()
+    let h = source.h.to_u64()
+    let across = if way >= 5 { h } else { w }
+    let down = if way >= 5 { w } else { h }
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w * h * 4)
+    for y in 0..down {
+        for x in 0..across {
+            let sx = if way == 2 || way == 3 { w - 1 - x }
+                else if way == 4 { x }
+                else if way == 5 || way == 6 { y }
+                else { w - 1 - y }
+            let sy = if way == 2 { y }
+                else if way == 3 || way == 4 { h - 1 - y }
+                else if way == 5 || way == 8 { x }
+                else { h - 1 - x }
+            let at = (sy * w + sx) * 4
+            pixels.push_bytes(source.pixels.view_of()[at..at + 4])
+        }
+    }
+    image.Image { w: across.to_u32(), h: down.to_u32(), pixels }
+}
+
+priv fn see_through(picture: image.Image) -> bool {
+    let at: u64 = 3
+    while at < picture.pixels.len() {
+        if picture.pixels[at] != 255 { return true }
+        at += 4
+    }
+    false
+}
+
+/// JPEG for what was already JPEG; lossless WebP for what is see-through; for other opaque
+/// pictures, such as screenshots, whichever of the two is smaller. The image library writes
+/// no lossy WebP, and a lossless photograph is five times the JPEG.
+priv fn encode(preset: artery.media.ConversionPreset, move small: image.Image, from: image.Format, profile: [u8]) -> artery.media.NewSize fails { Problem } {
+    let width = small.w.to_u64()
+    let height = small.h.to_u64()
+    let quality = std.num.min<u64>(100, std.num.max<u64>(1, preset.quality ?? DEFAULT_QUALITY.to_u64())).to_u32()
+    let fits_webp = small.w <= image.WEBP_MAX_DIMENSION && small.h <= image.WEBP_MAX_DIMENSION
+    let clear = see_through(small)
+    let mime = "image/jpeg"
+    let data: Vec<u8> = []
+    if preset.format == "png" || (preset.format == "webp" && !fits_webp) || (clear && preset.format != "jpeg" && !fits_webp) {
+        mime = "image/png"
+        data = read_image(try image.png_encode(small))?
+    } else if preset.format == "webp" || (clear && preset.format != "jpeg") {
+        mime = "image/webp"
+        data = read_image(try image.webp_encode(small))?
+    } else {
+        let solid: image.Image = if clear { read_image(try image.flatten_rgba(small, 0xffffff))? } else { move small }
+        data = with_profile(read_image(try image.jpeg_encode_420(solid, quality))?, profile)
+        if preset.format != "jpeg" && from != .Jpeg && fits_webp {
+            let exact = read_image(try image.webp_encode(solid))?
+            if exact.len() < data.len() {
+                mime = "image/webp"
+                data = move exact
+            }
+        }
+    }
+    artery.media.NewSize { name: preset.name.clone(), mime_type: mime.clone(), width, height, data }
+}
+
+/// The APP2 segments of an RGB colour profile, as they are. Phones take wide-gamut photographs,
+/// which look washed out without it.
+priv fn colour_profile(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 2
+    while at + 4 <= data.len() && data[at] == 0xff {
+        let marker = data[at + 1]
+        if marker == 0xff { at += 1; continue }
+        if marker == 0xda || marker == 0xd9 { break }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { at += 2; continue }
+        let length = (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+        if length < 2 || at + 2 + length > data.len() { break }
+        if marker == 0xe2 && length >= 16 && std.bytes.eq(data[at + 4..at + 16], b"ICC_PROFILE\x00") {
+            // The first piece says, 16 bytes into the profile, which colours it is for.
+            if data[at + 16] == 1 && (length < 38 || !std.bytes.eq(data[at + 34..at + 38], b"RGB ")) { return [] }
+            out.push_bytes(data[at..at + 2 + length])
+            if out.len() > 262_144 { return [] }
+        }
+        at += 2 + length
+    }
+    out
+}
+
+/// Put the profile after the JFIF header.
+priv fn with_profile(move jpeg: Vec<u8>, profile: [u8]) -> Vec<u8> {
+    if profile.len() == 0 || jpeg.len() < 6 { return jpeg }
+    let after: u64 = if jpeg[2] == 0xff && jpeg[3] == 0xe0 { 4 + ((jpeg[4].to_u64() << 8) | jpeg[5].to_u64()) } else { 2 }
+    if after > jpeg.len() { return jpeg }
+    let out: Vec<u8> = Vec.with_capacity_u8(jpeg.len() + profile.len())
+    out.push_bytes(jpeg.view_of()[0..after])
+    out.push_bytes(profile)
+    out.push_bytes(jpeg.view_of()[after..jpeg.len()])
+    out
+}

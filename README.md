@@ -109,6 +109,7 @@ packages/
   artery-media-folder/       artery.media.folder        files in a folder of the server
   artery-media-s3/           artery.media.s3            files in S3 or R2, tried only on this machine
   artery-media-sql/          artery.media.sql           file records in SQLite or PostgreSQL
+  artery-media-images/       artery.media.images        thumbnails and other sizes of pictures, made by a job
   artery-payments/           artery.payments            money, subscriptions, webhooks
   artery-cms/                artery.cms                 collections, drafts, versions
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
@@ -130,7 +131,7 @@ examples/live/               a chat over WebSocket and server-sent events
 examples/chat/               a chat page with useChat, streamed, with approvals
 examples/orders/             an API and its workers: orders that survive kill -9
 examples/config-server/      a configuration service over HTTP and SQLite
-examples/media/              avatars on a folder or S3, with uploads from the browser
+examples/media/              a gallery with thumbnails, on a folder or S3
 examples/starter/            the app `artery new` writes
 examples/tour/               the code shown on the landing page
 examples/state/              cache, limits, locks and sessions among several processes
@@ -194,10 +195,11 @@ which includes every test that records events.
 | Background jobs | `artery.queue` | 11 | 11 | 0 | batches, chains, rate limits |
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
-| Media | `artery.media` | 54 | 45, 9 refused | 0 | Drive/Lucid/TUS/HLS, image processors, streaming, dashboard |
+| Media | `artery.media` | 55 | 45, 10 refused | 0 | Drive/Lucid/TUS/HLS, streaming, dashboard |
 | Media on a folder | `artery.media.folder` | 4 | 0, 4 refused | 0 | streaming |
 | Media on S3 | `artery.media.s3` | 9 | 6, 3 refused | 0 | a run against AWS, R2 or MinIO, streaming, temporary AWS credentials |
 | Media records | `artery.media.sql` | 2 | 0, 2 refused | 0 | MySQL |
+| Picture sizes | `artery.media.images` | 15 | 3, 12 refused | 0 | HEIC/AVIF, lossy WebP, video, sizes on demand |
 | Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for other gateways, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
