@@ -73,7 +73,7 @@ function set(name: string, event: Event) {
         <li v-for="notice in listed?.items ?? []" :key="notice.id" :class="{ unread: !notice.read_ms }">
           <strong>{{ notice.title }}</strong>
           <p>{{ notice.body }}</p>
-          <small>{{ new Date(notice.updated_ms).toLocaleString() }}</small>{{ ' ' }}
+          <small>{{ new Date(notice.updated_ms).toLocaleString(document.documentElement.lang || undefined) }}</small>{{ ' ' }}
           <button v-if="notice.link || !notice.read_ms" type="button" @click="follow(notice)">{{ notice.link ? t('pages.bell.open') : t('pages.bell.read') }}</button>
         </li>
       </ul>

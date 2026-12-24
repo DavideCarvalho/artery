@@ -3,13 +3,15 @@
   import { Link, page, router } from '@inertiajs/svelte'
   import type { Snippet } from 'svelte'
   import Bell from './Bell.svelte'
-  import { languages } from './words'
+  import { setLanguage, type Language } from './words'
 
   let { title, children }: { title: string; children: Snippet } = $props()
 
+  const languages = $derived(page.props.languages as Language[])
+
   // Inertia changes pages without loading the document again.
   $effect(() => {
-    document.documentElement.lang = page.props.locale as string
+    setLanguage(page.props.locale as string)
   })
 </script>
 

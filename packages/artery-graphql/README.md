@@ -34,11 +34,174 @@ let router = artery.router([Users.endpoints(), Blog.endpoints()])?
 router.dispatch_with(request) { ctx => Users.handle(ctx) ?? Blog.handle(ctx) ?? artery.not_found() }
 ```
 
-It answers `POST /graphql`. `Blog.handle_as(ctx, viewer)` takes the `Viewer` your app signed in. Only a body that
+It answers `POST /graphql`. For subscriptions, see below. `Blog.handle_as(ctx, viewer)` takes the `Viewer` your app signed in. Only a body that
 says it is `application/json` is answered, so a form on another site cannot act for a person.
 Without HTTP, or for other limits, use `Blog.graphql()`, `Blog.resolve` and `Api.execute`.
 
 `examples/blog` serves one over HTTP with the ORM behind it.
+
+## Subscriptions
+
+Subscriptions are real time: a client asks to be told, and gets a result each time something
+happens. A subscription is a method like the others, fed by `artery.broadcast`. This is a whole
+program. `package.blood`:
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery" } }
+        Dep { name: "artery.broadcast", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-broadcast" } }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.graphql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-graphql" } }
+        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-http" } }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["artery.server", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["artery.server", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["artery.server", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["artery.server", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+`main.blood`:
+
+```blood
+namespace app
+
+@derive(std.Json, artery.graphql.Type)
+struct Comment { post_id: i64, text: str }
+
+@derive(artery.graphql.Service)
+service Board {
+    @artery.graphql.query fn hello() -> str fails { artery.Failure }
+    @artery.graphql.mutation fn add_comment(post_id: i64, text: str) -> Comment fails { artery.Failure }
+
+    @artery.graphql.subscription(topic: "posts/:post_id")
+    fn comment_added(post_id: i64, event: Option<str>) -> Option<Comment> fails { artery.Failure }
+}
+
+layer BoardController: Board needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    fn hello() -> str fails { artery.Failure } { "hello" }
+
+    fn add_comment(post_id: i64, text: str) -> Comment fails { artery.Failure } {
+        let comment = Comment { post_id, text: text.clone() }
+        let _ = artery.broadcast.publish("posts/$post_id", "", std.json.encode(comment))
+        comment
+    }
+
+    fn comment_added(post_id: i64, event: Option<str>) -> Option<Comment> fails { artery.Failure } {
+        // Run when somebody subscribes, and again for every event: put the permission here.
+        if post_id <= 0 { fail artery.Failure.NotFound { message: "no such post" } }
+        let .Some(sent) = event else { return .None }
+        let comment: Option<Comment> = try std.json.decode<Comment>(sent)
+        comment
+    }
+}
+
+fn answer(ctx: artery.http.HttpContext) -> artery.http.HttpResponse
+    needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    let response = provide { BoardController } { Board.handle(ctx) }
+    response ?? artery.http.HttpResponse.new().not_found("")
+}
+
+fn routes() -> artery.http.RouteTable {
+    let router = artery.http.Router.new()
+    let added = try artery.add_to(mut router, [Board.endpoints()])
+    let committed = try router.commit()
+    let table: Option<artery.http.RouteTable> = try router.table()
+    assert added.is_ok() && committed.is_ok() && table.is_some()
+    table ?? artery.http.RouteTable.new()
+}
+
+layer App: artery.server.Site needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    let table: artery.http.RouteTable = routes()
+
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        table.dispatch_with(request) { ctx => answer(ctx) }.into_response()
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let live = artery.server.Realtime.new(artery.broadcast.Rules.new())
+    let memory = artery.broadcast.Config { start_id: artery.server.start_id() }
+    provide { artery.broadcast.Broadcast.Memory(memory), artery.diagnostics.Events.Silent, artery.server.Sockets.Quiet } {
+        provide { App } {
+            artery.server.serve_live(3000, artery.server.Options {}, live, { port =>
+                std.sys.Stdio.eprintln("http://127.0.0.1:$port/graphql")
+            })?
+        }
+    }
+    0
+}
+```
+
+Run it, open the address in a browser, and in the playground run
+`subscription { commentAdded(postId: "1") { text } }`. From another tab,
+`mutation { addComment(postId: "1", text: "hi") { text } }`.
+
+### What the method does
+
+- `topic` names what it listens to. `:post_id` is the parameter of that name, and `:viewer` is
+  the id of who is asking. A value with a `/` in it, or one that is no topic, is refused.
+- The last parameter is `event: Option<str>`, and it returns an `Option`. It is called with
+  `.None` when somebody asks to listen, so it must change nothing then, and with what was
+  published for each event. `.None` sends nothing.
+- `authorized` and `roles` work as on a query.
+
+### Who is asking
+
+The server keeps no decision. For each message, event and check it runs your app again with the
+request that opened the connection, so your code reads the session or token again and builds
+the service for that person. So:
+
+- Permissions are checked when subscribing and again for every event.
+- Signing out ends it: if the connection is no longer the same person, the subscription ends.
+  Quiet ones are checked every 30 seconds.
+- A failure `NotFound`, `Forbidden` or `Unauthorized` ends the subscription. To skip one event,
+  return `.None`. Other failures are sent with that result and it goes on.
+- If your app answers such a request with something that is not GraphQL (a 401 of your own),
+  the connection is closed. A 429 or 503 only loses that event, so a rate limiter in front
+  counts events as requests.
+
+A browser sends its cookies with the WebSocket. Another client says who it is with an
+`Authorization` header or, for a WebSocket, `authorization` in the `connection_init` payload.
+
+### The protocols
+
+`POST /graphql` and `GET /graphql` on the same path:
+
+- WebSocket, subprotocol `graphql-transport-ws` (the npm package `graphql-ws`). Queries and
+  mutations work over it too.
+- Server-sent events, `graphql-sse` in distinct connections mode (`Accept: text/event-stream`).
+  A `GET` may not run a mutation. The single connection mode is not there.
+- A browser's plain `GET` gets the playground.
+
+`Board.endpoints()` adds the `GET` route when the service has a subscription; remove a route of
+your own on `GET /graphql`. An app that picks by route name has two: `graphql.answer` and
+`graphql.listen`.
+
+### The server, and limits
+
+The server must be `artery.server.serve_live`, or `serve_live_many` with `"/graphql"` in
+`Realtime.socket_paths`. Every subscription is resolved on the thread that keeps the
+connections, one after another: a slow method holds back all of them. With
+`artery.broadcast.redis`, an event published on one server reaches subscribers on the others.
+
+| Bound | Value |
+|---|---|
+| Subscriptions on one WebSocket | 32, and 64 KB of queries |
+| WebSockets, event streams | `Realtime.max_sockets`, `max_streams`: 1,000 each |
+| `connection_init` must arrive within | 10 seconds |
+| A client that does not read | dropped past `socket.max_queue` or `stream_queue` |
+| Depth, cost and items of a document | as for a query |
+
+Delivery is at most once: nothing is replayed to a client that reconnects. It should subscribe
+and then read what it has with a query. Over plain `serve` or `serve_many`, subscriptions do not
+work. An app made by `artery new` is not wired for them.
 
 ## From Blood to GraphQL
 
@@ -119,7 +282,7 @@ of a list without `first` or `limit` is only known once it is there. Set
 
 ## Deliberately left out
 
-Subscriptions, interfaces and unions from derives, custom scalars from derives, persisted
+Interfaces and unions from derives, custom scalars from derives, persisted
 queries, file uploads and an SDL parser. Fields run one after the other.
 
 Checked against `graphql-js` 16: it accepts the introspection, finds it equal to the SDL, and

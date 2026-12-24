@@ -32,6 +32,22 @@ By hand, the parts are:
 | server | `artery.server.serve_live_many` with `Realtime.new(artery.notify.sql.rules())` and `Broadcast.Memory` |
 | one thread of it | `artery.notify.sql.watch(Watch { origin }, { => seat.closing() })`, with its own database connection and `Publishing.At(seat)` |
 
+## Each reader's language
+
+A notification written with `artery.i18n.later` (see
+[`artery.notify`](../artery-notify/README.md)) is sent with `send_in`, which asks for the
+reader's language and then for each text in it. `send` refuses one, and the job fails saying so,
+so that keys are never e-mailed.
+
+```blood
+claim.on({ job => try artery.notify.sql.send_in(job,
+    { user => language_of_user(user.to_i64()) ?? words.default },
+    { locale, text => words.said(locale, text) }) })
+```
+
+The footer and the "Open" button are translated by the same call. The list and the choices are
+put in words by `artery.i18n.answered`.
+
 ## Routes
 
 All for the signed in person, and nobody else's: an id of another is answered 404. The ones
@@ -79,7 +95,7 @@ that change something want `content-type: application/json` from your own origin
 ## API
 
 `notify(user, what) -> Option<u64>`, `notify_all(users, what) -> u64`, `list`, `unread`,
-`mark_read`, `mark_all_read`, `choices`, `choose`, `forget(keep_ms)`, `erase(user)`, `send`,
+`mark_read`, `mark_all_read`, `choices`, `choose`, `forget(keep_ms)`, `erase(user)`, `send`, `send_in`,
 `Send`, `watch`, `Watch`, `tell_changes`, `use_origin`, `topic`, `rules`, `migrations`,
 `Inbox`, `Inbox.Live`.
 

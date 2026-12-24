@@ -481,3 +481,12 @@ blood test packages/artery-server
 examples/config-server/try.sh   # a real server over HTTP
 examples/live/try.sh            # streams and sockets, with curl and Node
 ```
+
+## Connections the app drives
+
+A socket with `driven: true`, or a stream with `driven: true`, speaks a protocol of the app's.
+The server asks the `Site` again for each message, event and timer, with the request that opened
+the connection and `HttpRequest.turn` set; the answer is an `artery.websocket.Told`.
+`artery.graphql` uses it for subscriptions. The `Site` asked is the loop's, so under
+`serve_live_many` the path must be in `Realtime.socket_paths`. No topic rule is asked for the
+topics the app joins.

@@ -1,0 +1,105 @@
+namespace artery.graphql
+
+@derive(std.Json, Type)
+struct Said { words: str }
+
+@derive(Service)
+service Room {
+    @query fn ping() -> bool fails { artery.Failure }
+    @subscription(topic: "rooms/:room") fn said(room: str, event: Option<str>) -> Option<Said> fails { artery.Failure }
+    @subscription(topic: "users/:viewer", authorized: true) fn mine(event: Option<str>) -> Option<str> fails { artery.Failure }
+}
+
+layer OpenRoom(viewer: Option<str>): Room {
+    fn ping() -> bool fails { artery.Failure } { true }
+    fn said(room: str, event: Option<str>) -> Option<Said> fails { artery.Failure } {
+        if room == "secret" && viewer.is_none() { fail artery.Failure.NotFound { message: "no such room" } }
+        let .Some(words) = event else { return .None }
+        if words == "quiet" { return .None }
+        if words == "gone" { fail artery.Failure.Forbidden { message: "you left" } }
+        .Some(Said { words: words.clone() })
+    }
+    fn mine(event: Option<str>) -> Option<str> fails { artery.Failure } { event.clone() }
+}
+
+/// A turn as the server makes it, answered by the room for `viewer`.
+fn room_turn(viewer: Option<str>, kind: str, state: str, text: str, topic: str) -> artery.websocket.Told {
+    let made: Option<artery.http.HttpRequest> = try artery.http.HttpRequest.create("GET", "/graphql")
+    let request = made ?? no_request()
+    request.turn = .Some(std.json.encode(artery.websocket.Turn { kind: kind.clone(), state: state.clone(), text: text.clone(), topic: topic.clone() }))
+    let ctx = artery.http.HttpContext.new(request)
+    ctx.route = .Some(artery.http.RouteInfo { pattern: "/graphql", methods: ["GET"], name: .Some("graphql.listen"), middleware: [], matchers: Map.new(), deleted: false })
+    let answer = provide { OpenRoom(viewer), artery.diagnostics.Events.Silent } {
+        Room.handle_as(ctx, Viewer { id: viewer.clone() })
+    }
+    let told: Option<artery.websocket.Told> = match answer {
+        .Some(response) => artery.websocket.told(response)
+        .None => .None
+    }
+    assert told.is_some()
+    told ?? artery.websocket.Told { state: "" }
+}
+
+fn no_request<T>() -> T {
+    assert false
+    no_request<T>()
+}
+
+const HELLO: str = "{\"type\":\"connection_init\"}"
+const SAID: str = "{\"id\":\"1\",\"type\":\"subscribe\",\"payload\":{\"query\":\"subscription { said(room: \\\"hall\\\") { words } }\"}}"
+
+test "a service with a subscription has a route to listen on, and its schema says so" {
+    assert Room.graphql().check().is_empty()
+    assert Room.graphql().schema.to_sdl().contains("type Subscription")
+    assert Room.endpoints().len() == 2
+    let router: Result<artery.http.Router, artery.http.RouterError> = try artery.router([Room.endpoints()])
+    assert router.is_ok()
+}
+
+test "a subscription is asked for, listens to its topic, and resolves each event" {
+    let greeted = room_turn(.None, "message", "", HELLO, "")
+    assert greeted.send == ["{\"type\":\"connection_ack\"}"]
+    let asked = room_turn(.None, "message", greeted.state, SAID, "")
+    assert asked.join == ["rooms/hall"] && asked.send.is_empty() && asked.wake_ms > 0
+    let heard = room_turn(.None, "event", asked.state, "hi", "rooms/hall")
+    assert heard.send == ["{\"id\":\"1\",\"type\":\"next\",\"payload\":{\"data\":{\"said\":{\"words\":\"hi\"}}}}"]
+    // Nothing to say of this one, and nothing for another topic.
+    assert room_turn(.None, "event", asked.state, "quiet", "rooms/hall").send.is_empty()
+    assert room_turn(.None, "event", asked.state, "hi", "rooms/other").send.is_empty()
+    let done = room_turn(.None, "message", heard.state, "{\"id\":\"1\",\"type\":\"complete\"}", "")
+    assert done.leave == ["rooms/hall"] && done.wake_ms == 0
+}
+
+test "what refuses the field ends it, and so does somebody else at the connection" {
+    let greeted = room_turn(.Some("ana"), "message", "", HELLO, "")
+    let asked = room_turn(.Some("ana"), "message", greeted.state, SAID, "")
+    let refused = room_turn(.Some("ana"), "event", asked.state, "gone", "rooms/hall")
+    assert refused.leave == ["rooms/hall"] && refused.send.len() == 1 && refused.send[0].contains("\"type\":\"error\"") && refused.send[0].contains("FORBIDDEN")
+    let signed_out_now = room_turn(.None, "event", asked.state, "hi", "rooms/hall")
+    assert signed_out_now.leave == ["rooms/hall"] && signed_out_now.send[0].contains("UNAUTHENTICATED") && !signed_out_now.send[0].contains("\"hi\"")
+    let rechecked = room_turn(.None, "tick", asked.state, "", "")
+    assert rechecked.leave == ["rooms/hall"]
+}
+
+test "the protocol is kept: what comes out of order closes the socket" {
+    assert room_turn(.None, "message", "", SAID, "").close == 4401
+    assert room_turn(.None, "tick", "", "", "").close == 4408
+    let greeted = room_turn(.None, "message", "", HELLO, "")
+    assert room_turn(.None, "message", greeted.state, HELLO, "").close == 4429
+    let asked = room_turn(.None, "message", greeted.state, SAID, "")
+    assert room_turn(.None, "message", asked.state, SAID, "").close == 4409
+    for bad in ["x", "{}", "{\"type\":\"dance\"}", "{\"type\":\"subscribe\"}", "{\"type\":\"subscribe\",\"id\":\"2\"}"] {
+        assert room_turn(.None, "message", greeted.state, bad, "").close == 4400
+    }
+    assert room_turn(.None, "message", greeted.state, "{\"type\":\"ping\"}", "").send == ["{\"type\":\"pong\"}"]
+}
+
+test "nobody signed in has no topic of their own, and a topic cannot be reshaped" {
+    let greeted = room_turn(.None, "message", "", HELLO, "")
+    let mine = "{\"id\":\"2\",\"type\":\"subscribe\",\"payload\":{\"query\":\"subscription { mine }\"}}"
+    let refused = room_turn(.None, "message", greeted.state, mine, "")
+    assert refused.join.is_empty() && refused.send[0].contains("UNAUTHENTICATED")
+    let slashed = "{\"id\":\"3\",\"type\":\"subscribe\",\"payload\":{\"query\":\"subscription { said(room: \\\"a/b\\\") { words } }\"}}"
+    assert room_turn(.None, "message", greeted.state, slashed, "").join.is_empty()
+    assert room_turn(.Some("ana"), "message", greeted.state, mine, "").join == ["users/ana"]
+}

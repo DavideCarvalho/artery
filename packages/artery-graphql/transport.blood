@@ -1,0 +1,353 @@
+namespace artery.graphql
+
+// Subscriptions over a WebSocket (the protocol `graphql-transport-ws` of the library
+// graphql-ws) and over server-sent events (graphql-sse, distinct connections mode).
+//
+// `artery.server` keeps the connection and asks the app again for each message, event and
+// tick (`artery.websocket.Turn`), with the request that opened it. So each of them goes
+// through the app's own code: who is asking is read again, the service is provided again for
+// that person, and somebody who signed out is not answered.
+
+/// The WebSocket subprotocol.
+priv const PROTOCOL: str = "graphql-transport-ws"
+
+/// Subscriptions on one connection, and the bytes of their queries.
+priv const MAX_SUBSCRIPTIONS: u64 = 32
+priv const MAX_KEPT: u64 = 65_536
+
+/// How often the permission of a quiet subscription is asked again.
+priv const RECHECK_MS: u64 = 30_000
+
+/// One subscription, as it is kept between turns.
+@derive(std.Json)
+priv struct Listening {
+    id: str
+    query: str
+    operation: str
+    variables: str
+    topic: str
+    /// Who asked. Somebody else at the same connection, or nobody, ends it.
+    viewer: str
+}
+
+@derive(std.Json)
+priv struct Session {
+    greeted: bool = false
+    stream: bool = false
+    subscriptions: Vec<Listening> = []
+}
+
+priv fn request_of(one: Listening) -> Request {
+    let read: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>(one.variables)
+    let variables: std.json.Value = match read {
+        .Ok(value) => value.clone()
+        .Err(_) => .Null
+    }
+    Request {
+        query: one.query.clone()
+        operation_name: if one.operation.is_empty() { .None } else { .Some(one.operation.clone()) }
+        variables
+    }
+}
+
+priv fn listening(id: str, request: Request, topic: str, viewer: Viewer) -> Listening {
+    Listening {
+        id: id.clone()
+        query: request.query.clone()
+        operation: request.operation_name.clone() ?? ""
+        variables: std.json.encode(request.variables)
+        topic: topic.clone()
+        viewer: viewer.id.clone() ?? ""
+    }
+}
+
+priv fn options_for(viewer: Viewer) -> ExecuteOptions { ExecuteOptions { viewer: viewer.clone() } }
+
+// What goes to the client.
+
+priv fn framed(kind: str, id: str, payload: Option<std.json.Value>) -> str {
+    let out = std.json.object()
+    if !id.is_empty() { out.push("id", json_str(id)) }
+    out.push("type", json_str(kind))
+    if payload is .Some(value) { out.push("payload", value) }
+    std.json.encode(std.json.ObjectBuilder.finish(move out))
+}
+
+priv fn errors_json(errors: Vec<GraphqlError>) -> std.json.Value {
+    let list: Vec<std.json.Value> = []
+    for error in errors { list.push(error.to_json()) }
+    json_list(list)
+}
+
+priv fn signed_out() -> Vec<GraphqlError> {
+    let extensions = std.json.object()
+    extensions.push("code", json_str("UNAUTHENTICATED"))
+    [GraphqlError { message: "You are not signed in as who started this.", locations: [], path: [], extensions: .Some(std.json.ObjectBuilder.finish(move extensions)) }]
+}
+
+priv fn next_event(result: std.json.Value) -> str { "event: next\ndata: ${std.json.encode(result)}\n\n" }
+
+priv const COMPLETE_EVENT: str = "event: complete\ndata: \n\n"
+
+// The request that opens a connection.
+
+priv fn wants_socket(request: artery.http.HttpRequest) -> bool {
+    request.method() == "GET" && (request.header("upgrade") ?? "").eq_ignore_ascii_case("websocket")
+}
+
+priv fn wants_events(request: artery.http.HttpRequest) -> bool {
+    (request.header("accept") ?? "").contains("text/event-stream")
+}
+
+priv fn open_socket(request: artery.http.HttpRequest, viewer: Viewer) -> artery.http.HttpResponse {
+    let offered = (request.header("sec-websocket-protocol") ?? "").split(",")
+    let speaks = false
+    for one in offered { if one.trim() == PROTOCOL { speaks = true } }
+    if !speaks {
+        return turned_away(400, GraphqlError.new("Open this WebSocket with the subprotocol $PROTOCOL."))
+    }
+    artery.websocket.Socket { principal: viewer.id.clone() ?? "", driven: true }
+        .response()
+        .header("sec-websocket-protocol", PROTOCOL)
+}
+
+/// The request of an operation asked over server-sent events: in the URL of a GET, or the
+/// JSON of a POST.
+priv fn asked_over_events(request: artery.http.HttpRequest) -> Result<Request, GraphqlError> {
+    if request.method() == "GET" {
+        let query: str = request.input_or("query", "")
+        if query.is_empty() { return .Err(GraphqlError.new("The URL needs a \"query\".")) }
+        let operation: str = request.input_or("operationName", "")
+        let written: str = request.input_or("variables", "")
+        let variables: std.json.Value = if written.is_empty() {
+            .Null
+        } else {
+            let read: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>(written)
+            match read {
+                .Ok(value) => value.clone()
+                .Err(_) => return .Err(GraphqlError.new("\"variables\" must be JSON."))
+            }
+        }
+        return .Ok(Request { query, operation_name: if operation.is_empty() { .None } else { .Some(operation) }, variables })
+    }
+    // Only JSON, so that a form on another site cannot act for a person.
+    let kind = (request.header("content-type") ?? "").split(";")
+    if kind.is_empty() || !kind[0].trim().eq_ignore_ascii_case("application/json") {
+        return .Err(GraphqlError.new("Send application/json."))
+    }
+    let read: Result<Request, GraphqlError> = try Request.from_json(request.raw() ?? "")
+    read
+}
+
+/// A whole answer as an event stream: one `next` and `complete`.
+priv fn answered_at_once(result: std.json.Value) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .send("${next_event(result)}$COMPLETE_EVENT")
+}
+
+priv fn event_stream(
+    request: artery.http.HttpRequest,
+    api: Api,
+    viewer: Viewer,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> artery.http.HttpResponse needs { artery.diagnostics.Events } {
+    let method: str = request.method()
+    if method != "GET" && method != "POST" { return turned_away(405, GraphqlError.new("Use GET or POST.")) }
+    let asked: Request = match asked_over_events(request) {
+        .Ok(found) => found.clone()
+        // As the protocol says, what is wrong is told on the stream it asked for.
+        .Err(problem) => return answered_at_once(error_response([problem.clone()]))
+    }
+    if !api.is_subscription(asked, ValidateOptions {}) {
+        // A GET must change nothing: another site can send one with the person's cookie.
+        if method == "GET" && changes(asked) {
+            return turned_away(405, GraphqlError.new("A mutation takes a POST."))
+        }
+        return answered_at_once(api.execute(asked, options_for(viewer), resolve))
+    }
+    let topic: str = match api.ask(asked, options_for(viewer), resolve) {
+        .Ok(topic) => topic.clone()
+        .Err(errors) => return answered_at_once(error_response(errors))
+    }
+    let session = Session { greeted: true, stream: true, subscriptions: [listening("", asked, topic, viewer)] }
+    let stream = artery.sse.Stream.of([topic.clone()]).as_principal(viewer.id.clone() ?? "")
+    stream.driven = true
+    stream.state = std.json.encode(session)
+    stream.response().header("cache-control", "no-cache")
+}
+
+/// Whether the document holds a mutation, whichever operation is named.
+priv fn changes(request: Request) -> bool {
+    let parsed: Result<Document, SyntaxError> = try parse(request.query)
+    let .Ok(document) = parsed else { return false }
+    for i in 0..document.operations.len() {
+        if document.operations[i].kind == .Mutation { return true }
+    }
+    false
+}
+
+// What happens on an open connection.
+
+priv fn said(mut told: artery.websocket.Told, mut session: Session) -> artery.http.HttpResponse {
+    told.state = std.json.encode(session)
+    if session.greeted && !session.subscriptions.is_empty() { told.wake_ms = RECHECK_MS }
+    told.response()
+}
+
+priv fn closed(mut told: artery.websocket.Told, code: u16, reason: str) -> artery.http.HttpResponse {
+    told.close = code
+    told.reason = reason.clone()
+    told.response()
+}
+
+/// Forget the subscription at `at`, and leave its topic when no other listens to it.
+priv fn drop_at(mut session: Session, mut told: artery.websocket.Told, at: u64) {
+    let topic: str = session.subscriptions[at].topic.clone()
+    let _gone: Option<Listening> = try session.subscriptions.remove(at)
+    for one in session.subscriptions {
+        if one.topic == topic { return }
+    }
+    told.leave.push(topic)
+}
+
+/// Tell the client that subscription `at` is over, with why.
+priv fn end_at(mut session: Session, mut told: artery.websocket.Told, at: u64, errors: std.json.Value) {
+    if session.stream {
+        let out = std.json.object()
+        out.push("errors", errors)
+        told.send.push(next_event(std.json.ObjectBuilder.finish(move out)))
+        told.send.push(COMPLETE_EVENT.clone())
+        told.end = true
+    } else {
+        told.send.push(framed("error", session.subscriptions[at].id, .Some(errors.clone())))
+    }
+    drop_at(mut session, mut told, at)
+}
+
+priv fn turned(
+    request: artery.http.HttpRequest,
+    turn: artery.websocket.Turn,
+    api: Api,
+    viewer: Viewer,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> artery.http.HttpResponse needs { artery.diagnostics.Events } {
+    let read: Result<Session, std.json.Bad> = try std.json.decode<Session>(if turn.state.is_empty() { "{}" } else { turn.state.clone() })
+    let session: Session = match move read {
+        .Ok(found) => move found
+        .Err(_) => Session {}
+    }
+    let told = artery.websocket.Told { state: "" }
+    if turn.kind == "message" {
+        return heard_from_client(turn.text, api, viewer, mut session, move told, resolve)
+    }
+    if turn.kind == "tick" && !session.greeted { return closed(mut told, 4408, "Connection initialisation timeout") }
+    let at: u64 = 0
+    let who: str = viewer.id.clone() ?? ""
+    while at < session.subscriptions.len() {
+        let one = session.subscriptions[at]
+        if turn.kind == "event" && one.topic != turn.topic { at += 1; continue }
+        if one.viewer != who {
+            end_at(mut session, mut told, at, errors_json(signed_out()))
+            continue
+        }
+        if turn.kind == "tick" {
+            if api.ask(request_of(one), options_for(viewer), resolve) is .Err(errors) && refuses(errors) {
+                end_at(mut session, mut told, at, errors_json(errors))
+                continue
+            }
+        } else if api.hear(request_of(one), options_for(viewer), turn.text, resolve) is .Some(heard) {
+            if heard.over {
+                let why: Option<std.json.Value> = try heard.result.get("errors")
+                end_at(mut session, mut told, at, why ?? std.json.Value.Null)
+                continue
+            }
+            told.send.push(if session.stream { next_event(heard.result) } else { framed("next", one.id, .Some(heard.result.clone())) })
+        }
+        at += 1
+    }
+    said(mut told, mut session)
+}
+
+/// One message of a WebSocket client.
+priv fn heard_from_client(
+    text: str,
+    api: Api,
+    viewer: Viewer,
+    mut session: Session,
+    move told: artery.websocket.Told,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> artery.http.HttpResponse needs { artery.diagnostics.Events } {
+    let read: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>(text)
+    let .Ok(all) = read else { return closed(mut told, 4400, "Invalid message") }
+    let kind: Option<std.json.Value> = try all.get("type")
+    let .Some(.Str { value: what }) = kind else { return closed(mut told, 4400, "Invalid message") }
+    let named: Option<std.json.Value> = try all.get("id")
+    let id: str = match named {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    let payload: Option<std.json.Value> = try all.get("payload")
+    if what == "ping" {
+        told.send.push(framed("pong", "", .None))
+    } else if what == "pong" {
+    } else if what == "connection_init" {
+        if session.greeted { return closed(mut told, 4429, "Too many initialisation requests") }
+        session.greeted = true
+        // A client that cannot set headers says who it is here.
+        if payload is .Some(given) {
+            for name in ["authorization", "Authorization"] {
+                let found: Option<std.json.Value> = try given.get(name)
+                if found is .Some(.Str { value }) && !value.contains("\n") && !value.contains("\r") { told.authorization = value.clone() }
+            }
+        }
+        told.send.push(framed("connection_ack", "", .None))
+    } else if what == "complete" {
+        if id.is_empty() { return closed(mut told, 4400, "A complete needs an id") }
+        for at in 0..session.subscriptions.len() {
+            if session.subscriptions[at].id == id {
+                drop_at(mut session, mut told, at)
+                break
+            }
+        }
+    } else if what == "subscribe" {
+        if !session.greeted { return closed(mut told, 4401, "Unauthorized") }
+        if id.is_empty() { return closed(mut told, 4400, "A subscribe needs an id") }
+        for one in session.subscriptions {
+            if one.id == id { return closed(mut told, 4409, "Subscriber for $id already exists") }
+        }
+        let .Some(body) = payload else { return closed(mut told, 4400, "A subscribe needs a payload") }
+        let parsed: Result<Request, GraphqlError> = try Request.from_json(std.json.encode(body))
+        let .Ok(request) = parsed else { return closed(mut told, 4400, "A subscribe needs a query") }
+        if !api.is_subscription(request, ValidateOptions {}) {
+            let result = api.execute(request, options_for(viewer), resolve)
+            let data: Option<std.json.Value> = try result.get("data")
+            // With no `data` nothing ran: that is an `error`, which needs no `complete`.
+            if data.is_none() {
+                let errors: Option<std.json.Value> = try result.get("errors")
+                told.send.push(framed("error", id, errors))
+            } else {
+                told.send.push(framed("next", id, .Some(result.clone())))
+                told.send.push(framed("complete", id, .None))
+            }
+            return said(mut told, mut session)
+        }
+        let kept: u64 = 0
+        for one in session.subscriptions { kept += one.query.len() + one.variables.len() }
+        if session.subscriptions.len() >= MAX_SUBSCRIPTIONS || kept + request.query.len() > MAX_KEPT {
+            told.send.push(framed("error", id, .Some(errors_json([GraphqlError.new("Too many subscriptions on one connection.")]))))
+            return said(mut told, mut session)
+        }
+        match api.ask(request, options_for(viewer), resolve) {
+            .Ok(topic) => {
+                told.join.push(topic.clone())
+                session.subscriptions.push(listening(id, request, topic, viewer))
+            }
+            .Err(errors) => told.send.push(framed("error", id, .Some(errors_json(errors))))
+        }
+    } else {
+        return closed(mut told, 4400, "Invalid message")
+    }
+    said(mut told, mut session)
+}

@@ -39,6 +39,26 @@ dropped, and the notification has no link. `artery.notify.own_path(text)` is tha
 
 Also: `artery.notify.kind<T>()`, the entry of the list where people choose.
 
+## Each reader's language
+
+`notify(..)` is the same. What changes is what the notification returns: keys of `messages/`
+where the words were.
+
+```blood
+fn app(n: CommentAdded, tally: artery.notify.Tally) -> artery.notify.Item {
+    artery.notify.Item {
+        title: artery.i18n.later("comments.added", [artery.i18n.text("who", n.author.clone())])
+        link: "/posts/${n.post_id}"
+    }
+}
+```
+
+The list is read in the language of the request, and the e-mail is written in the language the
+person has when it is sent: see `send_in` of
+[`artery.notify.sql`](../artery-notify-sql/README.md). Changing language changes both. In an app
+with `messages/`, `artery make:notification` writes it this way and adds the English words to
+every file, for you to translate.
+
 ## Tests
 
 `blood test packages/artery-notify`

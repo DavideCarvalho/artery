@@ -17,7 +17,10 @@ export function translate(locale: string, words: Record<string, string>, key: st
   })
 }
 
-export const languages = [
-  { locale: 'en', name: 'English' },
-  { locale: 'pt-BR', name: 'Português' },
-]
+export type Language = { locale: string; name: string }
+
+// The attributes of <html> for a language: Arabic is written from right to left.
+export function setLanguage(locale: string) {
+  document.documentElement.lang = locale
+  document.documentElement.dir = locale.split('-')[0] === 'ar' ? 'rtl' : 'ltr'
+}

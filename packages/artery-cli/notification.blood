@@ -15,20 +15,38 @@ fn notify_packages() -> Vec<(str, str)> {
     ]
 }
 
-fn notification_text(ns: str, name: str, one: str, fields: [Field]) -> str {
+fn notification_text(ns: str, name: str, one: str, fields: [Field], worded: bool) -> str {
     let lines: Vec<str> = []
     let said: Vec<str> = []
+    let values: Vec<str> = []
     for field in fields {
         lines.push("    ${field.name}: ${field.type_text()}")
         // `$$` is a `$` as it is: the interpolation is the app's.
         said.push("${field.name}: $${n.${field.name}}")
+        values.push("artery.i18n.text(\"${field.name}\", \"$${n.${field.name}}\")")
     }
     let body: str = if lines.is_empty() { "struct $name {}" } else { "struct $name {\n${std.text.join(lines, "\n")}\n}" }
     let words: str = capitalised(one.replace("_", " "))
+    let label: str = if worded { "artery.i18n.later(\"notification_$one.label\", [])" } else { "\"$words\"" }
+    let item: str = if worded {
+        let inside: str = if fields.is_empty() {
+            ""
+        } else {
+            "\n            body: artery.i18n.later(\"notification_$one.body\", [${std.text.join(values, ", ")}])"
+        }
+        "        let key: str = if tally.count == 1 { \"notification_$one.title\" } else { \"notification_$one.title_many\" }\n        artery.notify.Item {\n            title: artery.i18n.later(key, [artery.i18n.count(tally.count.to_i64())])$inside\n            link: \"/\"\n        }"
+    } else {
+        "        let title: str = if tally.count == 1 { \"$words\" } else { \"$words ($${tally.count})\" }\n        artery.notify.Item { title, body: \"${std.text.join(said, ", ")}\", link: \"/\" }"
+    }
+    let said_how: str = if worded {
+        "Its words are under `notification_$one` in messages/: each reader gets their language."
+    } else {
+        "What it says is plain text."
+    }
     r#"namespace __NAMESPACE__
 
 /// `let _ = artery.notify.sql.notify(user_id, __NAME__ { .. })?` tells somebody. Inside a
-/// transaction it is part of it. What it says is plain text.
+/// transaction it is part of it. __SAID__
 @derive(std.Json)
 __STRUCT__
 
@@ -37,12 +55,11 @@ impl artery.notify.Notification for __NAME__ {
     fn name() -> str { "__ONE__" }
 
     /// Beside "send me this by e-mail".
-    fn label() -> str { "__WORDS__" }
+    fn label() -> str { __LABEL__ }
 
     /// How it reads in the app. `link` is a path of this app.
     fn app(__ARG__: __NAME__, tally: artery.notify.Tally) -> artery.notify.Item {
-        let title: str = if tally.count == 1 { "__WORDS__" } else { "__WORDS__ (${tally.count})" }
-        artery.notify.Item { title, body: "__BODY__", link: "/" }
+__ITEM__
     }
 
     // Also there to write, each with a default:
@@ -54,13 +71,109 @@ impl artery.notify.Notification for __NAME__ {
 }
 "#
         .replace("__STRUCT__", body)
+        .replace("__SAID__", said_how)
+        .replace("__LABEL__", label)
         .replace("__ARG__", if fields.is_empty() { "_n" } else { "n" })
-        .replace("__BODY__", std.text.join(said, ", "))
-        .replace("__WORDS__", words)
         .replace("__NAMESPACE__", ns)
         .replace("__NAME__", name)
         .replace("__ONE__", one)
+        .replace("__ITEM__", item)
 }
+
+/// Whether this app's notifications can be said in each reader's language: it has
+/// `messages/`, and a place where its workers run the jobs with the settings at hand.
+fn can_be_worded(app: App) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !app.manifest.contains("\"artery.i18n\"") || !std.sys.Fs.exists(join(app.root, "messages/en.json"))? { return false }
+    if app.files.any({ file => file.text.contains("fn notification_words(") }) { return true }
+    app.files.any({ file => file.text.contains("fn language_of_user(") }) && workers_file(app).is_some()
+}
+
+/// The file whose `serve_jobs` calls `run_job` with the settings at hand.
+fn workers_file(app: App) -> Option<u64> {
+    for i in 0..app.files.len() {
+        let text = app.files[i].text.clone()
+        if text.contains("fn serve_jobs(") && text.contains("config: Settings") && text.contains("run_job(mut claim)\n") { return .Some(i) }
+    }
+    .None
+}
+
+/// Take the e-mails of notifications before `run_job`, with the words of each reader.
+fn word_jobs(mut app: App) -> () needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    if app.files.any({ file => file.text.contains("fn notification_words(") }) { return }
+    let .Some(i) = workers_file(app) else { return }
+    let text = app.files[i].text.clone()
+    let at = text.find("run_job(mut claim)\n") ?? text.len()
+    if at == text.len() { return }
+    // The indentation of the line, so that the new one sits beside it.
+    let start = at
+    while start > 0 && text.byte(start - 1) == ' ' { start -= 1 }
+    let line = "${text[start..at]}notification_words(mut claim, config.words)\n"
+    app.files[i].text = "${text[0..start]}$line${text[start..text.len()]}"
+    app.files[i].changed = true
+    add_file(mut app, "notifications/words.blood", renamed(words_file(), app.ns))?
+}
+
+fn words_file() -> str {
+    r#"namespace starter
+
+// Written by `artery make:notification`. The e-mail of a notification is in the language its
+// reader chose, as it is when the e-mail is sent. Who chose none gets APP_LOCALE.
+
+/// Before `run_job`, in workers.blood: it takes the e-mails of notifications.
+fn notification_words(mut claim: artery.queue.Claim, words: artery.i18n.Catalog) needs { sql.Db, artery.mail.Mailer, std.sys.Clock } {
+    claim.on({ job => try artery.notify.sql.send_in(job,
+        { user => language_of_user(user.to_i64()) ?? words.default },
+        { locale, text => words.said(locale, text) }) })
+}
+"#
+}
+
+/// The words of one notification in every file of `messages/`, in English: translate them.
+fn add_words(mut app: App, mut notes: Vec<str>, one: str, fields: [Field]) -> ()
+    needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let words: str = capitalised(one.replace("_", " "))
+    let lines: Vec<str> = ["    \"label\": \"$words\"", "    \"title\": \"$words\"", "    \"title_many\": \"$words ({count})\""]
+    if !fields.is_empty() {
+        let values: Vec<str> = []
+        for field in fields { values.push("${field.name}: {${field.name}}") }
+        lines.push("    \"body\": \"${std.text.join(values, ", ")}\"")
+    }
+    let entry = "  \"notification_$one\": {\n${std.text.join(lines, ",\n")}\n  }\n"
+    let names: Vec<str> = []
+    for file in std.sys.Fs.list(join(app.root, "messages"))? {
+        if file.name.ends_with(".json") && !file.name.starts_with(".") { names.push(file.name.clone()) }
+    }
+    names.sort()
+    let others: Vec<str> = []
+    for name in names {
+        let path = "messages/$name"
+        let text = read(join(app.root, path))?
+        if text.contains("\"notification_$one\"") { continue }
+        let .Some(added) = with_member(text, entry) else {
+            notes.push("$path does not end with `}`: add \"notification_$one\" to it, as in messages/en.json")
+            continue
+        }
+        app.files.push(SourceFile { path: path.clone(), text: added, changed: true })
+        if name != "en.json" { others.push(path.clone()) }
+    }
+    if !others.is_empty() {
+        notes.push("the new words are in English in ${std.text.join(others, " and ")}: translate them")
+    }
+}
+
+/// A JSON object with one more member at its end.
+fn with_member(text: str, entry: str) -> Option<str> {
+    let end = text.len()
+    while end > 0 && blank(text.byte(end - 1)) { end -= 1 }
+    if end == 0 || text.byte(end - 1) != '}' { return .None }
+    let last = end - 1
+    while last > 0 && blank(text.byte(last - 1)) { last -= 1 }
+    if last == 0 { return .None }
+    let comma: str = if text.byte(last - 1) == '{' { "" } else { "," }
+    .Some("${text[0..last]}$comma\n$entry}\n")
+}
+
+fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
 
 fn notification_test_text(ns: str, name: str, one: str, fields: [Field]) -> str {
     let values: Vec<str> = []
@@ -273,8 +386,13 @@ fn make_notification(here: str, name: str, args: [str], from: Option<str>) -> Ve
         fail Refusal { message: "this app has its copy of Artery under vendor/: say where the checkout is with `--from <checkout>`, to copy the packages notifications need" }
     }
     if first { setup_notifications(mut app, mut notes, vendored)? }
+    let worded = can_be_worded(app)?
+    if worded {
+        word_jobs(mut app)?
+        add_words(mut app, mut notes, one, fields.view_of())?
+    }
     insert_above(mut app, "// artery:notifications", "artery.notify.kind<$name>(),", true)?
-    add_file(mut app, "notifications/$one.blood", notification_text(app.ns, name, one, fields.view_of()))?
+    add_file(mut app, "notifications/$one.blood", notification_text(app.ns, name, one, fields.view_of(), worded))?
     let postgres = app.manifest.contains("\"sql.pg\"")
     let written = notification_test_text(app.ns, name, one, fields.view_of())
     add_file(mut app, "notifications/${one}_tests.blood", if postgres { for_postgres(written) } else { written })?

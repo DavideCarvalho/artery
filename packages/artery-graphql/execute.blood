@@ -71,6 +71,14 @@ priv struct Run {
     viewer: Viewer
     errors: Vec<GraphqlError>
     items_left: u64
+    /// For a subscription: what was published, `null` when it is only being asked for.
+    event: std.json.Value = std.json.Value.Null
+    /// Stop after the root operation: it is only asked whether this may be subscribed to.
+    asking: bool = false
+    /// The topic the root operation listens to, once it was called.
+    topic: str = ""
+    /// The root operation had nothing to say of this event.
+    skipped: bool = false
 }
 
 priv fn Run.report(mut run: Run, move error: GraphqlError) {
@@ -99,29 +107,122 @@ pub fn Api.execute(
             error_response(errors)
         }
         .Ok(ready) => {
-            let run = Run { variables: ready.variables.clone(), fragments: ready.fragments.clone(), viewer: options.viewer.clone(), errors: [], items_left: options.max_items }
-            let root = Cell { raw: std.json.ObjectBuilder.finish(std.json.object()), path: [] }
-            let rows = objects(api, mut run, ready.root, [root], ready.selections, resolve)
+            if ready.is_subscription {
+                return error_response([GraphqlError.new("Subscriptions need a WebSocket or an event stream.")])
+            }
+            let run = started(ready, options)
+            let rows = run_root(api, mut run, ready, resolve)
             let kind = if ready.is_mutation { "mutation" } else { "query" }
             artery.diagnostics.emit("graphql", "executed", .None) { => [
                 artery.diagnostics.text("kind", kind),
                 artery.diagnostics.uint("errors", run.errors.len()),
             ] }
-            let out = std.json.object()
-            if !run.errors.is_empty() {
-                let list: Vec<std.json.Value> = []
-                for error in run.errors { list.push(error.to_json()) }
-                out.push("errors", json_list(list))
-            }
-            out.push("data", if rows[0].lost { .Null } else { rows[0].value.clone() })
-            std.json.ObjectBuilder.finish(move out)
+            answered_with(run, rows)
         }
     }
+}
+
+priv fn started(ready: Prepared, options: ExecuteOptions) -> Run {
+    Run { variables: ready.variables.clone(), fragments: ready.fragments.clone(), viewer: options.viewer.clone(), errors: [], items_left: options.max_items }
+}
+
+priv fn run_root(api: Api, mut run: Run, ready: Prepared, resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>) -> Vec<Done> {
+    let root = Cell { raw: std.json.ObjectBuilder.finish(std.json.object()), path: [] }
+    objects(api, mut run, ready.root, [root], ready.selections, resolve)
+}
+
+/// `{"errors": .., "data": ..}`.
+priv fn answered_with(run: Run, rows: Vec<Done>) -> std.json.Value {
+    let out = std.json.object()
+    if !run.errors.is_empty() {
+        let list: Vec<std.json.Value> = []
+        for error in run.errors { list.push(error.to_json()) }
+        out.push("errors", json_list(list))
+    }
+    out.push("data", if rows[0].lost { .Null } else { rows[0].value.clone() })
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// Whether the operation a request names is a subscription. A request that cannot be run
+/// answers false: running it says why.
+fn Api.is_subscription(api: Api, request: Request, limits: ValidateOptions) -> bool {
+    let prepared: Result<Prepared, Vec<GraphqlError>> = prepare_request(api, request, limits)
+    match prepared {
+        .Ok(ready) => ready.is_subscription
+        .Err(_) => false
+    }
+}
+
+/// Ask whether a subscription may start: its operation is called with no event, so what it
+/// checks is checked now. Answers the topic to listen to.
+fn Api.ask(
+    api: Api,
+    request: Request,
+    options: ExecuteOptions,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> Result<str, Vec<GraphqlError>> {
+    let prepared: Result<Prepared, Vec<GraphqlError>> = prepare_request(api, request, options.limits)
+    let ready: Prepared = match move prepared {
+        .Ok(ready) => ready
+        .Err(errors) => return .Err(errors)
+    }
+    if !ready.is_subscription { return .Err([GraphqlError.new("This is not a subscription.")]) }
+    let run = started(ready, options)
+    run.asking = true
+    let _ = run_root(api, mut run, ready, resolve)
+    if !run.errors.is_empty() { return .Err(run.errors.clone()) }
+    if run.topic.is_empty() { return .Err([GraphqlError.new("A subscription must select one field.")]) }
+    .Ok(run.topic.clone())
+}
+
+/// What one event is for one subscriber.
+struct Heard {
+    result: std.json.Value
+    /// The operation now says the subscriber may not have it: not found, not allowed or
+    /// not signed in. The subscription is over.
+    over: bool
+}
+
+/// Run a subscription for one event. `None` when the operation had nothing to say of it.
+fn Api.hear(
+    api: Api,
+    request: Request,
+    options: ExecuteOptions,
+    data: str,
+    resolve: (str, std.json.Value) -> Result<std.json.Value, Failure>,
+) -> Option<Heard> needs { artery.diagnostics.Events } {
+    let prepared: Result<Prepared, Vec<GraphqlError>> = prepare_request(api, request, options.limits)
+    let ready: Prepared = match move prepared {
+        .Ok(ready) => ready
+        .Err(errors) => return .Some(Heard { result: error_response(errors), over: true })
+    }
+    let run = started(ready, options)
+    run.event = json_str(data)
+    let rows = run_root(api, mut run, ready, resolve)
+    if run.skipped && run.errors.is_empty() { return .None }
+    let over = refuses(run.errors)
+    artery.diagnostics.emit("graphql", "executed", .None) { => [
+        artery.diagnostics.text("kind", "subscription"),
+        artery.diagnostics.uint("errors", run.errors.len()),
+    ] }
+    .Some(Heard { result: answered_with(run, rows), over })
+}
+
+/// Whether one of the errors refuses the root field itself.
+priv fn refuses(errors: Vec<GraphqlError>) -> bool {
+    for error in errors {
+        if error.path.len() != 1 { continue }
+        let .Some(extensions) = error.extensions else { continue }
+        let code: Option<std.json.Value> = try extensions.get("code")
+        if code is .Some(.Str { value }) && (value == "NOT_FOUND" || value == "FORBIDDEN" || value == "UNAUTHENTICATED") { return true }
+    }
+    false
 }
 
 priv struct Prepared {
     root: str
     is_mutation: bool
+    is_subscription: bool
     selections: Vec<Selection>
     variables: Vec<GqlField>
     fragments: Map<str, Fragment>
@@ -145,18 +246,16 @@ priv fn prepare_request(api: Api, request: Request, limits: ValidateOptions) -> 
         return .Err([GraphqlError.new(if request.operation_name.is_some() { "Unknown operation." } else { "Say which operation to run with \"operationName\"." })])
     }
     let operation: Operation = document.operations[at].clone()
-    if operation.kind == .Subscription {
-        return .Err([GraphqlError.new("Subscriptions are not supported.")])
-    }
     let .Some(root) = api.schema.root_name(operation.kind) else {
-        return .Err([GraphqlError.at("This API has no mutations.", operation.location)])
+        let what: str = if operation.kind == .Subscription { "subscriptions" } else { "mutations" }
+        return .Err([GraphqlError.at("This API has no $what.", operation.location)])
     }
     let variables = try { coerce_variables(api.schema, operation, request.variables)? } catch {
         VariableErrors { errors } => return .Err(errors)
     }
     let fragments: Map<str, Fragment> = Map.new()
     for fragment in document.fragments { fragments.insert(fragment.name.clone(), fragment.clone()) }
-    .Ok(Prepared { root, is_mutation: operation.kind == .Mutation, selections: operation.selections.clone(), variables, fragments })
+    .Ok(Prepared { root, is_mutation: operation.kind == .Mutation, is_subscription: operation.kind == .Subscription, selections: operation.selections.clone(), variables, fragments })
 }
 
 /// The selected fields of one object type, in order, with fragments opened.
@@ -276,7 +375,13 @@ priv fn column(
     let binding: Option<Binding> = api.bindings.get_cloned(member(type_name, name))
     match binding {
         .Some(bound) if !bound.op.is_empty() => {
-            let answered: Result<Vec<std.json.Value>, Failure> = call(api, run, type_name, parents, want.field, def.args, bound, resolve)
+            let answered: Result<Vec<std.json.Value>, Failure> = call(api, mut run, type_name, parents, want.field, def.args, bound, resolve)
+            if !bound.topic.is_empty() && answered is .Ok(values) && (run.asking || values[0].is_null()) {
+                run.skipped = true
+                let nothing: Vec<Done> = []
+                for _p in parents { nothing.push(Done { value: .Null, reported: true }) }
+                return nothing
+            }
             match answered {
                 .Ok(values) => { for i in 0..cells.len() { cells[i].raw = values[i].clone() } }
                 .Err(failure) => {
@@ -315,7 +420,7 @@ priv fn failure_error(failure: Failure, path: Vec<PathSegment>, location: Locati
 /// Calls the operation behind a field and gives one raw value for each parent.
 priv fn call(
     api: Api,
-    run: Run,
+    mut run: Run,
     type_name: str,
     parents: Vec<Cell>,
     field: Field,
@@ -335,10 +440,22 @@ priv fn call(
         CoercionError { message } => return .Err(Failure { message, code: "BAD_USER_INPUT" })
     }
     let input = std.json.object()
+    // The arguments again, for the topic of a subscription.
+    let named = std.json.object()
     for def in defs {
         if find_value(arguments, def.name) is .Some(value) {
-            input.push(bound.params.get_cloned(def.name) ?? def.name.clone(), to_blood(api, def.type_ref.name(), value, bound.numeric_params.contains(def.name)))
+            let key: str = bound.params.get_cloned(def.name) ?? def.name.clone()
+            let given = to_blood(api, def.type_ref.name(), value, bound.numeric_params.contains(def.name))
+            if !bound.topic.is_empty() { named.push(key, given) }
+            input.push(key, given)
         }
+    }
+    if !bound.topic.is_empty() {
+        match topic_of(bound.topic, std.json.ObjectBuilder.finish(move named), run.viewer) {
+            .Ok(topic) => { run.topic = topic.clone() }
+            .Err(failure) => return .Err(failure)
+        }
+        input.push("event", run.event)
     }
     let on_type = !bound.parents.is_empty()
     if on_type {
@@ -360,6 +477,33 @@ priv fn call(
             .Ok(out)
         }
     }
+}
+
+/// `posts/:post_id` with the arguments in it, and `:viewer` as who is asking.
+priv fn topic_of(template: str, arguments: std.json.Value, viewer: Viewer) -> Result<str, Failure> {
+    let parts: Vec<str> = []
+    for part in template.split("/") {
+        if !part.starts_with(":") {
+            parts.push(part.clone())
+            continue
+        }
+        let name: str = part[1..part.len()].clone()
+        let value: str = if name == "viewer" {
+            let .Some(id) = viewer.id else { return .Err(Failure { message: "You need to sign in.", code: "UNAUTHENTICATED" }) }
+            id.clone()
+        } else {
+            match child(arguments, name) {
+                .Str { value } => value.clone()
+                .Null => ""
+                other => std.json.encode(other)
+            }
+        }
+        if value.is_empty() || value.contains("/") { return .Err(Failure { message: "The value of `$name` is not valid.", code: "BAD_USER_INPUT" }) }
+        parts.push(value)
+    }
+    let topic = std.text.join(parts, "/")
+    if !artery.broadcast.valid_topic(topic) { return .Err(Failure { message: "These arguments do not name anything to subscribe to.", code: "BAD_USER_INPUT" }) }
+    .Ok(topic)
 }
 
 /// An argument as the operation's types read it: property keys and variant names of Blood.

@@ -3,14 +3,14 @@ import { useEffect, type ReactNode } from 'react'
 import Bell from './Bell'
 import { useT } from './i18n'
 import type { Shared } from './types'
-import { languages } from './words'
+import { setLanguage, type Language } from './words'
 
 export default function Layout({ title, children }: { title: string; children: ReactNode }) {
   const { props, flash } = usePage<Shared & Record<string, unknown>>()
   const t = useT()
   // Inertia changes pages without loading the document again.
   useEffect(() => {
-    document.documentElement.lang = props.locale
+    setLanguage(props.locale)
   }, [props.locale])
   return (
     <>
@@ -36,7 +36,7 @@ export default function Layout({ title, children }: { title: string; children: R
       <h1>{title}</h1>
       {children}
       <p className="languages">
-        {languages.map((one) => (
+        {(props.languages as Language[]).map((one) => (
           <button key={one.locale} lang={one.locale} aria-pressed={one.locale === props.locale} onClick={() => router.post('/language', { locale: one.locale })}>{one.name}</button>
         ))}
       </p>

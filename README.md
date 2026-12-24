@@ -188,7 +188,7 @@ which includes every test that records events.
 | Broadcast over Redis | `artery.broadcast.redis` | 3 | 2, 1 refused | 0 | presence, a topic's own stream |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
-| Translations | `artery.i18n` | 18 | 9, 9 refused | 0 | languages other than English and Portuguese |
+| Translations | `artery.i18n` | 18 | 9, 9 refused | 0 | artery's own words beyond English and Portuguese |
 | Inertia | `artery.inertia` | 36 | 35, 1 refused | 0 | SSR runtime |
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
@@ -221,7 +221,7 @@ which includes every test that records events.
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
-| GraphQL | `artery.graphql` | 91 | 85, 6 refused | 0 | subscriptions, interfaces and unions from derives, uploads |
+| GraphQL | `artery.graphql` | 91 | 85, 6 refused | 0 | interfaces and unions from derives, uploads, the single connection mode of graphql-sse |
 | Library API | `artery.api` | 18 | 17, 1 refused | 0 | writes, CORS, an OpenAPI page |
 | MCP | `artery.mcp` | 55 | 53, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |

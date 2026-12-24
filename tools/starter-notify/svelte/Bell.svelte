@@ -65,7 +65,7 @@
           <li class:unread={!notice.read_ms}>
             <strong>{notice.title}</strong>
             <p>{notice.body}</p>
-            <small>{new Date(notice.updated_ms).toLocaleString()}</small>
+            <small>{new Date(notice.updated_ms).toLocaleString(document.documentElement.lang || undefined)}</small>
             {#if notice.link || !notice.read_ms}
               <button type="button" onclick={() => follow(notice)}>{notice.link ? t('pages.bell.open') : t('pages.bell.read')}</button>
             {/if}
