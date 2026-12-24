@@ -19,6 +19,7 @@ mkdirSync(moduleDir, { recursive: true })
 const modules = [
   // Server & storage
   { id: 'orm',       folder: 'artery-orm',             title: 'ORM',              group: 'Server & storage',      ns: 'artery.orm',             blurb: 'Models, relations, pagination and transactions on SQL.' },
+  { id: 'mysql', folder: 'artery-mysql', title: 'MySQL and MariaDB', group: 'Server & storage', ns: 'artery.mysql', blurb: 'The driver, with a pool, for the ORM and the modules that keep data.' },
   { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Server & storage',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
   { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in SQL',    group: 'Server & storage',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
   { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in SQL',   group: 'Server & storage',      ns: 'artery.durable.sql',     blurb: 'Workflows that survive a crash, with API and workers apart.' },
@@ -62,6 +63,8 @@ const modules = [
   { id: 'login', folder: 'artery-login', title: 'Login', group: 'Security', ns: 'artery.login', blurb: 'Sign up, sign in, sessions and forgotten passwords, ready to use.' },
   { id: 'login-sql', folder: 'artery-login-sql', title: 'Login in SQL', group: 'Security', ns: 'artery.login.sql', blurb: 'Accounts and sessions in SQLite or PostgreSQL.' },
   { id: 'login-oauth', folder: 'artery-login-oauth', title: 'Google and GitHub', group: 'Security', ns: 'artery.login.oauth', blurb: 'Sign in with Google, GitHub or any OpenID Connect provider.' },
+  { id: 'teams', folder: 'artery-teams', title: 'Teams', group: 'Security', ns: 'artery.teams', blurb: 'Roles, and invitations by e-mail that only the invited person can use.' },
+  { id: 'teams-sql', folder: 'artery-teams-sql', title: 'Teams in SQL', group: 'Security', ns: 'artery.teams.sql', blurb: 'Who is in which team, in SQLite or PostgreSQL.' },
   { id: 'hash',      folder: 'artery-hash',            title: 'Hash',             group: 'Security',              ns: 'artery.hash',            blurb: 'Password hashing, verification and rehash checks.' },
   { id: 'encryption',folder: 'artery-encryption',      title: 'Encryption',       group: 'Security',              ns: 'artery.encryption',      blurb: 'Authenticated encryption with key rotation.' },
   { id: 'crypto',    folder: 'artery-crypto',          title: 'Crypto',           group: 'Security',              ns: 'artery.crypto',          blurb: 'Versioned keys, encrypt/sign/HMAC and sealed envelopes.' },

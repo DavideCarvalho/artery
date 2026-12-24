@@ -23,7 +23,10 @@ artery db:migrate
 artery make:notification CommentAdded post_id:i64 author:str
 # the bell, the e-mail and the job
 
-artery new shop --postgres
+artery make:teams
+# teams, roles and invitations by e-mail
+
+artery new shop --postgres      # or --mysql
 artery new shop --inertia react`
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
@@ -39,11 +42,11 @@ function codeTabs(id, code, codeBlock, esc) {
 }
 
 const NEEDS = [
-  ['A database', ['orm', 'config-sql']],
+  ['A database', ['orm', 'mysql', 'config-sql']],
   ['Controllers', ['controller', 'validate', 'http', 'server', 'web']],
   ['An API with docs', ['openapi', 'graphql', 'api', 'filter']],
   ['Pages', ['inertia', 'web', 'session', 'i18n']],
-  ['Login', ['login', 'login-oauth', 'login-sql', 'authkit', 'hash']],
+  ['Login', ['login', 'login-oauth', 'login-sql', 'teams', 'authkit', 'hash']],
   ['E-mail and notifications', ['mail', 'mail-smtp', 'mail-preview', 'notify-sql']],
   ['Permissions', ['authz', 'authz-sql']],
   ['Payments', ['payments', 'payments-sql', 'payments-stripe']],
@@ -140,7 +143,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <dl>
         <div><dt>Save, and see it</dt><dd><code>artery dev</code> builds and starts again on each change. If the code does not compile, the app from before keeps running.</dd></div>
         <div><dt>One command for a whole resource</dt><dd><code>make:crud</code> writes the model, its table, a list with search and pages, the forms and a test. <code>make:migration</code> changes a table later, and can undo it.</dd></div>
-        <div><dt>Ready for a server</dt><dd>A <code>Dockerfile</code>, <code>/health</code>, and SQLite or PostgreSQL.</dd></div>
+        <div><dt>Ready for a server</dt><dd>A <code>Dockerfile</code>, <code>/health</code>, and SQLite, PostgreSQL, MySQL or MariaDB.</dd></div>
       </dl>
       <a class="more" href="docs/start/">Getting started</a>
     </div>
@@ -170,7 +173,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
         <div><dt>Forms that answer</dt><dd>What breaks a rule goes back to the form, next to its field. What works says so on the next page.</dd></div>
         <div><dt>At once</dt><dd>Change a page and it changes in the browser. React and Vue keep what you had typed. Vite runs inside <code>artery dev</code>.</dd></div>
         <div><dt>Typed</dt><dd>The TypeScript types of a page's props are written from your Blood structs.</dd></div>
-        <div><dt>In your reader's language</dt><dd>A new app speaks English and Portuguese, in its pages, its errors and its e-mails.</dd></div>
+        <div><dt>In your reader's language</dt><dd>A new app speaks English and Portuguese. Add one file for Spanish, French, Japanese or any of 16 languages.</dd></div>
       </dl>
       <a class="more" href="docs/modules/inertia/">Inertia reference</a>
     </div>
@@ -257,7 +260,7 @@ ${film}
       <p>The page is <code>useChat</code> from the Vercel AI SDK, as it comes. The answer arrives as it is written, and everyone else is answered meanwhile.</p>
       <dl>
         <div><dt>Asks before it acts</dt><dd>A tool that changes something waits for a yes in the page. It then runs once at most, whatever the browser sends.</dd></div>
-        <div><dt>The server remembers</dt><dd>Chats are kept in memory, SQLite or PostgreSQL. What the browser claims about the past is ignored.</dd></div>
+        <div><dt>The server remembers</dt><dd>Chats are kept in memory or in your database. What the browser claims about the past is ignored.</dd></div>
         <div><dt>Stop means stop</dt><dd>Close the page or press Stop, and the model is no longer asked. What it had written is kept.</dd></div>
       </dl>
       <a class="more" href="docs/modules/chat/">Chat reference</a>

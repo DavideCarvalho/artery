@@ -10,7 +10,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -44,6 +44,56 @@ with `Grant { via: ["sql.pg", "tls"], caps: [.Fs] }` and
 
 `provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) }` around your program
 opens a file. Tests use `sql.sqlite.Memory`.
+
+## MySQL and MariaDB
+
+With [`artery.mysql`](../artery-mysql): provide `artery.mysql.Open(config)` and pass `.Mysql`
+to `create_table` and the other migrations. The ORM's whole test suite passes on MySQL 8.4
+and MariaDB 11.4. What differs:
+
+- **Migrate with `artery.orm.migrate`** (or `db:migrate`): `sql.migrate` refuses MySQL.
+- **A schema change cannot be undone.** Each `CREATE` or `ALTER` commits by itself. When a
+  migration stops after its first statement, it is written down as unfinished and nothing
+  runs it again: `db:status` shows it, and the message says which statement. Put the database
+  right by hand, then `db:forget <number>`. A migration made only of `INSERT`, `UPDATE` and
+  `DELETE` is undone as a whole, as elsewhere.
+- A second copy of the app that migrates at the same time waits 10 s, then fails.
+- **Text is compared byte by byte** in tables made here (`utf8mb4_0900_bin`): `A`, `a` and
+  `a ` differ, as on PostgreSQL. A table you write by hand takes the database's collation,
+  which usually ignores case.
+- **A `str` column takes any length and no index** (`LONGTEXT`), unless it is a key, unique
+  or has a default (then `VARCHAR(255)`). To index one later, say its size where it is made:
+  `t.text("title", length: .Some(200))`, or `@sql.Table(sql_type: "VARCHAR(200)")` on the
+  field, before `add_index`.
+- `UPDATE ... SET a = b, b = a` uses the new `a` for `b`: MySQL sets left to right.
+- `sql.asc` and `sql.desc` write `NULLS LAST`, which MySQL lacks. `Select.order_by` rewrites
+  it; in SQL of your own write the order out.
+- `create` and `save` are two statements in one transaction: MySQL has no `RETURNING`.
+- `raw` SQL is yours: keys are not `TEXT`, and a column's `REFERENCES` is ignored by MySQL
+  (write `FOREIGN KEY (...) REFERENCES ...`).
+- The migrations of `artery.config.sql`, `authz.sql`, `flags.sql`, `durable.sql` and
+  `payments.sql` are refused: those libraries do not run on MySQL yet.
+
+`artery new <name> --mysql` writes an app set up for this.
+
+### Deadlocks
+
+MySQL and MariaDB break a deadlock by rolling one transaction back. A single statement
+outside a transaction is sent again by the driver. Inside a transaction the statement fails
+`sql.Error.Busy` and nothing the transaction wrote is left. In a controller, the model methods
+(`Post.create`, `post.save()`) answer that with a 500, as any failure of the database: the
+person can send again. To run the transaction again by itself, put it in a function that
+fails `sql.Error` and call it so:
+
+```blood
+// `place` does its writes inside `provide { artery.orm.Atomic() }`.
+let id = artery.orm.again_when_busy({ => try place(cart) })?
+```
+
+Five tries. What `place` does outside the database, such as sending an e-mail, is done again
+too. Inside a transaction of yours it cannot start over and fails `Busy`: run the outer one
+again. On PostgreSQL and SQLite the function runs once. `artery.queue.sql`, `login.sql` and
+`notify.sql` do this for their own transactions.
 
 ## Models
 
@@ -386,6 +436,15 @@ They use a database, so they need the native engine. With
 `PG_URL=postgres://user:password@host/scratch` the migrations also run on PostgreSQL, which
 **drops every table** of that database.
 
+On MySQL or MariaDB, the same tests and a few of their own:
+
+```sh
+ARTERY_ORM_DB='mysql://user:password@127.0.0.1:PORT/db?ssl-mode=disabled' python3 tools/orm-on-mysql.py
+```
+
+Each test makes a database `artery_orm_*` and drops it, so the account needs
+``GRANT ALL ON `artery%`.*``.
+
 ## Module layout
 
-Package `artery-orm` (implementation in `aggregates.blood`, `belongs_to.blood`, `bulk.blood`, `changes.blood`, `check.blood`, `derive.blood`, `factory.blood`, `fake.blood`, `has_one.blood`, `many.blood`, `many_to_many.blood`, `migration.blood`, `migration_sql.blood`, `migrator.blood`, `model.blood`, `paginate.blood`, `persist.blood`, `preload.blood`, `query.blood`, `records.blood`, `related.blood`, `relations.blood`, `schema.blood`, `search.blood`, `seeder.blood`, `through.blood`, `transaction.blood`, `trash.blood`, `upsert.blood`, `watched.blood`; tests in `aggregates_tests.blood`, `bulk_tests.blood`, `changes_tests.blood`, `core_tests.blood`, `factory_tests.blood`, `fake_tests.blood`, `integration_tests.blood`, `many_tests.blood`, `migration_postgres_tests.blood`, `migration_tests.blood`, `models_tests.blood`, `paginate_tests.blood`, `preload_tests.blood`, `relations_belongs_to_tests.blood`, `relations_has_one_tests.blood`, `relations_many_to_many_tests.blood`, `relations_related_tests.blood`, `relations_through_tests.blood`, `schema_tests.blood`, `search_tests.blood`, `seeder_tests.blood`, `transaction_tests.blood`, `trash_tests.blood`, `upsert_tests.blood`, `watched_tests.blood`).
+Package `artery-orm` (implementation in `aggregates.blood`, `belongs_to.blood`, `bulk.blood`, `changes.blood`, `check.blood`, `derive.blood`, `factory.blood`, `fake.blood`, `has_one.blood`, `many.blood`, `many_to_many.blood`, `migration.blood`, `migration_sql.blood`, `migrator.blood`, `model.blood`, `mysql.blood`, `paginate.blood`, `persist.blood`, `preload.blood`, `query.blood`, `records.blood`, `related.blood`, `relations.blood`, `schema.blood`, `search.blood`, `seeder.blood`, `through.blood`, `transaction.blood`, `trash.blood`, `upsert.blood`, `watched.blood`; tests in `aggregates_tests.blood`, `bulk_tests.blood`, `changes_tests.blood`, `core_tests.blood`, `factory_tests.blood`, `fake_tests.blood`, `integration_tests.blood`, `many_tests.blood`, `migration_postgres_tests.blood`, `migration_tests.blood`, `models_tests.blood`, `paginate_tests.blood`, `preload_tests.blood`, `relations_belongs_to_tests.blood`, `relations_has_one_tests.blood`, `relations_many_to_many_tests.blood`, `relations_related_tests.blood`, `relations_through_tests.blood`, `schema_tests.blood`, `search_tests.blood`, `seeder_tests.blood`, `transaction_tests.blood`, `trash_tests.blood`, `upsert_tests.blood`, `watched_tests.blood`).

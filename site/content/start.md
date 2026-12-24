@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
-cache, feature flags, durable workflows, media, a CMS, agents and more: 72 modules
+cache, feature flags, durable workflows, media, a CMS, agents and more: 75 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
@@ -41,7 +41,8 @@ background jobs, API docs at `/docs`, a [dashboard](/docs/modules/telescope-ui/)
 and a folder for your pages. E-mails are printed in the terminal until you give it a mail server.
 
 `artery dev` builds the app again each time you save, and the one from before keeps answering
-until the new one is ready. Its data is in SQLite; `artery new shop --postgres` uses PostgreSQL.
+until the new one is ready. Its data is in SQLite; `artery new shop --postgres` uses PostgreSQL,
+and `--mysql` MySQL or MariaDB.
 
 For pages in React, Vue or Svelte, add `--inertia react` (or `vue`, `svelte`) and run
 `npm install` once. `artery dev` then runs Vite too: a change to a page shows at once, and a
@@ -85,7 +86,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -118,7 +119,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.14.1 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.15.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -139,8 +140,9 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.14.1 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
-> state, workflows and payments keep their data in SQLite or PostgreSQL. The CMS, collaboration
+> **What 0.15.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> state, workflows and payments keep their data in SQLite or PostgreSQL, and most of them in MySQL
+> and MariaDB too. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
 > only tested against servers of our own, not the real services. The server has no TLS: put
@@ -227,6 +229,22 @@ let _ = artery.notify.sql.notify(post.owner_id, CommentAdded { post_id: post.id,
 It shows in the app without reloading, and goes by e-mail unless the person turned that off. The
 first one also adds the bell to an app with pages. See [Notifications](/docs/modules/notify-sql/).
 
+## Work in teams
+
+```sh
+artery make:teams
+```
+
+People make teams, give roles and invite others by e-mail. To keep your own rows inside a team, put
+it in the path, `/api/teams/:team/posts`, and ask:
+
+```blood
+let team = artery.teams.current(ctx)?                          // 404 for a team that is not theirs
+Post.query().where(sql"team_id = ${team.id}").rows()?
+```
+
+See [Teams](/docs/modules/teams/). They need SQLite or PostgreSQL.
+
 ## Speak their language
 
 The words of the app are in `messages/en.json` and `messages/pt-BR.json`:
@@ -236,7 +254,8 @@ artery.i18n.t("notes.total", [artery.i18n.count(notes)])     // 3 notes, or 3 no
 ```
 
 The language is the one the person chose, or else their browser's. Rule errors and login e-mails
-follow it too. See [Translations](/docs/modules/i18n/).
+follow it too. For another language add its file, such as `messages/es.json`: 16 have their plurals,
+numbers and dates ready. See [Translations](/docs/modules/i18n/).
 
 ## Share what is in memory
 
@@ -303,7 +322,8 @@ Telescope, and they answer over REST, GraphQL and MCP with one set of permission
 transactions. It comes with the framework; add the database driver you want.
 `examples/blog` is a small API built with it.
 
-Eleven modules keep theirs there too, on SQLite or PostgreSQL. Each has a `migrations` function
+Twelve modules keep theirs there too, on SQLite or PostgreSQL. Login, jobs, shared state, media,
+notifications and chat also run on [MySQL and MariaDB](/docs/modules/mysql/). Each has a `migrations` function
 to add its tables to yours, and several processes may share the database:
 
 | Module | What stays |
@@ -314,6 +334,7 @@ to add its tables to yours, and several processes may share the database:
 | [Flags in SQL](/docs/modules/flags-sql/) | Every version of your feature flags, and who changed what |
 | [Config in SQL](/docs/modules/config-sql/) | Every version of your configuration, secrets encrypted |
 | [Login in SQL](/docs/modules/login-sql/) | Accounts and sessions |
+| [Teams in SQL](/docs/modules/teams-sql/) | Who is in which team, and who was invited |
 | [Shared state](/docs/modules/state/) | Cache, limits, locks and sessions |
 | [Media in SQL](/docs/modules/media-sql/) | Which file is whose |
 | [Notifications](/docs/modules/notify-sql/) | What people were told, and what they want by e-mail |
@@ -359,7 +380,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   72 modules in total
+  ...                   75 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

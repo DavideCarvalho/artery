@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-72 modules, written in Blood, released together and made to work together.
+75 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.14.1 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.15.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -216,7 +216,7 @@ which includes every test that records events.
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Notifications | `artery.notify` | 2 | 2 | 0 | push to phones, SMS, chat apps |
-| Notifications in SQL | `artery.notify.sql` | 13 | 0, 13 refused | 0 | text in each reader's language, digests |
+| Notifications in SQL | `artery.notify.sql` | 13 | 0, 13 refused | 0 | digests |
 | Teams | `artery.teams` | 14 | 3, 11 refused | 0 | a team-scoped `make:crud`, MySQL |
 | Teams in SQL | `artery.teams.sql` | 4 | 1, 3 refused | 0 | MySQL |
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
@@ -230,6 +230,7 @@ which includes every test that records events.
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 28 | 3, 25 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
 | ORM | `artery.orm` | 109 | 11, 98 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
+| MySQL and MariaDB | `artery.mysql` | 0 | 0 | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
 | Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
 | Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |

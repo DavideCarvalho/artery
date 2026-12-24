@@ -1,4 +1,4 @@
-Notifications in a database (SQLite or PostgreSQL): in the app, by e-mail, and shown on open
+Notifications in a database (SQLite, PostgreSQL, MySQL or MariaDB): in the app, by e-mail, and shown on open
 pages without a reload.
 
 ```blood
@@ -29,6 +29,22 @@ By hand, the parts are:
 | `run_job` | `claim.on({ job => try artery.notify.sql.send(job) })` |
 | server | `artery.server.serve_live_many` with `Realtime.new(artery.notify.sql.rules())` and `Broadcast.Memory` |
 | one thread of it | `artery.notify.sql.watch(Watch { origin }, { => seat.closing() })`, with its own database connection and `Publishing.At(seat)` |
+
+## Each reader's language
+
+A notification written with `artery.i18n.later` (see
+[`artery.notify`](../artery-notify/README.md)) is sent with `send_in`, which asks for the
+reader's language and then for each text in it. `send` refuses one, and the job fails saying so,
+so that keys are never e-mailed.
+
+```blood
+claim.on({ job => try artery.notify.sql.send_in(job,
+    { user => language_of_user(user.to_i64()) ?? words.default },
+    { locale, text => words.said(locale, text) }) })
+```
+
+The footer and the "Open" button are translated by the same call. The list and the choices are
+put in words by `artery.i18n.answered`.
 
 ## Routes
 
@@ -62,6 +78,10 @@ that change something want `content-type: application/json` from your own origin
 - **One person at a time.** Writes about one person are taken in turn. Telling several in one
   transaction, use `notify_all`: it goes in the order of ids. Two transactions that call
   `notify` for the same people in opposite orders can deadlock on PostgreSQL, and one fails.
+  On MySQL and MariaDB a `notify` in no transaction of yours is run again; inside one, it
+  fails `Busy` with the rest of the transaction.
+- **On MySQL and MariaDB** a kind's name and a group have at most 191 characters, and an
+  event's key 500. A longer one fails the write. Create the tables with `artery.orm.migrate`.
 - **Delay on screen.** Each server looks every `poll_ms` (1 s) for the people connected to it:
   one indexed query for each 500 of them, none when nobody is connected. So a change shows
   within about a second, whichever process or machine made it. The page asks again on every
@@ -77,7 +97,7 @@ that change something want `content-type: application/json` from your own origin
 ## API
 
 `notify(user, what) -> Option<u64>`, `notify_all(users, what) -> u64`, `list`, `unread`,
-`mark_read`, `mark_all_read`, `choices`, `choose`, `forget(keep_ms)`, `erase(user)`, `send`,
+`mark_read`, `mark_all_read`, `choices`, `choose`, `forget(keep_ms)`, `erase(user)`, `send`, `send_in`,
 `Send`, `watch`, `Watch`, `tell_changes`, `use_origin`, `topic`, `rules`, `migrations`,
 `Inbox`, `Inbox.Live`.
 
@@ -88,6 +108,9 @@ It needs `std.sys.Clock`, and reads the address of a person from `artery_users`,
 
 `blood test packages/artery-notify-sql`; with `PG_URL` set, also on that PostgreSQL database,
 whose tables of the same names it drops.
+
+With `ARTERY_MYSQL_URL_NOTIFY` or `ARTERY_MARIADB_URL_NOTIFY`, each a database of the test's
+own, the same checks run on MySQL or MariaDB, and eight threads tell two people at once.
 
 ## Module layout
 
