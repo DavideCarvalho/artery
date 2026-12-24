@@ -44,7 +44,7 @@ function addPage(section, p) {
 
 {
   const items = [
-    { slug: 'start', title: 'Getting started', seoTitle: 'Getting started with Artery and Blood', description: 'Install Artery, start an app with login, jobs and a dashboard, add a model with its routes, change a table and put it on a server. For Blood 0.0.19.', blurb: 'Install Blood, clone Artery, and run the whole test suite.', file: 'content/start.md' },
+    { slug: 'start', title: 'Getting started', seoTitle: 'Getting started with Artery and Blood', description: 'Install Artery, start an app with login, jobs and a dashboard, add a model with its routes, change a table and put it on a server. For Blood 0.0.22.', blurb: 'Install Blood, clone Artery, and run the whole test suite.', file: 'content/start.md' },
   ]
   sections.push({ name: 'Start', items: items.map((p) => addPage('Start', p)) })
 }
@@ -804,7 +804,7 @@ ${topbar(prefix, page.slug === 'framework' ? 'framework' : page.slug === 'events
   <div class="sidebar-backdrop" data-menu-close></div>
   <aside class="sidebar" id="sidebar" aria-label="Docs navigation">
     ${sidebar(prefix, page.slug)}
-    <div class="sidebar-foot">Pre-alpha, toolchain 0.0.19</div>
+    <div class="sidebar-foot">Pre-alpha, toolchain 0.0.22</div>
   </aside>
   <main class="doc" id="content">
     <nav class="doc-crumbs" aria-label="Breadcrumb"><ol>${crumbs.map((t) => `<li><a href="${hrefBetween(page, t.slug)}">${t.name}</a></li>`).join('')}<li aria-current="page">${esc(page.title)}</li></ol></nav>

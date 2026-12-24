@@ -9,7 +9,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.17.0     # that release
+sh tools/install.sh 0.18.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.
@@ -91,7 +91,7 @@ in Vue and Svelte a field cannot be named like something the form has (`data`, `
 ### An app made before 0.14
 
 While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that
-list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.17.0` and run
+list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.18.0` and run
 `blood pkg lock` first to get paging and search.
 
 The pages also need the words and the look of a new app. Make one beside yours (`artery new

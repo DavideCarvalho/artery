@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -48,7 +48,8 @@ with `Grant { via: ["sql.pg", "tls"], caps: [.Fs] }` and
 `sql.pg.Open(config)`, and pass `.Postgres` to `create_table` and the other migrations.
 
 `provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) }` around your program
-opens a file. Tests use `sql.sqlite.Memory`.
+opens a file. Tests use
+`sql.sqlite.Memory`, after a clock: `provide { std.sys.Clock.Test, sql.sqlite.Memory }`.
 
 ## MySQL and MariaDB
 
@@ -348,7 +349,7 @@ rename). `fresh` leaves what `raw` made that is not a table or a view, such as a
 
 ```blood
 test "the table posts has what Post needs" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
         assert artery.orm.check_model<Post>()? == ""
     }

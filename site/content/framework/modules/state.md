@@ -69,7 +69,7 @@ fn insert(text: str) -> () needs { sql.Db } fails { sql.Error } {
 ## Add it to an app
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.17.0 --name artery.state --path packages/artery-state
+blood pkg add github:DavideCarvalho/artery@v0.18.0 --name artery.state --path packages/artery-state
 ```
 
 It asks for `caps: [.Clock, .Random]` (time, and random session ids). `pkg add` prints the
@@ -119,8 +119,7 @@ pool has a second connection, and is not rolled back with your transaction. So: 
 
 **Which clock counts.** On PostgreSQL, the database's: machines that disagree about the time
 still agree on when something ends. A SQLite file is on one machine, so it is that machine's
-clock. SQLite's own `'now'` cannot be used: under `sql.sqlite` in Blood 0.0.19 it stays at one
-moment.
+clock, bound as a parameter.
 
 **Old rows** are removed by later writes: the first write of each thread and each hundredth
 after it take up to 200 expired ones with them. No job to run. A table nobody writes to keeps

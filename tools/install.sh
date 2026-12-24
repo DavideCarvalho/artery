@@ -58,7 +58,8 @@ install_artery() {
 
     say "Building (this takes a while)"
     # The repository's lock file names Blood packages that a new machine has not fetched yet.
-    (cd "$work/artery" && blood pkg fetch && blood build artery.cli.main --release -o "$work/artery-bin") ||
+    # A Blood other than the one it was locked with has its own packages: lock those instead.
+    (cd "$work/artery" && { blood pkg fetch 2>/dev/null || blood pkg lock; } && blood build artery.cli.main --release -o "$work/artery-bin") ||
         fail "the build failed; the messages above say why"
 
     bin=$HOME/.artery/bin

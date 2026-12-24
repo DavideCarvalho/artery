@@ -30,8 +30,8 @@ run `blood pkg lock`:
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
@@ -399,7 +399,7 @@ fn assets() -> artery.server.Folder {
 // in `answer`:    if files.answer(request) is .Some(found) { return found }
 ```
 
-(The chain goes in a function: Blood 0.0.19 refuses it in a layer's `let`.) `answer` gives
+(The chain goes in a function: Blood 0.0.22 refuses it in a layer's `let`.) `answer` gives
 `None` for another path, a method other than `GET` and `HEAD`, or a file that is not there, so
 your router answers 404. `check()` fails when the folder is missing: call it at start.
 
