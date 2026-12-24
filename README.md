@@ -40,7 +40,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 
 ```sh
 curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh
-artery new shop                    # --postgres or --mysql, --inertia react|vue|svelte
+artery new shop                    # --postgres or --mysql, --inertia react|vue|svelte, --redis
 cd shop && artery dev
 artery make:crud Post title:str body:str published:bool
 ```
@@ -186,7 +186,7 @@ which includes every test that records events.
 | Shared state | `artery.state` | 8 | 0, 8 refused | 0 | a size limit for the cache |
 | Redis connection | `artery.redis` | 4 | 1, 3 refused | 0 | a pool, Cluster, Sentinel |
 | Shared state in Redis | `artery.state.redis` | 2 | 0, 2 refused | 0 | a queue (it stays in SQL), Cluster |
-| Broadcast over Redis | `artery.broadcast.redis` | 3 | 2, 1 refused | 0 | presence, a topic's own stream |
+| Broadcast over Redis | `artery.broadcast.redis` | 4 | 2, 2 refused | 0 | presence, a topic's own stream |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
 | Translations | `artery.i18n` | 26 | 2, 24 refused | 0 | artery's own words beyond English and Portuguese |
@@ -216,7 +216,7 @@ which includes every test that records events.
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Notifications | `artery.notify` | 2 | 2 | 0 | push to phones, SMS, chat apps |
-| Notifications in SQL | `artery.notify.sql` | 15 | 0, 15 refused | 0 | digests |
+| Notifications in SQL | `artery.notify.sql` | 16 | 0, 16 refused | 0 | digests |
 | Teams | `artery.teams` | 14 | 3, 11 refused | 0 | a team-scoped `make:crud` |
 | Teams in SQL | `artery.teams.sql` | 6 | 2, 4 refused | 0 | a killed database server |
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
@@ -245,7 +245,7 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 5, 22 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 4 | 0, 4 refused | 0 | pruning |
-| Command line | `artery.cli` | 47 | 19, 28 refused | 0 | other databases, removing what it wrote |
+| Command line | `artery.cli` | 51 | 20, 31 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
 | Mail | `artery.mail` | 11 | 9, 2 refused | 0 | — |
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |

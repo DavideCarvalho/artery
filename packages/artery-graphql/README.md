@@ -100,10 +100,14 @@ A job that changes a post can call `announce_post` too, when it runs in the serv
 
 ### Several servers
 
-What is published stays in one process: a second server, or `work` in a process of its own,
-reaches nobody. Replace `artery.broadcast.Broadcast.Memory` in `listen.blood` with
+In an app made with `artery new --redis` there is nothing to do: `listen.blood` publishes through
+Redis, subscriptions resume on any server, and a job needs `artery.broadcast.Broadcast` and
+`artery.diagnostics.Events` only on its function, `run_job` and `serve_jobs`.
+
+In an app made without it, what is published stays in one process: a second server, or `work` in a
+process of its own, reaches nobody. Replace `artery.broadcast.Broadcast.Memory` in `listen.blood` with
 [`artery.broadcast.redis`](../artery-broadcast-redis), which also needs a thread that follows
-Redis. That has not been tried with this server.
+Redis: `listen.blood` and `redis.blood` of a new `--redis` app show how.
 
 ### A React page
 

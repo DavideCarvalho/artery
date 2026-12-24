@@ -6,6 +6,9 @@ With --check nothing is written and the exit status is 1 when the copy is stale.
 
 The starter's file names are not used: every text file under it is copied.
 
+`artery new --redis` is the plain, server or pages app with `redis_edits()` made to it and the
+files of tools/starter-redis added: see `with_redis` in the CLI.
+
 `artery new --postgres` writes the same files, except those of `postgres_template()`: the ones
 under tools/starter-postgres, and the package.blood, Dockerfile and .env.example made here from
 the starter's. `--mysql` is the same with tools/starter-mysql. The rest of the difference (tests
@@ -31,6 +34,8 @@ GRAPHQL = ROOT / "tools" / "starter-graphql"
 GRAPHQL_OUTPUT = ROOT / "packages" / "artery-cli" / "graphql_template.blood"
 TEAMS = ROOT / "tools" / "starter-teams"
 TEAMS_OUTPUT = ROOT / "packages" / "artery-cli" / "teams_template.blood"
+REDIS = ROOT / "tools" / "starter-redis"
+REDIS_OUTPUT = ROOT / "packages" / "artery-cli" / "redis_template.blood"
 # What an app with pages does not have: they are pages of the app instead.
 INERTIA_REMOVED = ["public/index.html", "public/login/index.html", "account-pages/login/index.html", "account-pages/providers.js"]
 # The one place the released version is written; the bundle is what a release is named after.
@@ -517,12 +522,128 @@ def generate_teams():
     return "\n".join(out)
 
 
+def redis_manifest(manifest, database):
+    """`manifest`, which has no grants yet, with the packages of Redis."""
+    line = '        Dep { name: "artery.app" }\n'
+    out = changed(manifest, "package.blood", line, line + '        Dep { name: "artery.broadcast" }\n') if 'name: "artery.broadcast"' not in manifest else manifest
+    line = '        Dep { name: "artery.context" }\n'
+    out = changed(out, "package.blood", line, '        Dep { name: "artery.broadcast.redis", caps: [.Clock, .Fs, .Net, .Random] }\n' + line)
+    line = '        Dep { name: "artery.server",'
+    out = changed(out, "package.blood", line, '        Dep { name: "artery.redis", caps: [.Clock, .Fs, .Net, .Random] }\n' + line)
+    if database != "sqlite":
+        out = server_manifest(out, database)
+    return with_grants(out)
+
+
+def redis_edits(database):
+    """(path, old, new, times) for each change a `--redis` app has; an empty `old` appends."""
+    needs = "    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }"
+    wider = "    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }"
+    edits = [
+        (
+            "settings.blood",
+            "    dev: Option<str> = .None\n",
+            "    dev: Option<str> = .None\n"
+            '    /// REDIS_URL: what the servers and workers share. See redis.blood.\n'
+            '    redis: str = "redis://127.0.0.1:6379"\n'
+            '    /// REDIS_PREFIX: put before every key.\n'
+            '    redis_prefix: str = "starter:"\n',
+            1,
+        ),
+        (
+            "settings.blood",
+            '        dev: std.sys.Env.var("ARTERY_DEV")\n',
+            '        dev: std.sys.Env.var("ARTERY_DEV")\n'
+            '        redis: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379"\n'
+            '        redis_prefix: std.sys.Env.var("REDIS_PREFIX") ?? "starter:"\n',
+            1,
+        ),
+        ("main.blood", "        if !key_fits(config) { return 1 }\n", "        if !key_fits(config) { return 1 }\n        if !redis_fits(config) { return 1 }\n", 1),
+        ("database.blood", "{ serve_jobs(seat, app, config) }", "{ serve_jobs_shared(seat, app, config) }", 1),
+        (".env.example", "# TELESCOPE_PASSWORD=", '# REDIS_URL=redis://127.0.0.1:6379\n# Keys start with it: one for each app and environment on a Redis.\n# REDIS_PREFIX="starter:"\n# TELESCOPE_PASSWORD=', 1),
+        ("Dockerfile", "-v starter-data:/data starter\n", "-v starter-data:/data starter\n# and -e REDIS_URL=redis://your-redis:6379\n", 1),
+        ("README.md", "", (REDIS / "README.md").read_text(encoding="utf-8"), 1),
+    ]
+    if database == "sqlite":
+        edits.append(("database.blood", needs, wider, 2))
+    else:
+        redis = dict(files(REDIS))["compose.yaml"]
+        service = redis[redis.index("  redis:") :]
+        edits.append(("compose.yaml", "\nvolumes:\n  data:\n", service + "\nvolumes:\n  data:\n", 1))
+    return edits
+
+
+def redis_added(database):
+    made = dict(files(REDIS))
+    del made["README.md"]
+    if database != "sqlite":
+        # Theirs gets the service added to it instead.
+        del made["compose.yaml"]
+    return sorted(made.items())
+
+
+def check_redis(database, manifest):
+    """Every edit finds its place in each app `--redis` can be added to."""
+    starter = dict(files())
+    for pages in (None,) + FRAMEWORKS:
+        app = dict(starter)
+        app["package.blood"] = starter["package.blood"]
+        if database != "sqlite":
+            app.update(dict(server_files(database)))
+        if pages:
+            app.update(dict(inertia_files(pages, database)))
+        for path, old, new, times in redis_edits(database):
+            if path not in app or (old and app[path].count(old) != times):
+                raise Stale(f"{path}: expected {times} of `{old.strip()}` to change for `--redis` ({database}, {pages})")
+            app[path] = app[path].replace(old, new) if old else app[path] + new
+        whole = starter["package.blood"]
+        if pages:
+            whole = inertia_manifest(whole)
+        expected = manifest
+        if pages:
+            expected = inertia_manifest(manifest)
+        if redis_manifest(whole, database) != expected:
+            raise Stale(f"package.blood for `--redis --inertia` is not the one for `--redis` with its line ({database}, {pages})")
+
+
+def generate_redis():
+    starter = dict(files())
+    out = [
+        "namespace artery.cli",
+        "",
+        "// Written by tools/sync-starter.py from examples/starter and tools/starter-redis.",
+        "// Do not edit: change those.",
+        "",
+        "/// One change `new --redis` makes to a file of the app. An empty `old` adds at its end.",
+        "struct TemplateEdit {",
+        "    path: str",
+        "    old: str",
+        "    new: str",
+        "}",
+        "",
+    ]
+    for database in ("sqlite",) + tuple(SERVERS):
+        manifest = redis_manifest(starter["package.blood"], database)
+        check_redis(database, manifest)
+        entries = [("package.blood", manifest)] + redis_added(database)
+        out += listing(f"redis_{database}", f"The files `new --redis` adds or replaces on {database}.", entries)
+        out += [f"/// What it changes in the others on {database}.", f"fn redis_edits_{database}() -> Vec<TemplateEdit> {{", "    ["]
+        for path, old, new, _ in redis_edits(database):
+            out.append("        TemplateEdit { path: %s, old: %s, new: %s }," % (json.dumps(path), raw(old), raw(new)))
+        out += ["    ]", "}", ""]
+    for name, fn in (("redis_template", "redis_"), ("redis_template_edits", "redis_edits_")):
+        kind = "TemplateFile" if name == "redis_template" else "TemplateEdit"
+        out += [f"fn {name}(database: Database) -> Vec<{kind}> {{", "    match database {"]
+        out += [f"        .Sqlite => {fn}sqlite()", f"        .Postgres => {fn}postgres()", f"        .Mysql => {fn}mysql()", "    }", "}", ""]
+    return "\n".join(out)
+
+
 def main(arguments):
     if arguments not in ([], ["--check"]):
         print("usage: sync-starter.py [--check]", file=sys.stderr)
         return 2
     try:
-        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify()), (TEAMS_OUTPUT, generate_teams()), (GRAPHQL_OUTPUT, generate_graphql())]
+        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify()), (TEAMS_OUTPUT, generate_teams()), (GRAPHQL_OUTPUT, generate_graphql()), (REDIS_OUTPUT, generate_redis())]
     except (Stale, OSError, KeyError) as problem:
         print(f"sync-starter: {problem}", file=sys.stderr)
         return 1
