@@ -7,6 +7,10 @@ namespace artery.graphql
 // tick (`artery.websocket.Turn`), with the request that opened it. So each of them goes
 // through the app's own code: who is asking is read again, the service is provided again for
 // that person, and somebody who signed out is not answered.
+//
+// A client that comes back gets what it missed. An event stream has the ids of server-sent
+// events, which a browser's EventSource sends back by itself. Over a WebSocket, a `subscribe`
+// whose payload has `extensions.after` is told where it is with every result.
 
 /// The WebSocket subprotocol.
 priv const PROTOCOL: str = "graphql-transport-ws"
@@ -28,12 +32,21 @@ priv struct Listening {
     topic: str
     /// Who asked. Somebody else at the same connection, or nobody, ends it.
     viewer: str
+    /// Set when the client keeps its place: the `Resume` it asked for.
+    tag: str = ""
+    /// The server has not said yet where that starts. What comes until then is in what it
+    /// will send.
+    waiting: bool = false
+    /// The last id answered.
+    seen: u64 = 0
 }
 
 @derive(std.Json)
 priv struct Session {
     greeted: bool = false
     stream: bool = false
+    /// How many asked to keep their place, to tell them apart.
+    places: u64 = 0
     subscriptions: Vec<Listening> = []
 }
 
@@ -86,6 +99,44 @@ priv fn signed_out() -> Vec<GraphqlError> {
 }
 
 priv fn next_event(result: std.json.Value) -> str { "event: next\ndata: ${std.json.encode(result)}\n\n" }
+
+/// A result with where the client is, to send back as `extensions.after`. With a gap, some
+/// events before it are gone, and the client should read again what it shows.
+priv fn placed(result: std.json.Value, id: u64, gap: bool) -> std.json.Value {
+    let out = std.json.object()
+    for name in ["data", "errors"] {
+        let part: Option<std.json.Value> = try result.get(name)
+        if part is .Some(value) { out.push(name, value.clone()) }
+    }
+    let place = std.json.object()
+    place.push("eventId", json_str("$id"))
+    place.push("gap", .Bool { value: gap })
+    out.push("extensions", std.json.ObjectBuilder.finish(move place))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// `placed`, with nothing but the place.
+priv fn place_only(id: u64, gap: bool) -> std.json.Value {
+    let empty = std.json.object()
+    empty.push("data", .Null)
+    placed(std.json.ObjectBuilder.finish(move empty), id, gap)
+}
+
+/// A `subscribe` that keeps its place has `extensions.after`: the `eventId` of the last result
+/// it had, or an empty text or null the first time. Anything else is an id nobody gave, which
+/// is a gap.
+priv fn wants_place(payload: std.json.Value) -> Option<Option<u64>> {
+    let extensions: Option<std.json.Value> = try payload.get("extensions")
+    let .Some(given) = extensions else { return .None }
+    let after: Option<std.json.Value> = try given.get("after")
+    match after {
+        .None => .None
+        .Some(.Null) => .Some(.None)
+        .Some(.Str { value }) => if value.is_empty() { .Some(.None) } else { .Some(.Some(std.text.parse_u64(value) ?? std.u64.MAX)) }
+        .Some(.Number { value }) => .Some(.Some(std.text.parse_u64(value.text) ?? std.u64.MAX))
+        .Some(_) => .Some(.Some(std.u64.MAX))
+    }
+}
 
 priv const COMPLETE_EVENT: str = "event: complete\ndata: \n\n"
 
@@ -246,8 +297,8 @@ priv fn turned(
     let at: u64 = 0
     let who: str = viewer.id.clone() ?? ""
     while at < session.subscriptions.len() {
-        let one = session.subscriptions[at]
-        if turn.kind == "event" && one.topic != turn.topic { at += 1; continue }
+        let one = session.subscriptions[at].clone()
+        if !concerns(turn, one) { at += 1; continue }
         if one.viewer != who {
             end_at(mut session, mut told, at, errors_json(signed_out()))
             continue
@@ -257,17 +308,51 @@ priv fn turned(
                 end_at(mut session, mut told, at, errors_json(errors))
                 continue
             }
+            // The app was too busy to hear where this one starts: that much is lost.
+            if one.waiting { start_at(mut session, mut told, at, turn.id, true) }
+        } else if turn.kind == "resumed" {
+            start_at(mut session, mut told, at, turn.id, turn.text == "gap")
         } else if api.hear(request_of(one), options_for(viewer), turn.text, resolve) is .Some(heard) {
             if heard.over {
                 let why: Option<std.json.Value> = try heard.result.get("errors")
                 end_at(mut session, mut told, at, why ?? std.json.Value.Null)
                 continue
             }
-            told.send.push(if session.stream { next_event(heard.result) } else { framed("next", one.id, .Some(heard.result.clone())) })
+            told.send.push(if session.stream {
+                "id: ${turn.id}\n${next_event(heard.result)}"
+            } else if one.tag.is_empty() {
+                framed("next", one.id, .Some(heard.result.clone()))
+            } else {
+                framed("next", one.id, .Some(placed(heard.result, turn.id, false)))
+            })
         }
+        if turn.kind == "event" { session.subscriptions[at].seen = turn.id }
         at += 1
     }
     said(mut told, mut session)
+}
+
+/// Whether `turn` is about the subscription `one`, and it was not told already.
+priv fn concerns(turn: artery.websocket.Turn, one: Listening) -> bool {
+    if turn.kind == "tick" { return true }
+    // An event stream has one subscription, and the server alone keeps its place.
+    if turn.kind == "resumed" { return one.tag == turn.tag && (one.waiting || one.tag.is_empty()) }
+    if one.topic != turn.topic { return false }
+    if one.tag.is_empty() { return turn.tag.is_empty() }
+    if !turn.tag.is_empty() && turn.tag != one.tag { return false }
+    !one.waiting && turn.id > one.seen
+}
+
+/// Tell the client where subscription `at` starts.
+priv fn start_at(mut session: Session, mut told: artery.websocket.Told, at: u64, id: u64, gap: bool) {
+    let place = place_only(id, gap)
+    if session.stream {
+        told.send.push("id: $id\n${next_event(place)}")
+    } else {
+        told.send.push(framed("next", session.subscriptions[at].id, .Some(place)))
+    }
+    session.subscriptions[at].waiting = false
+    session.subscriptions[at].seen = id
 }
 
 /// One message of a WebSocket client.
@@ -341,8 +426,16 @@ priv fn heard_from_client(
         }
         match api.ask(request, options_for(viewer), resolve) {
             .Ok(topic) => {
-                told.join.push(topic.clone())
-                session.subscriptions.push(listening(id, request, topic, viewer))
+                let one = listening(id, request, topic, viewer)
+                if wants_place(body) is .Some(after) {
+                    session.places += 1
+                    one.tag = "${session.places}"
+                    one.waiting = true
+                    told.resume.push(artery.websocket.Resume { topic: topic.clone(), after, tag: one.tag.clone() })
+                } else {
+                    told.join.push(topic.clone())
+                }
+                session.subscriptions.push(move one)
             }
             .Err(errors) => told.send.push(framed("error", id, .Some(errors_json(errors))))
         }
