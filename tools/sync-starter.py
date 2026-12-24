@@ -259,16 +259,6 @@ def inertia_changes(starter):
             '{ response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, words, request, artery.i18n.answered(request, move response)) }',
         ),
     )
-    made["public/style.css"] = starter["public/style.css"] + (
-        "textarea, select { font: inherit; padding: .5rem .75rem; }\n"
-        "body { overflow-wrap: anywhere; }\n"
-        ".field { display: grid; gap: .25rem; }\n"
-        ".check { display: flex; align-items: center; gap: .5rem; }\n"
-        "dt { font-weight: 600; }\ndd { margin: 0 0 .75rem; }\n"
-        ".text { white-space: pre-wrap; }\n"
-        "nav button { padding: .1rem .5rem; }\n"
-        ".error { color: light-dark(#b3001b, #ff6b7d); margin: 0; }\n"
-    )
     made[".gitignore"] = starter[".gitignore"] + "node_modules/\npublic/build/\n"
     made[".dockerignore"] = "node_modules\npublic/build\n.blood\n.env\n*.db*\n"
     made["README.md"] = starter["README.md"] + PAGES_README

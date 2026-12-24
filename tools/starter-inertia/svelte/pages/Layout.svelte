@@ -14,13 +14,20 @@
 
 <svelte:head><title>{title}</title></svelte:head>
 
-<nav>
-  <Link href="/">{t('pages.nav.home')}</Link> · <Link href="/notes">{t('pages.nav.notes')}</Link> ·
-    <!-- artery:nav -->
+<nav class="menu">
+  <Link href="/">{t('pages.nav.home')}</Link>
+  <Link href="/notes">{t('pages.nav.notes')}</Link>
+  <!-- artery:nav -->
   {#if page.props.user}
-    {#if page.props.account}<a href="/account">{page.props.user}</a>{:else}{page.props.user}{/if} <button onclick={() => router.post('/auth/logout', {})}>{t('pages.nav.sign_out')}</button>
+    <span class="who">
+      {#if page.props.account}<a href="/account">{page.props.user}</a>{:else}<span>{page.props.user}</span>{/if}
+      <button onclick={() => router.post('/auth/logout', {})}>{t('pages.nav.sign_out')}</button>
+    </span>
   {:else}
-    <Link href="/login">{t('pages.nav.sign_in')}</Link> · <Link href="/signup">{t('pages.nav.sign_up')}</Link>
+    <span class="who">
+      <Link href="/login">{t('pages.nav.sign_in')}</Link>
+      <Link href="/signup">{t('pages.nav.sign_up')}</Link>
+    </span>
   {/if}
 </nav>
 {#if page.flash.message}<p role="status">{page.flash.message}</p>{/if}

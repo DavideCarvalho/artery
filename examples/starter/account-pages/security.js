@@ -51,6 +51,7 @@ async function load() {
   $("#setup").hidden = me.second_factor;
   $("#manage").hidden = !me.second_factor;
 
+  $("#ways").hidden = !providers.length && !me.linked.length;
   $("#linked").replaceChildren();
   for (const linked of me.linked) {
     item($("#linked"), `${linked.provider} ${linked.email}`, t("js.remove"), async () => {

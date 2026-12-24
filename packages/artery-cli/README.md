@@ -75,7 +75,8 @@ In an `--inertia` app, `make:crud` writes `pages/<Names>/` in React, Vue or Svel
 
 The forms post to `POST /posts`, `PUT` and `DELETE /posts/:id`. These pages take the place of
 the JSON routes. A refused form keeps what was typed and says what is wrong under each field.
-They are yours to edit. **Anyone can open them**: ask for a signed in user in the controller
+They are yours to edit. Their buttons and messages are in `messages/`, under `pages.crud` and
+`crud`, in English and Portuguese; the model and its fields are called what you typed. **Anyone can open them**: ask for a signed in user in the controller
 (see [artery.login](../artery-login/README.md)) if that is not what you want.
 
 It also writes `pages/types.ts`, and adds a link above the `artery:nav` comment of
@@ -87,20 +88,13 @@ in Vue and Svelte a field cannot be named like something the form has (`data`, `
 
 While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that
 list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.14.0` and run
-`blood pkg lock` first to get the rest. Such an app has no `artery:nav` comment and no style for
-the forms, and `make:crud` says so: add the link yourself, a comment `artery:nav` where the next
-ones should go, and these rules to `public/style.css`:
+`blood pkg lock` first to get paging and search.
 
-```css
-textarea, select { font: inherit; padding: .5rem .75rem; }
-body { overflow-wrap: anywhere; }
-.field { display: grid; gap: .25rem; }
-.check { display: flex; align-items: center; gap: .5rem; }
-.error { color: light-dark(#b3001b, #ff6b7d); margin: 0; }
-dt { font-weight: 600; }
-dd { margin: 0 0 .75rem; }
-.text { white-space: pre-wrap; }
-```
+The pages also need the words and the look of a new app. Make one beside yours (`artery new
+other --inertia react`) and take `language.blood`, `messages/`, `pages/i18n.ts`, `pages/words.ts`,
+`public/style.css` and the lines about `words` in `server.blood`, `settings.blood` and
+`front.blood`. Until then `make:crud` writes the JSON routes and says so. It puts its links above
+the `artery:nav` comment of `pages/Layout`.
 
 The plural adds `s`, turns a final consonant and `y` into `ies`, and adds `es` after `s`, `x`,
 `ch` and `sh`. For anything else say it: `artery make:model Person name:str --plural people`.

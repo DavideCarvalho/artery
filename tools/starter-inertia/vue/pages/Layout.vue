@@ -19,11 +19,19 @@ const t = useT()
 
 <template>
   <Head :title="title" />
-  <nav>
-    <Link href="/">{{ t('pages.nav.home') }}</Link> · <Link href="/notes">{{ t('pages.nav.notes') }}</Link> ·
+  <nav class="menu">
+    <Link href="/">{{ t('pages.nav.home') }}</Link>
+    <Link href="/notes">{{ t('pages.nav.notes') }}</Link>
     <!-- artery:nav -->
-    <template v-if="user"><a v-if="page.props.account" href="/account">{{ user }}</a><template v-else>{{ user }}</template> <button @click="router.post('/auth/logout', {})">{{ t('pages.nav.sign_out') }}</button></template>
-    <template v-else><Link href="/login">{{ t('pages.nav.sign_in') }}</Link> · <Link href="/signup">{{ t('pages.nav.sign_up') }}</Link></template>
+    <span v-if="user" class="who">
+      <a v-if="page.props.account" href="/account">{{ user }}</a>
+      <span v-else>{{ user }}</span>
+      <button @click="router.post('/auth/logout', {})">{{ t('pages.nav.sign_out') }}</button>
+    </span>
+    <span v-else class="who">
+      <Link href="/login">{{ t('pages.nav.sign_in') }}</Link>
+      <Link href="/signup">{{ t('pages.nav.sign_up') }}</Link>
+    </span>
   </nav>
   <p v-if="message" role="status">{{ message }}</p>
   <h1>{{ title }}</h1>

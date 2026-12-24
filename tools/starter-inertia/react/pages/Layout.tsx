@@ -14,17 +14,20 @@ export default function Layout({ title, children }: { title: string; children: R
   return (
     <>
       <Head title={title} />
-      <nav>
-        <Link href="/">{t('pages.nav.home')}</Link> · <Link href="/notes">{t('pages.nav.notes')}</Link> ·{' '}
+      <nav className="menu">
+        <Link href="/">{t('pages.nav.home')}</Link>
+        <Link href="/notes">{t('pages.nav.notes')}</Link>
         {/* artery:nav */}
         {props.user ? (
-          <>
-            {props.account ? <a href="/account">{props.user}</a> : props.user} <button onClick={() => router.post('/auth/logout', {})}>{t('pages.nav.sign_out')}</button>
-          </>
+          <span className="who">
+            {props.account ? <a href="/account">{props.user}</a> : <span>{props.user}</span>}
+            <button onClick={() => router.post('/auth/logout', {})}>{t('pages.nav.sign_out')}</button>
+          </span>
         ) : (
-          <>
-            <Link href="/login">{t('pages.nav.sign_in')}</Link> · <Link href="/signup">{t('pages.nav.sign_up')}</Link>
-          </>
+          <span className="who">
+            <Link href="/login">{t('pages.nav.sign_in')}</Link>
+            <Link href="/signup">{t('pages.nav.sign_up')}</Link>
+          </span>
         )}
       </nav>
       {flash.message ? <p role="status">{String(flash.message)}</p> : null}
