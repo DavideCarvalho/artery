@@ -78,8 +78,9 @@ packages/
   artery-flags-sql/          artery.flags.sql           flags with versions in a database
   artery-authz-sql/          artery.authz.sql           roles and permissions in a database
   artery-durable-sql/        artery.durable.sql         workflows that survive their process
+  artery-cron/               artery.cron                cron expressions and time zones
   artery-queue/              artery.queue               background jobs and their handlers
-  artery-queue-sql/          artery.queue.sql           jobs in a database, workers, retries, periodic jobs
+  artery-queue-sql/          artery.queue.sql           jobs in a database, workers, retries, periodic and cron jobs
   artery-notify/             artery.notify              what a notification says, in the app and by e-mail
   artery-notify-sql/         artery.notify.sql          notifications in a database: bell, e-mail, live updates; MySQL too
   artery-teams/              artery.teams               teams with roles, invitations by e-mail
@@ -204,7 +205,8 @@ which includes every test that records events.
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
 | Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
-| Background jobs | `artery.queue` | 11 | 11 | 0 | batches, chains, rate limits |
+| Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
+| Background jobs | `artery.queue` | 13 | 13 | 0 | batches, chains, rate limits |
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 55 | 45, 10 refused | 0 | Drive/Lucid/TUS/HLS, streaming, dashboard |
@@ -234,11 +236,11 @@ which includes every test that records events.
 | Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
 | Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
-| Durable in SQL | `artery.durable.sql` | 42 | 1, 41 refused | 0 | a scheduler, renewing a lease during a step |
+| Durable in SQL | `artery.durable.sql` | 46 | 2, 44 refused | 0 | renewing a lease during a step |
 | Controllers and inputs | `artery` | 49 | 47, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
-| Jobs in SQL | `artery.queue.sql` | 7 | 0, 7 refused | 0 | cron expressions, a history of done jobs |
+| Jobs in SQL | `artery.queue.sql` | 7 | 0, 7 refused | 0 | a history of done jobs |
 | Payments in SQL | `artery.payments.sql` | 54 | 1, 53 refused | 0 | pruning |
 | Stripe | `artery.payments.stripe` | 20 | 9, 11 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
 | Claude | `artery.ai.anthropic` | 27 | 25, 2 refused | 0 | images, server tools, Bedrock, batches |

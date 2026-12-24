@@ -1,0 +1,333 @@
+namespace artery.durable.sql
+
+// Named schedules: a workflow run started each time a cron expression comes. The code says
+// which there are; `durable_schedules` holds the next time of each, so that one worker of
+// all of them starts each run.
+
+/// A schedule of `Worker.schedules`. Make one with `schedule(..).runs(..)`.
+pub struct Schedule {
+    pub name: str
+    pub expression: str
+    pub zone: str
+    pub workflow: str
+    /// The input of each run, as JSON.
+    pub input_json: str
+    /// Start a run although the last one is not finished.
+    pub overlap: bool = false
+    /// Only `runs` makes one, so the expression and the zone were read.
+    priv stamp: i64
+}
+
+/// A name and a workflow have at most this many characters: what MySQL can key on.
+const SCHEDULE_CHARS: u64 = 191
+
+fn letters(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() {
+        n += 1
+    }
+    n
+}
+
+/// A name and a time, before what it starts.
+pub struct Timing {
+    priv name: str
+    priv expression: str
+    priv zone: str
+}
+
+/// A schedule called `name`, each time the cron `expression` comes in `zone`:
+/// `schedule("digest", "0 8 * * mon-fri", "America/Sao_Paulo").runs("digest", Digest {})?`.
+/// The fields are those of `artery.cron.parse`.
+///
+/// `name` tells one schedule from another in the database: two of one name are one schedule,
+/// and renaming one makes another.
+pub fn schedule(name: str, expression: str, zone: str) -> Timing {
+    Timing { name: name.clone(), expression: expression.clone(), zone: zone.clone() }
+}
+
+/// Start `workflow` with `input` each time. Fails, saying what is wrong with the schedule, so
+/// that a program with a mistake does not start.
+pub fn Timing.runs<In: std.Json>(t: Timing, workflow: str, input: In) -> Schedule fails { artery.cron.Bad } {
+    let name = t.name
+    if name.is_empty() || letters(name) > SCHEDULE_CHARS || letters(workflow) > SCHEDULE_CHARS {
+        fail artery.cron.Bad { message: "the schedule \"$name\": its name and its workflow have 1 to $SCHEDULE_CHARS characters" }
+    }
+    let read: Result<i64, artery.cron.Bad> = try stamp_of(t.expression, t.zone)
+    let stamp: i64 = match read {
+        .Ok(found) => found
+        .Err(bad) => fail artery.cron.Bad { message: "the schedule \"$name\": $bad" }
+    }
+    Schedule {
+        name: name.clone()
+        expression: t.expression.clone()
+        zone: t.zone.clone()
+        workflow: workflow.clone()
+        input_json: std.json.encode(input)
+        stamp
+    }
+}
+
+/// Start each run although the one before is not finished. Without it, a time that finds
+/// the last run `pending`, `running` or `waiting` starts nothing.
+pub fn Schedule.overlapping(move s: Schedule) -> Schedule {
+    s.overlap = true
+    s
+}
+
+fn stamp_of(expression: str, zone: str) -> i64 fails { artery.cron.Bad } {
+    artery.cron.fingerprint(artery.cron.parse(expression)?, artery.cron.zone(zone)?).to_i64()
+}
+
+fn next_time(expression: str, zone: str, after_ms: i64) -> Option<i64> {
+    let read: Result<(artery.cron.Schedule, artery.cron.Zone), artery.cron.Bad> = try {
+        (artery.cron.parse(expression)?, artery.cron.zone(zone)?)
+    }
+    match read {
+        .Ok(found) => artery.cron.next_after(found.0, found.1, after_ms)
+        .Err(_) => .None
+    }
+}
+
+/// How many versions `schedule_migrations` takes.
+pub const SCHEDULE_MIGRATION_COUNT: i64 = 1
+
+/// The table of schedules, for `sql.migrate`: version `first`, after your own and those of
+/// `migrations`. Needed only by a program that has schedules.
+pub fn schedule_migrations(first: i64, dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let up: str = if dialect is .Mysql {
+        "CREATE TABLE IF NOT EXISTS durable_schedules (name VARCHAR(191) PRIMARY KEY, workflow VARCHAR(191) NOT NULL, expression LONGTEXT NOT NULL, zone VARCHAR(64) NOT NULL, input LONGTEXT NOT NULL, stamp BIGINT NOT NULL, next_at BIGINT NOT NULL, last_at BIGINT, last_run VARCHAR(64) NOT NULL, paused BIGINT NOT NULL, seen_at BIGINT NOT NULL) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
+    } else {
+        "CREATE TABLE durable_schedules (name TEXT PRIMARY KEY, workflow TEXT NOT NULL, expression TEXT NOT NULL, zone TEXT NOT NULL, input TEXT NOT NULL, stamp BIGINT NOT NULL, next_at BIGINT NOT NULL, last_at BIGINT, last_run TEXT NOT NULL, paused BIGINT NOT NULL, seen_at BIGINT NOT NULL)"
+    }
+    [sql.Migration { version: first, name: "artery_durable_schedules", up }]
+}
+
+@derive(sql.Row)
+struct ScheduleRow {
+    name: str
+    workflow: str
+    expression: str
+    zone: str
+    input: str
+    stamp: i64
+    next_at: i64
+    last_at: Option<i64>
+    last_run: str
+    paused: i64
+    seen_at: i64
+}
+
+fn schedule_row(name: str) -> Option<ScheduleRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, workflow, expression, zone, input, stamp, next_at, last_at, last_run, paused, seen_at FROM durable_schedules WHERE name = $name".query_opt<ScheduleRow>()?
+}
+
+/// What a worker remembers of one of its schedules between looks.
+@derive(Copy)
+struct Beat {
+    /// When to look again.
+    due: i64 = 0
+    /// The far-off time it last replaced: see `look_at`.
+    healed: i64 = 0
+}
+
+/// The longest a worker goes without reading the row of a schedule.
+const SCHEDULE_LOOK_MS: i64 = 5_000
+/// How often a worker writes that it still has a schedule, and how long after the last
+/// such note the schedule counts as taken out of the code.
+const SEEN_EVERY_MS: i64 = 30_000
+const SEEN_FOR_MS: i64 = 180_000
+const SCHEDULE_DAY_MS: i64 = 86_400_000
+
+/// Look at one schedule as a worker whose clock shows `now`: note it, start its run when
+/// the time has come, and answer when to look again.
+///
+/// A time noted more than a day past what comes next was written by a badly wrong clock, and
+/// is noted again, each such value once: done every time, this worker and a machine that
+/// still has that clock would take turns without end.
+fn look_at(s: Schedule, now: i64, mut beat: Beat) -> Option<str>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let name = s.name
+    let later: i64 = now + SCHEDULE_LOOK_MS
+    let .Some(next) = next_time(s.expression, s.zone, now) else {
+        beat.due = later
+        return .None
+    }
+    let found = schedule_row(name)?
+    let .Some(row) = found else {
+        note_schedule(s, next, now)?
+        beat.due = std.num.min<i64>(next, later)
+        return .None
+    }
+    let changed = row.stamp != s.stamp
+    if changed || row.workflow != s.workflow || row.expression != s.expression || row.zone != s.zone || row.input != s.input_json {
+        let noted = if changed { next } else { row.next_at }
+        let _ = sql"UPDATE durable_schedules SET workflow = ${s.workflow}, expression = ${s.expression}, zone = ${s.zone}, input = ${s.input_json}, stamp = ${s.stamp}, next_at = $noted WHERE name = $name".exec()?
+    }
+    if now - row.seen_at >= SEEN_EVERY_MS || row.seen_at > now + SEEN_FOR_MS {
+        let _ = sql"UPDATE durable_schedules SET seen_at = $now WHERE name = $name".exec()?
+    }
+    if changed || row.paused != 0 {
+        beat.due = std.num.min<i64>(next, later)
+        return .None
+    }
+    let noted = row.next_at
+    if noted > now {
+        if noted != beat.healed && next_time(s.expression, s.zone, now + SCHEDULE_DAY_MS) is .Some(latest) && noted > latest {
+            let _ = sql"UPDATE durable_schedules SET next_at = $next WHERE name = $name AND next_at = $noted".exec()?
+            beat.healed = noted
+            beat.due = std.num.min<i64>(next, later)
+        } else {
+            beat.due = std.num.min<i64>(noted, later)
+        }
+        return .None
+    }
+    let started: Option<str> = artery.orm.again_when_busy({ => try start_due(s, noted, next, now) })?
+    beat.due = std.num.min<i64>(next, later)
+    started
+}
+
+/// The first sight of a schedule: the next time is noted and nothing is started. Another
+/// worker may note it at the same moment.
+fn note_schedule(s: Schedule, next: i64, now: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let insert = sql"INSERT INTO durable_schedules (name, workflow, expression, zone, input, stamp, next_at, last_at, last_run, paused, seen_at) VALUES (${s.name}, ${s.workflow}, ${s.expression}, ${s.zone}, ${s.input_json}, ${s.stamp}, $next, NULL, '', 0, $now)"
+    let ran: Result<i64, sql.Error> = if sql.Db.dialect() is .Mysql {
+        try insert.exec()
+    } else {
+        try sql"$insert ON CONFLICT (name) DO NOTHING".exec()
+    }
+    match ran {
+        .Ok(_) => {}
+        .Err(.UniqueViolation) => {}
+        .Err(problem) => fail problem
+    }
+}
+
+/// Move the schedule on from `noted` and start its run, in one transaction: a crash neither
+/// loses nor doubles it, and one worker gets it. `.None`: another did, or it is skipped.
+fn start_due(s: Schedule, noted: i64, next: i64, now: i64) -> Option<str>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let name = s.name
+    provide { artery.orm.Atomic() } {
+        let mine = sql"UPDATE durable_schedules SET next_at = $next WHERE name = $name AND stamp = ${s.stamp} AND next_at = $noted AND paused = 0".exec()?
+        if mine != 1 || (!s.overlap && last_run_open(name)?) {
+            .None
+        } else {
+            let id = insert_run(s.workflow, s.input_json, now, "schedule:$name:$noted")?
+            let _ = sql"UPDATE durable_schedules SET last_run = $id, last_at = $noted WHERE name = $name".exec()?
+            .Some(id)
+        }
+    }
+}
+
+/// Whether the last run a schedule started is still to finish.
+fn last_run_open(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let last = sql"SELECT last_run FROM durable_schedules WHERE name = $name".scalar<str>()?
+    if last.is_empty() { return false }
+    sql"SELECT COUNT(*) FROM durable_runs WHERE id = $last AND status IN ('pending', 'running', 'waiting')".scalar<u64>()? > 0
+}
+
+/// One look at every schedule of the worker that is due.
+fn run_schedules(config: Worker, mut beats: Vec<Beat>, mut done: Worked)
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    for i in 0..config.schedules.len() {
+        let now = now_ms()
+        // A next look that is far off means the clock was moved back.
+        if now < beats[i].due && beats[i].due - now <= SCHEDULE_LOOK_MS { continue }
+        let beat = beats[i]
+        let looked: Result<Option<str>, sql.Error> = try look_at(config.schedules[i], now, mut beat)
+        if looked.is_err() {
+            report(config.name, "schedule", config.schedules[i].name)
+            done.errors += 1
+            beat.due = now + 1000
+        }
+        beats[i] = beat
+    }
+}
+
+/// A schedule as the database knows it. The input is not shown: it may hold secrets.
+@derive(Eq, Show)
+pub struct ScheduleRecord {
+    pub name: str
+    pub workflow: str
+    pub expression: str
+    pub zone: str
+    /// When it comes next, in epoch milliseconds. `.None` while paused.
+    pub next_ms: Option<i64>
+    /// The time the last run was for, or was started by hand.
+    pub last_ms: Option<i64>
+    /// The last run it started, or `""`.
+    pub last_run: str
+    pub paused: bool
+    /// Some worker has had it in its code in the last three minutes. False for one that was
+    /// taken out of the code, or while no worker runs: nothing starts it then.
+    pub active: bool
+}
+
+/// Every schedule, by name. One query.
+pub fn SqlStore.list_schedules(_s: SqlStore, now_ms: i64) -> Vec<ScheduleRecord> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, workflow, expression, zone, input, stamp, next_at, last_at, last_run, paused, seen_at FROM durable_schedules ORDER BY name".query_as<ScheduleRow>()?
+    let out: Vec<ScheduleRecord> = []
+    for row in rows {
+        let next: Option<i64> = if row.paused != 0 { .None } else { .Some(row.next_at) }
+        out.push(ScheduleRecord {
+            name: row.name.clone()
+            workflow: row.workflow.clone()
+            expression: row.expression.clone()
+            zone: row.zone.clone()
+            next_ms: next
+            last_ms: row.last_at
+            last_run: row.last_run.clone()
+            paused: row.paused != 0
+            active: now_ms - row.seen_at < SEEN_FOR_MS
+        })
+    }
+    out
+}
+
+/// Stop starting runs until `resume_schedule`, also through restarts and new versions of the
+/// program. False when there is no such schedule. A run already started goes on.
+pub fn SqlStore.pause_schedule(_s: SqlStore, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    // MySQL counts changed rows, so one that was paused already is looked up.
+    if sql"UPDATE durable_schedules SET paused = 1 WHERE name = $name".exec()? == 1 { return true }
+    schedule_row(name)?.is_some()
+}
+
+/// Go on from `now_ms`: the times that passed while it was paused are not made up for. True
+/// also for one that was not paused, which is left as it is. False when there is none.
+pub fn SqlStore.resume_schedule(_s: SqlStore, name: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = schedule_row(name)?
+    let .Some(row) = found else { return false }
+    if row.paused != 0 {
+        let next = next_time(row.expression, row.zone, now_ms) ?? row.next_at
+        let _ = sql"UPDATE durable_schedules SET paused = 0, next_at = $next WHERE name = $name AND paused = 1".exec()?
+    }
+    true
+}
+
+/// Start a run of the schedule at once, with the workflow and input it has, paused or not and
+/// whether or not the last one finished. The next time stays. `.None` when there is none.
+pub fn SqlStore.run_schedule_now(_s: SqlStore, name: str, now_ms: i64) -> Option<str>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    artery.orm.again_when_busy({ => try start_by_hand(name, now_ms) })?
+}
+
+fn start_by_hand(name: str, now_ms: i64) -> Option<str> needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let found = schedule_row(name)?
+        match found {
+            .None => .None
+            .Some(row) => {
+                let id = insert_run(row.workflow, row.input, now_ms, "")?
+                let _ = sql"UPDATE durable_schedules SET last_run = $id, last_at = $now_ms WHERE name = $name".exec()?
+                .Some(id)
+            }
+        }
+    }
+}
+
+/// Remove what the database knows of a schedule, for one taken out of the code. One that is
+/// still there is noted again, as new. False when there is none.
+pub fn SqlStore.forget_schedule(_s: SqlStore, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM durable_schedules WHERE name = $name".exec()? == 1
+}

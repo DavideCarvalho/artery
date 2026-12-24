@@ -248,18 +248,49 @@ its own.
 
 ```blood
 let config = artery.queue.sql.Config {
-    every: [artery.queue.every(3_600_000, Cleanup { days: 30 })]
+    every: [
+        artery.queue.every(3_600_000, Cleanup { days: 30 })
+        artery.queue.cron("0 8 * * mon-fri", "America/Sao_Paulo", SendDigest {})
+    ]
 }
 ```
 
-The keeper **pushes** the job once each period, among all processes on the database, and a worker
-runs it like any other, with its retries. Periods are counted from 1970 in UTC, so hourly means on
-the hour. There are no cron expressions.
+The keeper **pushes** the job once each time, among all processes on the database, and a worker
+runs it like any other, with its retries.
 
-- While the job of an earlier period still waits or runs, a new period is skipped.
-- Periods that passed while nothing ran give one job, not one each.
-- The first start pushes at once.
-- Two periodic jobs of one type need `.named("other")`.
+For both kinds:
+
+- While the job of an earlier time still waits or runs, a new time is skipped.
+- Times that passed while nothing ran give one job, not one each.
+- Two entries for one type of job need `.named("other")`. With a `cron` among them, the workers
+  refuse to start without it.
+
+`every(period_ms, job)` counts periods from 1970 in UTC, so hourly means on the hour, and pushes
+at the first start.
+
+`cron(expression, zone, job)` takes five fields and a time zone, as
+[`artery.cron`](../artery-cron/README.md) reads them: see there for daylight saving and for what
+the table of zones does not know.
+
+- **A mistake is told at the start.** `run`, `run_beside` and `run_until` fail
+  `RunError.Schedule { message }` before any thread starts, naming the job, the field and the
+  value.
+- **The first start pushes nothing**: it notes the next time. So does the first start after the
+  expression or the zone changed (written another way with the same times, it is not a change).
+  While old and new processes run side by side with different expressions, a time that falls in
+  that overlap may be missed.
+- Machines whose clocks differ by seconds do not push twice.
+- A machine whose clock is badly wrong, by more than a day, notes a time far off. Each other
+  worker corrects such a value once. While the wrong machine runs there may be extra jobs, and
+  after it is gone the job can wait until a worker restarts.
+- A clock moved back a little waits until it reaches the noted time.
+
+The row of each entry is in `artery_periods`: the next time in `next_at`, and in `every_ms` the
+period, or for a `cron` a negative number that stands for its times. An entry taken out of the
+code leaves its row, which does nothing.
+
+For work of several steps that must survive a crash, use the
+[schedules of durable workflows](../artery-durable-sql/README.md#schedules).
 
 ## Settings
 
@@ -315,7 +346,7 @@ until it is out of tries.
 ## Public API
 
 `push`, `push_in`, `push_at`, `push_with`, `run`, `run_beside`, `run_until`, `run_all_now`,
-`Config`, `Seat`, `Seat.work`, `Seat.number`, `RunError` (`Threads`, `Deserted`), `Ran`,
+`Config`, `Seat`, `Seat.work`, `Seat.number`, `RunError` (`Threads`, `Deserted`, `Schedule`), `Ran`,
 `failed`, `FailedJob`, `retry`, `retry_all`, `delete`, `counts`, `Counts`, `migrations`,
 `MIGRATION_COUNT`, `now_ms`, `forget_failed`, `board`.
 
@@ -349,9 +380,14 @@ processes also signing people up, notifying, using `artery.state` and saving cha
 470 `kill -9` on each server and one of the database. Of some 60 000 jobs on each, none was
 lost, none of a rolled back transaction ran, and 40 to 60 ran twice.
 
+`cron` was tried with three worker processes on each of the four databases, their clocks running
+30 times as fast and up to 9 seconds apart, one killed with `kill -9` every 0.4 to 2 seconds, all
+of them down for a while, and a fourth with a clock a year ahead: no minute was pushed twice, the
+time down gave one job, and nothing was lost.
+
 On MySQL create the tables with `artery.orm.migrate`.
 
 ## Missing
 
-Cron expressions, limits of jobs per kind or per second, batches and chains, a history of done
+Limits of jobs per kind or per second, batches and chains, a history of done
 jobs, cancelling a waiting job, waking an idle worker when a job is pushed.
