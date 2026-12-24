@@ -55,8 +55,7 @@ PORTING.md                   Playbook + Blood 0.0.19 rules and pitfalls
 packages/
   artery/                    artery                     controllers and inputs: routes, rules, answers and /docs
   artery-all/                artery.all                 every module in one package
-  artery-cli/                artery.cli                 the `artery` command: new apps, `dev`, models and CRUD
-  artery-cli/                artery.cli                 the `artery` command: new apps, models, CRUD and migrations
+  artery-cli/                artery.cli                 the `artery` command: new apps (with React, Vue or Svelte pages), `dev`, models and migrations
   artery-app/                artery.app                 one configuration that links the modules
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
@@ -84,7 +83,7 @@ packages/
   artery-graphql/            artery.graphql             a GraphQL API from structs and services
   artery-openapi/            artery.openapi             OpenAPI 3.1, with Scalar, Swagger, Redoc or Elements
   artery-http/               artery.http                router, request/response, middleware
-  artery-inertia/            artery.inertia             Inertia.js pages, partial reloads, deferred props
+  artery-inertia/            artery.inertia             Inertia.js pages from controllers, Vite, partial reloads
   artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
   artery-encryption/         artery.encryption          AES-256-GCM / ChaCha20-Poly1305
   artery-context/            artery.context             request context, baggage, traceparent
@@ -130,6 +129,7 @@ examples/starter/            the app `artery new` writes
 examples/tour/               the code shown on the landing page
 examples/state/              cache, limits, locks and sessions among several processes
 tools/starter-postgres/      what `artery new --postgres` writes differently
+tools/starter-inertia/       what `artery new --inertia` writes differently
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
   sync-content.mjs           pulls module READMEs into the docs pages
@@ -169,7 +169,7 @@ which includes every test that records events.
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
-| Inertia | `artery.inertia` | 27 | 26, 1 refused | 0 | SSR runtime, Vite, page types, browser helpers |
+| Inertia | `artery.inertia` | 35 | 35 | 0 | SSR runtime |
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |
@@ -210,7 +210,7 @@ which includes every test that records events.
 | Durable in SQL | `artery.durable.sql` | 34 | 1, 33 refused | 0 | MySQL, a scheduler, renewing a lease during a step |
 | Controllers and inputs | `artery` | 48 | 47, 1 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
-| Web | `artery.web` | 7 | 7 | 0 | per-path CORS, tokens tied to a session |
+| Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
 | Jobs in SQL | `artery.queue.sql` | 5 | 0, 5 refused | 0 | MySQL, cron expressions, a history of done jobs |
 | Payments in SQL | `artery.payments.sql` | 52 | 0, 52 refused | 0 | MySQL, pruning |
 | Stripe | `artery.payments.stripe` | 20 | 7, 13 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |

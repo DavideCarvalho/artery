@@ -101,6 +101,20 @@ deps: [
 ]
 ```
 
+## While you work
+
+```blood
+artery.web.Web.new().dev(std.sys.Env.var("ARTERY_DEV"))
+```
+
+`artery dev` sets `ARTERY_DEV` to a new value at each start of the app. With it, every HTML
+answer to a GET gets a script that reloads the page once the app answers with another value,
+`/__artery/dev` and `/__artery/dev.js` are answered by `before`, the answer is not cached, and
+a `Content-Security-Policy` that limits scripts or connections gets `'self'` added to both.
+Without it, nothing is added and those paths are yours. Ask `before` first, as always. Telescope
+does not record them. Pages served before `after` sees them, as Telescope's dashboard is, do not
+reload.
+
 ## What is refused
 
 A `POST`, `PUT`, `PATCH`, `DELETE` or any method but `GET`, `HEAD` and `OPTIONS` is answered

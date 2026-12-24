@@ -1,0 +1,296 @@
+namespace artery.inertia
+
+// What a controller says, and the one call of a `Site` that turns it into Inertia's
+// protocol:
+//
+//     fn list_notes() -> artery.http.HttpResponse fails { artery.Failure } {
+//         artery.inertia.render("Notes/Index", NotesPage { notes: Note.newest(50)? })
+//     }
+//
+// The answer of `render` holds the component and the props. It knows nothing of the request,
+// so an action needs none; `Front.answer` has both.
+
+priv const PAGE: str = "x-artery-page"
+priv const FLASH: str = "x-artery-flash"
+priv const COOKIE: str = "artery_flash"
+
+/// A page with its props. `props` is a struct that derives `std.Json`: each field is a prop.
+pub fn render<T: std.Json>(component: str, props: T) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().header(PAGE, component).json_raw(std.json.encode(props))
+}
+
+/// Go to another page after a form: 303, so that the browser asks for it with GET.
+pub fn redirect(url: str) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(303).header("location", url)
+}
+
+/// `redirect`, with a message the next page shows once, in `page.flash.message`.
+pub fn redirect_with(url: str, message: str) -> artery.http.HttpResponse {
+    redirect(url).header(FLASH, std.enc.base64_str(std.bytes.of_str(message).view_of(), .UrlNoPad))
+}
+
+/// Whether the answer is a page of `render`.
+pub fn is_page(response: artery.http.HttpResponse) -> bool { response.has_header(PAGE) }
+
+/// Add props every page gets, such as who is signed in. The page's own win. Any other answer
+/// is left as it is.
+pub fn share<T: std.Json>(move response: artery.http.HttpResponse, props: T) -> artery.http.HttpResponse {
+    if !is_page(response) { return response }
+    let own = object_keys(response.body_text())
+    let merged = std.json.object()
+    let shared: Option<std.json.Value> = try std.json.Value.parse(std.json.encode(props))
+    if shared is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if !own.0.contains(keys.get(i).clone()) { merged.push(keys.get(i), values.get(i)) }
+        }
+    }
+    for i in 0..own.0.len() { merged.push(own.0[i], own.1[i]) }
+    response.json_raw(std.json.encode(merged.finish()))
+}
+
+priv fn object_keys(text: str) -> (Vec<str>, Vec<std.json.Value>) {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    if parsed is .Some(.Object { keys: names, values: held }) {
+        for i in 0..names.len() {
+            keys.push(names.get(i).clone())
+            values.push(held.get(i).clone())
+        }
+    }
+    (keys, values)
+}
+
+/// The pages of an app. Make it once and give it every answer.
+pub struct Front {
+    priv vite: Vite
+    priv title: str
+    priv sign_in_path: str = "/login"
+    priv error_page: str = "Error"
+}
+
+pub fn Front.new(title: str, move vite: Vite) -> Front {
+    Front { vite, title: title.clone() }
+}
+
+/// Where a visitor who is not signed in is sent, `/login` without it.
+pub fn Front.sign_in(move f: Front, path: str) -> Front {
+    f.sign_in_path = path.clone()
+    f
+}
+
+/// The component shown for a page that answers 403, 404 or 500, `Error` without it. It gets
+/// the props `status` and `message`.
+pub fn Front.errors_page(move f: Front, component: str) -> Front {
+    f.error_page = component.clone()
+    f
+}
+
+/// What a flash cookie holds: a message and the problems of a form, for one page.
+@derive(std.Json)
+priv struct Carried {
+    priv message: str = ""
+    priv fields: Vec<str> = []
+    priv problems: Vec<str> = []
+    priv bag: str = ""
+}
+
+/// Turn the answer of the app into what the browser asked for:
+///
+/// - a page of `render` becomes Inertia's JSON, or a whole HTML document on a first visit,
+///   with `errors` and the flash message of the request before;
+/// - what an Inertia form is answered with (a refusal, or JSON such as that of
+///   `/auth/login`) becomes a redirect back, with the errors or the message;
+/// - a page that answers 401 goes to the sign in page, and 403, 404 and 500 show the error page.
+///
+/// Every other answer, those of an API among them, is left as it is.
+pub fn Front.answer(f: Front, request: artery.http.HttpRequest, move response: artery.http.HttpResponse) -> artery.http.HttpResponse
+    needs { artery.diagnostics.Events } {
+    let inertia = !request.header_or("x-inertia", "").is_empty()
+    let status = response.get_status()
+    if is_page(response) {
+        let component = response.get_header(PAGE) ?? ""
+        return f.show(request, component, move response)
+    }
+    let reads = read_only(request)
+    if response.has_header(FLASH) {
+        let message = decoded(response.get_header(FLASH) ?? "")
+        return carry(response.remove_header(FLASH), Carried { message })
+    }
+    if status >= 300 && status < 400 { return response }
+    if reads {
+        let shown = f.problems(request, move response)
+        if !is_page(shown) { return shown }
+        return f.show(request, f.error_page, move shown)
+    }
+    if !inertia { return response }
+    let kind = response.get_header("content-type") ?? ""
+    let json = kind.starts_with("application/json") || response.body_kind() == "json"
+    if status < 300 {
+        if !json && response.body_len() > 0 { return response }
+        let message = said_message(response.body_text())
+        return carry(back(request, move response), Carried { message })
+    }
+    let (fields, problems) = refused(response.body_text())
+    if fields.is_empty() {
+        fields.push("form")
+        problems.push("something went wrong")
+    }
+    let bag = request.header_or("x-inertia-error-bag", "")
+    carry(back(request, move response), Carried { fields, problems, bag })
+}
+
+priv fn read_only(request: artery.http.HttpRequest) -> bool {
+    request.intended() == "GET" || request.intended() == "HEAD"
+}
+
+/// What a browser is shown for a request it may only read and that was refused: the sign in
+/// page for 401, and the error page, still without its HTML, for 403, 404 and 500. Call it
+/// before `share`, so that the error page gets the shared props too. Anything else is left as
+/// it is, and `answer` calls it itself.
+pub fn Front.problems(f: Front, request: artery.http.HttpRequest, move response: artery.http.HttpResponse) -> artery.http.HttpResponse {
+    let status = response.get_status()
+    if is_page(response) || !read_only(request) || status < 400 { return response }
+    let browsing = !request.header_or("x-inertia", "").is_empty() || request.header_or("accept", "").contains("text/html")
+    if !browsing { return response }
+    if status == 401 { return redirect(f.sign_in_path) }
+    if status != 403 && status != 404 && status < 500 { return response }
+    let (_, said) = refused(response.body_text())
+    let message: str = if said.is_empty() { "something went wrong" } else { said[0].clone() }
+    render(f.error_page, Problem { status: status.to_u64(), message }).status(status)
+}
+
+@derive(std.Json)
+priv struct Problem {
+    priv status: u64
+    priv message: str
+}
+
+priv fn Front.show(f: Front, request: artery.http.HttpRequest, component: str, move response: artery.http.HttpResponse) -> artery.http.HttpResponse
+    needs { artery.diagnostics.Events } {
+    let status = response.get_status()
+    let held = request.cookies().get(COOKIE)
+    let carried: Carried = match held {
+        .Some(text) => read_carried(text)
+        .None => Carried {}
+    }
+    let config = Config.new(f.vite.version())
+    let i = Inertia.new(request, move config)
+    let (keys, values) = object_keys(response.body_text())
+    let props: Vec<Prop> = []
+    for n in 0..keys.len() { props.push(Prop.value(keys[n], values[n].clone())) }
+    let problems: Map<str, Vec<str>> = Map.new()
+    for n in 0..carried.fields.len() {
+        if n < carried.problems.len() && !problems.contains(carried.fields[n]) {
+            problems.insert(carried.fields[n].clone(), [carried.problems[n].clone()])
+        }
+    }
+    // The bag of the form that failed, which is not the bag of this request.
+    i.info.error_bag = if carried.bag.is_empty() { .None } else { .Some(carried.bag.clone()) }
+    props.push(i.errors(problems, false))
+    if !carried.message.is_empty() {
+        let flash = std.json.object()
+        flash.push("message", std.json.Value.Str { value: carried.message.clone() })
+        i.flash(flash.finish())
+    }
+    let built: Result<Page, InertiaError> = try i.page_at(component, move props, .None, { _ => Option<std.json.Value>.None })
+    let .Ok(page) = built else {
+        return artery.http.HttpResponse.new().status(500).text("the page could not be built")
+    }
+    let out = if i.info.inertia {
+        i.respond(page)
+    } else {
+        let head = f.vite.tags(component)
+        let body = root_element(page, "app")
+        artery.http.HttpResponse.new()
+            .html("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title data-inertia=\"\">${escape_attribute(f.title)}</title>$head</head><body>$body</body></html>")
+            .header("content-security-policy", f.vite.csp())
+    }
+    // What the action set, a cookie say, stays.
+    for cookie in response.set_cookie_headers() { out = out.append("set-cookie", cookie) }
+    if status != 200 { out = out.status(status) }
+    out = out.header("cache-control", "no-store").header("vary", "x-inertia")
+    if held.is_some() { out = out.append("set-cookie", "$COOKIE=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax") }
+    let done = i.finish(move out, 0)
+    // A stale client asks again, and must still find what was carried.
+    if done.get_status() == 409 && held is .Some(text) {
+        return done.remove_header("set-cookie").header("set-cookie", flash_cookie(text))
+    }
+    done
+}
+
+/// A 303 to the page the form was on, keeping what else the answer set.
+priv fn back(request: artery.http.HttpRequest, move response: artery.http.HttpResponse) -> artery.http.HttpResponse {
+    let out = redirect(path_of(request.header_or("referer", "")))
+    for cookie in response.set_cookie_headers() { out = out.append("set-cookie", cookie) }
+    out.header("vary", "x-inertia")
+}
+
+/// The path and query of a URL, never of another site: `/` when there is none.
+priv fn path_of(url: str) -> str {
+    let after: u64 = match url.find("://") ?? url.len() {
+        at => if at < url.len() { at + 3 } else { 0 }
+    }
+    let start: u64 = url.find_from("/", after) ?? url.len()
+    let path: str = url[start..url.len()].clone()
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") { "/" } else { path }
+}
+
+priv fn flash_cookie(value: str) -> str {
+    "$COOKIE=$value; Path=/; Max-Age=60; HttpOnly; SameSite=Lax"
+}
+
+priv fn carry(move response: artery.http.HttpResponse, carried: Carried) -> artery.http.HttpResponse {
+    if carried.message.is_empty() && carried.fields.is_empty() { return response }
+    let value = std.enc.base64_str(std.bytes.of_str(std.json.encode(carried)).view_of(), .UrlNoPad)
+    // A browser drops a cookie over 4 kB.
+    if value.len() > 3800 {
+        return carry(move response, Carried { fields: ["form"], problems: ["too many problems to show"] })
+    }
+    response.append("set-cookie", flash_cookie(value))
+}
+
+priv fn decoded(value: str) -> str {
+    let bytes: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(value).view_of(), .UrlNoPad)
+    match bytes {
+        .Ok(found) => std.text.from_utf8_lossy(found.view_of())
+        .Err(_) => ""
+    }
+}
+
+priv fn read_carried(value: str) -> Carried {
+    let found: Option<Carried> = try std.json.decode<Carried>(decoded(value))
+    found ?? Carried {}
+}
+
+/// The fields and messages of a refusal, `{"errors":[{"field":..,"message":..}]}`. One that
+/// names no field is under `form`.
+priv fn refused(body: str) -> (Vec<str>, Vec<str>) {
+    let fields: Vec<str> = []
+    let messages: Vec<str> = []
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body)
+    let .Some(value) = parsed else { return (fields, messages) }
+    if value.get_view("errors") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let one = items.get(i).clone()
+            let .Some(message) = text_of(one, "message") else { continue }
+            let field: str = text_of(one, "field") ?? ""
+            fields.push(if field.is_empty() { "form" } else { field })
+            messages.push(message)
+        }
+    }
+    (fields, messages)
+}
+
+priv fn said_message(body: str) -> str {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body)
+    let .Some(value) = parsed else { return "" }
+    text_of(value, "message") ?? ""
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(.Str { value: text }) => .Some(text.clone())
+        _ => .None
+    }
+}

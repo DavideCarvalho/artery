@@ -1,11 +1,84 @@
 # artery.inertia
 
-The server side of the [Inertia.js](https://inertiajs.com) v3 protocol: page
-objects, partial reloads, deferred, optional, merged and cached props, infinite
-scroll, asset versioning and the first-visit HTML. Ported from
-`@adonisjs/inertia` 5.0.6. Use it with the official React, Vue or Svelte client.
+Pages in React, Vue or Svelte, fed by your controllers, through the
+[Inertia.js](https://inertiajs.com) v3 protocol. This is the controller somebody writes:
 
-## Usage
+```blood
+@derive(std.Json)
+struct NotesPage { notes: Vec<Note> }
+
+layer NotesController: Notes needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    fn list_notes() -> artery.http.HttpResponse fails { artery.Failure } {
+        artery.inertia.render("Notes/Index", NotesPage { notes: Note.newest(50)? })
+    }
+
+    fn create_note(body: NewNote) -> artery.http.HttpResponse fails { artery.Failure } {
+        let _ = Note.create(Note { title: body.title.clone(), body: body.body.clone() })?
+        artery.inertia.redirect_with("/notes", "Note saved.")
+    }
+}
+```
+
+`artery new shop --inertia react` (or `vue`, `svelte`; with or without `--postgres`) writes an
+app set up this way, with its pages, Vite and a lock file. The server side is ported from
+`@adonisjs/inertia` 5.0.6.
+
+## In an app
+
+A `Front` turns what controllers answer into what the browser asked for. The `Site` gives it
+every answer:
+
+```blood
+let pages: artery.inertia.Front = artery.inertia.Front.new("Shop", artery.inertia.Vite.built(manifest))
+// ...
+web.after(request, pages.answer(request, response))
+```
+
+| `Front.answer` gets | The browser gets |
+| --- | --- |
+| A page of `render` | Inertia's JSON, or on a first visit a whole document with the scripts, the styles and a `Content-Security-Policy` |
+| `redirect`, `redirect_with` | A 303, and the message in `page.flash.message` on the next page only |
+| A refusal of an Inertia form (400, 401, 409, 413, 415, 422, 429, any error) | A 303 back, with `errors.<field>` (or `errors.form`) on the next page |
+| JSON answered to an Inertia form, such as that of `/auth/login` | A 303 back, keeping its cookies, with its `message` flashed |
+| A read (GET) that answers 401 | A 303 to `/login` (`Front.sign_in`) |
+| A read that answers 403, 404 or 500, to Inertia or to a browser | The `Error` page (`Front.errors_page`) with `status` and `message` |
+| Anything else, such as an API's answers | Unchanged |
+
+A read by a browser means one whose `Accept` has `text/html`: that includes somebody opening a
+JSON route that answers 401 in the address bar, who is sent to the sign in page.
+
+Errors and messages travel to the next page in a cookie, `artery_flash`, read once. It is not
+signed: somebody can only change what their own browser shows, as text.
+
+Props every page needs, such as who is signed in:
+
+```blood
+let shown = pages.problems(request, move response)      // so the error page gets them too
+let dressed = artery.inertia.share(move shown, Shared { user })
+pages.answer(request, move dressed)
+```
+
+`is_page(response)` says whether there is anything to share with, before asking the database.
+
+## Scripts: Vite
+
+| | |
+| --- | --- |
+| `Vite.dev(url)` | Loads from Vite's server, with React's refresh preamble for a `.tsx` or `.jsx` entry |
+| `Vite.built(manifest)` | Loads the files of `vite build` from the text of `.vite/manifest.json`: hashed names, the page's CSS, `modulepreload` of what it imports. The asset version is the md5 of the manifest |
+| `.entry("pages/app.ts")` | The file that starts the client, `pages/app.tsx` without it |
+| `.base("/build/")` | Where the built files are served, `/build/` without it |
+
+`built` with an empty or broken manifest gives a page that says to run `artery build`. Serve
+`public/` with `artery.server.Folder.at("/", "public").immutable("build/assets")`.
+
+A first visit is sent with its own `Content-Security-Policy`: everything from the app itself,
+and `style-src 'unsafe-inline'`, which Inertia's progress bar needs. With a Vite server, the
+server and inline scripts are allowed too. A policy your app sets on a page is replaced by it.
+
+## Without `Front`
+
+## The protocol by hand
 
 ```blood
 fn users_index(request: artery.http.HttpRequest, now_ms: u64) -> artery.http.HttpResponse
@@ -105,9 +178,8 @@ Prop values and query strings are never published.
 
 ## Deliberately left out
 
-Running the SSR bundle (it needs a JavaScript runtime), the Vite integration,
-Edge tags, TypeScript page types, the `make:page` command, test client helpers
-and the browser-side `Link`, `Form` and router helpers.
+Running the SSR bundle (it needs a JavaScript runtime), Edge tags, test client helpers and
+the browser-side `Link`, `Form` and router helpers, which are the official client's.
 
 ## Tests
 
