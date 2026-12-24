@@ -80,10 +80,9 @@ a CDN onto your origin. **Introspection stays on**: it says what `/docs` already
 REST routes, and client tools read it. To turn it off, set `api.schema.introspection = false`
 in `graphql_api`.
 
-**One thread keeps the connections**, resolves every subscription and answers what is asked over
-a WebSocket, so a slow operation there holds back the others. Queries and mutations sent with
-`POST`, as most clients do, are answered by the threads of the server, side by side, and are
-listed in Telescope.
+**The threads of the server answer everything** but the opening `GET`: queries, mutations, and
+what happens on each open connection. A slow operation holds back its own connection only.
+Requests sent with `POST` are listed in Telescope; messages and events of a connection are not.
 
 ### From a job
 
@@ -303,9 +302,13 @@ your own on `GET /graphql`. An app that picks by route name has two: `graphql.an
 ### The server, and limits
 
 The server must be `artery.server.serve_live`, or `serve_live_many` with `"/graphql"` in
-`Realtime.socket_paths`. Every subscription is resolved on the thread that keeps the
-connections, one after another: a slow method holds back all of them. With
-`artery.broadcast.redis`, an event published on one server reaches subscribers on the others.
+`Realtime.socket_paths`. Under `serve_live_many`, the threads that answer requests
+also resolve subscriptions, on up to half of them at once, so their `Site` must answer
+`/graphql` too. Each connection is answered in order, one thing at a time: a slow query on a
+WebSocket delays what the same page asks after it, and nobody else. What is published while a
+subscription is being set up is not lost. Opening a connection with `GET` is answered by the
+thread that keeps them, so for an `EventSource` the method's first call, with `.None`, should
+be quick. Under `serve_live`, one thread does it all. With `artery.broadcast.redis`, an event published on one server reaches subscribers on the others.
 
 | Bound | Value |
 |---|---|
@@ -313,6 +316,7 @@ connections, one after another: a slow method holds back all of them. With
 | WebSockets, event streams | `Realtime.max_sockets`, `max_streams`: 1,000 each |
 | `connection_init` must arrive within | 10 seconds |
 | A client that does not read | dropped past `socket.max_queue` or `stream_queue` |
+| Messages and events waiting for the app | 1,024 or 1 MB for each connection, then it is dropped |
 | Depth, cost and items of a document | as for a query |
 
 Delivery is at most once: nothing is replayed to a client that reconnects. It should subscribe

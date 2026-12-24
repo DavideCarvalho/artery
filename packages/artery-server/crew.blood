@@ -33,6 +33,8 @@ enum Job {
     /// A target no catch-all route takes, such as `/a%20` or `/a/..`: it was read by the
     /// loop, and its answer goes back through the pipe lane.
     Odd { request: artery.http.HttpRequest, meta: http.RequestMeta, flight: http.FlightId, minor: u8 }
+    /// Something that happened on a connection the app drives. No client waits for it.
+    Turn { request: artery.http.HttpRequest }
 }
 
 /// An event stream a thread's `Site` asked for. The loop judges it and opens it: the
@@ -45,6 +47,8 @@ struct StreamAsk {
     /// The last id published when the site had answered: a new listener starts after it,
     /// so nothing published while the request travels to the loop is missed.
     mark: u64
+    /// The request, when the app drives the stream: it is asked again with it.
+    asked: Option<artery.http.HttpRequest>
     /// The whole answer for a server that is stopping: the start of the stream and no
     /// more, so the client comes back and resumes. A stream opened then would be closed
     /// after its head, before it was told where it starts.
@@ -98,6 +102,13 @@ struct Room {
     piped: Vec<http.PipeAction>
     /// In the order they came: the oldest is served first.
     queued: Vec<Waiting>
+    /// Turns of connections, one for each at most, by the id of the connection.
+    turns: Vec<Waiting> = []
+    /// Turns a thread has now, not counted in `running`, and what they were answered.
+    turning: u64 = 0
+    turned: Vec<Turned> = []
+    /// Whether the last thing taken was a turn: they alternate with requests.
+    turn_last: bool = false
     flights: Map<u64, Flight>
     places: Vec<Place>
     /// One per thread: what the head of the request it has must carry.
@@ -229,10 +240,52 @@ fn Desk.await_call(d: Desk, seat: u64) -> bool {
     d.room(|mut r: Room| -> bool { !r.closing })
 }
 
-/// The oldest waiting request, now held by thread `seat`. When none waits, the thread
+/// How many turns may be answered at once: half the threads, so that a slow subscription
+/// always leaves the other half to requests.
+fn Room.turns_at_once(r: Room) -> u64 { std.num.max<u64>(1, r.places.len() / 2) }
+
+/// Whether the next thing to take is a turn.
+fn Room.turn_is_next(r: Room) -> bool {
+    !r.turns.is_empty() && r.turning < r.turns_at_once() && (r.queued.is_empty() || !r.turn_last)
+}
+
+/// Queue a turn of connection `id`. It is never refused: each connection has one at most.
+fn Desk.submit_turn(d: Desk, id: u64, request: artery.http.HttpRequest) {
+    let call = d.room(|mut r: Room| -> Option<u64> {
+        if r.closing { return .None }
+        r.turns.push(Waiting { id, job: .Turn { request: request.clone() } })
+        // The thread that ends a turn takes the next one itself.
+        if r.turning >= r.turns_at_once() { return .None }
+        let last: Option<u64> = try r.idle.pop()
+        last
+    })
+    d.call(call)
+}
+
+fn Desk.finish_turn(d: Desk, id: u64, response: artery.http.HttpResponse) {
+    let answer = turned_by(id, response)
+    d.room(|mut r: Room| {
+        r.turning -= 1
+        r.turned.push(answer.clone())
+        if r.turned.len() == 1 { r.signal() }
+    })
+}
+
+/// The oldest waiting request or turn, now held by thread `seat`. When none waits, the thread
 /// counts as idle, and must `await_call`.
 fn Desk.take(d: Desk, seat: u64) -> Option<(u64, Job)> {
     d.room(|mut r: Room| -> Option<(u64, Job)> {
+        if r.turn_is_next() {
+            let turn: Option<Waiting> = try r.turns.remove(0)
+            let .Some(Waiting { id, job }) = move turn else { return .None }
+            r.turning += 1
+            r.turn_last = true
+            // No request: what it writes with `Outlet` has nowhere to go.
+            r.places[seat] = Place {}
+            r.covers[seat] = artery.http.Headers.new()
+            return .Some((id, move job))
+        }
+        r.turn_last = false
         if r.queued.is_empty() {
             r.idle.push(seat)
             return .None
@@ -368,6 +421,7 @@ fn Desk.shut(d: Desk) {
     let freed = d.room(|mut r: Room| -> Vec<u64> {
         r.closing = true
         r.queued = []
+        r.turns = []
         let kept: Map<u64, Flight> = Map.new()
         let freed: Vec<u64> = []
         for seat in 0..r.places.len() {
@@ -448,8 +502,11 @@ fn Seat.turns(s: Seat, mark: () -> Option<u64>) needs { Site } {
                 .Wire { req } => {
                     let answer: Answer = match read_request(req) {
                         .Ok(request) => {
+                            // Before the app is asked: what is published while it answers is
+                            // for the stream it opens.
+                            let before: Option<u64> = if live && (request.header("accept") ?? "").contains("text/event-stream") { mark() } else { .None }
                             let response = Site.answer(request)
-                            if live { live_answer(request, move response, mark) } else { Answer.Whole { outcome: .Reply(write_response(move response)) } }
+                            if live { live_answer(request, move response, before, mark) } else { Answer.Whole { outcome: .Reply(write_response(move response)) } }
                         }
                         .Err(status) => Answer.Whole { outcome: .Reply(http.Response.status(status)) }
                     }
@@ -468,6 +525,7 @@ fn Seat.turns(s: Seat, mark: () -> Option<u64>) needs { Site } {
                     }
                     s.desk.finish_odd(s.number, id, meta, flight, minor, response)
                 }
+                .Turn { request } => s.desk.finish_turn(id, Site.answer(request))
             }
         } else if !s.desk.await_call(s.number) {
             break
@@ -487,8 +545,9 @@ fn refused(status: u16, reason: str) -> artery.http.HttpResponse {
     artery.http.HttpResponse.new().status(status).text(reason)
 }
 
-/// What a thread of `serve_live_many` does with what its `Site` said.
-fn live_answer(request: artery.http.HttpRequest, move response: artery.http.HttpResponse, mark: () -> Option<u64>) -> Answer {
+/// What a thread of `serve_live_many` does with what its `Site` said. `before` is the last id
+/// published when it was asked, where a stream the app drives starts.
+fn live_answer(request: artery.http.HttpRequest, move response: artery.http.HttpResponse, before: Option<u64>, mark: () -> Option<u64>) -> Answer {
     if asks_socket(response) {
         return .Whole { outcome: status_reply(500, socket_advice(request)) }
     }
@@ -500,13 +559,15 @@ fn live_answer(request: artery.http.HttpRequest, move response: artery.http.Http
         return .Whole { outcome: status_reply(500, "call Seat.attend_live, not Seat.attend, to open event streams") }
     }
     let get = request.method() == "GET"
+    let asked: Option<artery.http.HttpRequest> = if stream.driven { .Some(request.clone()) } else { .None }
+    let start_at = if stream.driven { before ?? last } else { last }
     let head = carried_head(response.get_status(), response, false)
     let resume = artery.sse.resume_after(request)
     let start = std.bytes.Bytes.new()
     artery.sse.encode_start(mut start, stream.retry_ms, .Some(resume ?? last))
     let text: str = start.view_of().to_str() ?? ""
     let parting = write_response(response.clone().remove_header(artery.sse.MARKER).send(text))
-    .Stream { ask: StreamAsk { get, stream: move stream, head: move head, resume, mark: last, parting: move parting } }
+    .Stream { ask: StreamAsk { get, stream: move stream, head: move head, resume, mark: start_at, asked, parting: move parting } }
 }
 
 fn Desk.cover(d: Desk, seat: u64, headers: artery.http.Headers) {
