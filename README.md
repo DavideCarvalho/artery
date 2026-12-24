@@ -36,16 +36,21 @@ sibling tests that run under `blood test`. Nothing depends on Node, Adonis IoC,
 Lucid/Redis drivers, React dashboards or vendor SDKs — those host-specific
 parts are listed as deliberately left out in each package's `README.md`.
 
-## Install
+## Start an app
 
-For one module:
+```sh
+curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh
+artery new shop                    # --postgres, --inertia react|vue|svelte
+cd shop && artery dev
+artery make:crud Post title:str body:str published:bool
+```
+
+[Getting started](https://davidecarvalho.github.io/artery/docs/start/) has the rest, and how to add
+Artery, whole or one module, to a project you have:
 
 ```sh
 blood pkg add github:DavideCarvalho/artery@v0.13.0 --name artery.lock --path packages/artery-lock
 ```
-
-For the whole framework, see
-[Getting started](https://davidecarvalho.github.io/artery/docs/start/#add-artery-to-a-project).
 
 ## Layout
 

@@ -1,3 +1,27 @@
+The records of [`artery.media`](../artery-media) in SQLite or PostgreSQL.
+
+```blood
+let _ = sql.migrate(artery.media.sql.migrations(1, sql.Db.dialect()))?     // an app with no other tables
+provide { artery.media.sql.SqlRecords } { .. }
+```
+
+In an app made by `artery new`, add it in `migrations.blood` to the library migrations of
+`with_library`, **with a number after the last one you have** (`MIGRATION_COUNT` is 1):
+
+```blood
+for files in artery.media.sql.migrations(4, dialect) { library.push(files.clone()) }
+```
+
+The starter does not have the table: add that line and the two `Dep`s yourself.
+
+```
+Dep { name: "artery.media" }
+Dep { name: "artery.media.sql", caps: [.Clock, .Random] }
+```
+
+`SqlRecords` needs `sql.Db`, `std.sys.Clock` and `std.sys.Random`. **Do not provide it inside a
+transaction of your own**: a row has to be there before its object is written.
+
 ## Deleting an owner in your transaction
 
 ```blood

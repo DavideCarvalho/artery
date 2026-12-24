@@ -1,3 +1,12 @@
+The `Mailer` service: a `Message` in, its `Message-ID` out.
+
+| Layer | What it does |
+| --- | --- |
+| `Mailer.Memory` | Keeps messages for tests; read them with `Outbox.sent()`. |
+| `artery.mail.terminal.Terminal(..)` | Prints them, with links whole, for development. A separate package. |
+| `artery.mail.preview.Kept(folder)` | Keeps a copy of each for a page at `/telescope/mail`, for development. A separate package. |
+| `artery.mail.smtp.Smtp(config)` | Sends them. A separate package. |
+
 ## An e-mail
 
 A function in your app's `emails/`, with typed values. `artery make:email Welcome name:str` writes one.

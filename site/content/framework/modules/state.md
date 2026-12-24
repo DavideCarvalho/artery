@@ -1,3 +1,70 @@
+Cache, rate limits, locks and sessions that every process of an app shares and that survive a
+restart. Each on SQLite, PostgreSQL, or in memory.
+
+```blood
+namespace shop
+
+@derive(std.Json)
+struct Comment { text: str }
+
+@derive(artery.Input)
+struct NewComment { @artery.Input(min: 1, max: 500) text: str }
+
+@derive(artery.Controller)
+service Comments {
+    @artery.get(path: "/comments")
+    fn list_comments() -> Vec<Comment> fails { artery.Failure }
+
+    @artery.post(path: "/comments", status: 201)
+    fn create_comment(headers: artery.state.Cookies, body: NewComment) -> Comment fails { artery.Failure }
+}
+
+layer CommentsController: Comments
+    needs { sql.Db, artery.state.Cache, artery.state.Limit, artery.state.Lock, artery.state.Sessions, artery.diagnostics.Events } {
+    fn list_comments() -> Vec<Comment> fails { artery.Failure } {
+        artery.state.Cache.remember("comments", 60, { => newest()? })?
+    }
+
+    fn create_comment(headers: artery.state.Cookies, body: NewComment) -> Comment fails { artery.Failure } {
+        let session = artery.state.Sessions.open(headers)?
+        let user: str = artery.state.Sessions.require_user(session)?
+        artery.state.Limit.allow("comment:$user", 3, 60)?
+        artery.state.Lock.hold("comments:$user") { => add(body.text)? }?
+        artery.state.Cache.forget("comments")?
+        Comment { text: body.text.clone() }
+    }
+}
+
+@derive(sql.Row)
+struct Row { text: str }
+
+fn newest() -> Vec<Comment> needs { sql.Db } fails { artery.Failure } {
+    artery.or_broken({ => try read() })?
+}
+
+fn read() -> Vec<Comment> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Comment> = []
+    for row in sql"SELECT text FROM comments ORDER BY id DESC LIMIT 20".query_as<Row>()? {
+        out.push(Comment { text: row.text.clone() })
+    }
+    out
+}
+
+fn add(text: str) -> () needs { sql.Db } fails { artery.Failure } {
+    artery.or_broken({ => try insert(text) })?
+}
+
+fn insert(text: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO comments (text) VALUES ($text)".exec()?
+}
+```
+
+- `Limit.allow` fails 429 by itself, with `retry-after`.
+- `Lock.hold` fails 409 when somebody else holds the lock for more than 5 s.
+- `require_user` fails 401.
+
+[`examples/state`](../../examples/state) is a whole server like this.
+
 ## Add it to an app
 
 ```sh

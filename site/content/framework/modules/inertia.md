@@ -1,3 +1,25 @@
+Pages in React, Vue or Svelte, fed by your controllers, through the
+[Inertia.js](https://inertiajs.com) v3 protocol. This is the controller somebody writes:
+
+```blood
+@derive(std.Json)
+struct NotesPage { notes: Vec<Note> }
+
+layer NotesController: Notes needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    fn list_notes() -> artery.http.HttpResponse fails { artery.Failure } {
+        artery.inertia.render("Notes/Index", NotesPage { notes: Note.newest(50)? })
+    }
+
+    fn create_note(body: NewNote) -> artery.http.HttpResponse fails { artery.Failure } {
+        let _ = Note.create(Note { title: body.title.clone(), body: body.body.clone() })?
+        artery.inertia.redirect_with("/notes", "Note saved.")
+    }
+}
+```
+
+`artery new shop --inertia react` (or `vue`, `svelte`; with or without `--postgres`) writes an
+app set up this way, with its pages, Vite and a lock file.
+
 ## In an app
 
 A `Front` turns what controllers answer into what the browser asked for. The `Site` gives it

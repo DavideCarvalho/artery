@@ -1,3 +1,21 @@
+Route tests in a line, for tests only. A client asks your app's own routes, without a port, on
+the database the test provides.
+
+```blood
+test "a post is written" {
+    provide { sql.sqlite.Memory, Testing } {
+        let _ = artery.orm.migrate(migrations(.Sqlite))?
+        let client = artery.testing.Client.new()
+        client.as_user("ana@example.com")?
+        let made = client.post("/posts", NewPost { title: "Hi", body: "There" })?
+        let _ = made.status(201)?.has("title", "Hi")?
+    }
+}
+```
+
+`NewPost` derives `std.Json` besides `artery.Input`. A test ends with `()`, so bind the last
+check to `_`.
+
 ## Setting it up
 
 The app `artery new` writes has it in `support_tests.blood`. A value cannot hold a function in
