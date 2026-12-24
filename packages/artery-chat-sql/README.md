@@ -1,6 +1,6 @@
 # artery.chat.sql
 
-Keeps the chats of [`artery.chat`](../artery-chat) in SQLite or PostgreSQL, so that they outlive
+Keeps the chats of [`artery.chat`](../artery-chat) in SQLite, PostgreSQL, MySQL or MariaDB, so that they outlive
 the process and are shared by every process on the database.
 
 ```blood
@@ -51,6 +51,10 @@ pub fn main() -> u8 {
 }
 ```
 
+With MySQL or MariaDB, provide [`artery.mysql`](../artery-mysql) in place of `sql.sqlite.Open`
+and create the table with `artery.orm.migrate`; an app made by `artery new --mysql` puts
+`artery.chat.sql.migrations` in its `with_library` list.
+
 With PostgreSQL, provide `sql.pg.Pooled(pool)` in place of `sql.sqlite.Open`. **Blood's TLS and
 cryptography are unaudited**: do not rely on them for a database across a network.
 
@@ -73,3 +77,6 @@ whose tables the tests drop, it also runs on PostgreSQL:
 ```sh
 PG_URL=postgres://user:password@127.0.0.1:5432/scratch blood test packages/artery-chat-sql
 ```
+
+With `ARTERY_MYSQL_URL_CHAT` or `ARTERY_MARIADB_URL_CHAT`, each a database of the test's own,
+the same runs on MySQL or MariaDB.

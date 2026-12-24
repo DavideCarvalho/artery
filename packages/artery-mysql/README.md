@@ -72,6 +72,13 @@ pub fn main() -> u8 {
 
 `DATABASE_URL=mysql://app:secret@127.0.0.1:3306/blog?ssl-mode=disabled` (or `mariadb://`).
 
+An app made by `artery new <name> --mysql` has all of this written.
+
+In tests, `artery.mysql.Scratch(config)` in place of `Open` gives an empty database of its
+own, dropped when the block ends. The account needs
+``GRANT ALL ON `artery\_scratch\_%`.*``. A test that is killed leaves its database, and a run
+an hour later drops it.
+
 `Open` gives the program one pool, closed when the block ends. For threads that share a pool,
 `artery.mysql.Pool.open(config)` and `artery.mysql.Pooled(pool)`.
 
@@ -133,6 +140,33 @@ a value, so think before you log them.
   nothing runs outside it by accident.
 - **DDL commits.** `CREATE TABLE` inside a transaction commits what came before it; the
   statement fails `Transaction` to say so, though it ran.
+
+## What runs on it
+
+`artery.orm`, `login.sql`, `queue.sql`, `state`, `media.sql`, `notify.sql` and `chat.sql`.
+`config.sql`, `authz.sql`, `flags.sql`, `durable.sql` and `payments.sql` refuse it.
+
+## How fast
+
+Microseconds for each call, one thread, release build, everything on one Linux machine over
+TCP without TLS: the median of three runs of 1000 calls. The machine was busy, so read the
+differences roughly. Every server waited for the disk on each commit; MySQL's and MariaDB's
+binary log was off, and MySQL has it on by default, which slows writes.
+
+| call | PostgreSQL 16 | MySQL 8.4 | MariaDB 11.4 |
+| --- | ---: | ---: | ---: |
+| create a row with the ORM | 980 | 1695 | 1603 |
+| read one by key | 56 | 60 | 58 |
+| read 20 rows | 40 | 33 | 34 |
+| `queue.sql.push` | 1003 | 1344 | 1242 |
+| take and finish a job | 2149 | 3295 | 2815 |
+| `Cache.write` | 1267 | 1492 | 1216 |
+| `Cache.read` | 24 | 26 | 47 |
+| `Limit.allow` | 1067 | 1366 | 1228 |
+| lock, then release | 2306 | 2867 | 3275 |
+
+Reads are alike. Writes are up to about 1.7 times as slow: MySQL has no `RETURNING`, so a row
+written is read back with a second statement in a transaction.
 
 ## Limits
 

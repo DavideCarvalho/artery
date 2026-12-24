@@ -36,7 +36,8 @@ sees them.
 | --- | --- |
 | `artery new <name>` | A folder with a working app, then `blood pkg lock` |
 | `artery new <name> --postgres` | The same app on PostgreSQL |
-| `artery new <name> --inertia react\|vue\|svelte` | An app with pages, with or without `--postgres` |
+| `artery new <name> --mysql` | The same app on MySQL or MariaDB |
+| `artery new <name> --inertia react\|vue\|svelte` | An app with pages, with or without `--postgres` or `--mysql` |
 | `artery make:page <Folder/Name>` | `pages/<Folder/Name>.tsx`, `.vue` or `.svelte` |
 | `artery make:types` | `pages/types.ts`, from the structs of the props |
 | `artery build` | The program, `--release`, and the pages in `public/build` when there are pages |
@@ -193,6 +194,14 @@ only up to 2^53. `artery dev` writes it again after each build when the file exi
 for development, and `POSTGRES.md`. Its tests need a PostgreSQL server: `TEST_DATABASE_URL`, or
 the one of `compose.yaml`. Each test works in temporary tables.
 
+## On MySQL and MariaDB
+
+`--mysql` writes the same app with `artery.mysql`: `DATABASE_URL`, a `compose.yaml` with MySQL
+(or MariaDB, by changing the image), and `MYSQL.md`. Its tests need a server:
+`TEST_DATABASE_URL`, or the one of `compose.yaml`. Each test makes a database of its own and
+drops it, so the account needs the rights of `mysql-init.sql`. `artery db:forget <number>`
+forgets a migration that stopped half way. Every `make:*` command writes for it.
+
 ## On a server
 
 Every new app has a `Dockerfile`. [DEPLOY.md](DEPLOY.md) covers systemd, Docker, HTTPS with
@@ -277,6 +286,7 @@ The script copies every text file of the starter, and works out the `grants` an 
 this repository needs from the package manifests. For `--postgres` it also keeps the files of
 `tools/starter-postgres`, a `package.blood` with `sql.pg` for `sql.sqlite`, and a `Dockerfile`
 without the SQLite lines; `for_postgres` in `postgres.blood` rewrites the tests and migrations.
+`--mysql` is made the same way from `tools/starter-mysql`, with `for_mysql`.
 Nothing builds those files here: after changing them or the starter, make an app with
 `artery new pgshop --from . --postgres` and run its tests. In the new app, `starter` becomes the app's
 name wherever it stands as a whole word, comments included.

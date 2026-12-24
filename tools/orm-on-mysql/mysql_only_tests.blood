@@ -105,3 +105,104 @@ test "a library that does not run on MySQL is refused before anything changes" {
         assert my_count("my_first")? == 0
     }
 }
+
+// A deadlock made on purpose: two threads take the same two rows in opposite orders, and
+// neither goes on before the other has its first one.
+
+fn take_both(first: i64, second: i64, arrived: std.sync.Atomic<u64>, runs: std.sync.Atomic<u64>) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let _ = runs.fetch_add(1, .AcqRel)
+    provide { Atomic() } {
+        let _ = sql"UPDATE deadlocked SET n = n + 1 WHERE id = $first".exec()?
+        let _ = arrived.fetch_add(1, .AcqRel)
+        for _ in 0..500 {
+            if arrived.load(.Acquire) >= 2 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let _ = sql"UPDATE deadlocked SET n = n + 1 WHERE id = $second".exec()?
+    }
+}
+
+/// 1 when it got through.
+fn one_side(pool: artery.mysql.Pool, first: i64, second: i64, arrived: std.sync.Atomic<u64>, runs: std.sync.Atomic<u64>) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, artery.diagnostics.Events } {
+    provide { artery.mysql.Pooled(pool) } {
+        let ran: Result<(), sql.Error> = try again_when_busy({ => try take_both(first, second, arrived, runs) })
+        if ran.is_ok() { 1 } else { 0 }
+    }
+}
+
+/// The same inside a transaction of the caller's, which cannot be started over from here:
+/// 1 when it got through, 100 when it was told `Busy`.
+fn nested_side(pool: artery.mysql.Pool, first: i64, second: i64, arrived: std.sync.Atomic<u64>, runs: std.sync.Atomic<u64>) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, artery.diagnostics.Events } {
+    provide { artery.mysql.Pooled(pool) } {
+        let told: u64 = 0
+        let ended: Result<(), sql.Error> = try outer(first, second, arrived, runs, mut told)
+        if told == 100 { 100 } else if ended.is_ok() { 1 } else { 0 }
+    }
+}
+
+fn outer(first: i64, second: i64, arrived: std.sync.Atomic<u64>, runs: std.sync.Atomic<u64>, mut told: u64) -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    provide { Atomic() } {
+        let ran: Result<(), sql.Error> = try again_when_busy({ => try take_both(first, second, arrived, runs) })
+        if ran is .Err(.Busy) { told = 100 }
+    }
+}
+
+fn collide(pool: artery.mysql.Pool, nested: bool) -> (u64, u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, artery.diagnostics.Events } {
+    let arrived = std.sync.Atomic.new<u64>(0)
+    let runs = std.sync.Atomic.new<u64>(0)
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for side in 0..2i64 {
+            tasks.push_linear(fork {
+                if nested {
+                    nested_side(pool, 1 + side, 2 - side, arrived, runs)
+                } else {
+                    one_side(pool, 1 + side, 2 - side, arrived, runs)
+                }
+            })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    (total, runs.load(.Acquire))
+}
+
+fn check_deadlocks() -> (bool, i64)
+    needs { std.sys.Host, std.tasks.Tasks, artery.diagnostics.Events } fails { sql.Error } {
+    let .Some(url) = std.sys.Env.var("ARTERY_ORM_DB") else { fail sql.Error.Usage }
+    let parsed: Option<artery.mysql.Config> = try artery.mysql.Config.from_url(url)
+    let .Some(config) = parsed else { fail sql.Error.Usage }
+    let pool = artery.mysql.Pool.open(config)?
+    defer pool.close()
+    provide { artery.mysql.Pooled(pool) } {
+        sql.exec_script("DROP TABLE IF EXISTS deadlocked")?
+        sql.exec_script("CREATE TABLE deadlocked (id BIGINT PRIMARY KEY, n BIGINT NOT NULL); INSERT INTO deadlocked VALUES (1, 0), (2, 0)")?
+    }
+    // Both get through: the one that lost ran twice.
+    let (got, runs) = collide(pool, false)
+    let alone = got == 2 && runs == 3
+    // One commits; the other tries once more, which cannot begin, is told `Busy`, and nothing of
+    // it is written.
+    let (got_nested, runs_nested) = collide(pool, true)
+    provide { artery.mysql.Pooled(pool) } {
+        let sum = sql.scalar<i64>("SELECT CAST(SUM(n) AS SIGNED) FROM deadlocked", [])?
+        sql.exec_script("DROP TABLE deadlocked")?
+        (alone && got_nested == 101 && runs_nested == 3, sum)
+    }
+}
+
+test "a transaction that loses a deadlock is run again, or told so inside another" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, artery.diagnostics.Events.Silent } {
+            let (right, written) = check_deadlocks()?
+            assert right
+            // Two rows from each of the two that got through alone, and from the one nested.
+            assert written == 6
+        }
+    }
+}

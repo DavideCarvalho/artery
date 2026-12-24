@@ -344,6 +344,11 @@ their own in one transaction and three running them, one of the five killed with
 every 50 to 300 ms, and the database server killed once and started again. Of over 16 000
 jobs on each, none was lost or left behind; about 30 ran twice (delivery is at least once).
 
+Repeated for 90 s each with the driver that sends a deadlocked statement again, among
+processes also signing people up, notifying, using `artery.state` and saving chats: about
+470 `kill -9` on each server and one of the database. Of some 60 000 jobs on each, none was
+lost, none of a rolled back transaction ran, and 40 to 60 ran twice.
+
 On MySQL create the tables with `artery.orm.migrate`.
 
 ## Missing

@@ -40,7 +40,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 
 ```sh
 curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh
-artery new shop                    # --postgres, --inertia react|vue|svelte
+artery new shop                    # --postgres or --mysql, --inertia react|vue|svelte
 cd shop && artery dev
 artery make:crud Post title:str body:str published:bool
 ```
@@ -81,7 +81,7 @@ packages/
   artery-queue/              artery.queue               background jobs and their handlers
   artery-queue-sql/          artery.queue.sql           jobs in a database, workers, retries, periodic jobs
   artery-notify/             artery.notify              what a notification says, in the app and by e-mail
-  artery-notify-sql/         artery.notify.sql          notifications in a database: bell, e-mail, live updates
+  artery-notify-sql/         artery.notify.sql          notifications in a database: bell, e-mail, live updates; MySQL too
   artery-teams/              artery.teams               teams with roles, invitations by e-mail
   artery-teams-sql/          artery.teams.sql           teams in SQLite or PostgreSQL
   artery-payments-sql/       artery.payments.sql        charges, refunds and renewals that survive a crash
@@ -127,7 +127,7 @@ packages/
   artery-ai-openai/          artery.ai.openai           OpenAI models, and servers that speak the same
   artery-agent/              artery.agent               agent loop, governance, guardrails
   artery-chat/               artery.chat                the server of useChat: streaming chat with approvals
-  artery-chat-sql/           artery.chat.sql            chats in a database
+  artery-chat-sql/           artery.chat.sql            chats in SQLite, PostgreSQL or MySQL
   artery-sail/               artery.sail                local envs, ports, compose
   artery-mail/               artery.mail                the Mailer service, and a layer that keeps mail for tests
   artery-mail-terminal/      artery.mail.terminal       prints mail while you develop
@@ -144,6 +144,7 @@ examples/starter/            the app `artery new` writes
 examples/tour/               the code shown on the landing page
 examples/state/              cache, limits, locks and sessions among several processes
 tools/starter-postgres/      what `artery new --postgres` writes differently
+tools/starter-mysql/         what `artery new --mysql` writes differently
 tools/starter-inertia/       what `artery new --inertia` writes differently
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
@@ -242,7 +243,7 @@ which includes every test that records events.
 | Claude | `artery.ai.anthropic` | 27 | 22, 5 refused | 0 | images, server tools, Bedrock, batches |
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
-| Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
+| Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | pruning |
 | Command line | `artery.cli` | 38 | 19, 19 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
 | Mail | `artery.mail` | 11 | 9, 2 refused | 0 | — |

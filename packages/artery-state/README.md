@@ -237,5 +237,8 @@ and kills them with `-9`.
 MySQL and MariaDB: `ARTERY_MYSQL_URL_STATE`, `ARTERY_MARIADB_URL_STATE`, each a database of
 its own, emptied by the test. Create the tables with `artery.orm.migrate`. The server's clock
 counts, as on PostgreSQL. A key of the cache, the limits or the locks has at most 383
-characters there. Tested with 16 threads on one limit and one lock; no `kill -9` run, and no
-timings, were made on MySQL.
+characters there. Tested with 16 threads on one limit and one lock, and with three processes
+using the cache, a limit and a lock, killed with `kill -9` as described for
+[`artery.queue.sql`](../artery-queue-sql/README.md): no locked write was lost, no fence went
+back, and the limit was not passed. Timings beside PostgreSQL's are in
+[`artery.mysql`](../artery-mysql/README.md#how-fast).

@@ -1,6 +1,6 @@
 # artery.notify.sql
 
-Notifications in a database (SQLite or PostgreSQL): in the app, by e-mail, and shown on open
+Notifications in a database (SQLite, PostgreSQL, MySQL or MariaDB): in the app, by e-mail, and shown on open
 pages without a reload.
 
 ```blood
@@ -80,6 +80,10 @@ that change something want `content-type: application/json` from your own origin
 - **One person at a time.** Writes about one person are taken in turn. Telling several in one
   transaction, use `notify_all`: it goes in the order of ids. Two transactions that call
   `notify` for the same people in opposite orders can deadlock on PostgreSQL, and one fails.
+  On MySQL and MariaDB a `notify` in no transaction of yours is run again; inside one, it
+  fails `Busy` with the rest of the transaction.
+- **On MySQL and MariaDB** a kind's name and a group have at most 191 characters, and an
+  event's key 500. A longer one fails the write. Create the tables with `artery.orm.migrate`.
 - **Delay on screen.** Each server looks every `poll_ms` (1 s) for the people connected to it:
   one indexed query for each 500 of them, none when nobody is connected. So a change shows
   within about a second, whichever process or machine made it. The page asks again on every
@@ -106,3 +110,6 @@ It needs `std.sys.Clock`, and reads the address of a person from `artery_users`,
 
 `blood test packages/artery-notify-sql`; with `PG_URL` set, also on that PostgreSQL database,
 whose tables of the same names it drops.
+
+With `ARTERY_MYSQL_URL_NOTIFY` or `ARTERY_MARIADB_URL_NOTIFY`, each a database of the test's
+own, the same checks run on MySQL or MariaDB, and eight threads tell two people at once.

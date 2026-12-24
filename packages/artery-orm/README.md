@@ -76,10 +76,29 @@ and MariaDB 11.4. What differs:
 - `create` and `save` are two statements in one transaction: MySQL has no `RETURNING`.
 - `raw` SQL is yours: keys are not `TEXT`, and a column's `REFERENCES` is ignored by MySQL
   (write `FOREIGN KEY (...) REFERENCES ...`).
-- The migrations of `artery.chat.sql`, `config.sql`, `authz.sql`, `flags.sql`, `durable.sql`
-  and `payments.sql` are refused: those libraries do not run on MySQL yet.
+- The migrations of `artery.config.sql`, `authz.sql`, `flags.sql`, `durable.sql` and
+  `payments.sql` are refused: those libraries do not run on MySQL yet.
 
-`artery new` has no MySQL option.
+`artery new <name> --mysql` writes an app set up for this.
+
+### Deadlocks
+
+MySQL and MariaDB break a deadlock by rolling one transaction back. A single statement
+outside a transaction is sent again by the driver. Inside a transaction the statement fails
+`sql.Error.Busy` and nothing the transaction wrote is left. In a controller, the model methods
+(`Post.create`, `post.save()`) answer that with a 500, as any failure of the database: the
+person can send again. To run the transaction again by itself, put it in a function that
+fails `sql.Error` and call it so:
+
+```blood
+// `place` does its writes inside `provide { artery.orm.Atomic() }`.
+let id = artery.orm.again_when_busy({ => try place(cart) })?
+```
+
+Five tries. What `place` does outside the database, such as sending an e-mail, is done again
+too. Inside a transaction of yours it cannot start over and fails `Busy`: run the outer one
+again. On PostgreSQL and SQLite the function runs once. `artery.queue.sql`, `login.sql` and
+`notify.sql` do this for their own transactions.
 
 ## Models
 

@@ -60,3 +60,7 @@ MySQL and MariaDB: `ARTERY_MYSQL_URL_LOGIN`, `ARTERY_MARIADB_URL_LOGIN`,
 `ARTERY_MYSQL_URL_SECURITY`, `ARTERY_MARIADB_URL_SECURITY`, each a database of its own,
 emptied by the tests. Threads race there; no run with `kill -9` was made for this package
 on MySQL.
+
+On both, processes signing up, confirming and signing in were also killed with `kill -9` for
+90 s, the database server once: no confirmed account was lost, and no session or spent link
+was left wrong.
