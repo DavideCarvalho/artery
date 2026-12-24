@@ -27,7 +27,7 @@ const t = useT()
     <span v-if="user" class="who">
       <a v-if="page.props.account" href="/account">{{ user }}</a>
       <span v-else>{{ user }}</span>
-      <Bell />
+      <Bell :key="String(page.props.locale)" />
       <button @click="router.post('/auth/logout', {})">{{ t('pages.nav.sign_out') }}</button>
     </span>
     <span v-else class="who">

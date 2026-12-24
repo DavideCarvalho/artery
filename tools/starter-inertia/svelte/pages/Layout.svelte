@@ -24,7 +24,7 @@
   {#if page.props.user}
     <span class="who">
       {#if page.props.account}<a href="/account">{page.props.user}</a>{:else}<span>{page.props.user}</span>{/if}
-      <Bell />
+      {#key page.props.locale}<Bell />{/key}
       <button onclick={() => router.post('/auth/logout', {})}>{t('pages.nav.sign_out')}</button>
     </span>
   {:else}

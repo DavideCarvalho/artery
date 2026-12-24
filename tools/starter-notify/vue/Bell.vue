@@ -35,6 +35,8 @@ onUnmounted(() => {
   window.removeEventListener('keydown', escape)
 })
 
+// Here and not in the template, which does not see `document`.
+const when = (ms: number) => new Date(ms).toLocaleString(document.documentElement.lang || undefined)
 function toggle() {
   if (!open.value) choices().then((found) => (mail.value = found.choices)).catch(() => {})
   open.value = !open.value
@@ -73,7 +75,7 @@ function set(name: string, event: Event) {
         <li v-for="notice in listed?.items ?? []" :key="notice.id" :class="{ unread: !notice.read_ms }">
           <strong>{{ notice.title }}</strong>
           <p>{{ notice.body }}</p>
-          <small>{{ new Date(notice.updated_ms).toLocaleString(document.documentElement.lang || undefined) }}</small>{{ ' ' }}
+          <small>{{ when(notice.updated_ms) }}</small>{{ ' ' }}
           <button v-if="notice.link || !notice.read_ms" type="button" @click="follow(notice)">{{ notice.link ? t('pages.bell.open') : t('pages.bell.read') }}</button>
         </li>
       </ul>

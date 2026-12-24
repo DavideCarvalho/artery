@@ -22,7 +22,7 @@ export default function Layout({ title, children }: { title: string; children: R
         {props.user ? (
           <span className="who">
             {props.account ? <a href="/account">{props.user}</a> : <span>{props.user}</span>}
-            <Bell />
+            <Bell key={props.locale} />
             <button onClick={() => router.post('/auth/logout', {})}>{t('pages.nav.sign_out')}</button>
           </span>
         ) : (
