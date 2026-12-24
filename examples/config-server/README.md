@@ -1,7 +1,7 @@
 # config-server
 
 A small configuration service: Artery's router, config store and Telescope, served
-over HTTP and kept in a SQLite file.
+over HTTP and kept in a SQLite file, or in MySQL or MariaDB.
 
 ```sh
 export ARTERY_TOKEN=$(openssl rand -hex 24) ARTERY_KEY=$(openssl rand -hex 24)
@@ -40,7 +40,8 @@ The stored configuration can be read in three more ways, all from one list in `m
 | `POST /graphql` | `{ config { listEntries(app: "shop") { items { key value } } } }`. Open it in a browser for a playground |
 | `POST /mcp` | For agents |
 
-`DATABASE` (default `config.db`) and `PORT` (default `3333`) can be set too.
+`DATABASE` (default `config.db`) and `PORT` (default `3333`) can be set too. `DATABASE` may be
+a `mysql://` or `mariadb://` address (see [artery.mysql](../../packages/artery-mysql)).
 `./try.sh` builds it, calls every route, restarts it and checks what stayed.
 
 It is an example. There is one token for everybody and no TLS.

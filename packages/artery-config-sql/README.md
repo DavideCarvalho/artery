@@ -1,7 +1,7 @@
 # artery.config.sql
 
-Keeps `artery.config` in a SQL database, on Blood's own `sql` package. The rules are
-the same as in memory, because both stores share them.
+Keeps `artery.config` in SQLite, PostgreSQL, MySQL or MariaDB, on Blood's own `sql`
+package. The rules are the same as in memory, because both stores share them.
 
 ## Install
 
@@ -25,7 +25,8 @@ provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } {
 
 | Function | What it does |
 | --- | --- |
-| `migrations()`, `migrations_from(first)` | The tables, for `sql.migrate`, alone or among others |
+| `migrations()`, `migrations_from(first)` | The tables of SQLite and PostgreSQL, for `sql.migrate` |
+| `migrations_for(first, dialect)` | The tables of the database you name, MySQL included |
 | `SqlStore.new(encryption)` | A store that encrypts secret values |
 | `SqlStore.without_secrets()` | A store that refuses them |
 | `write`, `put`, `delete`, `rollback` | Store the next version and its audit rows together |
@@ -33,6 +34,43 @@ provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } {
 | `latest_version` | The version number alone, cheap enough to poll |
 | `snapshot(request)` | A `MemoryStore` for one of the config MCP tools |
 | `list_versions`, `list_scopes`, `list_audit`, `record_reveal` | History and audit |
+
+## MySQL and MariaDB
+
+Provide [`artery.mysql`](../artery-mysql) in place of `sql.sqlite.Open`, and make the tables
+with `artery.orm.migrate` (`sql.migrate` refuses MySQL). To the `package.blood` of [Server](/docs/modules/server/#install), add:
+
+```blood
+Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-orm" }, caps: [.Clock] }
+```
+
+`artery.mysql` needs `tls` with `.Fs` and
+`tls.io` with `.Fs` and `.Net`, which `artery.server`'s grants already give. In an app without
+`artery.server`, add:
+
+```blood
+Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
+Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+```
+
+Then:
+
+```blood
+let steps = artery.config.sql.migrations_for(1, sql.Db.dialect())
+let _ = artery.orm.migrate(artery.orm.with_library(steps, []))?
+```
+
+The same code works on SQLite and PostgreSQL. Tested on MySQL 8.4 and MariaDB 11.4.
+
+- There, `app` has at most 191 characters; a longer one is refused with
+  `StoreError.TooLong` and nothing is written. `environment` and `label` have at most 128
+  on every database.
+- Names are compared byte by byte: `shop`, `Shop`, `shóp` and `shop ` are four apps.
+- Values, messages and actors have no limit of the store's (`LONGTEXT`); the server's
+  `max_allowed_packet` bounds one document.
+- A write that loses a deadlock is run again. Inside a transaction of your own it fails
+  `sql.Error.Busy`, and the transaction is over.
 
 ## MCP tools
 
@@ -66,16 +104,22 @@ trust it with production secrets yet.
 
 - Two writers of the same scope never overwrite each other. The one that comes second
   starts over from the version the first stored, up to 5 times, then fails `Conflict`.
+- Audit rows are numbered in the order they are stored, also when reveals and writes
+  arrive together.
 - Events are published after the database confirms the write.
 - The fingerprint is worked out when a document is read, not stored: it is a hash that
   includes secret values.
 
 ## Deliberately left out
 
-MySQL, tenant keys and importing from another store.
+Tenant keys and importing from another store.
 
 ## Tests
 
 ```sh
 blood test packages/artery-config-sql
 ```
+
+That runs on SQLite. The same tests and the races run on each server whose address is given:
+`PG_URL`, `ARTERY_MYSQL_URL_CONFIG`, `ARTERY_MARIADB_URL_CONFIG`, each a database of the
+test's own, whose tables it drops.

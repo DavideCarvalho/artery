@@ -143,8 +143,9 @@ a value, so think before you log them.
 
 ## What runs on it
 
-`artery.orm`, `login.sql`, `queue.sql`, `state`, `media.sql`, `notify.sql`, `durable.sql` and
-`chat.sql`. `config.sql`, `authz.sql`, `flags.sql` and `payments.sql` refuse it.
+`artery.orm` and every module that keeps data in SQL: `login.sql`, `queue.sql`, `state`,
+`media.sql`, `notify.sql`, `chat.sql`, `teams.sql`, `durable.sql`, `config.sql`, `flags.sql`,
+`authz.sql` and `payments.sql`.
 
 ## How fast
 

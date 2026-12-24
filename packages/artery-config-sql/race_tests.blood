@@ -1,0 +1,149 @@
+namespace artery.config.sql
+
+// The same store from many threads at once, each with a connection of its own.
+
+priv const WRITERS: u64 = 8
+priv const EACH: u64 = 12
+
+/// Writes `EACH` keys of its own, starting over after `Conflict`. Answers how many failed
+/// in any other way.
+fn writer(n: u64) -> u64 needs { sql.Db, std.sys.Random } {
+    let bad: u64 = 0
+    provide { artery.diagnostics.Events.Silent } {
+        for i in 0..EACH {
+            let ended = "conflict"
+            while ended == "conflict" { ended = one_put("w$n.k$i") }
+            if ended != "stored" { bad += 1 }
+        }
+    }
+    bad
+}
+
+fn one_put(key: str) -> str needs { sql.Db, std.sys.Random, artery.diagnostics.Events } {
+    let said: Option<str> = try put_once(key)
+    said ?? "failed"
+}
+
+fn put_once(key: str) -> str needs { sql.Db, std.sys.Random, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.config.ConfigError } {
+    try {
+        let _ = SqlStore.without_secrets().put(shop(), key, .Str(key.clone()), artery.config.PutFlags {}, by("t"))?
+        "stored"
+    } catch {
+        StoreError.Conflict => "conflict"
+        _ => ?
+    }
+}
+
+/// Audit rows that do not come with a version, between the writes.
+fn revealer(n: u64) -> u64 needs { sql.Db } {
+    let bad: u64 = 0
+    provide { artery.diagnostics.Events.Silent } {
+        for i in 0..EACH {
+            let done: Option<()> = try SqlStore.without_secrets().record_reveal(shop(), "k", 1, "r$n.$i", "t")
+            if done.is_none() { bad += 1 }
+        }
+    }
+    bad
+}
+
+/// 1 when this thread's stale plan was stored, 100 when it was refused, 10000 otherwise.
+fn stale(n: u64) -> u64 needs { sql.Db, std.sys.Random } {
+    provide { artery.diagnostics.Events.Silent } {
+        let stored: Option<u64> = try stale_commit(n)
+        stored ?? 10000
+    }
+}
+
+fn stale_commit(n: u64) -> u64 needs { sql.Db, std.sys.Random, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.config.ConfigError } {
+    let plan = artery.config.plan_write(.None, stale_scope(), [artery.config.ConfigEntryInput { key: "a", value: .Some(.Str("from $n")) }], by("t"))?
+    if SqlStore.without_secrets().commit(stale_scope(), plan)? { 1 } else { 100 }
+}
+
+fn stale_scope() -> artery.config.ConfigScope {
+    artery.config.ConfigScope { app: "stale", environment: "production", label: "main" }
+}
+
+fn job(what: u64, n: u64) -> u64 needs { sql.Db, std.sys.Random } {
+    if what == 0 { writer(n) } else if what == 1 { revealer(n) } else { stale(n) }
+}
+
+fn own_file(path: str, what: u64, n: u64) -> u64 needs { std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try opened(path, what, n)
+        match ended {
+            .Ok(found) => return found
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    10000
+}
+
+fn opened(path: str, what: u64, n: u64) -> u64 needs { std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { job(what, n) }
+}
+
+/// `count` threads of kind `what` and, beside them, `others` of kind 1. `path` is a SQLite
+/// file, or `""` for the `Db` there is.
+fn crowd(path: str, what: u64, count: u64, others: u64) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for i in 0..count + others {
+            let kind: u64 = if i < count { what } else { 1 }
+            tasks.push_linear(fork { if path.is_empty() { job(kind, i) } else { own_file(path, kind, i) } })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+fn every_race(path: str) -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, StoreError } {
+    provide { artery.diagnostics.Events.Silent } {
+        fresh()?
+        // Writers that all start from a version somebody else is replacing.
+        assert crowd(path, 0, WRITERS, 3) == 0
+        let store = SqlStore.without_secrets()
+        let writes = WRITERS * EACH
+        assert store.latest_version(shop())? == writes
+        assert sql"SELECT COUNT(*) FROM config_versions".scalar<u64>()? == writes
+        let .Some(doc) = store.read(shop())? else { fail StoreError.Corrupt }
+        assert doc.entries.len() == writes
+        for n in 0..WRITERS {
+            for i in 0..EACH { assert doc.entries.contains("w$n.k$i") }
+        }
+        // One audit row for each write and each reveal, numbered without a gap.
+        let rows = writes + 3 * EACH
+        assert sql"SELECT COUNT(*) FROM config_audit".scalar<u64>()? == rows
+        assert sql"SELECT max(seq) FROM config_audit".scalar<u64>()? == rows
+        assert sql"SELECT COUNT(*) FROM config_audit WHERE action = 'reveal'".scalar<u64>()? == 3 * EACH
+
+        // Twelve writers of one stale plan: one is stored.
+        assert crowd(path, 2, 12, 0) == 1101
+        assert store.latest_version(stale_scope())? == 1
+        assert store.list_audit(stale_scope())?.len() == 1
+    }
+}
+
+fn migrated(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(migrations())?
+    }
+}
+
+fn on_file(path: str) -> () needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { sql.Error, StoreError } {
+    migrated(path)?
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { every_race(path)? }
+}
+
+test "SQLite: no write is lost among threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-config-race")?
+        defer { dir.close() ?? () }
+        on_file("${dir.path()}/config.db")?
+    }
+}

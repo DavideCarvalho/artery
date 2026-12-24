@@ -1,7 +1,7 @@
 # artery.authz.sql
 
 Keeps the roles, permissions and assignments of [`artery.authz`](../artery-authz/README.md) in
-SQLite or PostgreSQL, on `artery.orm` and Blood's `sql`. The rules are the library's own: a check
+SQLite, PostgreSQL, MySQL or MariaDB, on `artery.orm` and Blood's `sql`. The rules are the library's own: a check
 reads what the database holds about one subject, puts it in an `artery.authz.MemoryStore` and
 lets `AuthzService` decide and publish its events.
 
@@ -53,7 +53,7 @@ provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}), artery.diagnosti
 }
 ```
 
-With PostgreSQL, provide `sql.pg.Open` and pass `.Postgres`. To put several libraries in one
+With PostgreSQL, provide `sql.pg.Open` and pass `.Postgres`. For MySQL see below. To put several libraries in one
 `sql.migrate`, number the next one from `first + MIGRATION_COUNT`.
 
 Checks and writes need `artery.diagnostics.Events` provided.
@@ -123,14 +123,51 @@ empties its cache at once. An expired entry is never served, also when the datab
 ## Writes
 
 Each write is one transaction, and they take one lock row first, so **writes run one at a time**,
-on both databases. Two `set_subject_roles` or `sync_role_permissions` at once end as one of the
+on every database. Two `set_subject_roles` or `sync_role_permissions` at once end as one of the
 two, never a mix; a role deleted while it is being assigned leaves no assignment without a role.
 This suits roles that change far less often than they are read. Checks take no lock.
 
 Writing what is already there changes nothing. A write that stops half way leaves nothing.
 If you call one inside your own `artery.orm.Atomic`, other writes wait until you commit.
 
-On PostgreSQL the writes expect the default isolation, `READ COMMITTED`.
+On PostgreSQL the writes expect the default isolation, `READ COMMITTED`; `artery.mysql` sets
+that itself.
+
+## MySQL and MariaDB
+
+Provide [`artery.mysql`](../artery-mysql) in place of `sql.sqlite.Open`, and make the tables
+with `artery.orm.migrate` (`sql.migrate` refuses MySQL). To the `package.blood` above, add:
+
+```blood
+Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-orm" }, caps: [.Clock] }
+```
+
+and to its `grants`:
+
+```blood
+Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
+Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+```
+
+and remove the grant `via: ["artery.authz.sql", "artery.orm"]`: Blood refuses a grant for a package the
+app now lists itself. Then:
+
+```blood
+let steps = artery.authz.sql.migrations(1, sql.Db.dialect())
+let _ = artery.orm.migrate(artery.orm.with_library(steps, []))?
+```
+
+Tested on MySQL 8.4 and MariaDB 11.4.
+
+- Names are compared byte by byte: `admin`, `Admin`, `ádmin` and `admin ` are four roles, and
+  the same holds for permissions, tenants and subjects.
+- There, names have a length, in characters: a role, a permission and a subject id 191; a
+  tenant 128; a subject kind 64. A write with a longer one fails `sql.Error.Constraint`,
+  stores nothing and publishes `authz:too_long` with the field and the limit. SQLite and
+  PostgreSQL have no limit, but a source has at most 64 bytes everywhere.
+- A write that waits more than the driver's `lock_timeout_ms` for the lock row fails
+  `sql.Error.Busy`.
 
 ## MCP tools
 
@@ -159,4 +196,6 @@ it must not load. As with `call_authz_tool`, check the caller's `authz:read` rol
 blood test packages/artery-authz-sql
 ```
 
-They use `sql.sqlite.Memory`.
+That runs on SQLite. The same tests and the races run on each server whose address is given:
+`PG_URL`, `ARTERY_MYSQL_URL_AUTHZ`, `ARTERY_MARIADB_URL_AUTHZ`, each a database of the
+test's own, whose tables it drops.

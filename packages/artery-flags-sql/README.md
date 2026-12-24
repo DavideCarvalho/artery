@@ -1,7 +1,7 @@
 # artery.flags.sql
 
 Keeps the rulesets of `artery.flags` in a SQL database, with versions and an audit
-trail, on Blood's own `sql` package. SQLite and PostgreSQL.
+trail, on Blood's own `sql` package. SQLite, PostgreSQL, MySQL and MariaDB.
 
 One ruleset per app and environment. Every change makes a new version. Evaluation stays
 in memory: the store hands you an `artery.flags.Ruleset` and is not asked again.
@@ -103,7 +103,7 @@ call it once per request, not once per flag.
 
 | Function | What it does |
 | --- | --- |
-| `migrations(first, dialect)`, `MIGRATION_COUNT` | The tables, for `sql.migrate` |
+| `migrations(first, dialect)`, `MIGRATION_COUNT` | The tables, for `sql.migrate` (MySQL: `artery.orm.migrate`) |
 | `SqlStore.new()` | The store |
 | `read`, `read_version` | `Stored { number, ruleset }`; `ruleset.version` is the number |
 | `latest_version` | The current number, `0` when there is none |
@@ -118,8 +118,8 @@ call it once per request, not once per flag.
 
 A change answers `Written { number, changed }`. Refusals are `StoreError`: `Invalid` (with
 the problems `artery.flags.validate_ruleset` found), `Conflict`, `FlagNotFound`,
-`VersionNotFound`, `NotJson`, `Corrupt` and `Unreadable` (a value nested too deeply to be
-read back). Database failures are `sql.Error`.
+`VersionNotFound`, `NotJson`, `Corrupt`, `Unreadable` (a value nested too deeply to be
+read back) and `TooLong` (MySQL and MariaDB only). Database failures are `sql.Error`.
 
 ## Two people at once
 
@@ -180,7 +180,40 @@ MCP tools mask e-mail addresses; `list_audit` does not.
 - JSON fields `artery.flags` does not know are dropped on import.
 - `snapshot` takes the scope as well as the request, because the flags tools do not name
   one. It loads the whole current ruleset, so list totals are exact.
-- MySQL is not supported.
+
+## MySQL and MariaDB
+
+Provide [`artery.mysql`](../artery-mysql) in place of `sql.sqlite.Open`, and make the tables
+with `artery.orm.migrate` (`sql.migrate` refuses MySQL). To the `package.blood` above, add:
+
+```blood
+Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-orm" }, caps: [.Clock] }
+```
+
+and to its `grants`:
+
+```blood
+Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
+Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+```
+
+and remove the grant `via: ["artery.flags.sql", "artery.orm"]`: Blood refuses a grant for a package the
+app now lists itself. Then:
+
+```blood
+let steps = artery.flags.sql.migrations(1, sql.Db.dialect())
+let _ = artery.orm.migrate(artery.orm.with_library(steps, []))?
+```
+
+Tested on MySQL 8.4 and MariaDB 11.4.
+
+- There, an app, an environment and a flag key have at most 191 characters. A longer one is
+  refused with `StoreError.TooLong { what, limit }` and nothing is written.
+- Names are compared byte by byte: `checkout`, `Checkout` and `checkout ` are three flags.
+- Rulesets, actors and reasons are `LONGTEXT`; the server's `max_allowed_packet` bounds one.
+- A change that loses a deadlock is run again. Inside a transaction of your own it fails
+  `sql.Error.Busy`, and the transaction is over.
 
 ## Tests
 
@@ -188,4 +221,6 @@ MCP tools mask e-mail addresses; `list_audit` does not.
 blood test packages/artery-flags-sql
 ```
 
-The same 18 tests were also run on PostgreSQL.
+That runs on SQLite. The same tests and the races run on each server whose address is given:
+`PG_URL`, `ARTERY_MYSQL_URL_FLAGS`, `ARTERY_MARIADB_URL_FLAGS`, each a database of the
+test's own, whose tables it drops.

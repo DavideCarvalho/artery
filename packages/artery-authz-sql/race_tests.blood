@@ -1,0 +1,153 @@
+namespace artery.authz.sql
+
+// Writers and checks from many threads at once, each with a connection of its own.
+
+priv const WRITERS: u64 = 6
+priv const READERS: u64 = 4
+priv const ROUNDS: u64 = 15
+
+fn who(n: u64) -> artery.authz.SubjectRef { artery.authz.SubjectRef.user("writer$n") }
+
+/// Grants and revokes of its own, checked at once, and roles that others write too. Ends
+/// holding what an even `n` granted. Answers how many things went wrong.
+fn writer(n: u64) -> u64 needs { sql.Db, std.sys.Clock } {
+    let bad: u64 = 0
+    provide { artery.diagnostics.Events.Silent } {
+        for round in 0..ROUNDS {
+            let went: Option<bool> = try turn(n, round)
+            if went != .Some(true) { bad += 1 }
+        }
+    }
+    bad
+}
+
+/// False when a check did not see the write that had just returned.
+fn turn(n: u64, round: u64) -> bool needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.authz.AuthzError } {
+    let authz = SqlAuthz.new()
+    let right = true
+    authz.give_subject_permission(who(n), "direct")?
+    authz.give_permission_to_role("shared", "p$n")?
+    authz.assign_role(who(n), "shared", unscoped())?
+    right = right && authz.can(.Some(who(n)), "direct", anywhere())? && authz.can(.Some(who(n)), "p$n", anywhere())?
+    authz.revoke_subject_permission(who(n), "direct")?
+    authz.revoke_permission_from_role("shared", "p$n")?
+    right = right && !authz.can(.Some(who(n)), "direct", anywhere())? && !authz.can(.Some(who(n)), "p$n", anywhere())?
+    authz.remove_role(who(n), "shared", unscoped())?
+    right = right && !authz.has_role(.Some(who(n)), "shared", anywhere())?
+
+    // Everybody writes these: a role that is deleted while it is assigned, and one of a subject.
+    authz.assign_role(ana(), "doomed", unscoped())?
+    if (n + round) % 3 == 0 { let _ = authz.delete_role("doomed")? }
+    // What is read below never stops being true, whichever of the two a writer chose.
+    authz.set_subject_roles(bob(), [if (n + round) % 2 == 0 { "left" } else { "right" }], unscoped())?
+    authz.sync_role_permissions("moving", if (n + round) % 2 == 0 { ["a", "b"] } else { ["b", "c"] })?
+
+    if n % 2 == 0 && round + 1 == ROUNDS {
+        authz.give_permission_to_role("shared", "p$n")?
+        authz.give_subject_permission(who(n), "direct")?
+        authz.assign_role(who(n), "shared", unscoped())?
+    }
+    right
+}
+
+/// While the writers move bob between two roles that both give `p`, and a role between two
+/// lists that both have `b`, neither is ever refused. Answers how many times one was.
+fn reader(_n: u64) -> u64 needs { sql.Db, std.sys.Clock } {
+    let bad: u64 = 0
+    provide { artery.diagnostics.Events.Silent } {
+        let authz = SqlAuthz.new()
+        for _ in 0..ROUNDS * 8 {
+            let allowed: Option<bool> = try both(mut authz)
+            if allowed != .Some(true) { bad += 1 }
+        }
+    }
+    bad
+}
+
+fn both(mut authz: SqlAuthz) -> bool needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    authz.can(.Some(bob()), "p", anywhere())?
+        && authz.can(.Some(artery.authz.SubjectRef.user("carl")), "b", anywhere())?
+}
+
+fn job(n: u64) -> u64 needs { sql.Db, std.sys.Clock } {
+    if n < WRITERS { writer(n) } else { reader(n) }
+}
+
+fn own_file(path: str, n: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try opened(path, n)
+        match ended {
+            .Ok(found) => return found
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    10000
+}
+
+fn opened(path: str, n: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { job(n) }
+}
+
+/// `path` is a SQLite file, or `""` for the `Db` there is.
+fn every_race(path: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.authz.AuthzError } {
+    provide { artery.diagnostics.Events.Silent } {
+        fresh()?
+        let authz = SqlAuthz.new()
+        authz.sync_role_permissions("left", ["p"])?
+        authz.sync_role_permissions("right", ["p"])?
+        authz.set_subject_roles(bob(), ["left"], unscoped())?
+        authz.sync_role_permissions("moving", ["a", "b"])?
+        authz.assign_role(artery.authz.SubjectRef.user("carl"), "moving", unscoped())?
+        let wrong: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for n in 0..WRITERS + READERS {
+                tasks.push_linear(fork { if path.is_empty() { job(n) } else { own_file(path, n) } })
+            }
+            for t in move tasks { wrong += t.join_ok() }
+        }
+        assert wrong == 0
+
+        // What the even writers gave last is there, and nothing that was revoked.
+        assert authz.get_role_permissions("shared")? == ["p0", "p2", "p4"]
+        for n in 0..WRITERS {
+            let even = n % 2 == 0
+            assert authz.can(.Some(who(n)), "direct", anywhere())? == even
+            assert authz.has_role(.Some(who(n)), "shared", anywhere())? == even
+        }
+        // Bob has one of the two roles, never both and never none.
+        assert authz.get_role_assignments(bob(), "")?.len() == 1
+        let moving = authz.get_role_permissions("moving")?
+        assert moving == ["a", "b"] || moving == ["b", "c"]
+        assert sql"SELECT COUNT(*) FROM authz_subject_roles WHERE role NOT IN (SELECT name FROM authz_roles)".scalar<u64>()? == 0
+    }
+}
+
+fn migrated(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(migrations(1, .Sqlite))?
+    }
+}
+
+fn on_file(path: str) -> () needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { sql.Error, artery.authz.AuthzError } {
+    migrated(path)?
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { every_race(path)? }
+}
+
+test "SQLite: grants race with revocations" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-authz-race")?
+        defer { dir.close() ?? () }
+        on_file("${dir.path()}/authz.db")?
+    }
+}
+
+/// Databases that exist remember what ran: this text must never change.
+test "the migrations of SQLite and PostgreSQL are the ones that were released" {
+    let sqlite = migrations(1, .Sqlite)
+    let postgres = migrations(1, .Postgres)
+    assert sql.Migration.checksum(sqlite[0].up) == "69a5e3979000cc8ea33ca98833ef8c4a39e13a0a8fc358ffd42f1d49ff61c132"
+    assert sql.Migration.checksum(postgres[0].up) == "35985edf0880b3cca2237d3ba8f18af2993262afb0b50a3ee073e302f0c16935"
+}

@@ -231,10 +231,10 @@ which includes every test that records events.
 | Server | `artery.server` | 28 | 3, 25 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
 | ORM | `artery.orm` | 109 | 11, 98 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | MySQL and MariaDB | `artery.mysql` | 23 | 6, 17 refused | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
-| Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
-| Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
-| Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
-| Durable in SQL | `artery.durable.sql` | 41 | 1, 40 refused | 0 | a scheduler, renewing a lease during a step |
+| Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
+| Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
+| Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
+| Durable in SQL | `artery.durable.sql` | 42 | 1, 41 refused | 0 | a scheduler, renewing a lease during a step |
 | Controllers and inputs | `artery` | 49 | 48, 1 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
