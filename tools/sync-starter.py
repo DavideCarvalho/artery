@@ -252,7 +252,12 @@ def inertia_changes(starter):
         ),
     )
     made["public/style.css"] = starter["public/style.css"] + (
-        "textarea { font: inherit; padding: .5rem .75rem; }\n"
+        "textarea, select { font: inherit; padding: .5rem .75rem; }\n"
+        "body { overflow-wrap: anywhere; }\n"
+        ".field { display: grid; gap: .25rem; }\n"
+        ".check { display: flex; align-items: center; gap: .5rem; }\n"
+        "dt { font-weight: 600; }\ndd { margin: 0 0 .75rem; }\n"
+        ".text { white-space: pre-wrap; }\n"
         "nav button { padding: .1rem .5rem; }\n"
         ".error { color: light-dark(#b3001b, #ff6b7d); margin: 0; }\n"
     )
@@ -273,7 +278,8 @@ once, without a build. An action shows a page with one line:
 artery.inertia.render("Notes/Index", NotesPage { notes: Note.newest(50)? })
 ```
 
-`artery make:page Notes/Show` writes a page, and `artery make:types` writes `pages/types.ts`
+`artery make:crud Post title:str body:text` writes a list with search, a form and a page to read
+one. `artery make:page Notes/Show` writes a page, and `artery make:types` writes `pages/types.ts`
 from the props' structs (`artery dev` keeps it up to date). `artery build` builds the pages into
 `public/build` and the program; the app then needs no Node.
 """

@@ -9,6 +9,7 @@ export default function Layout({ title, children }: { title: string; children: R
       <Head title={title} />
       <nav>
         <Link href="/">Home</Link> · <Link href="/notes">Notes</Link> ·{' '}
+        {/* artery:nav */}
         {props.user ? (
           <>
             {props.account ? <a href="/account">{props.user}</a> : props.user} <button onClick={() => router.post('/auth/logout', {})}>Sign out</button>

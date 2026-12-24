@@ -9,6 +9,7 @@
 
 <nav>
   <Link href="/">Home</Link> · <Link href="/notes">Notes</Link> ·
+    <!-- artery:nav -->
   {#if page.props.user}
     {#if page.props.account}<a href="/account">{page.props.user}</a>{:else}{page.props.user}{/if} <button onclick={() => router.post('/auth/logout', {})}>Sign out</button>
   {:else}

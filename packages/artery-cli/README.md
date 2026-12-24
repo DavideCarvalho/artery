@@ -24,7 +24,7 @@ blood build artery.cli.main -o artery
 ```sh
 artery new shop                    # or: artery new shop --inertia react
 cd shop
-artery make:crud Post title:str body:str published:bool author_id:i64 'price:Option<f64>'
+artery make:crud Post title:str body:text published:bool author_id:i64 'price:Option<f64>'
 blood test
 artery dev
 ```
@@ -42,7 +42,7 @@ sees them.
 | `artery build` | The program, `--release`, and the pages in `public/build` when there are pages |
 | `artery make:model <Name> field:type ...` | `models/<name>.blood` and a migration |
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
-| `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood`, which asks the app's routes with `artery.testing` (in an app without its `Testing` bundle, the controller alone) |
+| `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood`, which asks the app's routes with `artery.testing` (in an app without its `Testing` bundle, the controller alone). With `--inertia`, the pages too |
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
 | `artery make:email <Name> field:type ...` | `emails/<name>.blood`, a function that makes the e-mail, and its test. Types: `str`, `i64`, `bool`, `f64` |
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
@@ -51,10 +51,56 @@ sees them.
 | `artery db:status`, `db:migrate`, `db:rollback [n]`, `db:fresh`, `db:seed` | Builds the app and runs the command in it |
 | `artery help`, `artery version` | |
 
-Field types are `str`, `i64`, `bool`, `f64`, and `Option` of these. A `str` is trimmed and
-takes 1 to 255 characters. A field is required unless it is an `Option`. The routes are
-`GET` and `POST /posts`, and `GET`, `PUT` and `DELETE /posts/:id`. The list is the 50 newest.
-`PUT` replaces the whole row: an `Option` left out becomes empty.
+Field types are `str`, `text`, `i64`, `bool`, `f64`, and `Option` of these. A `str` is trimmed
+and takes 1 to 255 characters. A `text` is a `str` in the model (marked `// text`, which
+`make:controller` reads) that takes up to 10 000 characters, as they were typed, and gets a
+textarea. A field is required unless it is an `Option`.
+
+In an app without pages the routes are `GET` and `POST /posts`, and `GET`, `PUT` and `DELETE
+/posts/:id`. The list is 20 to a page, newest first: `?page=2`, and `?q=` searches the `str` and
+`text` fields (see [artery.orm](../artery-orm/README.md#a-list-with-pages-and-search) for what
+that costs). `PUT` replaces the whole row: an `Option` left out becomes empty.
+
+### With pages
+
+In an `--inertia` app, `make:crud` writes `pages/<Names>/` in React, Vue or Svelte:
+
+| Page | Route | |
+| --- | --- | --- |
+| `List` | `GET /posts` | Search and pages |
+| `New` | `GET /posts/new` | |
+| `Read` | `GET /posts/:id` | With the button that deletes, which asks first |
+| `Edit` | `GET /posts/:id/edit` | |
+| `Form` | | The form of `New` and `Edit` |
+
+The forms post to `POST /posts`, `PUT` and `DELETE /posts/:id`. These pages take the place of
+the JSON routes. A refused form keeps what was typed and says what is wrong under each field.
+They are yours to edit. **Anyone can open them**: ask for a signed in user in the controller
+(see [artery.login](../artery-login/README.md)) if that is not what you want.
+
+It also writes `pages/types.ts`, and adds a link above the `artery:nav` comment of
+`pages/Layout`. Limits: an `i64` is a JavaScript number in the browser, exact only up to 2^53;
+in Vue and Svelte a field cannot be named like something the form has (`data`, `errors`,
+`delete`, `processing`, ...); `make:controller` writes JSON routes only.
+
+### An app made before 0.14
+
+While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that
+list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.14.0` and run
+`blood pkg lock` first to get the rest. Such an app has no `artery:nav` comment and no style for
+the forms, and `make:crud` says so: add the link yourself, a comment `artery:nav` where the next
+ones should go, and these rules to `public/style.css`:
+
+```css
+textarea, select { font: inherit; padding: .5rem .75rem; }
+body { overflow-wrap: anywhere; }
+.field { display: grid; gap: .25rem; }
+.check { display: flex; align-items: center; gap: .5rem; }
+.error { color: light-dark(#b3001b, #ff6b7d); margin: 0; }
+dt { font-weight: 600; }
+dd { margin: 0 0 .75rem; }
+.text { white-space: pre-wrap; }
+```
 
 The plural adds `s`, turns a final consonant and `y` into `ies`, and adds `es` after `s`, `x`,
 `ch` and `sh`. For anything else say it: `artery make:model Person name:str --plural people`.
@@ -139,9 +185,6 @@ you edit, so the template names the forms worth keeping (`useForm('new note', ..
 Node or `node_modules` it says so and does not start. Because Vite listens on this machine only,
 pages under `artery dev` do not load from another computer. The same Ctrl+C and `kill -9` care
 covers Vite.
-
-The `--inertia` app's `make:crud` still writes JSON controllers; turn an action into a page by
-answering `artery.inertia.render`.
 
 `artery make:types` reads the source, not the compiler: structs that derive `std.Json` and are
 named `..Page`, `..Props` or `Shared`, and the structs they name. An enum, or a type it does not

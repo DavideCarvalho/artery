@@ -13,6 +13,7 @@ const message = computed(() => page.flash.message as string | undefined)
   <Head :title="title" />
   <nav>
     <Link href="/">Home</Link> · <Link href="/notes">Notes</Link> ·
+    <!-- artery:nav -->
     <template v-if="user"><a v-if="page.props.account" href="/account">{{ user }}</a><template v-else>{{ user }}</template> <button @click="router.post('/auth/logout', {})">Sign out</button></template>
     <template v-else><Link href="/login">Sign in</Link> · <Link href="/signup">Sign up</Link></template>
   </nav>
