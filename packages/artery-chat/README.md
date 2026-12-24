@@ -18,14 +18,14 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.ai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-ai" } }
-        Dep { name: "artery.ai.anthropic", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-ai-anthropic" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "artery.chat", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-chat" }, caps: [.Random] }
-        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery" } }
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-http" } }
-        Dep { name: "artery.mcp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-mcp" } }
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.ai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-ai" } }
+        Dep { name: "artery.ai.anthropic", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-ai-anthropic" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.chat", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-chat" }, caps: [.Random] }
+        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery" } }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-http" } }
+        Dep { name: "artery.mcp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-mcp" } }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
