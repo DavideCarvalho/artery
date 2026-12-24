@@ -31,7 +31,7 @@ layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Random,
     let table: artery.http.RouteTable = routes(documentation())
 
     fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse { asked(table, docs, request) }
-    fn say(text: str) { let _ = dbg(text) }
+    fn say(text: str) { let _ = dbg(text.clone()) }
 }
 ```
 
