@@ -9,7 +9,7 @@ async function send(path, body) {
   });
   const said = await answer.json();
   if (!answer.ok) {
-    say(said.message ?? said.errors.map((e) => `${e.field ?? ""} ${e.message}`).join(". "));
+    say(said.message ?? said.errors.map((e) => `${fieldName(e.field)} ${e.message}`.trim()).join(". "));
     return null;
   }
   say(said.message ?? "");
@@ -46,14 +46,14 @@ async function load() {
   const providers = (await (await fetch("/auth/options")).json()).providers;
   $("#who").textContent = me.email;
   $("#factor").textContent = me.second_factor
-    ? `On. ${me.recovery_codes_left} recovery codes left.`
-    : "Off.";
+    ? t("js.factor.on", { count: me.recovery_codes_left })
+    : t("js.factor.off");
   $("#setup").hidden = me.second_factor;
   $("#manage").hidden = !me.second_factor;
 
   $("#linked").replaceChildren();
   for (const linked of me.linked) {
-    item($("#linked"), `${linked.provider} ${linked.email}`, "Remove", async () => {
+    item($("#linked"), `${linked.provider} ${linked.email}`, t("js.remove"), async () => {
       if (await send("/auth/unlink", { provider: linked.provider, ...fields($("#link")) })) load();
     });
   }
@@ -62,7 +62,7 @@ async function load() {
     if (me.linked.some((one) => one.provider === provider.name)) continue;
     const b = document.createElement("button");
     b.type = "button";
-    b.textContent = `Link ${provider.label}`;
+    b.textContent = t("js.link", { label: provider.label });
     b.addEventListener("click", async () => {
       const said = await send(`/auth/oauth/${provider.name}/link`, fields($("#link")));
       if (said) location.assign(said.url);
@@ -72,8 +72,9 @@ async function load() {
 
   $("#sessions").replaceChildren();
   for (const s of me.sessions) {
-    const text = `Started ${new Date(s.created_ms).toLocaleString()}, last used ${new Date(s.seen_ms).toLocaleString()}`;
-    item($("#sessions"), s.current ? `${text} (this one)` : text, s.current ? null : "End", async () => {
+    const when = (ms) => new Date(ms).toLocaleString(document.documentElement.lang);
+    const text = t("js.session", { started: when(s.created_ms), seen: when(s.seen_ms) });
+    item($("#sessions"), s.current ? `${text} ${t("js.this_session")}` : text, s.current ? null : t("js.end"), async () => {
       if (await send("/auth/sessions/end", { id: s.id })) load();
     });
   }
@@ -111,6 +112,6 @@ $("#others").addEventListener("click", async () => {
 $("#out").addEventListener("click", async () => {
   if (await send("/auth/logout", {})) location.assign("/login");
 });
-if (location.hash === "#linked") say("Linked.");
-if (location.hash.startsWith("#error=")) say("Linking did not work. Try again.");
+if (location.hash === "#linked") say(t("js.linked"));
+if (location.hash.startsWith("#error=")) say(t("js.link_failed"));
 load();

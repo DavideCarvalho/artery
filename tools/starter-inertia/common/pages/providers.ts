@@ -9,16 +9,10 @@ export async function providers(): Promise<Provider[]> {
   return answer.ok ? (await answer.json()).providers : []
 }
 
-const why: Record<string, string> = {
-  cancelled: 'Signing in was cancelled.',
-  expired: 'That took too long, or was started in another browser. Try again.',
-  link_first: 'There is an account with this address. Sign in with its password, then link the provider on your account page.',
-  unverified: 'The provider did not verify your e-mail address.',
-  refused: 'That account cannot be used here.',
-  wait: 'Too many tries. Wait a while.',
-  failed: 'Signing in did not work. Try again.',
-}
+const known = ['cancelled', 'expired', 'link_first', 'unverified', 'refused', 'wait', 'failed']
 
+// The message key of why signing in with a provider did not work, or ''.
 export function problem(): string {
-  return why[new URLSearchParams(location.hash.slice(1)).get('error') ?? ''] ?? ''
+  const why = new URLSearchParams(location.hash.slice(1)).get('error') ?? ''
+  return known.includes(why) ? `pages.problem.${why}` : ''
 }

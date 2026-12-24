@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from './i18n'
   import { useForm } from '@inertiajs/svelte'
   import Layout from './Layout.svelte'
 
@@ -10,12 +11,12 @@
   }
 </script>
 
-<Layout title="Sign up">
+<Layout title={t('pages.signup.title')}>
   <form onsubmit={signUp}>
-    <label>E-mail <input type="email" autocomplete="email" required bind:value={form.email} /></label>
-    <label>Choose a password <input type="password" autocomplete="new-password" minlength="8" required bind:value={form.password} /></label>
+    <label>{t('pages.field.email')} <input type="email" autocomplete="email" required bind:value={form.email} /></label>
+    <label>{t('pages.field.choose_password')} <input type="password" autocomplete="new-password" minlength="8" required bind:value={form.password} /></label>
     {#each Object.values(form.errors) as message}<p class="error">{message}</p>{/each}
-    <button disabled={form.processing}>Sign up</button>
+    <button disabled={form.processing}>{t('pages.signup.title')}</button>
   </form>
-  <p>E-mails are printed in the terminal while you work.</p>
+  <p>{t('pages.signup.terminal')}</p>
 </Layout>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from './i18n'
   import { page, useForm } from '@inertiajs/svelte'
   import { onMount } from 'svelte'
   import Layout from './Layout.svelte'
@@ -23,18 +24,18 @@
   }
 </script>
 
-<Layout title="Sign in">
-  {#if wrong}<p class="error">{wrong}</p>{/if}
-  {#each others as one}<p><a href={`/auth/oauth/${one.name}`}>Sign in with {one.label}</a></p>{/each}
+<Layout title={t('pages.login.title')}>
+  {#if wrong}<p class="error">{t(wrong)}</p>{/if}
+  {#each others as one}<p><a href={`/auth/oauth/${one.name}`}>{t('pages.login.with', { label: one.label })}</a></p>{/each}
   <form onsubmit={signIn}>
-    <label>E-mail <input type="email" autocomplete="email" required bind:value={form.email} /></label>
-    <label>Password <input type="password" autocomplete="current-password" minlength="8" required bind:value={form.password} /></label>
+    <label>{t('pages.field.email')} <input type="email" autocomplete="email" required bind:value={form.email} /></label>
+    <label>{t('pages.field.password')} <input type="password" autocomplete="current-password" minlength="8" required bind:value={form.password} /></label>
     {#each Object.values(form.errors) as message}<p class="error">{message}</p>{/each}
-    <button disabled={form.processing}>Sign in</button>
+    <button disabled={form.processing}>{t('pages.login.title')}</button>
   </form>
-  <h2>Forgot the password?</h2>
+  <h2>{t('pages.login.forgot')}</h2>
   <form onsubmit={remind}>
-    <label>E-mail <input type="email" autocomplete="email" required bind:value={forgot.email} /></label>
-    <button disabled={forgot.processing}>Send me a link</button>
+    <label>{t('pages.field.email')} <input type="email" autocomplete="email" required bind:value={forgot.email} /></label>
+    <button disabled={forgot.processing}>{t('pages.login.send_link')}</button>
   </form>
 </Layout>

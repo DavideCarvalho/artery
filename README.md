@@ -88,6 +88,7 @@ packages/
   artery-graphql/            artery.graphql             a GraphQL API from structs and services
   artery-openapi/            artery.openapi             OpenAPI 3.1, with Scalar, Swagger, Redoc or Elements
   artery-http/               artery.http                router, request/response, middleware
+  artery-i18n/               artery.i18n                translations, plurals, numbers, dates and money, e-mails
   artery-inertia/            artery.inertia             Inertia.js pages from controllers, Vite, partial reloads
   artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
   artery-encryption/         artery.encryption          AES-256-GCM / ChaCha20-Poly1305
@@ -175,7 +176,8 @@ which includes every test that records events.
 | Shared state | `artery.state` | 6 | 0, 6 refused | 0 | Redis, MySQL, a size limit for the cache |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
-| Inertia | `artery.inertia` | 35 | 34, 1 refused | 0 | SSR runtime |
+| Translations | `artery.i18n` | 18 | not run | 0 | languages other than English and Portuguese |
+| Inertia | `artery.inertia` | 36 | not run | 0 | SSR runtime |
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |

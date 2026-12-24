@@ -16,6 +16,6 @@ for (const form of document.querySelectorAll("form[data-post]")) {
     // 202 where a session was expected: a second factor is on, and its page asks for the code.
     if (answer.status === 202 && form.dataset.then) location.assign("/second-step");
     else if (answer.ok && form.dataset.then) location.assign(form.dataset.then);
-    else status.textContent = said.message ?? said.errors.map((e) => `${e.field ?? ""} ${e.message}`).join(". ");
+    else status.textContent = said.message ?? said.errors.map((e) => `${fieldName(e.field)} ${e.message}`.trim()).join(". ");
   });
 }

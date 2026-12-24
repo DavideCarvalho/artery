@@ -186,3 +186,8 @@ the browser-side `Link`, `Form` and router helpers, which are the official clien
 ```sh
 blood test packages/artery-inertia
 ```
+
+## Language
+
+The document's `lang` is the `Content-Language` of the answer, `en` without one. `artery.i18n.answered`
+sets it.

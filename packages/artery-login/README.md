@@ -90,7 +90,9 @@ password of theirs, wait for you to click the link, and sign in.
 ## Your own e-mails
 
 Each arrives as HTML and text. To send your words instead, rewrite the message before your
-mailer: it says what it is in `kind` and carries its link in `link`.
+mailer: it says what it is in `kind`, carries its link in `link`, and `values` holds what else it
+speaks of (`name`, the app's; `provider`; `address`). `artery.i18n` uses them to send these in the
+reader's language.
 
 | `kind` | Sent when | `link` |
 | --- | --- | --- |
@@ -99,6 +101,12 @@ mailer: it says what it is in `kind` and carries its link in `link`.
 | `login.reset` | a password is forgotten | sets a new password |
 | `login.stranger` | the same, for an address with no account | your origin |
 | `login.changed` | a password was changed | your origin |
+| `login.second_on`, `login.second_off` | a second factor is turned on or off | |
+| `login.linked` | a provider's account is linked | |
+| `login.email_asked` | a new address is asked for, to the old one | |
+| `login.email_confirm` | the same, to the new one | confirms it |
+| `login.email_taken`, `login.email_changed` | the new address is taken; the address changed | |
+| `login.deleted` | an account is deleted | |
 
 ```blood
 fn worded(message: artery.mail.Message) -> artery.mail.Message {

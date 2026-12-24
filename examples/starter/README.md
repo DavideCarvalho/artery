@@ -23,7 +23,9 @@ blood test
 | `routes.blood` | The list of controllers |
 | `settings.blood` | Port, database, address, proxies, who sees the dashboard |
 | `server.blood` | What the app uses, put together |
-| `public/` | Files served as they are |
+| `public/` | Files served, in the reader's language where marked: see Languages |
+| `messages/` | What the app says, in each language |
+| `language.blood` | Which language a request is in |
 | `.env.example` | The variables `settings.blood` reads; copy to `.env` for `artery dev` |
 | `Dockerfile` | The image of the app, for a server |
 
@@ -47,6 +49,15 @@ operation, `artery.login.Login` to the controller's `needs`, and:
 ```blood
 let user = artery.login.require(ctx)?
 ```
+
+## Languages
+
+The app speaks English and Brazilian Portuguese: the words are in `messages/`, one file for each
+language. `artery.i18n.t("notes.saved", [])` says one in the language of the request, which is the
+person's choice (kept in a cookie, and in the account), else the browser's, else `APP_LOCALE`.
+`blood test` fails when a language lacks a key. In `public/` and `account-pages/`, the text after a
+tag with `data-t="key"` is replaced as the page is sent. See
+[artery.i18n](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-i18n).
 
 ## Account page and other ways to sign in
 

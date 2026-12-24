@@ -1,13 +1,16 @@
 <script setup lang="ts">
+import { useT } from './i18n'
 import Layout from './Layout.vue'
+
+const t = useT()
 </script>
 
 <template>
-  <Layout title="It works.">
-    <p>This page is <code>pages/Home.vue</code>. Save it and the browser shows the change.</p>
+  <Layout :title="t('pages.home.title')">
+    <p>{{ t('pages.home.this_page') }} <code>pages/Home.vue</code>{{ t('pages.home.save') }}</p>
     <ul>
-      <li><a href="/docs">API docs</a>: every route, and a button to try it</li>
-      <li><a href="/telescope">Telescope</a>: what each request did</li>
+      <li><a href="/docs">{{ t('pages.home.docs') }}</a>{{ t('pages.home.docs_more') }}</li>
+      <li><a href="/telescope">Telescope</a>{{ t('pages.home.telescope_more') }}</li>
     </ul>
   </Layout>
 </template>

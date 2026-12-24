@@ -154,6 +154,14 @@ def files(folder=STARTER):
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise Stale(f"{relative} is not text, and `artery new` can only write text") from None
+        if relative.name == "support_tests.blood":
+            # An app runs its tests from its own root; only this repository does not.
+            text = changed(
+                text,
+                relative.name,
+                'if (try std.sys.Fs.stat("messages")).is_ok() { "messages" } else { "examples/starter/messages" }',
+                '"messages"',
+            )
         yield relative.as_posix(), text
 
 
@@ -214,19 +222,19 @@ def inertia_changes(starter):
 
     change(
         "server.blood",
-        ("policy().dev(config.dev)) }", "policy().dev(config.dev), front(config.vite)) }"),
+        ("config.words, config.dev.is_some()) }", "config.words, config.dev.is_some(), front(config.vite)) }"),
         (
-            "web: artery.web.Web): artery.server.Site",
-            "web: artery.web.Web, pages: artery.inertia.Front): artery.server.Site",
+            "developing: bool): artery.server.Site",
+            "developing: bool, pages: artery.inertia.Front): artery.server.Site",
         ),
-        ("web.after(request, response)", "web.after(request, dress(pages, more, request, move response))"),
+        ("web.after(request, response)", "web.after(request, dress(pages, more, words, request, move response))"),
     )
     change(
         "settings.blood",
         (
-            "    dev: Option<str> = .None\n}",
+            "    dev: Option<str> = .None\n",
             "    dev: Option<str> = .None\n    /// VITE_URL, set by `artery dev`: where the pages are served from then.\n"
-            "    vite: Option<str> = .None\n}",
+            "    vite: Option<str> = .None\n",
         ),
         (
             '        dev: std.sys.Env.var("ARTERY_DEV")\n',
@@ -247,8 +255,8 @@ def inertia_changes(starter):
     change(
         "support_tests.blood",
         (
-            "{ response.status(500) } else { response }",
-            '{ response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, request, move response) }',
+            "{ response.status(500) } else { artery.i18n.answered(request, move response) }",
+            '{ response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, words, request, artery.i18n.answered(request, move response)) }',
         ),
     )
     made["public/style.css"] = starter["public/style.css"] + (
@@ -339,6 +347,8 @@ export interface EmptyPage {}
 export interface Shared {
   user: string | null
   account: boolean
+  locale: string
+  words: Record<string, string>
 }
 
 export interface Note {
