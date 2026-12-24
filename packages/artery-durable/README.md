@@ -2,7 +2,7 @@
 
 A deterministic, in-process port of the core durable-workflow engine from
 [`@adonis-agora/durable`](../../../adonis/adonis-durable/packages/adonis/src)
-to Blood 0.0.19.
+to Blood 0.0.22.
 
 The package is self-contained (only `std`, `artery.diagnostics` and, for its tools, `artery.mcp`) and synchronous. Time is never read
 from a clock, timers never sleep, and no threads/IO are used: callers pass an
@@ -11,7 +11,7 @@ explicit `now_ms: i64` to every time-dependent operation and drive progress with
 
 ## Files
 
-- `package.blood` — package manifest (`artery.durable` `0.17.0`)
+- `package.blood` — package manifest (`artery.durable` `0.18.0`)
 - `durable.blood` — implementation (`namespace artery.durable`)
 - `durable_tests.blood` — 48 tests
 - `README.md` — this file

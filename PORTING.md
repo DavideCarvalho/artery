@@ -3,7 +3,7 @@
 Artery is a native **Blood** port of the AdonisJS packages and the Agora
 libraries kept under `adonis`.
 
-Read this before writing a package. It records the Blood 0.0.19 rules and pitfalls
+Read this before writing a package. It records the Blood 0.0.22 rules and pitfalls
 that were verified while building the reference package `packages/artery-lock`.
 
 ## Reference package
@@ -73,7 +73,11 @@ Traps met by `artery.state`:
   -> T fails { E }`. With `<T, E>` every call is refused for its type arguments.
 - A generic function that returns what its closure made needs `() -> T from {}`, or a closure
   that captures a parameter is refused (`view_escapes`).
-- Under `sql.sqlite`, SQLite's `'now'` stays at one moment (seen on 0.0.19): bind the time.
+- Under `sql.sqlite`, SQLite's `'now'` stays at one moment on Blood 0.0.19, and is the time of
+  `std.sys.Clock` since 0.0.20: bind the time, which is the same on both.
+- Opening SQLite, `sql.sqlite.Memory` too, needs `std.sys.Clock` since 0.0.20. Give a test a clock in
+  the same `provide`, before the database.
+- Since 0.0.22 a `priv` field cannot be read from another package, in its tests either.
 - The bundled SQLite refused a subquery inside `VALUES`, and reads a whole table for
   `IN (SELECT ..)`.
 
@@ -101,7 +105,7 @@ Every module publishes what it does through the `Events` service of
   `provide { artery.diagnostics.Events.Silent }`. Event tests use
   `Events.Recorded()` and `EventLog.drain()`, which need the native engine.
 
-## Blood 0.0.19 cheat sheet (verified)
+## Blood 0.0.22 cheat sheet (verified)
 
 Traps: `region` is a keyword. `std.sync.Mutex` is linear, so a struct that holds one is too: keep
 it as state of a layer. An `assert` inside a `provide` whose layer holds a linear resource (a
@@ -198,7 +202,7 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 
 ## Package deliverable checklist
 
-- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.17.0"`)
+- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.18.0"`)
 - [ ] implementation `.blood` file(s), `namespace` matching the package name
 - [ ] `<name>_tests.blood` with solid coverage (aim 10–30 tests)
 - [ ] `README.md`: source repo/files, ported API (signatures), behaviour notes,

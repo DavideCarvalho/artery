@@ -16,9 +16,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-queue" } }
-        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-queue" } }
+        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
@@ -301,7 +301,7 @@ queue and attempt, never the job's data or its error.
 ## Testing
 
 ```blood
-provide { artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
+provide { std.sys.Clock.Test, artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
     let _ = sql.migrate(artery.queue.sql.migrations(1, sql.Db.dialect()))?
     sign_up("ana@example.com")?
     let ran = artery.queue.sql.run_all_now({ mut claim => handle(mut claim) })?

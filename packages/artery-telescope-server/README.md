@@ -1,6 +1,6 @@
 # artery-telescope-server (Blood port)
 
-A Blood 0.0.19 port of the in-process central Telescope server core from
+A Blood 0.0.22 port of the in-process central Telescope server core from
 `@adonisjs/telescope-server`: ingestion validation, tenant token
 verification/rotation, the in-memory entry store with filters/retention, and
 response/stat helpers.
@@ -13,7 +13,7 @@ response/stat helpers.
 - Sibling Blood package reference for Entry/Store shapes:
   `packages/artery-telescope/store.blood`.
 - Blood package files:
-  - `package.blood` — package `artery.telescope.server` (`version: "0.17.0"`).
+  - `package.blood` — package `artery.telescope.server` (`version: "0.18.0"`).
   - `server.blood` — implementation (`namespace artery.telescope.server`).
   - `server_tests.blood` — sibling tests (22 tests).
   - `README.md` — this file.

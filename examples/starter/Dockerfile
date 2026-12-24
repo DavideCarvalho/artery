@@ -5,8 +5,8 @@
 
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld
-RUN curl -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh \
-    && sh /tmp/blood-install.sh --version 0.0.19
+RUN curl -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh \
+    && sh /tmp/blood-install.sh --version 0.0.22
 ENV PATH=/root/.blood/bin:$PATH
 WORKDIR /src
 COPY . .

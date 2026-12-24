@@ -5,7 +5,7 @@ batteries included. Controllers, an ORM, login, mail, background jobs, API docs,
 cache, feature flags, durable workflows, media, a CMS, agents and more: 75 modules
 written in Blood, released together and made to work together.
 
-> **Early pre-alpha.** Artery targets Blood 0.0.19 and inherits its young
+> **Early pre-alpha.** Artery targets Blood 0.0.22 and inherits its young
 > cryptography: `artery.hash`, `artery.encryption` and `artery.crypto` sit on
 > `std.crypto`, which is unaudited. Do not use them to protect production
 > secrets yet.
@@ -86,7 +86,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -119,7 +119,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.17.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.18.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -140,7 +140,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.17.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> **What 0.18.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite, PostgreSQL, MySQL or MariaDB. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
@@ -394,7 +394,7 @@ packages/             one Blood package per module
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies
-PORTING.md            Blood 0.0.19 rules and pitfalls used while building Artery
+PORTING.md            Blood 0.0.22 rules and pitfalls used while building Artery
 ```
 
 Every package is self-contained: `package.blood` (name and version), the
@@ -466,4 +466,4 @@ network access. From a terminal with Blood installed: `blood guide`,
 Pick what your app needs from [Built-in modules](/docs/modules/), then read
 [App](/docs/modules/app/) to link them. If you are porting or adding a
 module, [PORTING.md](https://github.com/DavideCarvalho/artery/blob/main/PORTING.md)
-records the Blood 0.0.19 rules that keep the workspace green.
+records the Blood 0.0.22 rules that keep the workspace green.

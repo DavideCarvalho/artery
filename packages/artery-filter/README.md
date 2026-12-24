@@ -1,6 +1,6 @@
 # artery.filter
 
-Self-contained Blood 0.0.19 port of the core and client of
+Self-contained Blood 0.0.22 port of the core and client of
 `@adonis-agora/filter`.
 
 Sources read:
