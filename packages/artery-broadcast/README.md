@@ -43,6 +43,7 @@ artery.broadcast.Rules.new()
 | `denied(topic)`, `dropped(reason)` | Report a refusal or a cut-off listener |
 | `Broadcast` | The service: `publish`, `listeners`, `join`, `leave`, `leave_all`, `replay`, `last_id`, `take` |
 | `Broadcast.Memory(Config)` | The in-process hub |
+| `Topics`, `Topics.listened(prefix)` | The topics with a listener, also provided by `Broadcast.Memory`: for a program that has to know whom to look for |
 | `Broadcast.Silent` (default), `Broadcast.Recorded()` | Nothing, and for tests (`BroadcastLog.published()`) |
 | `Rules`, `Access`, `Action`, `Verdict`, `match_topic`, `valid_topic` | Authorization |
 

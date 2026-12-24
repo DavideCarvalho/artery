@@ -78,6 +78,8 @@ packages/
   artery-durable-sql/        artery.durable.sql         workflows that survive their process
   artery-queue/              artery.queue               background jobs and their handlers
   artery-queue-sql/          artery.queue.sql           jobs in a database, workers, retries, periodic jobs
+  artery-notify/             artery.notify              what a notification says, in the app and by e-mail
+  artery-notify-sql/         artery.notify.sql          notifications in a database: bell, e-mail, live updates
   artery-payments-sql/       artery.payments.sql        charges, refunds and renewals that survive a crash
   artery-payments-stripe/    artery.payments.stripe     Stripe, tested only against a fake
   artery-orm/                artery.orm                 models, relations, transactions and migrations on SQL

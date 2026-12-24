@@ -2,6 +2,7 @@
 import { useT } from './i18n'
 import { Head, Link, router, usePage } from '@inertiajs/vue3'
 import { computed, watchEffect } from 'vue'
+import Bell from './Bell.vue'
 import { languages } from './words'
 
 defineProps<{ title: string }>()
@@ -26,6 +27,7 @@ const t = useT()
     <span v-if="user" class="who">
       <a v-if="page.props.account" href="/account">{{ user }}</a>
       <span v-else>{{ user }}</span>
+      <Bell />
       <button @click="router.post('/auth/logout', {})">{{ t('pages.nav.sign_out') }}</button>
     </span>
     <span v-else class="who">

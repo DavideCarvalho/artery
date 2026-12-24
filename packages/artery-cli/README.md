@@ -44,6 +44,7 @@ sees them.
 | `artery make:controller <Name>` | `controllers/<names>.blood` and its three entries in the routes, for a model that exists |
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood`, which asks the app's routes with `artery.testing` (in an app without its `Testing` bundle, the controller alone). With `--inertia`, the pages too |
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
+| `artery make:notification <Name> field:type ...` | `notifications/<name>.blood` and its test; the first one wires notifications into the app, see [artery.notify.sql](../artery-notify-sql/README.md) |
 | `artery make:email <Name> field:type ...` | `emails/<name>.blood`, a function that makes the e-mail, and its test. Types: `str`, `i64`, `bool`, `f64` |
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
 | `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |

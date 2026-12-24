@@ -1,0 +1,160 @@
+namespace artery.notify.sql
+
+// Telling somebody. Everything is written on the caller's `sql.Db`, so inside a transaction
+// it is part of it: no commit, no notification and no e-mail. Like `artery.queue.sql.push`,
+// these are functions and not a service, which would keep a connection of its own.
+
+/// Never 0, which in `read_ms` and `mailed_ms` means "not yet": a test's clock starts there.
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000, 1)
+}
+
+/// Tell `user` what happened. It is in their list at once, and the e-mail, when they want one,
+/// is a job. Answers the id, or `.None` when this `event` had already told them, or when they
+/// want neither.
+pub fn notify<T: artery.notify.Notification>(user: u64, what: T) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let name: str = artery.notify.Notification.name<T>()
+    let event: str = artery.notify.Notification.event(what)
+    let group: str = artery.notify.Notification.group(what)
+    let actor: str = artery.notify.Notification.actor(what)
+    let options = artery.notify.Notification.options<T>()
+    let now = now_ms()
+    provide { artery.orm.Atomic() } {
+        // First, so that everything about one person happens one transaction at a time: on
+        // PostgreSQL this row stays locked until the commit.
+        touch(user)?
+        let seen = !event.is_empty()
+            && sql"SELECT notification_id FROM artery_notification_events WHERE user_id = $user AND name = $name AND event = $event".scalar_opt<i64>()?.is_some()
+        if seen {
+            .None
+        } else {
+            let mail = options.required || (options.email && wants_email(user, name)?)
+            if !options.app && !mail {
+                if !event.is_empty() { remember(user, name, event, 0, actor, now)? }
+                .None
+            } else {
+                let held: Option<Held> = if group.is_empty() || options.required {
+                    .None
+                } else {
+                    open_group(user, name, group, now - options.group_ms.to_i64(), options.app)?
+                }
+                match held {
+                    .Some(one) => {
+                        let id = one.id
+                        let count = one.count + 1
+                        remember(user, name, event_key(event, id, count), id, actor, now)?
+                        let people = sql"SELECT COUNT(DISTINCT actor) FROM artery_notification_events WHERE notification_id = $id".scalar<u64>()?
+                        let tally = artery.notify.Tally { count, people }
+                        let text = words(what, tally, mail)
+                        let title = text.title
+                        let body = text.body
+                        let link = text.link
+                        let letter = text.letter
+                        // A letter already made is kept when the person turned e-mail off since:
+                        // the job looks at the choice itself.
+                        let _ = sql"UPDATE artery_notifications SET title = $title, body = $body, link = $link, letter = CASE WHEN letter = '' THEN '' ELSE $letter END, count = $count, people = $people, updated_ms = $now WHERE id = $id".exec()?
+                        note("joined", name)
+                        .Some(id.to_u64())
+                    }
+                    .None => {
+                        let text = words(what, artery.notify.Tally {}, mail)
+                        let title = text.title
+                        let body = text.body
+                        let link = text.link
+                        let letter = text.letter
+                        let required: i64 = if options.required { 1 } else { 0 }
+                        let shown: i64 = if options.app { 1 } else { 0 }
+                        let id = sql"INSERT INTO artery_notifications (user_id, name, group_key, title, body, link, letter, required, shown, count, people, created_ms, updated_ms, read_ms, mailed_ms) VALUES ($user, $name, $group, $title, $body, $link, $letter, $required, $shown, 1, 1, $now, $now, 0, 0) RETURNING id".scalar<i64>()?
+                        remember(user, name, event_key(event, id, 1), id, actor, now)?
+                        if mail {
+                            let delay = if options.required { 0 } else { options.email_delay_ms }
+                            // Ten tries, the waits doubling from 5 seconds: about 40 minutes.
+                            let _ = artery.queue.sql.push_with(Send { id }, artery.queue.Options { delay_ms: delay, tries: 10 })?
+                        }
+                        note("notified", name)
+                        .Some(id.to_u64())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `notify` for several people, each once. They are taken in the order of their ids, so that
+/// two transactions telling the same people cannot wait for each other for ever.
+pub fn notify_all<T: artery.notify.Notification + std.Json>(users: [u64], what: T) -> u64
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let ids: Vec<u64> = []
+    for user in users {
+        if !ids.contains(user) { ids.push(user) }
+    }
+    ids.sort()
+    let told: u64 = 0
+    provide { artery.orm.Atomic() } {
+        for user in ids {
+            let again: Result<T, std.json.Bad> = try std.json.decode<T>(std.json.encode(what))
+            if again is .Ok(one) && notify(user, one)?.is_some() { told += 1 }
+        }
+    }
+    told
+}
+
+/// Something of this person changed.
+fn touch(user: u64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO artery_notification_users (user_id, version) VALUES ($user, 1) ON CONFLICT (user_id) DO UPDATE SET version = artery_notification_users.version + 1".exec()?
+}
+
+fn wants_email(user: u64, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    (sql"SELECT email FROM artery_notification_prefs WHERE user_id = $user AND name = $name".scalar_opt<i64>()? ?? 1) != 0
+}
+
+/// An event with no key of its own still counts towards a group.
+fn event_key(event: str, id: i64, count: u64) -> str {
+    if event.is_empty() { "#$id.$count" } else { event.clone() }
+}
+
+fn remember(user: u64, name: str, event: str, id: i64, actor: str, now: i64) -> () needs { sql.Db } fails { sql.Error } {
+    // One with nobody named is somebody of its own.
+    let who: str = if actor.is_empty() { "#$event" } else { actor.clone() }
+    let _ = sql"INSERT INTO artery_notification_events (user_id, name, event, notification_id, actor, created_ms) VALUES ($user, $name, $event, $id, $who, $now)".exec()?
+}
+
+@derive(Copy, sql.Row)
+struct Held {
+    id: i64
+    count: u64
+}
+
+/// The unread one a burst joins. One that is not listed in the app is never read there, so it
+/// takes others only until its e-mail has gone.
+fn open_group(user: u64, name: str, group: str, since: i64, shown: bool) -> Option<Held> needs { sql.Db } fails { sql.Error } {
+    let unsent = if shown { sql.frag("") } else { sql"AND mailed_ms = 0" }
+    sql"SELECT id, count FROM artery_notifications WHERE user_id = $user AND name = $name AND group_key = $group AND read_ms = 0 AND created_ms > $since $unsent ORDER BY id DESC LIMIT 1".query_opt<Held>()?
+}
+
+struct Words {
+    title: str
+    body: str
+    link: str
+    letter: str
+}
+
+/// What is stored: rendered now, so that a job needs to know nothing about the type.
+fn words<T: artery.notify.Notification>(what: T, tally: artery.notify.Tally, mail: bool) -> Words {
+    let item = artery.notify.Notification.app(what, tally)
+    let letter: str = if mail {
+        let email: artery.notify.Email = artery.notify.Notification.email(what, tally) ?? artery.notify.Email {
+            subject: item.title.clone()
+            lines: if item.body.is_empty() { [] } else { [item.body.clone()] }
+        }
+        std.json.encode(email)
+    } else {
+        ""
+    }
+    Words { title: item.title.clone(), body: item.body.clone(), link: artery.notify.own_path(item.link), letter }
+}
+
+fn note(event: str, name: str) needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("notify", event, .None) { => [artery.diagnostics.text("name", name)] }
+}

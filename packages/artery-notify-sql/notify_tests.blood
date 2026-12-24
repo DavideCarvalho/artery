@@ -1,0 +1,270 @@
+namespace artery.notify.sql
+
+bundle Test = { std.sys.Clock.Test, artery.diagnostics.Events.Silent, sql.sqlite.Memory, artery.mail.Mailer.Memory }
+
+test "a notification is listed, and its e-mail is sent by a job with a link to the app" {
+    provide { Test } { check_listed_and_mailed()? }
+}
+
+fn check_listed_and_mailed() -> () needs { sql.Db, artery.mail.Mailer, artery.mail.Outbox, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    use_origin("https://app.test")?
+    assert notify(1, comment(7, 1, "Bia"))?.is_some()
+    assert unread(1)? == 1
+    assert artery.mail.Outbox.sent().is_empty()
+    assert deliver()? == 1
+    let sent = artery.mail.Outbox.sent()
+    assert sent.len() == 1
+    assert sent[0].to[0].email == "ana@example.com"
+    assert sent[0].subject == "Bia commented"
+    assert sent[0].text.contains("https://app.test/posts/7")
+    assert sent[0].kind == "notify.comment_added"
+    let listed = list(1, 1)?
+    assert listed.items.len() == 1 && listed.items[0].link == "/posts/7" && !listed.more
+}
+
+test "a burst is one notification and one e-mail, and the same event never notifies twice" {
+    provide { Test } { check_burst()? }
+}
+
+fn check_burst() -> () needs { sql.Db, artery.mail.Mailer, artery.mail.Outbox, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    use_origin("https://app.test")?
+    let first = notify(1, comment(7, 1, "Bia"))?
+    assert notify(1, comment(7, 1, "Bia"))?.is_none()
+    assert notify(1, comment(7, 2, "Caio"))? == first
+    assert notify(1, comment(7, 3, "Bia"))? == first
+    assert notify(1, comment(8, 4, "Bia"))? != first
+    let items = list(1, 1)?.items
+    assert items.len() == 2 && unread(1)? == 2
+    let burst = items[1].title.clone()
+    assert burst == "2 people commented" && items[1].count == 3
+    assert deliver()? == 2
+    assert artery.mail.Outbox.sent().len() == 2
+    assert artery.mail.Outbox.sent()[0].subject == "2 people commented"
+    // After the e-mail, more of the same unread one sends nothing.
+    assert notify(1, comment(7, 5, "Dani"))? == first
+    assert deliver()? == 0
+    assert notify(1, comment(7, 2, "Caio"))?.is_none()
+}
+
+test "once read, the next of the group is a new one, and what was read is not e-mailed" {
+    provide { Test } { check_read_then_new()? }
+}
+
+fn check_read_then_new() -> () needs { sql.Db, artery.mail.Mailer, artery.mail.Outbox, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    use_origin("https://app.test")?
+    let first = notify(1, comment(7, 1, "Bia"))?
+    let id = first ?? 0
+    assert mark_read(1, id)?
+    assert unread(1)? == 0
+    assert notify(1, comment(7, 2, "Bia"))? != first
+    let _ = deliver()?
+    assert artery.mail.Outbox.sent().len() == 1
+}
+
+test "what arrives after the list was shown stays unread" {
+    provide { Test } { check_seen()? }
+}
+
+fn check_seen() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    let _ = notify(1, comment(7, 1, "Bia"))?
+    let seen = list(1, 1)?.items[0].updated_ms
+    std.sys.Clock.sleep(std.time.millis(5))
+    let _ = notify(1, comment(9, 2, "Caio"))?
+    assert mark_all_read(1, .Some(seen))? == 1
+    assert unread(1)? == 1
+    assert mark_all_read(1, .None)? == 1
+}
+
+test "somebody else's notification is as if it were not there" {
+    provide { Test } { check_owner()? }
+}
+
+fn check_owner() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    let mine = (notify(1, comment(7, 1, "Bia"))?) ?? 0
+    assert !mark_read(2, mine)?
+    assert list(2, 1)?.items.is_empty() && unread(2)? == 0
+    assert mark_all_read(2, .None)? == 0
+    assert unread(1)? == 1
+}
+
+test "a choice stops the e-mail, and one that is required cannot be turned off" {
+    provide { Test } { check_choices()? }
+}
+
+fn check_choices() -> () needs { sql.Db, artery.mail.Mailer, artery.mail.Outbox, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    use_origin("https://app.test")?
+    let kinds: Vec<artery.notify.Kind> = [artery.notify.kind<CommentAdded>(), artery.notify.kind<NewSignIn>()]
+    assert choose(1, kinds.view_of(), "comment_added", false)? == .Kept
+    assert choose(1, kinds.view_of(), "new_sign_in", false)? == .Required
+    assert choose(1, kinds.view_of(), "nothing", false)? == .Unknown
+    let shown = choices(1, kinds.view_of())?
+    assert !shown[0].email && shown[1].email && shown[1].required
+    let _ = notify(1, comment(7, 1, "Bia"))?
+    // Written straight into the table, a choice still does not stop a required one.
+    let _ = sql"INSERT INTO artery_notification_prefs (user_id, name, email) VALUES (1, 'new_sign_in', 0)".exec()?
+    let a = notify(1, NewSignIn {})?
+    let b = notify(1, NewSignIn {})?
+    assert a != b
+    assert deliver()? == 2
+    let sent = artery.mail.Outbox.sent()
+    assert sent.len() == 2 && sent[0].kind == "notify.new_sign_in"
+    // A full address is not a path of the app: no link, no button.
+    assert !sent[0].text.contains("evil")
+    assert list(1, 1)?.items[0].link == ""
+}
+
+test "turned off after it was queued, or read, or unconfirmed: nothing is sent" {
+    provide { Test } { check_not_sent()? }
+}
+
+fn check_not_sent() -> () needs { sql.Db, artery.mail.Mailer, artery.mail.Outbox, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    use_origin("https://app.test")?
+    let _ = notify(1, comment(7, 1, "Bia"))?
+    assert choose(1, [artery.notify.kind<CommentAdded>()], "comment_added", false)? == .Kept
+    let _ = notify(3, comment(7, 1, "Bia"))?
+    let _ = notify(99, comment(7, 1, "Bia"))?
+    assert deliver()? == 3
+    assert artery.mail.Outbox.sent().is_empty()
+}
+
+test "one that is only e-mailed is not listed, and after its e-mail a new one starts" {
+    provide { Test } { check_only_mailed()? }
+}
+
+fn check_only_mailed() -> () needs { sql.Db, artery.mail.Mailer, artery.mail.Outbox, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    let first = notify(1, Digest {})?
+    assert notify(1, Digest {})? == first
+    assert unread(1)? == 0 && list(1, 1)?.items.is_empty()
+    assert deliver()? == 1
+    assert artery.mail.Outbox.sent()[0].subject == "2 things"
+    assert notify(1, Digest {})? != first
+    assert deliver()? == 1
+}
+
+test "without the app's address a link is not sent wrong: the job fails and is tried again" {
+    provide { Test } { check_no_origin()? }
+}
+
+fn check_no_origin() -> () needs { sql.Db, artery.mail.Mailer, artery.mail.Outbox, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    let _ = notify(1, comment(7, 1, "Bia"))?
+    let ran = artery.queue.sql.run_all_now({ mut claim => claim.on({ job => try send(job) }) })?
+    assert ran.failed == 1
+    assert artery.mail.Outbox.sent().is_empty()
+}
+
+@derive(Copy)
+struct Undone {}
+
+fn notify_then_fail() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Undone } {
+    provide { artery.orm.Atomic() } {
+        let _ = notify(1, comment(7, 1, "Bia"))?
+        fail Undone {}
+    }
+}
+
+fn undone() -> bool needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    try {
+        notify_then_fail()?
+        false
+    } catch {
+        Undone { .. } => true
+        _ => ?
+    }
+}
+
+test "in a transaction that is undone there is no notification and no e-mail" {
+    provide { Test } { check_undone()? }
+}
+
+fn check_undone() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    assert undone()?
+    assert unread(1)? == 0
+    assert artery.queue.sql.counts()?.waiting == 0
+    assert notify(1, comment(7, 1, "Bia"))?.is_some()
+}
+
+test "old ones are forgotten, and a list is paged with unread first" {
+    provide { Test } { check_pages_and_age()? }
+}
+
+fn check_pages_and_age() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    clean()?
+    for i in 0..25 { let _ = notify(1, comment(100 + i, i, "Bia"))? }
+    let first = list(1, 1)?
+    assert first.items.len() == 20 && first.more && first.unread == 25
+    let second = list(1, 2)?
+    assert second.items.len() == 5 && !second.more
+    let oldest = second.items[4].id
+    assert mark_read(1, first.items[0].id)?
+    assert list(1, 2)?.items[4].id == first.items[0].id
+    assert oldest != 0
+    assert forget(3_600_000)? == 0
+    std.sys.Clock.sleep(std.time.millis(10))
+    assert forget(1)? == 25
+    assert unread(1)? == 0
+    assert notify(1, comment(100, 0, "Bia"))?.is_some()
+}
+
+test "a connected person is told when first seen and after each change, and only then" {
+    provide { Test, artery.broadcast.Broadcast.Recorded() } {
+        clean()?
+        let known: Map<u64, u64> = Map.new()
+        let topics: Vec<str> = ["notifications/1", "notifications/2", "chat/x", "notifications/nobody"]
+        assert tell_changes(mut known, topics.view_of())? == 2
+        assert tell_changes(mut known, topics.view_of())? == 0
+        let _ = notify(1, comment(7, 1, "Bia"))?
+        assert tell_changes(mut known, topics.view_of())? == 1
+        let _ = mark_all_read(1, .None)?
+        assert tell_changes(mut known, topics.view_of())? == 1
+        let none: Vec<str> = []
+        assert tell_changes(mut known, none.view_of())? == 0
+        assert tell_changes(mut known, topics.view_of())? == 2
+        let said = artery.broadcast.BroadcastLog.published()
+        assert said[0].topic == "notifications/1" && said[0].data == "changed"
+    }
+}
+
+test "PostgreSQL: the same, on a server" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+                artery.mail.Outbox.clear()
+                check_listed_and_mailed()?
+                artery.mail.Outbox.clear()
+                check_burst()?
+                artery.mail.Outbox.clear()
+                check_read_then_new()?
+                artery.mail.Outbox.clear()
+                check_seen()?
+                artery.mail.Outbox.clear()
+                check_owner()?
+                artery.mail.Outbox.clear()
+                check_choices()?
+                artery.mail.Outbox.clear()
+                check_not_sent()?
+                artery.mail.Outbox.clear()
+                check_only_mailed()?
+                artery.mail.Outbox.clear()
+                check_no_origin()?
+                artery.mail.Outbox.clear()
+                check_undone()?
+                artery.mail.Outbox.clear()
+                check_pages_and_age()?
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL") is .None
+        }
+    }
+}

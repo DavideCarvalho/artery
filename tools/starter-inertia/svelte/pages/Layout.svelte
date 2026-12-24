@@ -2,6 +2,7 @@
   import { t } from './i18n'
   import { Link, page, router } from '@inertiajs/svelte'
   import type { Snippet } from 'svelte'
+  import Bell from './Bell.svelte'
   import { languages } from './words'
 
   let { title, children }: { title: string; children: Snippet } = $props()
@@ -21,6 +22,7 @@
   {#if page.props.user}
     <span class="who">
       {#if page.props.account}<a href="/account">{page.props.user}</a>{:else}<span>{page.props.user}</span>{/if}
+      <Bell />
       <button onclick={() => router.post('/auth/logout', {})}>{t('pages.nav.sign_out')}</button>
     </span>
   {:else}

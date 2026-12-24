@@ -1,5 +1,6 @@
 import { Head, Link, router, usePage } from '@inertiajs/react'
 import { useEffect, type ReactNode } from 'react'
+import Bell from './Bell'
 import { useT } from './i18n'
 import type { Shared } from './types'
 import { languages } from './words'
@@ -21,6 +22,7 @@ export default function Layout({ title, children }: { title: string; children: R
         {props.user ? (
           <span className="who">
             {props.account ? <a href="/account">{props.user}</a> : <span>{props.user}</span>}
+            <Bell />
             <button onClick={() => router.post('/auth/logout', {})}>{t('pages.nav.sign_out')}</button>
           </span>
         ) : (

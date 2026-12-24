@@ -1,0 +1,99 @@
+namespace artery.notify.sql
+
+// Telling open pages. Whatever made the change, a request, a job, or another machine, wrote
+// it in the database; each server looks there for the people who are connected to it, and
+// sends them an empty event. The page then asks for what it shows, with its session.
+
+/// Settings of `watch`.
+pub struct Watch {
+    /// Where people reach the app, for the links of e-mails.
+    pub origin: str
+    /// How often to look: the most a change takes to show.
+    pub poll_ms: u64 = 1_000
+    /// How long a notification is kept: 90 days.
+    pub keep_ms: u64 = 7_776_000_000
+}
+
+/// The topic of one person.
+pub fn topic(user: u64) -> str { "notifications/$user" }
+
+/// The rule that keeps each topic to its owner, for `artery.server.Realtime`.
+pub fn rules() -> artery.broadcast.Rules {
+    artery.broadcast.Rules.new().subscribe("notifications/:user", .Owner { param: "user" })
+}
+
+@derive(Copy, sql.Row)
+struct Version {
+    user_id: u64
+    version: u64
+}
+
+/// Look once. `known` holds what each connected person was last told of; one not in it is
+/// told now, so that nothing falls between their page's first request and this.
+pub fn tell_changes(mut known: Map<u64, u64>, topics: [str]) -> u64
+    needs { sql.Db, artery.broadcast.Broadcast, artery.diagnostics.Events } fails { sql.Error } {
+    let users: Vec<u64> = []
+    for one in topics {
+        if !one.starts_with("notifications/") { continue }
+        let user: Option<u64> = try std.text.parse_u64(one["notifications/".len()..one.len()].clone())
+        if user is .Some(id) { users.push(id) }
+    }
+    let now: Map<u64, u64> = Map.new()
+    let told: u64 = 0
+    let at: u64 = 0
+    while at < users.len() {
+        let ids: Vec<str> = []
+        while at < users.len() && ids.len() < 500 {
+            ids.push("${users[at]}")
+            at += 1
+        }
+        // Digits alone, made here: safe to write into the statement.
+        let list = sql.frag(std.text.join(ids, ","))
+        for row in sql"SELECT user_id, version FROM artery_notification_users WHERE user_id IN ($list)".query_as<Version>()? {
+            now.insert(row.user_id, row.version)
+        }
+    }
+    let next: Map<u64, u64> = Map.new()
+    for user in users {
+        let version: u64 = now.lookup(user) ?? 0
+        if known.lookup(user) != .Some(version) {
+            let _ = artery.broadcast.publish(topic(user), "", "changed")
+            told += 1
+        }
+        next.insert(user, version)
+    }
+    known = move next
+    told
+}
+
+/// What one thread of the server does beside the requests, until `over` answers true: tell
+/// open pages of changes, and once an hour delete what is old. It needs a database connection
+/// of its own. A database that does not answer is asked again.
+pub fn watch(settings: Watch, over: () -> bool)
+    needs { sql.Db, artery.broadcast.Broadcast, artery.broadcast.Topics, artery.diagnostics.Events, std.sys.Clock } {
+    let origin = settings.origin.clone()
+    let known: Map<u64, u64> = Map.new()
+    let written = false
+    let forget_at: i64 = 0
+    while !over() {
+        if !written { written = (try use_origin(origin)).is_ok() }
+        let looked: Result<u64, sql.Error> = try tell_changes(mut known, artery.broadcast.Topics.listened("notifications/").view_of())
+        if looked.is_err() { failed("look") }
+        let now = now_ms()
+        if now >= forget_at {
+            let forgotten: Result<u64, sql.Error> = try forget(settings.keep_ms)
+            if forgotten.is_err() { failed("forget") }
+            forget_at = now + 3_600_000
+        }
+        let left = std.num.max<u64>(settings.poll_ms, 10)
+        while left > 0 && !over() {
+            let slice = std.num.min<u64>(left, 50)
+            std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+            left -= slice
+        }
+    }
+}
+
+fn failed(operation: str) needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("notify", "watch_error", .None) { => [artery.diagnostics.text("operation", operation)] }
+}
