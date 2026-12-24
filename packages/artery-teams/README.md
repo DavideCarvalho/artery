@@ -6,7 +6,6 @@ SQLite or PostgreSQL. It uses `artery.login` for who is signed in.
 
 ```sh
 artery make:teams
-blood pkg lock
 artery dev          # teams are at /teams
 ```
 
