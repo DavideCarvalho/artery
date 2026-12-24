@@ -180,6 +180,115 @@ fn check_periods() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Event
     assert fire(changed)?.is_some()
 }
 
+fn next_noted(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT next_at FROM artery_periods WHERE name = $key".scalar<i64>()?
+}
+
+/// Look at a cron as a process whose clock shows `now`: whether it pushed.
+fn look(every: artery.queue.Every, now: i64) -> bool needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let Ticked { pushed, next_at: _, healed: _ } = tick(every, now, 0)?
+    pushed.is_some()
+}
+
+/// The far-off time a worker that had replaced `healed` replaces now.
+fn replaces(every: artery.queue.Every, now: i64, healed: i64) -> i64 needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let Ticked { pushed: _, next_at: _, healed: replaced } = tick(every, now, healed)?
+    replaced
+}
+
+fn finish_one() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let _ = take_and_finish()?
+}
+
+/// Cron entries, with the time given to each look: a clock that can be moved.
+fn check_cron() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    // 2027-01-10 00:00:00 UTC, a Sunday.
+    let midnight: i64 = 1_799_539_200_000
+    let hour: i64 = 3_600_000
+    let day: i64 = 24 * hour
+    // 08:00 in Sao Paulo is 11:00 UTC.
+    let digest = artery.queue.cron("0 8 * * *", "America/Sao_Paulo", Note { n: 1 })
+    let eight = midnight + 11 * hour
+
+    // The first sight notes the time and pushes nothing.
+    assert !look(digest, midnight)?
+    assert next_noted("note")? == eight
+    assert !look(digest, eight - 1)?
+    assert look(digest, eight)?
+    assert next_noted("note")? == eight + day
+    assert counts()?.waiting == 1
+    // Another process, its clock a few seconds behind or ahead: nothing more.
+    assert !look(digest, eight - 3000)?
+    assert !look(digest, eight + 3000)?
+    finish_one()?
+
+    // Down for five days: one job, and the next one after now.
+    assert look(digest, eight + 5 * day + hour)?
+    assert counts()?.waiting == 1
+    assert next_noted("note")? == eight + 6 * day
+    // The last one is still waiting when the next time comes: skipped, not piled up.
+    assert !look(digest, eight + 6 * day)?
+    assert counts()?.waiting == 1
+    assert next_noted("note")? == eight + 7 * day
+    finish_one()?
+
+    // Written another way, it is the same schedule: the noted time stays.
+    let same = artery.queue.cron("0 8 * * *", "America/Argentina/Buenos_Aires", Note { n: 1 })
+    assert look(same, eight + 7 * day)?
+    finish_one()?
+    // Changed: the new time is noted and nothing is pushed, although the old one had come.
+    let later = artery.queue.cron("0 20 * * *", "America/Sao_Paulo", Note { n: 1 })
+    let now = eight + 8 * day + hour
+    assert !look(later, now)?
+    assert next_noted("note")? == midnight + 8 * day + 23 * hour
+    // Another zone is a change too.
+    let utc = artery.queue.cron("0 20 * * *", "UTC", Note { n: 1 })
+    assert !look(utc, now)?
+    assert next_noted("note")? == midnight + 8 * day + 20 * hour
+    assert counts()?.waiting == 0
+
+    // A clock a year ahead noted a time far off: the right clock notes it again, once.
+    let ahead = now + 365 * day
+    assert look(utc, ahead)?
+    finish_one()?
+    let far = next_noted("note")?
+    assert replaces(utc, now, 0)? == far
+    assert next_noted("note")? == midnight + 8 * day + 20 * hour
+    // The wrong clock runs it and writes the same time again: this worker lets it be.
+    assert look(utc, ahead)?
+    finish_one()?
+    assert next_noted("note")? == far
+    assert replaces(utc, now, far)? == far
+    assert next_noted("note")? == far
+    // Another worker, or this one started again, does not.
+    assert replaces(utc, now, 0)? == far
+    // A time that is merely next is left alone.
+    assert replaces(utc, now + hour, 0)? == 0
+    assert next_noted("note")? == midnight + 8 * day + 20 * hour
+    assert look(utc, midnight + 8 * day + 20 * hour)?
+    finish_one()?
+    // Moved back an hour, it waits for the noted time: nothing runs twice.
+    assert !look(utc, midnight + 8 * day + 19 * hour + 1)?
+    assert !look(utc, midnight + 8 * day + 20 * hour)?
+
+    // From `every` to `cron` and back under one key.
+    let hourly = artery.queue.every(3_600_000, Note { n: 2 }).named("turns")
+    assert fire(hourly)?.is_some()
+    finish_one()?
+    let timed = artery.queue.cron("*/5 * * * *", "UTC", Note { n: 2 }).named("turns")
+    assert !look(timed, midnight)?
+    assert look(timed, midnight + 300_000)?
+    finish_one()?
+    let _ = fire(hourly)?
+    assert next_noted("turns")? <= now_ms() + 3_600_000
+
+    // Two jobs of one type at their own times.
+    let morning = artery.queue.cron("0 6 * * *", "UTC", Note { n: 3 }).named("morning")
+    let evening = artery.queue.cron("0 18 * * *", "UTC", Note { n: 4 }).named("evening")
+    assert !look(morning, midnight)? && !look(evening, midnight)?
+    assert look(morning, midnight + 18 * hour)? && look(evening, midnight + 18 * hour)?
+}
+
 fn check_all() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
     clean()?
     check_transactions()?
@@ -197,6 +306,8 @@ fn check_all() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } 
     check_leases()?
     clean()?
     check_periods()?
+    clean()?
+    check_cron()?
     clean()?
     check_board()?
     clean()?

@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -148,6 +148,7 @@ let page = artery.orm.query<User>()
 | `sum`, `avg`, `min`, `max`, `pluck` | One column of the matching rows |
 | `paginate(page, per_page)` | Rows, totals and page links |
 | `search(typed, columns)`, `newest_page(page, per_page)` | A list a person pages and searches (below) |
+| `matching(typed)` | Full-text search, best first (below) |
 | `after(key, limit)`, `for_each_chunk(size)` | Walk a large table by key, without counting |
 
 ## A list with pages and search
@@ -205,8 +206,124 @@ artery.orm.raw(10, "posts_newest", up: "CREATE INDEX posts_newest ON posts (crea
 
 Index every column the search names, or PostgreSQL reads the whole table anyway. The user of
 the database must be allowed to create the extension. SQLite has no index that helps a search
-for text in the middle of a value; for a large table there, search fewer or shorter columns, or
-use its full text search with `sql` yourself.
+for text in the middle of a value. For words, use the full-text search below.
+
+## Full-text search
+
+`search` finds text anywhere, inside a word too, and reads every row. A full-text index finds
+whole words, at once, on a large table. Say what to index in a migration:
+
+```blood
+artery.orm.new_table(1, "posts") { mut t =>
+    t.id()
+    t.text("title")
+    t.text("body")
+    t.full_text(["title", "body"])
+    t.created_at()
+}
+```
+
+and search with `matching` where you had `search`:
+
+```blood
+fn list_posts(query: PostsQuery) -> artery.orm.Page<Post> fails { artery.Failure } {
+    Post.query().matching(query.q).newest_page(query.page, 20)?
+}
+```
+
+For a table that exists, with its rows:
+
+```blood
+artery.orm.change_table(2, "posts") { mut t => t.full_text(["title", "body"]) }
+```
+
+It rolls back. `t.drop_full_text(["title", "body"])` removes it: say what it was, as for
+`drop_index`. To change an index, drop it and make it again in one migration. Drop it too before
+you rename or drop one of its columns. `artery make:crud Post title:str body:text --full-text`
+writes the migration and the controller above.
+
+### What a search finds
+
+- Every word typed, in any of the columns. The last one also as a beginning, for a search as
+  somebody types. `dog runn` finds "running dog"; `runn dog` does not.
+- With or without accents, in either case: `acao` finds `Ação`.
+- What a person types is never syntax. Quotes, `-`, `*`, `AND`, `NEAR(`, emoji and the rest are
+  words or nothing. Only the first 10,000 characters count.
+- An empty search keeps every row. One with no letter or digit (`"--"`, an emoji) finds nothing.
+- Best first, then the newest. A word in the first column counts more. An `order_by` written
+  before `matching` weighs more than that.
+
+It works with `where`, soft deletes, `newest_page`, `paginate`, `count`, `exists`, `first`,
+`pluck`, `sum` and the others, `update_all`, `delete_all`, and `for_each_chunk` and `after` (these
+two go by primary key). It does not work inside `preload_where` or `where_has`: the query fails.
+
+The words marked, for a list of results:
+
+```blood
+artery.orm.excerpt(post.body, query.q)   // ...the <mark>running</mark> dog...
+```
+
+About 160 characters, or as many as `length:` says. It returns HTML: everything is escaped except its own `<mark>`, so a page may put it in as it is.
+It reads the text you give it, so it works on every database, and it does not mark a word that
+matched only by stemming.
+
+### Languages
+
+Without a language there is no stemming. `t.full_text(["title"], language: "english")` makes
+`run` find "running".
+
+| `language:` | SQLite | PostgreSQL | MySQL, MariaDB |
+| --- | --- | --- | --- |
+| `"english"` | stems | stems | no stemming |
+| `"portuguese"` and the other names PostgreSQL has | no stemming | stems | no stemming |
+
+On PostgreSQL a stemmed index also keeps the words as written, without accents. Stemmers read
+accents: `corrida` finds "corridas", but a plural typed without its accent (`acoes`) finds only
+`ações` itself, not `ação`.
+
+### What each database does
+
+| | What the migration makes | Order of the results |
+| --- | --- | --- |
+| SQLite | tables `posts_fts` and `posts_fts_first` (FTS5) kept by triggers, so writes from other programs are indexed too | how many of the first six words the first column has, then the newest. This SQLite has no relevance score |
+| PostgreSQL | a stored column `artery_fts` and a GIN index. No extension is needed | `ts_rank`, then the newest |
+| MySQL, MariaDB | stored columns `artery_fts` and `artery_fts_first`, each with a `FULLTEXT` index | relevance, the first column four times, then the newest |
+
+- **MySQL and MariaDB find no row of a transaction that has not committed.** A test that writes
+  and searches inside one finds nothing.
+- The two letters `zq` are stored before each word there, so that short words (`de`, `a`) and
+  stop words (`the`) are indexed whatever the server's settings, up to
+  `innodb_ft_min_token_size = 3`, the default. A word over 82 characters is not found.
+- The index takes room, and on MySQL and MariaDB the columns are a second copy of the text.
+  An `INSERT INTO posts VALUES (..)` of your own that names no column fails there.
+- Making the index on a table with rows stops writes to it until it is done. A MySQL or MariaDB
+  migration stopped half way is left marked, as any other: `ALTER TABLE posts DROP COLUMN
+  artery_fts, DROP COLUMN artery_fts_first`, then `artery db:forget <number>`, then migrate.
+  If it stopped before the columns were there, only forget it.
+- PostgreSQL indexes the first 100,000 characters of each column, and takes the accents from the
+  Latin letters up to `ž` (U+017F). On SQLite and PostgreSQL `ø` and `ł` are letters of their own:
+  `o` does not find `ø`.
+- Chinese, Japanese and Thai are written without spaces, and are not cut into words: a search
+  finds them only from the start of a run of text.
+- SQLite needs an integer primary key. It is `id` unless you say `key:`. One index to a table, and
+  a table name of at most 46 characters.
+
+### Speed
+
+100,000 rows of a title and about 500 characters of text, a page of 20 with its count
+(`newest_page`), release build, on a shared machine. `search` → `matching`:
+
+| Rows found | SQLite | PostgreSQL | MySQL 8.4 | MariaDB 11.4 |
+| --- | --- | --- | --- | --- |
+| none | 215 → 0.1 ms | 330 → 0.1 ms | 570 → 0.1 ms | 330 → 0.2 ms |
+| 5 | 365 → 0.2 ms | 400 → 0.5 ms | 1070 → 3 ms | 790 → 0.7 ms |
+| 1,000 | 440 → 2 ms | 440 → 3 ms | 560 → 7 ms | 350 → 7 ms |
+| 12,000 | 375 → 35 ms | 290 → 30 ms | 520 → 80 ms | 390 → 110 ms |
+| 99,000 (nearly all) | 205 → 250 ms | 220 → 180 ms | 180 → 1700 ms | 240 → 1340 ms |
+
+A word that nearly every row has is the bad case: every match is ranked. Making the index on
+those rows took 15 s on SQLite, 39 s on PostgreSQL, 29 s on MySQL and 18 s on MariaDB. The query
+plans of all four read the full-text index.
 
 ## Writing
 

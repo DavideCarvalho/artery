@@ -8,15 +8,15 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -67,25 +67,25 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.orm"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-orm" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-orm" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.mysql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.18.0", path: "packages/artery-mysql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-mysql" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -313,6 +313,72 @@ fn work_and_bill(name: str) -> ()
 ```
 
 Jobs run between runs, on the same thread: a long step delays them, and a long job delays runs.
+
+## Schedules
+
+A schedule starts a workflow run at the times of a cron expression in a time zone, once among all
+the workers that have it.
+
+```blood
+fn work_reports() -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, artery.durable.sql.Stop }
+    fails { artery.cron.Bad } {
+    let digest = artery.durable.sql.schedule("digest", "0 8 * * mon-fri", "America/Sao_Paulo")
+        .runs<u64>("digest", 7)?
+    let config = artery.durable.sql.Worker { name: "w1", workflows: ["digest"], schedules: [digest] }
+    let _ = artery.durable.sql.SqlStore.new().work(config, { claim => try perform(claim) })
+}
+```
+
+The expression, the zone and daylight saving are those of
+[`artery.cron`](../artery-cron/README.md). `runs` fails, saying what is wrong, so a program with a
+mistake does not start. Its second argument is the input of every run, the workflow's typed value.
+
+The table is new and separate. Add it after the numbers you have (a program without schedules
+needs nothing):
+
+```blood
+let list = artery.durable.sql.migrations(1, sql.Db.dialect())
+for one in artery.durable.sql.schedule_migrations(3, sql.Db.dialect()) {
+    list.push(sql.Migration { version: one.version, name: one.name.clone(), up: one.up.clone() })
+}
+```
+
+`perform` is your function that runs a claim with `work_claim`, as under [A worker](#a-worker).
+
+- The run is started in the transaction that moves the schedule on, with the idempotency key
+  `schedule:<name>:<time>`. A crash neither loses nor doubles it.
+- **The first start starts nothing**: it notes the next time, as does a change of the expression or
+  zone.
+- Times that passed while no worker ran give one run.
+- While the last run a schedule started is `pending`, `running` or `waiting`, a time is skipped.
+  `.overlapping()` on the schedule starts it anyway. A `failed` run does not hold the next one.
+- Two schedules of one name in one worker stop it at the start (an assertion). Across workers,
+  one name is one schedule: give them the same definition.
+- A worker starts runs between the runs it executes, so a long step delays its schedules; another
+  worker with the same ones does not wait.
+- A missing table shows only as `worker_error` events.
+- A clock badly wrong on one machine behaves as said for
+  [periodic jobs](../artery-queue-sql/README.md#periodic-jobs); the key keeps a time from getting
+  two runs.
+
+A schedule **taken out of the code** no longer starts runs, since only a worker that has it does.
+It stays in the list, with `active: false` once no worker has had it for three minutes, until
+`forget_schedule`. Put back without that, it counts the times it missed as one.
+
+```blood
+let store = artery.durable.sql.SqlStore.new()
+let all = store.list_schedules(now_ms)?          // name, next, last, last run id, paused, active
+let _ = store.pause_schedule("digest")?          // stays paused through a deploy
+let _ = store.resume_schedule("digest", now_ms)? // does not make up for what it skipped
+let _ = store.run_schedule_now("digest", now_ms)?
+let _ = store.forget_schedule("digest")?
+```
+
+`Worker.jobs` or `schedules`? A **job** is a function of the worker process: every worker runs its
+own, every so many milliseconds, and nothing is recorded. Use it for upkeep that is safe to run
+twice. A **schedule** is a workflow run: one for all the workers, at a time of day, with steps that
+survive a crash and a record of what happened.
 
 ## Roles
 
@@ -557,10 +623,15 @@ artery.durable.call_durable_tool(store.snapshot(request)?, request)
 `durable_list_runs` loads the page asked for and counts the matches in the same statement;
 `durable_get_run` loads the one run with all its steps.
 
+`artery.durable.sql.schedule_tools()` adds `durable_list_schedules`, read-only, also under the role
+`durable:read`; answer it with `store.call_schedule_tool(request, now_ms)?`. It is apart from the
+others because it needs the table of schedules. Inputs are not shown.
+
 ## Tables
 
 `durable_runs`, `durable_steps`, `durable_signals`, `durable_events` and `durable_counters`
-(the next run number, which every `start` locks until it commits).
+(the next run number, which every `start` locks until it commits). With schedules, also
+`durable_schedules`.
 
 ## Tests
 
@@ -578,11 +649,16 @@ thousands of runs, 5 workers, one process killed with `kill -9` or SIGTERM every
 seconds, also with half of their connections cut now and then. No run was lost, no committed
 step ran again, and no run completed twice.
 
+Schedules were tried with three worker processes on each of the four databases, with clocks
+running 30 times as fast and up to 9 seconds apart, one killed with `kill -9` every 0.4 to 2
+seconds and all of them down for a while: no time got two runs, only the time down was missed (one
+run made up for it), and every run completed.
+
 ## Missing
 
-Cron schedules, priorities, concurrency limits for a workflow and more than one run at a time in
+Priorities, concurrency limits for a workflow and more than one run at a time in
 one process. Stopping cannot interrupt a step.
 
 ## Module layout
 
-Package `artery-durable-sql` (implementation in `execute.blood`, `mysql.blood`, `role.blood`, `rows.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `limits_tests.blood`, `loop_tests.blood`, `server_tests.blood`, `sqlite_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).
+Package `artery-durable-sql` (implementation in `execute.blood`, `mysql.blood`, `role.blood`, `rows.blood`, `schedules.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `limits_tests.blood`, `loop_tests.blood`, `schedules_tests.blood`, `server_tests.blood`, `sqlite_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).

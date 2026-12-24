@@ -1,0 +1,205 @@
+namespace artery.media.s3
+
+// Uploads that resume on the fake server of `testing/run.py`, with its failures in the middle.
+// Without `ARTERY_S3_FAKE` these do nothing. The server decides what to do from the second
+// part of a key, which here is the owner's type.
+
+fn upload_settings() -> artery.media.MediaSettings {
+    artery.media.MediaSettings {
+        collections: [
+            artery.media.MediaCollection { name: "files", max_file_size: .Some(100_000_000) },
+            artery.media.MediaCollection { name: "avatar", single: true, max_file_size: .Some(1_000_000), accepts_mime_types: ["image/jpeg"] },
+        ]
+    }
+}
+
+fn five() -> u64 { 5_242_880 }
+
+fn part(data: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    out.push_bytes(data.view_of()[from..to])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn answer_of<T>(move result: Result<T, artery.media.UploadError>) -> str {
+    match move result {
+        .Ok(_) => "ok"
+        .Err(why) => match why {
+            .Missing => "missing"
+            .Expired => "expired"
+            .Offset { at } => "at $at"
+            .Busy => "busy"
+            .TooLarge => "too large"
+            .TooSmall { least } => "least $least"
+            .Refused { why } => why.clone()
+            .TooMany => "too many"
+            .Unavailable => "broke"
+        }
+    }
+}
+
+fn a_new(owner: str, collection: str, size: u64) -> str needs { artery.media.Resumable } fails { artery.media.UploadError } {
+    let place = artery.media.Place { owner_type: owner.clone(), owner_id: 1, collection: collection.clone() }
+    let kind = if collection == "avatar" { "image/jpeg" } else { "" }
+    artery.media.Resumable.create(1, place, "a.bin", kind, size, "")?.id
+}
+
+fn push(id: str, at: u64, data: Vec<u8>) -> str needs { artery.media.Resumable } {
+    let done: Result<artery.media.Progress, artery.media.UploadError> = try artery.media.Resumable.append(1, id, at, data)
+    answer_of(move done)
+}
+
+fn look(id: str) -> str needs { artery.media.Resumable } {
+    let done: Result<artery.media.Progress, artery.media.UploadError> = try artery.media.Resumable.progress(1, id)
+    answer_of(move done)
+}
+
+fn open_for(c: Config, prefix: str) -> u64 needs { http.Client, std.sys.Clock } fails { artery.media.DiskError } {
+    open_uploads(c, prefix)?.len()
+}
+
+fn scenarios(c: Config) -> ()
+    needs { artery.media.Resumable, artery.media.Media, artery.media.Parts, artery.media.UploadRecords, artery.media.MediaRecords, artery.media.Disk, http.Client, std.sys.Clock, sql.Db }
+    fails { artery.media.UploadError, artery.Failure, artery.media.DiskError, artery.media.RecordError, sql.Error }
+{
+    let data = big(2 * five() + 100)
+    let size = data.len()
+
+    // Three parts, a small one refused unless it is the last.
+    let id = a_new("users", "files", size)?
+    assert push(id, 0, part(data, 0, 1000)) == "least ${five()}"
+    assert push(id, 0, part(data, 0, five())) == "ok"
+    assert open_for(c, "private/users/1/files/")? == 1
+    assert push(id, 0, part(data, 0, five())) == "at ${five()}"
+    assert push(id, five(), part(data, five(), 2 * five())) == "ok"
+    assert artery.media.Media.find(id)?.is_none()
+    assert push(id, 2 * five(), part(data, 2 * five(), size)) == "ok"
+    assert artery.media.Media.read(id)? == data
+    assert open_for(c, "private/users/1/files/")? == 0
+
+    // Two requests wrote the same piece: the one that lost the record is not in the file.
+    let twice_size = 2 * five() + 3
+    let twice = a_new("users", "files", twice_size)?
+    assert push(twice, 0, part(data, 0, five())) == "ok"
+    let row = artery.media.UploadRecords.row(twice)?
+    let .Some(before) = move row else { return }
+    let step = artery.media.UploadStep {
+        at: five(), received: 2 * five(), first_bytes: before.first_bytes.clone(), mime_type: before.mime_type.clone()
+        key: before.key.clone(), handle: before.handle.clone(), pieces: before.pieces.clone(), expires_ms: before.expires_ms
+    }
+    let stale = artery.media.UploadRow.copy_of(before)
+    assert push(twice, five(), filled(five(), 119)) == "ok"
+    let lost = artery.media.Parts.append(stale, step, filled(five(), 98))?
+    assert lost is .Moved
+    assert push(twice, 2 * five(), bytes("end")) == "ok"
+    let whole = artery.media.Media.read(twice)?
+    assert whole.len() == twice_size && whole[five()] == 119 && whole[2 * five() - 1] == 119
+    // And one that comes after the file is made.
+    let late = artery.media.Parts.append(artery.media.UploadRow.copy_of(stale), artery.media.UploadStep {
+        at: five(), received: 2 * five(), first_bytes: "", mime_type: stale.mime_type.clone(), key: stale.key.clone()
+        handle: stale.handle.clone(), pieces: "", expires_ms: stale.expires_ms
+    }, filled(five(), 98))?
+    assert late is .Moved
+
+    // The bucket is slow to say yes: every request is tried again.
+    let flaky = a_new("flaky", "files", 3)?
+    assert push(flaky, 0, bytes("abc")) == "ok"
+    assert artery.media.Media.read(flaky)? == bytes("abc")
+
+    // A part is refused: nothing is noted, and the next try takes a new number.
+    let bad = a_new("badpart", "files", five() + 3)?
+    assert push(bad, 0, part(data, 0, five())) == "ok"
+    assert push(bad, five(), bytes("abc")) == "broke"
+    assert push(bad, five(), bytes("abc")) == "ok"
+    assert artery.media.Media.read(bad)?.len() == five() + 3
+
+    // The answer to the last request is lost: the object has the last word.
+    let lost_answer = a_new("lostcomplete", "files", 3)?
+    assert push(lost_answer, 0, bytes("abc")) == "ok"
+    assert artery.media.Media.read(lost_answer)? == bytes("abc")
+
+    // Putting together fails: no file, the upload stays, and can be given up.
+    let no = a_new("saysno", "files", 3)?
+    assert push(no, 0, bytes("abc")) == "broke"
+    assert artery.media.Media.find(no)?.is_none()
+    assert look(no) == "broke"
+    assert open_for(c, "private/saysno/")? == 1
+    artery.media.Resumable.cancel(1, no)?
+    assert open_for(c, "private/saysno/")? == 0
+    assert look(no) == "missing"
+    assert artery.media.MediaRecords.row(no)?.is_none()
+
+    // The bucket gave the upload up by itself.
+    let gone = a_new("gone", "files", 3)?
+    assert push(gone, 0, bytes("abc")) == "broke"
+    assert look(gone) == "ok"
+
+    // A picture is put together aside, cleaned, and only then where it is served from.
+    let jpeg = a_jpeg()
+    let photo = a_new("users", "avatar", jpeg.len())?
+    assert push(photo, 0, jpeg) == "ok"
+    let cleaned = artery.media.Media.read(photo)?
+    assert cleaned.len() == jpeg.len() && !std.text.from_utf8_lossy(cleaned.view_of()).contains("SECRET")
+    assert artery.media.Disk.head("private/incoming/$photo")?.is_none()
+
+    // Abandoned, and a multipart upload that lost its record.
+    let left = a_new("users", "files", five() + 3)?
+    assert push(left, 0, part(data, 0, five())) == "ok"
+    let _ = sql"UPDATE artery_uploads SET expires_ms = 1 WHERE id = $left".exec()?
+    let orphan = a_new("users", "files", five() + 3)?
+    assert push(orphan, 0, part(data, 0, five())) == "ok"
+    let _ = sql"DELETE FROM artery_uploads WHERE id = $orphan".exec()?
+    let swept = artery.media.Resumable.sweep_uploads(artery.media.UploadSweep {})?
+    assert swept.abandoned >= 1 && swept.failed == 0 && swept.unrecorded.contains(orphan)
+    assert open_for(c, "private/users/1/files/$left")? == 0 && open_for(c, "private/users/1/files/$orphan")? == 1
+    let _ = artery.media.Resumable.sweep_uploads(artery.media.UploadSweep { delete_unrecorded: true })?
+    assert open_for(c, "private/users/1/files/")? == 0
+}
+
+fn filled(count: u64, byte: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count { out.push_byte(byte) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn a_jpeg() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xff\xd8\xff\xfe\x00\x0e")
+    out.push_str("SECRET-PLACE")
+    out.push_bytes(b"\xff\xd9")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn on_bucket(c: Config) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup }
+    fails { sql.Error, artery.media.UploadError, artery.Failure, artery.media.DiskError, artery.media.RecordError }
+{
+    let tables = artery.media.sql.migrations(1, .Sqlite)
+    for more in artery.media.sql.upload_migrations(2, .Sqlite) { tables.push(more.clone()) }
+    let _ = sql.migrate(tables)?
+    provide { http.ClientFetch(c.client()), S3Disk(quick(c)) } {
+        provide { artery.diagnostics.Events.Silent, artery.media.sql.SqlRecords, artery.media.sql.SqlUploads } {
+            provide { S3Parts(quick(c)), artery.media.MediaLive(upload_settings()) } {
+                provide { artery.media.ResumableLive(upload_settings(), artery.media.UploadSettings {}) } { scenarios(c)? }
+            }
+        }
+    }
+}
+
+fn quick(c: Config) -> Config {
+    Config {
+        endpoint: c.endpoint.clone(), region_name: c.region_name.clone(), bucket: c.bucket.clone(), access_key: c.access_key.clone()
+        secret_key: c.secret_key.clone(), retries: 3, timeout_ms: 2_000
+    }
+}
+
+test "uploads in parts, on a bucket that fails in the middle" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARTERY_S3_FAKE") is .Some(endpoint) {
+            let c = Config.minio(endpoint, "bucket", Credentials { access_key: "a", secret_key: "b" })
+            provide { sql.sqlite.Memory, http.DnsLookup } { on_bucket(c)? }
+        } else {
+            assert std.sys.Env.var("ARTERY_S3_FAKE") is .None
+        }
+    }
+}

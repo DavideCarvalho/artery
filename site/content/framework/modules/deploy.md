@@ -24,6 +24,7 @@ systemd or Docker, as below.
 | `PORT` | 3333 unless set |
 | `DATABASE` | The SQLite file |
 | `DATABASE_URL` | For an app made with `--postgres` |
+| `REDIS_URL`, `REDIS_PREFIX` | For an app made with `--redis`: see below |
 | `TELESCOPE_PASSWORD` | 12 bytes or more, to reach `/telescope`. Without it the dashboard is closed |
 
 Set `PROXIES` to the number of proxies that are really there. Too many, and a visitor can write
@@ -125,6 +126,22 @@ shop.example {
 answering 502 at once. To have browsers refuse plain HTTP from then on, which cannot be taken
 back, add `.hsts(31536000)` to `policy()` in `settings.blood`.
 
+## With Redis
+
+An app made with `--redis` needs one Redis that every server and worker reaches. Keep it on a
+private network, with a password, and give all of them the same `REDIS_URL`
+(`redis://:password@10.0.0.5:6379`) and `REDIS_PREFIX`. Staging and production on one Redis need
+different prefixes. In `redis.conf`:
+
+```
+maxmemory-policy noeviction
+appendonly yes              # a restart keeps the last events
+```
+
+Start servers and Redis in any order. While Redis is away the app serves pages and requests, and
+live messages wait; what was published meanwhile is not sent later. Monitor Redis itself:
+`/health` does not ask it. More: [artery.broadcast.redis](../artery-broadcast-redis/README.md).
+
 ## Health
 
 `GET /health` answers `200 ok` when the database answers and `503 unavailable` when it does not,
@@ -199,4 +216,4 @@ clients must connect again.
 
 ## Module layout
 
-Package `artery-cli` (implementation in `app.blood`, `build.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `graphql.blood`, `graphql_template.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `pages_dev.blood`, `postgres.blood`, `refusal.blood`, `teams.blood`, `teams_template.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).
+Package `artery-cli` (implementation in `app.blood`, `build.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `graphql.blood`, `graphql_template.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `pages_dev.blood`, `postgres.blood`, `redis_app.blood`, `redis_template.blood`, `refusal.blood`, `teams.blood`, `teams_template.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).

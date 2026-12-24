@@ -1,0 +1,336 @@
+namespace artery.login
+
+// API tokens: what a phone app or a script sends instead of a session cookie. Each belongs to
+// one account, may do what its abilities say, and is shown once.
+
+/// How `Tokens.With` behaves.
+pub struct TokenConfig {
+    /// What each token starts with, so that a person, or a scanner of secrets, can tell what it
+    /// is: 1 to 20 of `a-z A-Z 0-9 _ -`. Changing it stops every token made before.
+    pub prefix: str = "art_"
+    /// The abilities this app gives. With none named, any well formed name is taken.
+    pub abilities: Vec<str> = []
+    /// The most tokens one account has at a time.
+    pub limit: u64 = 50
+    /// Whether a new password, a reset or a new e-mail address ends the account's tokens, as it
+    /// ends its sessions. GitHub and Laravel Sanctum list no new password among what ends a token:
+    /// set this to `false` to do as they do.
+    pub end_with_password: bool = true
+}
+
+/// A token as it is listed: everything but the secret.
+@derive(Eq, Show, std.Json)
+pub struct TokenInfo {
+    pub id: str
+    pub name: str
+    pub abilities: Vec<str>
+    /// The last four characters of the token, to tell which one it is.
+    pub ends_in: str
+    pub created_ms: u64
+    /// To the minute. `None` while it was never used.
+    pub used_ms: Option<u64>
+    /// `None` for one that does not expire.
+    pub expires_ms: Option<u64>
+}
+
+/// A token just made. `token` is the secret: it is here once and kept nowhere.
+@derive(std.Json)
+pub struct NewToken {
+    pub token: str
+    pub info: TokenInfo
+}
+
+/// Who a token speaks for, and what it may do.
+@derive(Eq, Show)
+pub struct TokenAccess {
+    pub user: User
+    pub id: str
+    pub abilities: Vec<str>
+}
+
+/// API tokens. Nothing here asks who is calling: `create`, `list` and `revoke` take a `user_id`
+/// that you have checked. The routes `AccessTokens` do that with the session and the password.
+pub service Tokens {
+    fn settings() -> TokenConfig
+    /// Make a token of the account `user_id`. It lasts `expires_in_sec` seconds, or until it is
+    /// revoked with `None`.
+    fn create(user_id: u64, name: str, abilities: Vec<str>, expires_in_sec: Option<u64>) -> NewToken fails { LoginError }
+    /// The tokens of an account that still work, newest first.
+    fn list(user_id: u64) -> Vec<TokenInfo> fails { LoginError }
+    /// False when the account has no token with that id.
+    fn revoke(user_id: u64, id: str) -> bool fails { LoginError }
+    fn revoke_all(user_id: u64) -> () fails { LoginError }
+    /// Who a token speaks for. `None` for one that is unknown, mistyped, expired, revoked, or of
+    /// an account that is gone. It also notes that the token was used.
+    fn verify(secret: str) -> Option<TokenAccess> fails { LoginError }
+    /// Drop the rows of tokens that can no longer be used. `create` does it now and then.
+    fn sweep() -> () fails { LoginError }
+}
+
+/// 32 random bytes in base64url, and the characters of the checksum after them.
+const SECRET_CHARS: u64 = 43
+const CHECK_CHARS: u64 = 8
+const MAX_TOKEN_SECONDS: u64 = 3_153_600_000
+
+/// `used_ms` is written when it is older than this, not on every request.
+const USED_EVERY_MS: u64 = 60_000
+
+fn word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+fn only_words(text: str, also: u8) -> bool {
+    for i in 0..text.len() {
+        if !word_byte(text.byte(i)) && text.byte(i) != also { return false }
+    }
+    true
+}
+
+fn good_prefix(prefix: str) -> bool { !prefix.is_empty() && prefix.len() <= 20 && only_words(prefix, '_') }
+
+/// An ability such as `notes:write`: 1 to 64 of letters, digits, `_ - : .`.
+fn good_ability(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !word_byte(c) && c != ':' && c != '.' { return false }
+    }
+    true
+}
+
+fn checksum(text: str) -> str { artery.authkit.hash_opaque_token(text)[0..CHECK_CHARS].clone() }
+
+/// Whether `secret` could be a token of this app. A mistyped or a foreign one is refused here,
+/// without asking the database.
+fn well_formed(prefix: str, secret: str) -> bool {
+    if !good_prefix(prefix) || secret.len() != prefix.len() + SECRET_CHARS + CHECK_CHARS { return false }
+    // All ASCII first: a cut inside another character would stop the program.
+    if !only_words(secret, '_') || !secret.starts_with(prefix) { return false }
+    let cut = secret.len() - CHECK_CHARS
+    checksum(secret[0..cut]) == secret[cut..secret.len()]
+}
+
+fn make_secret(prefix: str) -> str needs { std.sys.Random } fails { LoginError } {
+    let body = new_token(prefix)?
+    "$body${checksum(body)}"
+}
+
+/// The name of a token as it is kept.
+fn token_name(typed: str) -> str fails { LoginError } {
+    let name: str = typed.trim().clone()
+    let count: u64 = 0
+    for c: u32 in name.chars() {
+        // Control characters, and those that turn the text round or show as nothing.
+        if c < 32 || (c >= 127 && c <= 160) || (c >= 8203 && c <= 8207) || (c >= 8232 && c <= 8238) || (c >= 8288 && c <= 8297) || c == 65279 {
+            fail LoginError.Invalid { field: "name", message: "has a character that cannot be shown" }
+        }
+        count += 1
+    }
+    if count == 0 { fail LoginError.Invalid { field: "name", message: "is required" } }
+    if count > 100 { fail LoginError.Invalid { field: "name", message: "is too long" } }
+    name
+}
+
+/// The abilities asked for, each once, in order.
+fn token_abilities(config: TokenConfig, asked: Vec<str>) -> Vec<str> fails { LoginError } {
+    let bad = LoginError.Invalid { field: "abilities", message: "has one this app does not give" }
+    if asked.len() > 20 { fail bad }
+    let kept: Vec<str> = []
+    for one in asked {
+        if !good_ability(one) || (!config.abilities.is_empty() && !config.abilities.contains(one.clone())) { fail bad }
+        if !kept.contains(one.clone()) { kept.push(one.clone()) }
+    }
+    if kept.is_empty() { fail LoginError.Invalid { field: "abilities", message: "needs one or more" } }
+    kept.sort()
+    kept
+}
+
+fn words_of(joined: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in joined.split(" ") {
+        if !one.is_empty() { out.push(one.clone()) }
+    }
+    out
+}
+
+fn token_id(hash: str) -> str { if hash.len() < 32 { hash.clone() } else { hash[0..32].clone() } }
+
+fn info_of(row: AccessTokenRow) -> TokenInfo {
+    TokenInfo {
+        id: token_id(row.hash), name: row.name.clone(), abilities: words_of(row.abilities), ends_in: row.ends_in.clone()
+        created_ms: row.created_ms
+        used_ms: if row.used_ms == 0 { .None } else { .Some(row.used_ms) }
+        expires_ms: if row.expires_ms == 0 { .None } else { .Some(row.expires_ms) }
+    }
+}
+
+/// Whether a row still lets its holder in, for the account as it is now.
+fn usable(config: TokenConfig, user: UserRow, row: AccessTokenRow, now: u64) -> bool {
+    if row.user_id != user.id || !user.confirmed { return false }
+    if row.expires_ms != 0 && now >= row.expires_ms { return false }
+    !config.end_with_password || row.version == user.version
+}
+
+fn do_create(config: TokenConfig, user_id: u64, typed: str, asked: Vec<str>, expires_in: Option<u64>) -> NewToken
+    needs { TokenStore, LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    if !good_prefix(config.prefix) {
+        fail LoginError.Refused { message: "TokenConfig.prefix must be 1 to 20 letters, digits, _ or -" }
+    }
+    let name = token_name(typed)?
+    let abilities = token_abilities(config, asked)?
+    if expires_in is .Some(seconds) && (seconds == 0 || seconds > MAX_TOKEN_SECONDS) {
+        fail LoginError.Invalid { field: "expires", message: "is not a time from now that can be kept" }
+    }
+    let .Some(user) = LoginStore.user_by_id(user_id)? else { fail LoginError.Refused { message: "there is no such account" } }
+    if !user.confirmed { fail LoginError.Refused { message: "there is no such account" } }
+    tidy_tokens(config)
+    let now = now_ms()
+    let secret = make_secret(config.prefix)?
+    let hash = artery.authkit.hash_opaque_token(secret)
+    let ends_in: str = secret[secret.len() - 4..secret.len()].clone()
+    let joined: str = std.text.join(abilities, " ")
+    let expires: u64 = match expires_in {
+        .Some(seconds) => now + seconds * 1000
+        .None => 0
+    }
+    // Each token takes a number from 1 to `limit`, and the store gives a number to one of two
+    // that ask at once: however many requests there are, there is no room for one more.
+    // Whether it ended because the account is full, and not because the store kept saying no.
+    let full = for _ in 0..64 {
+        let taken: Set<u64> = Set.new()
+        let held: u64 = 0
+        for row in TokenStore.of_user(user.id)? {
+            if usable(config, user, row, now) {
+                held += 1
+                let _ = taken.insert(row.slot)
+            } else {
+                TokenStore.delete(user.id, row.hash)?
+            }
+        }
+        if held >= config.limit { break true }
+        let free: Vec<u64> = []
+        for slot in 1..=config.limit {
+            if !taken.contains(slot) { free.push(slot) }
+        }
+        if free.is_empty() { break true }
+        // Any of the free ones, so that requests made at once seldom ask for the same.
+        let drawn = random(2)?
+        let slot = free[(drawn[0].to_u64() * 256 + drawn[1].to_u64()) % free.len()]
+        let row = AccessTokenRow {
+            hash: hash.clone(), user_id: user.id, slot, name: name.clone(), abilities: joined.clone()
+            version: user.version, created_ms: now, used_ms: 0, expires_ms: expires, ends_in: ends_in.clone()
+        }
+        let info = info_of(row)
+        if TokenStore.add(row)? {
+            artery.diagnostics.emit("login", "token_created", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+            return NewToken { token: secret, info }
+        }
+        // Somebody else was writing at this moment. Wait a little, not all for the same time.
+        let pause = random(1)?
+        std.sys.Clock.sleep(std.time.millis(1 + (pause[0] % 16).to_i64()))
+    } else {
+        false
+    }
+    if !full { fail LoginError.Unavailable }
+    fail LoginError.Refused { message: "you have as many tokens as an account may: revoke one first" }
+}
+
+fn do_list(config: TokenConfig, user_id: u64) -> Vec<TokenInfo>
+    needs { TokenStore, LoginStore, std.sys.Clock } fails { StoreError }
+{
+    let out: Vec<TokenInfo> = []
+    let .Some(user) = LoginStore.user_by_id(user_id)? else { return out }
+    let now = now_ms()
+    for row in TokenStore.of_user(user.id)? {
+        if usable(config, user, row, now) { out.push(info_of(row)) }
+    }
+    out.sort_by { a, b => b.created_ms.cmp(a.created_ms) }
+    out
+}
+
+fn do_revoke(user_id: u64, id: str) -> bool
+    needs { TokenStore, std.sys.Clock, artery.diagnostics.Events } fails { StoreError }
+{
+    if id.len() != 32 { return false }
+    // Only among this account's: an id of another's is not found.
+    for row in TokenStore.of_user(user_id)? {
+        if token_id(row.hash) == id {
+            TokenStore.delete(user_id, row.hash)?
+            artery.diagnostics.emit("login", "token_revoked", .Some(now_ms())) { => [artery.diagnostics.uint("user_id", user_id)] }
+            return true
+        }
+    }
+    false
+}
+
+fn do_verify(config: TokenConfig, secret: str) -> Option<TokenAccess>
+    needs { TokenStore, LoginStore, std.sys.Clock, artery.diagnostics.Events } fails { StoreError }
+{
+    if !well_formed(config.prefix, secret) { return .None }
+    let hash = artery.authkit.hash_opaque_token(secret)
+    let .Some(row) = TokenStore.get(hash)? else { return .None }
+    let .Some(user) = LoginStore.user_by_id(row.user_id)? else { return .None }
+    let now = now_ms()
+    if !usable(config, user, row, now) { return .None }
+    if now >= row.used_ms + USED_EVERY_MS {
+        // Only a note: a database that cannot write it now does not turn the caller away.
+        let noted: Result<(), StoreError> = try TokenStore.touch(hash, now, now - USED_EVERY_MS)
+        if noted.is_err() { artery.diagnostics.emit("login", "token_note_failed", .Some(now)) { => [] } }
+    }
+    .Some(TokenAccess { user: User { id: user.id, email: user.email.clone() }, id: token_id(hash), abilities: words_of(row.abilities) })
+}
+
+/// Now and then, drop what can no longer be used.
+fn tidy_tokens(config: TokenConfig) -> () needs { TokenStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(1)
+    if drawn is .Some(byte) && byte[0] == 0 {
+        let now = now_ms()
+        let swept: Result<(), StoreError> = try TokenStore.sweep(now, config.end_with_password)
+        if swept.is_err() { artery.diagnostics.emit("login", "purge_failed", .Some(now)) { => [] } }
+    }
+}
+
+fn copy_token_config(c: TokenConfig) -> TokenConfig {
+    TokenConfig { prefix: c.prefix.clone(), abilities: c.abilities.clone(), limit: c.limit, end_with_password: c.end_with_password }
+}
+
+/// `Tokens` over a `TokenStore` and the accounts of a `LoginStore`.
+pub layer Tokens.With(config: TokenConfig): Tokens
+    needs { TokenStore, LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+{
+    fn settings() -> TokenConfig { copy_token_config(config) }
+
+    fn create(user_id: u64, name: str, abilities: Vec<str>, expires_in_sec: Option<u64>) -> NewToken fails { LoginError } {
+        try { do_create(config, user_id, name, abilities, expires_in_sec)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn list(user_id: u64) -> Vec<TokenInfo> fails { LoginError } {
+        try { do_list(config, user_id)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+
+    fn revoke(user_id: u64, id: str) -> bool fails { LoginError } {
+        try { do_revoke(user_id, id)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+
+    fn revoke_all(user_id: u64) -> () fails { LoginError } {
+        try {
+            TokenStore.delete_all(user_id)?
+            artery.diagnostics.emit("login", "tokens_revoked", .Some(now_ms())) { => [artery.diagnostics.uint("user_id", user_id)] }
+        } catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+
+    fn verify(secret: str) -> Option<TokenAccess> fails { LoginError } {
+        try { do_verify(config, secret)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+
+    fn sweep() -> () fails { LoginError } {
+        try { TokenStore.sweep(now_ms(), config.end_with_password)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+}

@@ -1,9 +1,9 @@
 const $ = (selector) => document.querySelector(selector);
 const say = (text) => { $("[role=status]").textContent = text; };
 
-async function send(path, body) {
+async function send(path, body, method = "POST") {
   const answer = await fetch(path, {
-    method: "POST",
+    method,
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -26,6 +26,38 @@ function item(list, text, button, act) {
     li.append(b);
   }
   list.append(li);
+}
+
+const day = (ms) => new Date(ms).toLocaleDateString(document.documentElement.lang);
+
+async function loadTokens() {
+  const answer = await fetch("/auth/tokens");
+  $("#api").hidden = !answer.ok;
+  if (!answer.ok) return;
+  const { tokens, abilities } = await answer.json();
+  $("#tokens").replaceChildren();
+  for (const token of tokens) {
+    const text = [
+      `${token.name} …${token.ends_in}`,
+      token.abilities.join(", "),
+      t("js.token_made", { day: day(token.created_ms) }),
+      token.used_ms ? t("js.token_used", { day: day(token.used_ms) }) : t("js.token_unused"),
+      token.expires_ms ? t("js.token_expires", { day: day(token.expires_ms) }) : t("js.token_forever"),
+    ].join(" · ");
+    item($("#tokens"), text, t("js.revoke"), async () => {
+      if (await send(`/auth/tokens/${token.id}`, {}, "DELETE")) loadTokens();
+    });
+  }
+  $("#revoke-all").hidden = !tokens.length;
+  // Once: a box already ticked stays ticked.
+  if ($("#abilities").children.length) return;
+  for (const ability of abilities) {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    Object.assign(box, { type: "checkbox", name: "abilities", value: ability });
+    label.append(box, " ", ability);
+    $("#abilities").append(label);
+  }
 }
 
 function showCodes(said) {
@@ -79,6 +111,7 @@ async function load() {
       if (await send("/auth/sessions/end", { id: s.id })) load();
     });
   }
+  await loadTokens();
 }
 
 on("#setup", async (form) => {
@@ -101,6 +134,21 @@ on("#manage", async (form, button) => {
   if (said.codes) showCodes(said);
   form.reset();
   load();
+});
+on("#token", async (form) => {
+  const { name, days, password } = fields(form);
+  const body = { name, password, abilities: new FormData(form).getAll("abilities") };
+  if (days) body.expires_in_days = Number(days);
+  const made = await send("/auth/tokens", body);
+  if (!made) return;
+  $("#made").hidden = false;
+  $("#made pre").textContent = made.token;
+  form.reset();
+  loadTokens();
+});
+$("#revoke-all").addEventListener("click", async () => {
+  $("#made").hidden = true;
+  if (await send("/auth/tokens", {}, "DELETE")) loadTokens();
 });
 on("#email", (form) => send("/auth/email", fields(form)));
 on("#delete", async (form) => {

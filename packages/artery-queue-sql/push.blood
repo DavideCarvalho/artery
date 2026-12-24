@@ -102,20 +102,103 @@ fn fire(every: artery.queue.Every) -> Option<u64>
         let _ = sql"UPDATE artery_periods SET every_ms = $period, next_at = CASE WHEN next_at > $next THEN $next ELSE next_at END WHERE name = $key AND every_ms <> $period".exec()?
         let mine = claim_period(key, period, next, now)?
         if mine == 1 {
-            let job = every.job
-            // One waiting at a time: a period that finds the last job still there is skipped.
-            push_new(artery.queue.NewJob {
-                name: job.name.clone()
-                payload: job.payload.clone()
-                queue: job.queue.clone()
-                priority: job.priority
-                unique: "every:${every.key}"
-                delay_ms: 0
-                at_ms: .None
-                tries: job.tries
-            })?
+            push_periodic(every)?
         } else {
             .None
         }
     }
+}
+
+@derive(Copy, sql.Row)
+struct PeriodRow {
+    every_ms: i64
+    next_at: i64
+}
+
+/// What one look at a `cron` did, and when it should be looked at again.
+@derive(Copy)
+struct Ticked {
+    pushed: Option<u64> = .None
+    next_at: i64
+    /// The far-off time this look replaced, or the one already replaced before.
+    healed: i64
+}
+
+const DAY_MS: i64 = 86_400_000
+
+/// Push the job of a `cron` when its time has come. `artery_periods` holds, under its key,
+/// the next time and `Every.stamp`, so that a changed expression or zone is noted anew. A
+/// new or changed one only notes the next time: nothing is pushed. `now` is the clock of
+/// this process; the next time only moves forward, so two clocks a few seconds apart push
+/// once.
+///
+/// A time noted more than a day past what comes next was written by a badly wrong clock, and
+/// is noted again, each such value once (`healed` is the last one this worker replaced).
+/// Done every time, this worker and a machine that still has that clock would push by turns,
+/// without end.
+fn tick(every: artery.queue.Every, now: i64, healed: i64) -> Ticked
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let .Some(next) = every.next_ms(now) else { return Ticked { next_at: std.i64.MAX, healed } }
+    let key = every.key
+    let stamp = every.stamp()
+    let rows = sql"SELECT every_ms, next_at FROM artery_periods WHERE name = $key".query_as<PeriodRow>()?
+    if rows.is_empty() {
+        note_first(key, stamp, next)?
+        return Ticked { next_at: next, healed }
+    }
+    let row = rows[0]
+    if row.every_ms != stamp {
+        let _ = sql"UPDATE artery_periods SET every_ms = $stamp, next_at = $next WHERE name = $key AND every_ms <> $stamp".exec()?
+        return Ticked { next_at: next, healed }
+    }
+    let noted = row.next_at
+    if noted > now {
+        if noted != healed && every.next_ms(now + DAY_MS) is .Some(latest) && noted > latest {
+            let _ = sql"UPDATE artery_periods SET next_at = $next WHERE name = $key AND next_at = $noted".exec()?
+            return Ticked { next_at: next, healed: noted }
+        }
+        return Ticked { next_at: noted, healed }
+    }
+    let pushed: Option<u64> = artery.orm.again_when_busy({ => try take_time(every, stamp, now, next) })?
+    Ticked { pushed, next_at: next, healed }
+}
+
+fn take_time(every: artery.queue.Every, stamp: i64, now: i64, next: i64) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let key = every.key
+    provide { artery.orm.Atomic() } {
+        // Moved on and pushed together: a crash loses neither, and one process gets it.
+        let mine = sql"UPDATE artery_periods SET next_at = $next WHERE name = $key AND every_ms = $stamp AND next_at <= $now".exec()?
+        if mine == 1 { push_periodic(every)? } else { .None }
+    }
+}
+
+/// The first sight of a `cron`: another process may note it at the same moment.
+fn note_first(key: str, stamp: i64, next: i64) -> () needs { sql.Db } fails { sql.Error } {
+    if !(sql.Db.dialect() is .Mysql) {
+        let _ = sql"INSERT INTO artery_periods (name, every_ms, next_at) VALUES ($key, $stamp, $next) ON CONFLICT (name) DO NOTHING".exec()?
+        return
+    }
+    let ran: Result<i64, sql.Error> = try sql"INSERT INTO artery_periods (name, every_ms, next_at) VALUES ($key, $stamp, $next)".exec()
+    match ran {
+        .Ok(_) => {}
+        .Err(.UniqueViolation) => {}
+        .Err(problem) => fail problem
+    }
+}
+
+/// One waiting at a time: a time that finds the last job still there is skipped.
+fn push_periodic(every: artery.queue.Every) -> Option<u64>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    let job = every.job
+    push_new(artery.queue.NewJob {
+        name: job.name.clone()
+        payload: job.payload.clone()
+        queue: job.queue.clone()
+        priority: job.priority
+        unique: "every:${every.key}"
+        delay_ms: 0
+        at_ms: .None
+        tries: job.tries
+    })?
 }

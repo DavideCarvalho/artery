@@ -54,6 +54,18 @@ fn send_welcome(job: Welcome) -> () needs { sql.Db, http.Client } fails { artery
 
 The error text is stored with the job. Keep secrets out of it.
 
+## At times
+
+`every` pushes a job once each period, and `cron` at the times of a cron expression in a time
+zone. Both go in the workers' settings, and both are run by
+[`artery.queue.sql`](../artery-queue-sql/README.md#periodic-jobs); the `Memory` store runs
+neither.
+
+```blood
+artery.queue.every(3_600_000, Cleanup { days: 30 })
+artery.queue.cron("0 8 * * mon-fri", "America/Sao_Paulo", SendDigest {})
+```
+
 ## In tests
 
 `Memory` keeps jobs in the process. `run_all` runs everything now, whatever its delay, a failing
@@ -88,6 +100,8 @@ Code that pushes with `artery.queue.sql.push` is tested against SQLite in memory
 | `Outcome` | `Unhandled`, `Done`, `Error { message }`, `Unreadable { message }` |
 | `Failed`, `check(result)` | A handler's failure with a message |
 | `every(period_ms, job)`, `every_with(period_ms, job, options)`, `Every.named(key)` | A periodic job, for the workers' settings |
+| `cron(expression, zone, job)`, `cron_with(expression, zone, job, options)` | A job at the times of [`artery.cron`](../artery-cron/README.md) |
+| `Every.next_ms(after_ms)`, `Every.stamp()`, `refusal(every)` | For a store: the next time, what tells a change, and why workers cannot start |
 | `Board`, `BoardJob`, `BoardAction` (`Count`, `List`, `Retry`, `Delete`), `BOARD_LIMIT` | What a dashboard asks of a store and is told; never a job's data |
 | `Memory.new()`, `push`, `push_with`, `run_all(handle)`, `waiting()`, `failed()` | The store for tests; `run_all` answers `Ran { done, failed }` |
 | `NewJob.of(job, options)`, `NewJob.run_at(now_ms)` | A job ready to be stored, for a store of your own |

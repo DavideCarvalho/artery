@@ -1,0 +1,327 @@
+namespace artery.orm
+
+// `full_text` and `matching`. The same round runs on PostgreSQL with `PG_URL`, and on MySQL
+// and MariaDB through `tools/orm-on-mysql.py`.
+
+@derive(sql.Table, sql.Params, Eq, Show)
+@sql.Table(name: "notes")
+struct Note {
+    id: i64 = 0
+    title: str
+    body: str = ""
+    stars: i64 = 0
+    created_at: i64 = 0
+    deleted_at: Option<i64> = .None
+}
+
+impl Model for Note {
+    fn created_at_column() -> str { "created_at" }
+    fn deleted_at_column() -> str { "deleted_at" }
+}
+
+priv fn note_table(version: i64) -> Migration {
+    new_table(version, "notes") { mut t =>
+        t.id()
+        t.text("title")
+        t.text("body", default: .Some(""))
+        t.integer("stars", default: .Some(0))
+        t.created_at()
+        t.soft_deletes()
+    }
+}
+
+priv fn note_index(version: i64, language: str = "") -> Migration {
+    change_table(version, "notes") { mut t => t.full_text(["title", "body"], language: language.clone()) }
+}
+
+priv fn add_note(title: str, body: str = "") -> i64
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    create(Note { title: title.clone(), body: body.clone() })?.id
+}
+
+/// The titles of what `typed` finds, best first.
+priv fn hits(typed: str) -> str needs { sql.Db } fails { sql.Error } {
+    titles(query<Note>().matching(typed))?
+}
+
+priv fn titles(q: Select<Note>) -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for note in q.all()? { out.push(note.title.clone()) }
+    std.text.join(out, ",")
+}
+
+priv fn repeated(piece: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(piece) }
+    out
+}
+
+priv fn migrated(list: [Migration]) needs { sql.Db } fails { sql.Error } {
+    try { let _ = migrate(list)? } catch {
+        MigrationRefused { message } => {
+            let _ = dbg(message.clone())
+            fail sql.Error.Usage
+        }
+        _ => ?
+    }
+}
+
+priv fn words_and_order() needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    migrated([note_table(1)])?
+    // Rows that are there before the index, and rows made after it.
+    let _ = add_note("Ação rápida", "o cão correu pela casa")?
+    let _ = add_note("casa", "nada")?
+    migrated([note_table(1), note_index(2)])?
+    let _ = add_note("The running dog", "a dog of the house, de novo")?
+    let _ = add_note("other", "Ação no corpo, running")?
+
+    assert check_model<Note>()? == ""
+    assert hits("acao")? == "Ação rápida,other"
+    assert hits("AÇÃO")? == "Ação rápida,other"
+    assert hits("cao")? == "Ação rápida"
+    // Every word, in any column.
+    assert hits("acao casa")? == "Ação rápida"
+    assert hits("acao elefante")? == ""
+    // The last word is also a beginning, the others are whole.
+    assert hits("run")? == "The running dog,other"
+    assert hits("dog runn")? == "The running dog"
+    assert hits("runn dog")? == ""
+    assert hits("acao ")? == "Ação rápida,other"
+    // Words the databases would rather ignore: short ones and common ones.
+    assert hits("o")? == "other,The running dog,Ação rápida"
+    assert hits("de novo")? == "The running dog"
+    assert hits("the")? == "The running dog"
+    assert hits("of the house")? == "The running dog"
+    assert hits("a")?.contains("The running dog")
+    // The first column counts more, and then the newest comes first.
+    assert hits("casa")? == "casa,Ação rápida"
+    assert hits("dog")? == "The running dog"
+    assert hits("")? == hits("   ")?
+    assert query<Note>().matching("  ").count()? == 4
+}
+
+priv fn hostile() needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    let _ = add_note("and or not near", "c++ x_y z%w it's 3.14 ana@x.dev path\\to")?
+    for typed in ["\"", "'", "-", "*", "(", ")", "^", ":", "+", "%", "_", "\\", "@", "~", "<", ">", "!!!", "--", "🎉", "💥💥", "\u{2026}"] {
+        assert hits(typed)? == ""
+    }
+    for typed in [
+        "AND", "OR", "NOT", "NEAR", "and or", "NEAR(and or)", "\"and", "and\"", "-near", "not*", "near:and", "{and} AND (or)",
+        "c++ near", "x_y", "z%w", "it's", "3.14", "ana@x.dev", "path\\to", "'; DROP TABLE notes; --", "+near -zzz",
+    ] {
+        let found: str = hits(typed)?
+        if typed == "'; DROP TABLE notes; --" || typed == "+near -zzz" {
+            // Each of them is a word, and the row does not have them all.
+            assert found == ""
+        } else {
+            if found != "and or not near" { let _ = dbg("$typed: $found") }
+            assert found == "and or not near"
+        }
+    }
+    let nul = "a\u{0}nd"
+    assert hits(nul)? == ""
+    assert hits("near\u{0}not")? == "and or not near"
+    assert hits("near 🎉")? == "and or not near"
+    // Ten thousand characters: one word, one word many times, and many words.
+    assert hits(repeated("a", 10_000))? == ""
+    assert hits(repeated("near ", 2_000))? == "and or not near"
+    let many = ""
+    for n in 0..1700 { many.push("w$n ") }
+    assert hits(many)? == ""
+    let both: str = "near $many"
+    assert hits(both)? == ""
+    assert hits(repeated("\"*-( ", 2_000))? == ""
+    // Every character there is up to the punctuation of Japanese, and the odd ones after,
+    // next to a word and inside one: none may make a query that fails.
+    for (from, to) in [(1u32, 0x3100u32), (0xFB00u32, 0x10000u32), (0x1F000u32, 0x1F400u32), (0xE0000u32, 0xE0080u32)] {
+        let apart = ""
+        let glued = "near"
+        let count: u64 = 0
+        for code in from..to {
+            if std.text.Char.check(code) is .Some(one) {
+                apart.push("x ")
+                std.text.push_char(mut apart, one)
+                apart.push(" ")
+                std.text.push_char(mut glued, one)
+                count += 1
+            }
+            if count == 120 || code + 1 == to {
+                let _ = hits(apart)?
+                let _ = hits(glued)?
+                apart = ""
+                glued = "near"
+                count = 0
+            }
+        }
+    }
+    assert query<Note>().count()? == 5
+}
+
+priv fn with_the_rest() needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    let q = query<Note>().matching("acao")
+    assert q.clone().count()? == 2
+    assert q.clone().exists()?
+    assert q.clone().first()?.is_some()
+    assert q.clone().limit(1).count()? == 2
+    assert titles(q.clone().limit(1).offset(1))? == "other"
+    assert titles(q.clone().where(sql.eq(sql.ident("title"), "other")))? == "other"
+    let names: Vec<str> = q.clone().pluck("title")?
+    assert std.text.join(names, ",") == "Ação rápida,other"
+    let stars: Option<i64> = q.clone().sum("stars")?
+    assert stars == .Some(0)
+    let biggest: Option<i64> = q.clone().max("id")?
+    assert biggest == .Some(4)
+    // An order written first weighs more than relevance.
+    assert titles(query<Note>().order_by(sql.desc(sql.ident("id"))).matching("acao"))? == "other,Ação rápida"
+    let first = q.clone().newest_page(1u64, 1) ?? Page { rows: [], total: 0, per_page: 1, page: 1, last_page: 1, first_item: .None, last_item: .None, has_more: false, has_previous: false }
+    assert first.total == 2 && first.rows[0].title == "Ação rápida"
+    let second = q.clone().paginate(2, 1)?
+    assert second.total == 2 && second.rows[0].title == "other"
+
+    // Writes: one row, many rows, soft delete and SQL of somebody else.
+    let seen: Vec<str> = []
+    q.clone().for_each_chunk(1) { rows =>
+        for note in rows { seen.push(note.title.clone()) }
+    }?
+    assert std.text.join(seen, ",") == "Ação rápida,other"
+    let one: Note = find(4i64)?
+    let _ = save(Note { title: "changed", body: "zebra", ..one })?
+    assert hits("acao")? == "Ação rápida"
+    assert hits("zebra")? == "changed"
+    let changed = query<Note>().matching("zebra").update_all([sql"stars = 7"])?
+    assert changed == 1
+    delete(find<Note, i64>(4)?)?
+    assert hits("zebra")? == ""
+    assert titles(query<Note>().matching("zebra").with_trashed())? == "changed"
+    assert query<Note>().matching("zebra").only_trashed().count()? == 1
+    force_delete(query<Note>().with_trashed().matching("zebra").first_or_fail()?)?
+    assert query<Note>().with_trashed().matching("zebra").count()? == 0
+    let _ = sql.exec("INSERT INTO notes (title, body, stars, created_at) VALUES ('by hand', 'quokka', 0, 0)", [])?
+    assert hits("quok")? == "by hand"
+    assert query<Note>().matching("quokka").delete_all()? == 1
+    assert hits("quokka")? == ""
+    let _ = sql.exec("UPDATE notes SET body = 'wombat' WHERE title = 'casa'", [])?
+    assert hits("wombat")? == "casa"
+    let _ = sql.exec("DELETE FROM notes WHERE title = 'casa'", [])?
+    assert hits("wombat")? == ""
+}
+
+priv fn there_and_back() needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected, MigrationRefused } {
+    let list = [note_table(1), note_index(2)]
+    assert rollback(list, 1)? == ["2 alter_notes"]
+    let gone = try hits("acao")
+    assert gone.is_err()
+    assert query<Note>().count()? > 0
+    // Columns go and come once nothing indexes them.
+    assert migrate(list)? == ["2 alter_notes"]
+    assert hits("acao")? == "Ação rápida"
+
+    let swapped = change_table(3, "notes") { mut t =>
+        t.drop_full_text(["title", "body"])
+        t.full_text(["body"], language: "english")
+    }
+    let longer = [note_table(1), note_index(2), swapped]
+    let _ = migrate(longer)?
+    assert hits("house")? == "The running dog"
+    assert hits("dog")? == "The running dog"
+    assert hits("rapida")? == ""
+    assert rollback(longer, 1)?.len() == 1
+    assert hits("rapida")? == "Ação rápida"
+
+    // A new table with its index, rolled back and made again, and `fresh`.
+    let logs = new_table(4, "logs") { mut t =>
+        t.id()
+        t.text("line")
+        t.full_text(["line"])
+    }
+    let all = [note_table(1), note_index(2), logs]
+    let _ = migrate(all)?
+    assert rollback(all, 1)? == ["4 create_logs"]
+    assert migrate(all)? == ["4 create_logs"]
+    let _ = fresh(all, false)?
+    assert query<Note>().count()? == 0
+    let _ = add_note("after fresh", "ação")?
+    assert hits("acao")? == "after fresh"
+    let _ = fresh(all, false)?
+    assert hits("acao")? == ""
+    for step in status(all)? { assert step.state is .Applied }
+    assert rollback(all, 3)?.len() == 3
+    assert migrate(all)?.len() == 3
+}
+
+/// Stems: `english` on SQLite and PostgreSQL, `portuguese` on PostgreSQL.
+priv fn stemmed() needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected } {
+    let _ = fresh([note_table(1), note_index(2, "english")], false) ?? []
+    let _ = add_note("running shoes", "ação")?
+    let stems = !(sql.Db.dialect() is .Mysql)
+    assert hits("run shoe ")? == (if stems { "running shoes" } else { "" })
+    assert hits("running")? == "running shoes"
+    assert hits("acao")? == "running shoes"
+    assert hits("ação run")? == "running shoes"
+    let _ = fresh([note_table(1), note_index(2, "portuguese")], false) ?? []
+    let _ = add_note("as corridas", "ações e reações de um cão")?
+    let speaks = sql.Db.dialect() is .Postgres
+    assert hits("corrida")? == "as corridas"
+    // `corrida` before another word is whole: only a stemmer finds `corridas` with it.
+    assert hits("corrida cao")? == (if speaks { "as corridas" } else { "" })
+    assert hits("acoes cao")? == "as corridas"
+    assert hits("corrida um")? == (if speaks { "as corridas" } else { "" })
+}
+
+priv fn full_text_round() needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, Rejected, MigrationRefused } {
+    words_and_order()?
+    hostile()?
+    with_the_rest()?
+    there_and_back()?
+    stemmed()?
+}
+
+test "full text: words, hostile input, writes, rollback and fresh" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        full_text_round()?
+    }
+}
+
+test "a migration that names no column, a column twice or an unknown language is refused" {
+    let bad: Vec<Migration> = [
+        new_table(1, "a") { mut t =>
+            t.id()
+            t.full_text([])
+        },
+        change_table(1, "a") { mut t => t.full_text(["x", "x"]) },
+        change_table(1, "a") { mut t => t.full_text(["x"], language: "klingon") },
+        change_table(1, "a") { mut t => t.full_text(["x\"y"]) },
+    ]
+    for i in 0..bad.len() {
+        let refused = try to_sql(bad.slice(i, i + 1), .Sqlite)
+        assert refused.is_err()
+    }
+}
+
+test "a search inside preload_where fails rather than answer every row" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        create_tables()?
+        let narrowed: Select<User> = query<User>().matching("ana")
+        let found = try query<User>().where(sql"${sql.ident("id")} IN ${selection_text(narrowed)}").count()
+        assert found.is_err()
+    }
+}
+
+priv fn selection_text(narrowed: Select<User>) -> sql.Query {
+    let clause = select_where(narrowed)
+    sql"(SELECT id FROM users $clause)"
+}
+
+test "an excerpt marks the words and escapes the rest" {
+    assert excerpt("A ação <b>rápida</b> & forte", "acao rap") == "A <mark>ação</mark> &lt;b&gt;<mark>rápida</mark>&lt;/b&gt; &amp; forte"
+    assert excerpt("nothing here", "zzz") == "nothing here"
+    assert excerpt("", "a") == ""
+    assert excerpt("x", "\"<script>") == "x"
+    assert excerpt("<script>alert(1)</script>", "script") == "&lt;<mark>script</mark>&gt;alert(1)&lt;/<mark>script</mark>&gt;"
+    assert excerpt("ÁGUA e água", "AGUA ") == "<mark>ÁGUA</mark> e <mark>água</mark>"
+    let long: str = "${repeated("palavra ", 60)}tesouro ${repeated("fim ", 60)}"
+    let cut: str = excerpt(long, "tesouro", length: 40)
+    assert cut.starts_with("…") && cut.ends_with("…") && cut.contains("<mark>tesouro</mark>")
+    assert cut.len() < 80
+    assert excerpt(long, "zzz", length: 20) == "palavra palavra …"
+}

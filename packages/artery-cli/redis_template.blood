@@ -1,0 +1,874 @@
+namespace artery.cli
+
+// Written by tools/sync-starter.py from examples/starter and tools/starter-redis.
+// Do not edit: change those.
+
+/// One change `new --redis` makes to a file of the app. An empty `old` adds at its end.
+struct TemplateEdit {
+    path: str
+    old: str
+    new: str
+}
+
+/// The files `new --redis` adds or replaces on sqlite.
+fn redis_sqlite() -> Vec<TemplateFile> {
+    [
+        TemplateFile {
+            path: "package.blood"
+            text: r#"Package {
+    name: "starter"
+    entry: "starter.main"
+    deps: [
+        Dep { name: "artery" }
+        Dep { name: "artery.app" }
+        Dep { name: "artery.broadcast" }
+        Dep { name: "artery.broadcast.redis", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.context" }
+        Dep { name: "artery.diagnostics" }
+        Dep { name: "artery.http" }
+        Dep { name: "artery.i18n", caps: [.Fs, .Stdio] }
+        Dep { name: "artery.login", caps: [.Clock, .Random] }
+        Dep { name: "artery.login.oauth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.login.sql", caps: [.Clock, .Random] }
+        Dep { name: "artery.mail" }
+        Dep { name: "artery.mail.preview", caps: [.Clock, .Fs] }
+        Dep { name: "artery.mail.terminal", caps: [.Stdio] }
+        Dep { name: "artery.openapi" }
+        Dep { name: "artery.orm", caps: [.Clock] }
+        Dep { name: "artery.queue" }
+        Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "artery.redis", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.ui", caps: [.Clock] }
+        Dep { name: "artery.web", caps: [.Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    // Only the tests use these.
+    test_deps: [
+        Dep { name: "artery.testing" }
+    ]
+    grants: [
+        Grant { via: ["artery.broadcast.redis", "redis"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["artery.login", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.login", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.login.oauth", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+"#
+        },
+        TemplateFile {
+            path: "compose.yaml"
+            text: r#"# Redis for development, on this machine only. `docker compose up -d`, then `artery dev`.
+# It has no password and this is not for a server.
+services:
+  redis:
+    image: redis:8
+    ports:
+      - "127.0.0.1:6379:6379"
+"#
+        },
+        TemplateFile {
+            path: "listen.blood"
+            text: r#"namespace starter
+
+// How the server is run. What the app publishes goes through Redis, to the pages of every
+// server. `artery make:notification` and `artery make:graphql` write another version of this
+// file, which also keeps the connections of open pages.
+
+/// The server alone, until Ctrl+C or SIGTERM.
+fn listen(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    let made: Option<artery.broadcast.redis.Bus> = redis_bus(config)
+    let .Some(bus) = move made else {
+        failed.store(true, .Release)
+        return
+    }
+    listen_over(bus, app, hashing, config, failed)
+    bus.close()
+}
+
+fn listen_over(bus: artery.broadcast.redis.Bus, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    provide { artery.broadcast.redis.Broadcast.Redis(bus) } {
+        try {
+            artery.server.serve_many(config.port, artery.server.Options { public: config.public }, artery.server.Crew {}, { _ => greet(config) }, { seat => work(seat, app, hashing, config) })?
+        } catch {
+            artery.server.CrewError.Threads { limit, .. } => no_server("this machine runs $limit threads at most", failed)
+            artery.server.CrewError.Deserted => failed.store(true, .Release)
+            std.sys.IoError { kind, .. } => no_server(cannot_listen(config.port, kind), failed)
+        }
+    }
+}
+
+/// Until Ctrl+C or SIGTERM: the server and the jobs stop together.
+fn listen_and_work(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.queue.sql.run_beside(worker_settings(config), { seat => work_jobs(seat, app, config) }, { over => listen_until(app, hashing, config, failed, over) })?
+}
+
+/// The server beside the workers, which watch the signals and say when with `over`.
+fn listen_until(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let made: Option<artery.broadcast.redis.Bus> = redis_bus(config)
+    let .Some(bus) = move made else {
+        failed.store(true, .Release)
+        return
+    }
+    listen_until_over(bus, app, hashing, config, failed, over)
+    bus.close()
+}
+
+fn listen_until_over(bus: artery.broadcast.redis.Bus, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    provide { artery.broadcast.redis.Broadcast.Redis(bus) } {
+        try {
+            artery.server.serve_many_until(config.port, artery.server.Options { public: config.public }, artery.server.Crew {}, { _ => greet(config) }, { seat => work(seat, app, hashing, config) }, { => over.load(.Acquire) })?
+        } catch {
+            artery.server.CrewError.Threads { limit, .. } => no_server("this machine runs $limit threads at most", failed)
+            artery.server.CrewError.Deserted => failed.store(true, .Release)
+            std.sys.IoError { kind, .. } => no_server(cannot_listen(config.port, kind), failed)
+        }
+    }
+}
+"#
+        },
+        TemplateFile {
+            path: "redis.blood"
+            text: r#"namespace starter
+
+// Written by `artery new --redis`: how the servers and the workers of this app reach the Redis
+// they share. What goes through it is live messages: see "Redis" in README.md.
+
+/// REDIS_URL, checked. Nothing is connected until something is sent or read.
+fn redis_settings(config: Settings) -> Option<artery.redis.Settings> {
+    let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new(config.redis, config.redis_prefix, artery.redis.Options {})
+    match move made {
+        .Ok(settings) => .Some(settings)
+        .Err(_) => .None
+    }
+}
+
+/// False, with the reason printed, for an address that cannot be used. The address is not
+/// printed: it may hold a password.
+fn redis_fits(config: Settings) -> bool needs { std.sys.Stdio } {
+    if redis_settings(config).is_some() { return true }
+    std.sys.Stdio.eprintln("REDIS_URL is not a redis:// or rediss:// address")
+    false
+}
+
+/// What one server, or one thread of the workers, publishes and reads with. `close` it when
+/// done. None only for an address `redis_fits` refuses.
+fn redis_bus(config: Settings) -> Option<artery.broadcast.redis.Bus> {
+    let .Some(settings) = redis_settings(config) else { return .None }
+    .Some(artery.broadcast.redis.Bus.new(settings, artery.broadcast.Config {}, artery.broadcast.redis.Options {}))
+}
+
+/// The thread of a server that reads Redis, until the server stops. While Redis is away the
+/// pages stay open and hear nothing; the terminal says when, and when it is back.
+fn follow_redis(seat: artery.server.Seat, bus: artery.broadcast.redis.Bus)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let looks = std.sync.Atomic.new<u64>(0)
+    let away = std.sync.Atomic.new(false)
+    artery.broadcast.redis.follow(bus, { =>
+        // Not in the first second, while the first connection is being made.
+        if looks.fetch_add(1, .Relaxed) >= 5 {
+            if !bus.reading() && !away.load(.Relaxed) {
+                away.store(true, .Relaxed)
+                std.sys.Stdio.eprintln("redis      cannot be reached: live messages wait for it")
+            } else if bus.reading() && away.load(.Relaxed) {
+                away.store(false, .Relaxed)
+                std.sys.Stdio.eprintln("redis      back")
+            }
+        }
+        seat.closing()
+    }, { => seat.wake() })
+}
+
+/// `serve_jobs`, with what a job publishes going through Redis to the pages of every server.
+/// `database.blood` calls it.
+fn serve_jobs_shared(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let made: Option<artery.broadcast.redis.Bus> = redis_bus(config)
+    let .Some(bus) = move made else { return }
+    serve_jobs_over(bus, seat, app, config)
+    bus.close()
+}
+
+/// A function of its own, since a layer takes the bus from a parameter.
+fn serve_jobs_over(bus: artery.broadcast.redis.Bus, seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // `Events` for a job that publishes; `serve_jobs` may provide another.
+    provide { artery.diagnostics.Events.Silent, artery.broadcast.redis.Broadcast.Redis(bus) } { serve_jobs(seat, app, config) }
+}
+"#
+        },
+    ]
+}
+
+/// What it changes in the others on sqlite.
+fn redis_edits_sqlite() -> Vec<TemplateEdit> {
+    [
+        TemplateEdit { path: "settings.blood", old: r#"    dev: Option<str> = .None
+"#, new: r#"    dev: Option<str> = .None
+    /// REDIS_URL: what the servers and workers share. See redis.blood.
+    redis: str = "redis://127.0.0.1:6379"
+    /// REDIS_PREFIX: put before every key.
+    redis_prefix: str = "starter:"
+"# },
+        TemplateEdit { path: "settings.blood", old: r#"        dev: std.sys.Env.var("ARTERY_DEV")
+"#, new: r#"        dev: std.sys.Env.var("ARTERY_DEV")
+        redis: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379"
+        redis_prefix: std.sys.Env.var("REDIS_PREFIX") ?? "starter:"
+"# },
+        TemplateEdit { path: "main.blood", old: r#"        if !key_fits(config) { return 1 }
+"#, new: r#"        if !key_fits(config) { return 1 }
+        if !redis_fits(config) { return 1 }
+"# },
+        TemplateEdit { path: "database.blood", old: r#"{ serve_jobs(seat, app, config) }"#, new: r#"{ serve_jobs_shared(seat, app, config) }"# },
+        TemplateEdit { path: ".env.example", old: r#"# TELESCOPE_PASSWORD="#, new: r#"# REDIS_URL=redis://127.0.0.1:6379
+# Keys start with it: one for each app and environment on a Redis.
+# REDIS_PREFIX="starter:"
+# TELESCOPE_PASSWORD="# },
+        TemplateEdit { path: "Dockerfile", old: r#"-v starter-data:/data starter
+"#, new: r#"-v starter-data:/data starter
+# and -e REDIS_URL=redis://your-redis:6379
+"# },
+        TemplateEdit { path: "README.md", old: r#""#, new: r#"
+## Redis
+
+This app tells its open pages things through Redis, so that several servers, and `starter work`
+in a process of its own, reach every page.
+
+```sh
+docker compose up -d     # Redis on 127.0.0.1:6379
+artery dev
+```
+
+| Variable | What |
+| --- | --- |
+| `REDIS_URL` | `redis://[user:password@]host:port[/db]`, or `rediss://` for TLS. The default is the Redis of `compose.yaml` |
+| `REDIS_PREFIX` | Put before every key; `starter:` unless said. Two apps, or two copies of one (staging and production), on one Redis need different ones |
+
+`blood test` needs no Redis: no test connects to one.
+
+**What goes through Redis:** live messages only. A new app sends none: `artery make:notification`
+and `artery make:graphql` add them, and then every server hears what any of them, or a job,
+publishes. Sessions, the limits on sign in and jobs stay in the database, which the servers
+already share. The dashboard at `/telescope` shows one server: the one that answered. The app has
+no cache, limiter or lock of its own; to add one that the servers share, see
+[artery.state.redis](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-state-redis).
+
+**When Redis is away**, at start or later, the app starts and pages and requests work, and the
+terminal of a server with open pages says so. Live messages come back by themselves: when Redis
+answers again, the server closes the streams of pages it may have failed to tell something, and
+the browser opens them again. What was published meanwhile is not sent later: a GraphQL
+subscription misses it, so read the list again there. A notification is not lost: the server
+reads it from the database and tells it when Redis is back. A request that publishes while Redis
+hangs waits up to a second for it. `/health` does not ask Redis: a load balancer would take every server
+out at once for something none of them can fix, and pages that work would stop being served.
+Watch Redis itself.
+
+### From a job
+
+A job reaches the pages too, also in `starter work`: what it publishes goes through Redis. A job
+that calls `announce_post` of `artery make:graphql`, say, needs
+`artery.broadcast.Broadcast` and `artery.diagnostics.Events` in the `needs` of its function, of
+`run_job` (`jobs/run.blood`) and of `serve_jobs` (`workers.blood`). Tests that run jobs then
+provide `artery.broadcast.Broadcast.Silent`.
+
+### In production
+
+Run one Redis that every server and worker reaches, on a private network, with a password, and
+give each the same `REDIS_URL` and `REDIS_PREFIX`. Say `maxmemory-policy noeviction`: under
+another, Redis may drop the events. With `appendonly yes` a restart of Redis keeps the last
+events, so a page that reconnects is sent what it missed; without it, it is told that there is
+a gap. More: [artery.broadcast.redis](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-broadcast-redis).
+"# },
+        TemplateEdit { path: "database.blood", old: r#"    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }"#, new: r#"    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }"# },
+    ]
+}
+
+/// The files `new --redis` adds or replaces on postgres.
+fn redis_postgres() -> Vec<TemplateFile> {
+    [
+        TemplateFile {
+            path: "package.blood"
+            text: r#"Package {
+    name: "starter"
+    entry: "starter.main"
+    deps: [
+        Dep { name: "artery" }
+        Dep { name: "artery.app" }
+        Dep { name: "artery.broadcast" }
+        Dep { name: "artery.broadcast.redis", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.context" }
+        Dep { name: "artery.diagnostics" }
+        Dep { name: "artery.http" }
+        Dep { name: "artery.i18n", caps: [.Fs, .Stdio] }
+        Dep { name: "artery.login", caps: [.Clock, .Random] }
+        Dep { name: "artery.login.oauth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.login.sql", caps: [.Clock, .Random] }
+        Dep { name: "artery.mail" }
+        Dep { name: "artery.mail.preview", caps: [.Clock, .Fs] }
+        Dep { name: "artery.mail.terminal", caps: [.Stdio] }
+        Dep { name: "artery.openapi" }
+        Dep { name: "artery.orm", caps: [.Clock] }
+        Dep { name: "artery.queue" }
+        Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "artery.redis", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.ui", caps: [.Clock] }
+        Dep { name: "artery.web", caps: [.Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    // Only the tests use these.
+    test_deps: [
+        Dep { name: "artery.testing" }
+    ]
+    grants: [
+        Grant { via: ["artery.broadcast.redis", "redis"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["artery.login", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.login", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.login.oauth", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+"#
+        },
+        TemplateFile {
+            path: "listen.blood"
+            text: r#"namespace starter
+
+// How the server is run. What the app publishes goes through Redis, to the pages of every
+// server. `artery make:notification` and `artery make:graphql` write another version of this
+// file, which also keeps the connections of open pages.
+
+/// The server alone, until Ctrl+C or SIGTERM.
+fn listen(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    let made: Option<artery.broadcast.redis.Bus> = redis_bus(config)
+    let .Some(bus) = move made else {
+        failed.store(true, .Release)
+        return
+    }
+    listen_over(bus, app, hashing, config, failed)
+    bus.close()
+}
+
+fn listen_over(bus: artery.broadcast.redis.Bus, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    provide { artery.broadcast.redis.Broadcast.Redis(bus) } {
+        try {
+            artery.server.serve_many(config.port, artery.server.Options { public: config.public }, artery.server.Crew {}, { _ => greet(config) }, { seat => work(seat, app, hashing, config) })?
+        } catch {
+            artery.server.CrewError.Threads { limit, .. } => no_server("this machine runs $limit threads at most", failed)
+            artery.server.CrewError.Deserted => failed.store(true, .Release)
+            std.sys.IoError { kind, .. } => no_server(cannot_listen(config.port, kind), failed)
+        }
+    }
+}
+
+/// Until Ctrl+C or SIGTERM: the server and the jobs stop together.
+fn listen_and_work(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.queue.sql.run_beside(worker_settings(config), { seat => work_jobs(seat, app, config) }, { over => listen_until(app, hashing, config, failed, over) })?
+}
+
+/// The server beside the workers, which watch the signals and say when with `over`.
+fn listen_until(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let made: Option<artery.broadcast.redis.Bus> = redis_bus(config)
+    let .Some(bus) = move made else {
+        failed.store(true, .Release)
+        return
+    }
+    listen_until_over(bus, app, hashing, config, failed, over)
+    bus.close()
+}
+
+fn listen_until_over(bus: artery.broadcast.redis.Bus, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    provide { artery.broadcast.redis.Broadcast.Redis(bus) } {
+        try {
+            artery.server.serve_many_until(config.port, artery.server.Options { public: config.public }, artery.server.Crew {}, { _ => greet(config) }, { seat => work(seat, app, hashing, config) }, { => over.load(.Acquire) })?
+        } catch {
+            artery.server.CrewError.Threads { limit, .. } => no_server("this machine runs $limit threads at most", failed)
+            artery.server.CrewError.Deserted => failed.store(true, .Release)
+            std.sys.IoError { kind, .. } => no_server(cannot_listen(config.port, kind), failed)
+        }
+    }
+}
+"#
+        },
+        TemplateFile {
+            path: "redis.blood"
+            text: r#"namespace starter
+
+// Written by `artery new --redis`: how the servers and the workers of this app reach the Redis
+// they share. What goes through it is live messages: see "Redis" in README.md.
+
+/// REDIS_URL, checked. Nothing is connected until something is sent or read.
+fn redis_settings(config: Settings) -> Option<artery.redis.Settings> {
+    let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new(config.redis, config.redis_prefix, artery.redis.Options {})
+    match move made {
+        .Ok(settings) => .Some(settings)
+        .Err(_) => .None
+    }
+}
+
+/// False, with the reason printed, for an address that cannot be used. The address is not
+/// printed: it may hold a password.
+fn redis_fits(config: Settings) -> bool needs { std.sys.Stdio } {
+    if redis_settings(config).is_some() { return true }
+    std.sys.Stdio.eprintln("REDIS_URL is not a redis:// or rediss:// address")
+    false
+}
+
+/// What one server, or one thread of the workers, publishes and reads with. `close` it when
+/// done. None only for an address `redis_fits` refuses.
+fn redis_bus(config: Settings) -> Option<artery.broadcast.redis.Bus> {
+    let .Some(settings) = redis_settings(config) else { return .None }
+    .Some(artery.broadcast.redis.Bus.new(settings, artery.broadcast.Config {}, artery.broadcast.redis.Options {}))
+}
+
+/// The thread of a server that reads Redis, until the server stops. While Redis is away the
+/// pages stay open and hear nothing; the terminal says when, and when it is back.
+fn follow_redis(seat: artery.server.Seat, bus: artery.broadcast.redis.Bus)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let looks = std.sync.Atomic.new<u64>(0)
+    let away = std.sync.Atomic.new(false)
+    artery.broadcast.redis.follow(bus, { =>
+        // Not in the first second, while the first connection is being made.
+        if looks.fetch_add(1, .Relaxed) >= 5 {
+            if !bus.reading() && !away.load(.Relaxed) {
+                away.store(true, .Relaxed)
+                std.sys.Stdio.eprintln("redis      cannot be reached: live messages wait for it")
+            } else if bus.reading() && away.load(.Relaxed) {
+                away.store(false, .Relaxed)
+                std.sys.Stdio.eprintln("redis      back")
+            }
+        }
+        seat.closing()
+    }, { => seat.wake() })
+}
+
+/// `serve_jobs`, with what a job publishes going through Redis to the pages of every server.
+/// `database.blood` calls it.
+fn serve_jobs_shared(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let made: Option<artery.broadcast.redis.Bus> = redis_bus(config)
+    let .Some(bus) = move made else { return }
+    serve_jobs_over(bus, seat, app, config)
+    bus.close()
+}
+
+/// A function of its own, since a layer takes the bus from a parameter.
+fn serve_jobs_over(bus: artery.broadcast.redis.Bus, seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // `Events` for a job that publishes; `serve_jobs` may provide another.
+    provide { artery.diagnostics.Events.Silent, artery.broadcast.redis.Broadcast.Redis(bus) } { serve_jobs(seat, app, config) }
+}
+"#
+        },
+    ]
+}
+
+/// What it changes in the others on postgres.
+fn redis_edits_postgres() -> Vec<TemplateEdit> {
+    [
+        TemplateEdit { path: "settings.blood", old: r#"    dev: Option<str> = .None
+"#, new: r#"    dev: Option<str> = .None
+    /// REDIS_URL: what the servers and workers share. See redis.blood.
+    redis: str = "redis://127.0.0.1:6379"
+    /// REDIS_PREFIX: put before every key.
+    redis_prefix: str = "starter:"
+"# },
+        TemplateEdit { path: "settings.blood", old: r#"        dev: std.sys.Env.var("ARTERY_DEV")
+"#, new: r#"        dev: std.sys.Env.var("ARTERY_DEV")
+        redis: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379"
+        redis_prefix: std.sys.Env.var("REDIS_PREFIX") ?? "starter:"
+"# },
+        TemplateEdit { path: "main.blood", old: r#"        if !key_fits(config) { return 1 }
+"#, new: r#"        if !key_fits(config) { return 1 }
+        if !redis_fits(config) { return 1 }
+"# },
+        TemplateEdit { path: "database.blood", old: r#"{ serve_jobs(seat, app, config) }"#, new: r#"{ serve_jobs_shared(seat, app, config) }"# },
+        TemplateEdit { path: ".env.example", old: r#"# TELESCOPE_PASSWORD="#, new: r#"# REDIS_URL=redis://127.0.0.1:6379
+# Keys start with it: one for each app and environment on a Redis.
+# REDIS_PREFIX="starter:"
+# TELESCOPE_PASSWORD="# },
+        TemplateEdit { path: "Dockerfile", old: r#"-v starter-data:/data starter
+"#, new: r#"-v starter-data:/data starter
+# and -e REDIS_URL=redis://your-redis:6379
+"# },
+        TemplateEdit { path: "README.md", old: r#""#, new: r#"
+## Redis
+
+This app tells its open pages things through Redis, so that several servers, and `starter work`
+in a process of its own, reach every page.
+
+```sh
+docker compose up -d     # Redis on 127.0.0.1:6379
+artery dev
+```
+
+| Variable | What |
+| --- | --- |
+| `REDIS_URL` | `redis://[user:password@]host:port[/db]`, or `rediss://` for TLS. The default is the Redis of `compose.yaml` |
+| `REDIS_PREFIX` | Put before every key; `starter:` unless said. Two apps, or two copies of one (staging and production), on one Redis need different ones |
+
+`blood test` needs no Redis: no test connects to one.
+
+**What goes through Redis:** live messages only. A new app sends none: `artery make:notification`
+and `artery make:graphql` add them, and then every server hears what any of them, or a job,
+publishes. Sessions, the limits on sign in and jobs stay in the database, which the servers
+already share. The dashboard at `/telescope` shows one server: the one that answered. The app has
+no cache, limiter or lock of its own; to add one that the servers share, see
+[artery.state.redis](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-state-redis).
+
+**When Redis is away**, at start or later, the app starts and pages and requests work, and the
+terminal of a server with open pages says so. Live messages come back by themselves: when Redis
+answers again, the server closes the streams of pages it may have failed to tell something, and
+the browser opens them again. What was published meanwhile is not sent later: a GraphQL
+subscription misses it, so read the list again there. A notification is not lost: the server
+reads it from the database and tells it when Redis is back. A request that publishes while Redis
+hangs waits up to a second for it. `/health` does not ask Redis: a load balancer would take every server
+out at once for something none of them can fix, and pages that work would stop being served.
+Watch Redis itself.
+
+### From a job
+
+A job reaches the pages too, also in `starter work`: what it publishes goes through Redis. A job
+that calls `announce_post` of `artery make:graphql`, say, needs
+`artery.broadcast.Broadcast` and `artery.diagnostics.Events` in the `needs` of its function, of
+`run_job` (`jobs/run.blood`) and of `serve_jobs` (`workers.blood`). Tests that run jobs then
+provide `artery.broadcast.Broadcast.Silent`.
+
+### In production
+
+Run one Redis that every server and worker reaches, on a private network, with a password, and
+give each the same `REDIS_URL` and `REDIS_PREFIX`. Say `maxmemory-policy noeviction`: under
+another, Redis may drop the events. With `appendonly yes` a restart of Redis keeps the last
+events, so a page that reconnects is sent what it missed; without it, it is told that there is
+a gap. More: [artery.broadcast.redis](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-broadcast-redis).
+"# },
+        TemplateEdit { path: "compose.yaml", old: r#"volumes:
+  data:
+"#, new: r#"  redis:
+    image: redis:8
+    ports:
+      - "127.0.0.1:6379:6379"
+
+volumes:
+  data:
+"# },
+    ]
+}
+
+/// The files `new --redis` adds or replaces on mysql.
+fn redis_mysql() -> Vec<TemplateFile> {
+    [
+        TemplateFile {
+            path: "package.blood"
+            text: r#"Package {
+    name: "starter"
+    entry: "starter.main"
+    deps: [
+        Dep { name: "artery" }
+        Dep { name: "artery.app" }
+        Dep { name: "artery.broadcast" }
+        Dep { name: "artery.broadcast.redis", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.context" }
+        Dep { name: "artery.diagnostics" }
+        Dep { name: "artery.http" }
+        Dep { name: "artery.i18n", caps: [.Fs, .Stdio] }
+        Dep { name: "artery.login", caps: [.Clock, .Random] }
+        Dep { name: "artery.login.oauth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.login.sql", caps: [.Clock, .Random] }
+        Dep { name: "artery.mail" }
+        Dep { name: "artery.mail.preview", caps: [.Clock, .Fs] }
+        Dep { name: "artery.mail.terminal", caps: [.Stdio] }
+        Dep { name: "artery.openapi" }
+        Dep { name: "artery.orm", caps: [.Clock] }
+        Dep { name: "artery.queue" }
+        Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "artery.redis", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.ui", caps: [.Clock] }
+        Dep { name: "artery.web", caps: [.Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "artery.mysql", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    // Only the tests use these.
+    test_deps: [
+        Dep { name: "artery.testing" }
+    ]
+    grants: [
+        Grant { via: ["artery.broadcast.redis", "redis"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["artery.login", "artery.authkit"], caps: [.Random] }
+        Grant { via: ["artery.login", "artery.hash"], caps: [.Random] }
+        Grant { via: ["artery.login.oauth", "tls"], caps: [.Fs] }
+        Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}
+"#
+        },
+        TemplateFile {
+            path: "listen.blood"
+            text: r#"namespace starter
+
+// How the server is run. What the app publishes goes through Redis, to the pages of every
+// server. `artery make:notification` and `artery make:graphql` write another version of this
+// file, which also keeps the connections of open pages.
+
+/// The server alone, until Ctrl+C or SIGTERM.
+fn listen(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    let made: Option<artery.broadcast.redis.Bus> = redis_bus(config)
+    let .Some(bus) = move made else {
+        failed.store(true, .Release)
+        return
+    }
+    listen_over(bus, app, hashing, config, failed)
+    bus.close()
+}
+
+fn listen_over(bus: artery.broadcast.redis.Bus, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    provide { artery.broadcast.redis.Broadcast.Redis(bus) } {
+        try {
+            artery.server.serve_many(config.port, artery.server.Options { public: config.public }, artery.server.Crew {}, { _ => greet(config) }, { seat => work(seat, app, hashing, config) })?
+        } catch {
+            artery.server.CrewError.Threads { limit, .. } => no_server("this machine runs $limit threads at most", failed)
+            artery.server.CrewError.Deserted => failed.store(true, .Release)
+            std.sys.IoError { kind, .. } => no_server(cannot_listen(config.port, kind), failed)
+        }
+    }
+}
+
+/// Until Ctrl+C or SIGTERM: the server and the jobs stop together.
+fn listen_and_work(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.queue.sql.run_beside(worker_settings(config), { seat => work_jobs(seat, app, config) }, { over => listen_until(app, hashing, config, failed, over) })?
+}
+
+/// The server beside the workers, which watch the signals and say when with `over`.
+fn listen_until(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let made: Option<artery.broadcast.redis.Bus> = redis_bus(config)
+    let .Some(bus) = move made else {
+        failed.store(true, .Release)
+        return
+    }
+    listen_until_over(bus, app, hashing, config, failed, over)
+    bus.close()
+}
+
+fn listen_until_over(bus: artery.broadcast.redis.Bus, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    provide { artery.broadcast.redis.Broadcast.Redis(bus) } {
+        try {
+            artery.server.serve_many_until(config.port, artery.server.Options { public: config.public }, artery.server.Crew {}, { _ => greet(config) }, { seat => work(seat, app, hashing, config) }, { => over.load(.Acquire) })?
+        } catch {
+            artery.server.CrewError.Threads { limit, .. } => no_server("this machine runs $limit threads at most", failed)
+            artery.server.CrewError.Deserted => failed.store(true, .Release)
+            std.sys.IoError { kind, .. } => no_server(cannot_listen(config.port, kind), failed)
+        }
+    }
+}
+"#
+        },
+        TemplateFile {
+            path: "redis.blood"
+            text: r#"namespace starter
+
+// Written by `artery new --redis`: how the servers and the workers of this app reach the Redis
+// they share. What goes through it is live messages: see "Redis" in README.md.
+
+/// REDIS_URL, checked. Nothing is connected until something is sent or read.
+fn redis_settings(config: Settings) -> Option<artery.redis.Settings> {
+    let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new(config.redis, config.redis_prefix, artery.redis.Options {})
+    match move made {
+        .Ok(settings) => .Some(settings)
+        .Err(_) => .None
+    }
+}
+
+/// False, with the reason printed, for an address that cannot be used. The address is not
+/// printed: it may hold a password.
+fn redis_fits(config: Settings) -> bool needs { std.sys.Stdio } {
+    if redis_settings(config).is_some() { return true }
+    std.sys.Stdio.eprintln("REDIS_URL is not a redis:// or rediss:// address")
+    false
+}
+
+/// What one server, or one thread of the workers, publishes and reads with. `close` it when
+/// done. None only for an address `redis_fits` refuses.
+fn redis_bus(config: Settings) -> Option<artery.broadcast.redis.Bus> {
+    let .Some(settings) = redis_settings(config) else { return .None }
+    .Some(artery.broadcast.redis.Bus.new(settings, artery.broadcast.Config {}, artery.broadcast.redis.Options {}))
+}
+
+/// The thread of a server that reads Redis, until the server stops. While Redis is away the
+/// pages stay open and hear nothing; the terminal says when, and when it is back.
+fn follow_redis(seat: artery.server.Seat, bus: artery.broadcast.redis.Bus)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let looks = std.sync.Atomic.new<u64>(0)
+    let away = std.sync.Atomic.new(false)
+    artery.broadcast.redis.follow(bus, { =>
+        // Not in the first second, while the first connection is being made.
+        if looks.fetch_add(1, .Relaxed) >= 5 {
+            if !bus.reading() && !away.load(.Relaxed) {
+                away.store(true, .Relaxed)
+                std.sys.Stdio.eprintln("redis      cannot be reached: live messages wait for it")
+            } else if bus.reading() && away.load(.Relaxed) {
+                away.store(false, .Relaxed)
+                std.sys.Stdio.eprintln("redis      back")
+            }
+        }
+        seat.closing()
+    }, { => seat.wake() })
+}
+
+/// `serve_jobs`, with what a job publishes going through Redis to the pages of every server.
+/// `database.blood` calls it.
+fn serve_jobs_shared(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let made: Option<artery.broadcast.redis.Bus> = redis_bus(config)
+    let .Some(bus) = move made else { return }
+    serve_jobs_over(bus, seat, app, config)
+    bus.close()
+}
+
+/// A function of its own, since a layer takes the bus from a parameter.
+fn serve_jobs_over(bus: artery.broadcast.redis.Bus, seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // `Events` for a job that publishes; `serve_jobs` may provide another.
+    provide { artery.diagnostics.Events.Silent, artery.broadcast.redis.Broadcast.Redis(bus) } { serve_jobs(seat, app, config) }
+}
+"#
+        },
+    ]
+}
+
+/// What it changes in the others on mysql.
+fn redis_edits_mysql() -> Vec<TemplateEdit> {
+    [
+        TemplateEdit { path: "settings.blood", old: r#"    dev: Option<str> = .None
+"#, new: r#"    dev: Option<str> = .None
+    /// REDIS_URL: what the servers and workers share. See redis.blood.
+    redis: str = "redis://127.0.0.1:6379"
+    /// REDIS_PREFIX: put before every key.
+    redis_prefix: str = "starter:"
+"# },
+        TemplateEdit { path: "settings.blood", old: r#"        dev: std.sys.Env.var("ARTERY_DEV")
+"#, new: r#"        dev: std.sys.Env.var("ARTERY_DEV")
+        redis: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379"
+        redis_prefix: std.sys.Env.var("REDIS_PREFIX") ?? "starter:"
+"# },
+        TemplateEdit { path: "main.blood", old: r#"        if !key_fits(config) { return 1 }
+"#, new: r#"        if !key_fits(config) { return 1 }
+        if !redis_fits(config) { return 1 }
+"# },
+        TemplateEdit { path: "database.blood", old: r#"{ serve_jobs(seat, app, config) }"#, new: r#"{ serve_jobs_shared(seat, app, config) }"# },
+        TemplateEdit { path: ".env.example", old: r#"# TELESCOPE_PASSWORD="#, new: r#"# REDIS_URL=redis://127.0.0.1:6379
+# Keys start with it: one for each app and environment on a Redis.
+# REDIS_PREFIX="starter:"
+# TELESCOPE_PASSWORD="# },
+        TemplateEdit { path: "Dockerfile", old: r#"-v starter-data:/data starter
+"#, new: r#"-v starter-data:/data starter
+# and -e REDIS_URL=redis://your-redis:6379
+"# },
+        TemplateEdit { path: "README.md", old: r#""#, new: r#"
+## Redis
+
+This app tells its open pages things through Redis, so that several servers, and `starter work`
+in a process of its own, reach every page.
+
+```sh
+docker compose up -d     # Redis on 127.0.0.1:6379
+artery dev
+```
+
+| Variable | What |
+| --- | --- |
+| `REDIS_URL` | `redis://[user:password@]host:port[/db]`, or `rediss://` for TLS. The default is the Redis of `compose.yaml` |
+| `REDIS_PREFIX` | Put before every key; `starter:` unless said. Two apps, or two copies of one (staging and production), on one Redis need different ones |
+
+`blood test` needs no Redis: no test connects to one.
+
+**What goes through Redis:** live messages only. A new app sends none: `artery make:notification`
+and `artery make:graphql` add them, and then every server hears what any of them, or a job,
+publishes. Sessions, the limits on sign in and jobs stay in the database, which the servers
+already share. The dashboard at `/telescope` shows one server: the one that answered. The app has
+no cache, limiter or lock of its own; to add one that the servers share, see
+[artery.state.redis](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-state-redis).
+
+**When Redis is away**, at start or later, the app starts and pages and requests work, and the
+terminal of a server with open pages says so. Live messages come back by themselves: when Redis
+answers again, the server closes the streams of pages it may have failed to tell something, and
+the browser opens them again. What was published meanwhile is not sent later: a GraphQL
+subscription misses it, so read the list again there. A notification is not lost: the server
+reads it from the database and tells it when Redis is back. A request that publishes while Redis
+hangs waits up to a second for it. `/health` does not ask Redis: a load balancer would take every server
+out at once for something none of them can fix, and pages that work would stop being served.
+Watch Redis itself.
+
+### From a job
+
+A job reaches the pages too, also in `starter work`: what it publishes goes through Redis. A job
+that calls `announce_post` of `artery make:graphql`, say, needs
+`artery.broadcast.Broadcast` and `artery.diagnostics.Events` in the `needs` of its function, of
+`run_job` (`jobs/run.blood`) and of `serve_jobs` (`workers.blood`). Tests that run jobs then
+provide `artery.broadcast.Broadcast.Silent`.
+
+### In production
+
+Run one Redis that every server and worker reaches, on a private network, with a password, and
+give each the same `REDIS_URL` and `REDIS_PREFIX`. Say `maxmemory-policy noeviction`: under
+another, Redis may drop the events. With `appendonly yes` a restart of Redis keeps the last
+events, so a page that reconnects is sent what it missed; without it, it is told that there is
+a gap. More: [artery.broadcast.redis](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-broadcast-redis).
+"# },
+        TemplateEdit { path: "compose.yaml", old: r#"volumes:
+  data:
+"#, new: r#"  redis:
+    image: redis:8
+    ports:
+      - "127.0.0.1:6379:6379"
+
+volumes:
+  data:
+"# },
+    ]
+}
+
+fn redis_template(database: Database) -> Vec<TemplateFile> {
+    match database {
+        .Sqlite => redis_sqlite()
+        .Postgres => redis_postgres()
+        .Mysql => redis_mysql()
+    }
+}
+
+fn redis_template_edits(database: Database) -> Vec<TemplateEdit> {
+    match database {
+        .Sqlite => redis_edits_sqlite()
+        .Postgres => redis_edits_postgres()
+        .Mysql => redis_edits_mysql()
+    }
+}

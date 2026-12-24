@@ -23,25 +23,30 @@ pub struct Config {
     /// A job taken this many times in a row with no result, as one that crashes its
     /// process, goes to the failed list the next time.
     pub max_stalls: u32 = 5
-    /// Periodic jobs: `artery.queue.every(period_ms, job)`.
+    /// Periodic jobs: `artery.queue.every(period_ms, job)` and
+    /// `artery.queue.cron(expression, zone, job)`.
     pub every: Vec<artery.queue.Every> = []
     /// Return once nothing is due, in place of waiting. For scripts and tests.
     pub until_idle: bool = false
 }
 
 /// Why `run` did not run, or ended on its own.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum RunError {
     /// `Config.threads` is 0 or more than 64. Nothing was started.
     Threads { requested: u64 }
     /// The worker function returned, on the keeper's thread or on every other, while
     /// nobody had asked to stop: usually a database that could not be opened.
     Deserted
+    /// A `cron` of `Config.every` cannot be read, or shares its name. Nothing was started.
+    Schedule { message: str }
 }
 
 const MAX_THREADS: u64 = 64
 const TICK_MS: u64 = 50
 const MAX_DB_WAIT_MS: u64 = 5_000
+/// The longest the keeper goes without reading the row of a `cron`.
+const CRON_LOOK_MS: i64 = 5_000
 
 /// A job a thread is running.
 @derive(Copy)
@@ -214,6 +219,11 @@ fn Seat.keep(s: Seat) needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
         due.push(0)
     }
     let renew_at = now_ms() + renew_every
+    // The far-off time each cron last replaced: see `tick`.
+    let healed: Vec<i64> = []
+    for _ in 0..periods {
+        healed.push(0)
+    }
     s.board(|mut b: Board| { b.kept = true })
     // Until the workers are done, also after a stop: their jobs still run.
     while s.board(|mut b: Board| -> u64 { b.crew }) > 0 {
@@ -224,8 +234,24 @@ fn Seat.keep(s: Seat) needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
         }
         if !s.stopping() {
             for i in 0..periods {
-                if now < due[i] { continue }
+                let timed = s.config(|c: Config| -> bool { !c.every[i].cron.is_empty() })
+                // A cron whose next look is far off means the clock was moved back.
+                if now < due[i] && (!timed || due[i] - now <= CRON_LOOK_MS) { continue }
                 let every = s.config(|c: Config| -> artery.queue.Every { copy_of(c.every[i]) })
+                if timed {
+                    let ticked: Result<Ticked, sql.Error> = try tick(every, now, healed[i])
+                    match ticked {
+                        .Ok(done) => {
+                            healed[i] = done.healed
+                            due[i] = std.num.min<i64>(done.next_at, now + CRON_LOOK_MS)
+                        }
+                        .Err(_) => {
+                            report_error("cron", 0)
+                            due[i] = now + 1000
+                        }
+                    }
+                    continue
+                }
                 let fired: Result<Option<u64>, sql.Error> = try fire(every)
                 if fired.is_ok() {
                     due[i] = artery.queue.next_period(now, every.period_ms)
@@ -244,6 +270,9 @@ fn copy_of(e: artery.queue.Every) -> artery.queue.Every {
     artery.queue.Every {
         key: e.key.clone()
         period_ms: e.period_ms
+        cron: e.cron.clone()
+        zone: e.zone.clone()
+        problem: e.problem.clone()
         job: artery.queue.NewJob {
             name: job.name.clone()
             payload: job.payload.clone()
@@ -298,7 +327,7 @@ fn report_error(what: str, id: u64) needs { artery.diagnostics.Events } {
 /// services and calls `seat.work`.
 pub fn run(move config: Config, work: Seat -> ()) -> ()
     needs { std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, RunError } {
-    let threads = checked_threads(config.threads)?
+    let threads = checked(config)?
     // Before any thread starts, so that every thread leaves the signals to this one.
     let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     let inner = shared(move config, threads)
@@ -325,7 +354,7 @@ pub fn run(move config: Config, work: Seat -> ()) -> ()
 /// once `over` is true. When it returns, the workers stop too.
 pub fn run_beside(move config: Config, work: Seat -> (), beside: std.sync.Atomic<bool> -> ()) -> ()
     needs { std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, RunError } {
-    let threads = checked_threads(config.threads)?
+    let threads = checked(config)?
     let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     let over = std.sync.Atomic.new(false)
     let done = std.sync.Atomic.new(false)
@@ -353,7 +382,7 @@ pub fn run_beside(move config: Config, work: Seat -> (), beside: std.sync.Atomic
 /// thread of its own, so it may use only what is safe to share.
 pub fn run_until(move config: Config, work: Seat -> (), stop: () -> bool) -> ()
     needs { std.sys.Clock, std.tasks.Tasks } fails { RunError } {
-    let threads = checked_threads(config.threads)?
+    let threads = checked(config)?
     let inner = shared(move config, threads)
     let watch = Seat { inner: inner.share(), number: 0 }
     scope {
@@ -368,8 +397,11 @@ pub fn run_until(move config: Config, work: Seat -> (), stop: () -> bool) -> ()
     finish(move watch, move inner)?
 }
 
-fn checked_threads(threads: u64) -> u64 fails { RunError } {
+/// The number of threads of a config that workers can start with.
+fn checked(config: Config) -> u64 fails { RunError } {
+    let threads = config.threads
     if threads == 0 || threads > MAX_THREADS { fail RunError.Threads { requested: threads } }
+    if artery.queue.refusal(config.every.view_of()) is .Some(message) { fail RunError.Schedule { message } }
     threads
 }
 

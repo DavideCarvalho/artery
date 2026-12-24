@@ -78,6 +78,9 @@ Traps met by `artery.state`:
 - Opening SQLite, `sql.sqlite.Memory` too, needs `std.sys.Clock` since 0.0.20. Give a test a clock in
   the same `provide`, before the database.
 - Since 0.0.22 a `priv` field cannot be read from another package, in its tests either.
+- A layer whose parameter holds a mutex or an atomic (`Broadcast.Redis(bus)`) is refused when the
+  value is a local of the function that provides it: make the value, then call a function that
+  takes it as a parameter and provides the layer there.
 - The bundled SQLite refused a subquery inside `VALUES`, and reads a whole table for
   `IN (SELECT ..)`.
 
@@ -202,7 +205,7 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 
 ## Package deliverable checklist
 
-- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.18.0"`)
+- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.19.0"`)
 - [ ] implementation `.blood` file(s), `namespace` matching the package name
 - [ ] `<name>_tests.blood` with solid coverage (aim 10–30 tests)
 - [ ] `README.md`: source repo/files, ported API (signatures), behaviour notes,

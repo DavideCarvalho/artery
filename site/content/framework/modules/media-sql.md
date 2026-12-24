@@ -23,6 +23,19 @@ Dep { name: "artery.media.sql", caps: [.Clock, .Random] }
 `SqlRecords` needs `sql.Db`, `std.sys.Clock` and `std.sys.Random`. **Do not provide it inside a
 transaction of your own**: a row has to be there before its object is written.
 
+## Uploads that resume
+
+A second table, for [uploads that resume](../artery-media#uploads-that-resume), with a number of
+its own after your last (`UPLOAD_MIGRATION_COUNT` is 1). An app that does not use them needs
+neither the table nor a change.
+
+```blood
+for files in artery.media.sql.upload_migrations(5, dialect) { library.push(files.clone()) }
+provide { artery.media.sql.SqlUploads } { .. }
+```
+
+`SqlUploads` needs `sql.Db`.
+
 ## Deleting an owner in your transaction
 
 ```blood
@@ -55,6 +68,10 @@ On SQLite, open with a `busy_ms` of seconds.
 MySQL and MariaDB: `ARTERY_MYSQL_URL_MEDIA`, `ARTERY_MARIADB_URL_MEDIA`, each a database of
 its own, emptied by the test.
 
+The uploads run by themselves on SQLite, and with `ARTERY_PG_URL_UPLOADS`,
+`ARTERY_MYSQL_URL_UPLOADS`, `ARTERY_MARIADB_URL_UPLOADS`: other databases than the ones above,
+since the tests run at once.
+
 ## Module layout
 
-Package `artery-media-sql` (implementation in `records.blood`, `schema.blood`; tests in `records_tests.blood`).
+Package `artery-media-sql` (implementation in `records.blood`, `schema.blood`, `uploads.blood`; tests in `records_tests.blood`, `uploads_tests.blood`).

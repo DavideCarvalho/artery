@@ -1,0 +1,214 @@
+namespace artery.durable.sql
+
+/// The tables of the store and of the schedules, in an empty database.
+fn prepare_schedules() needs { sql.Db } fails { sql.Error } {
+    empty_db()?
+    let list = migrations(1, sql.Db.dialect())
+    for one in schedule_migrations(1 + MIGRATION_COUNT, sql.Db.dialect()) {
+        list.push(sql.Migration { version: one.version, name: one.name.clone(), up: one.up.clone() })
+    }
+    let _ = apply(list)?
+}
+
+fn made(name: str, expression: str, zone: str) -> Schedule {
+    let found: Option<Schedule> = try schedule(name, expression, zone).runs<u64>("three", 1)
+    assert found.is_some()
+    let .Some(one) = move found else {
+        assert false
+        return Schedule { name: "", expression: "", zone: "", workflow: "", input_json: "", stamp: 0 }
+    }
+    one
+}
+
+/// One look of a worker that has just started.
+fn glance(s: Schedule, now: i64) -> Option<str> needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let beat = Beat {}
+    look_at(s, now, mut beat)?
+}
+
+fn runs() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM durable_runs".scalar<u64>()?
+}
+
+fn record_of_schedule(name: str, now: i64) -> ScheduleRecord needs { sql.Db } fails { sql.Error } {
+    for one in SqlStore.new().list_schedules(now)? {
+        if one.name == name {
+            return ScheduleRecord { name: one.name.clone(), workflow: one.workflow.clone(), expression: one.expression.clone(), zone: one.zone.clone(), next_ms: one.next_ms, last_ms: one.last_ms, last_run: one.last_run.clone(), paused: one.paused, active: one.active }
+        }
+    }
+    assert false
+    ScheduleRecord { name: "", workflow: "", expression: "", zone: "", next_ms: .None, last_ms: .None, last_run: "", paused: false, active: false }
+}
+
+fn finish(run_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE durable_runs SET status = 'completed', due_at = NULL WHERE id = $run_id".exec()?
+}
+
+// 2027-01-10 00:00:00 UTC.
+const MIDNIGHT: i64 = 1_799_539_200_000
+const HOUR: i64 = 3_600_000
+const DAY: i64 = 86_400_000
+
+fn check_a_schedule_starts_one_run_for_each_time() -> ()
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_schedules()?
+    let store = SqlStore.new()
+    // 08:00 in Sao Paulo is 11:00 UTC.
+    let digest = made("digest", "0 8 * * *", "America/Sao_Paulo")
+    let eight = MIDNIGHT + 11 * HOUR
+
+    // The first sight notes the time and starts nothing.
+    assert glance(digest, MIDNIGHT)?.is_none()
+    let noted = record_of_schedule("digest", MIDNIGHT)?
+    assert noted.next_ms == .Some(eight) && noted.last_ms.is_none() && noted.last_run == "" && noted.active
+    assert glance(digest, eight - 1)?.is_none()
+
+    let first = glance(digest, eight)? ?? ""
+    assert first != "" && runs()? == 1
+    // Another worker, its clock a few seconds behind or ahead.
+    assert glance(digest, eight - 3000)?.is_none()
+    assert glance(digest, eight + 3000)?.is_none()
+    let after = record_of_schedule("digest", eight)?
+    assert after.next_ms == .Some(eight + DAY) && after.last_ms == .Some(eight) && after.last_run == first
+    assert sql"SELECT idempotency_key FROM durable_runs WHERE id = $first".scalar<str>()? == "schedule:digest:$eight"
+    assert sql"SELECT input FROM durable_runs WHERE id = $first".scalar<str>()? == "1"
+
+    // The last run is not finished: the next time is skipped.
+    assert glance(digest, eight + DAY)?.is_none()
+    assert runs()? == 1 && record_of_schedule("digest", eight)?.next_ms == .Some(eight + 2 * DAY)
+    finish(first)?
+    // Down for five days: one run, then on from now.
+    let late = glance(digest, eight + 7 * DAY + HOUR)? ?? ""
+    assert late != "" && runs()? == 2
+    assert record_of_schedule("digest", eight)?.next_ms == .Some(eight + 8 * DAY)
+
+    // A time whose key has a run already, as after a clock moved back, starts no other.
+    finish(late)?
+    let _ = sql"UPDATE durable_schedules SET next_at = $eight".exec()?
+    assert glance(digest, eight)? == .Some(first.clone())
+    assert runs()? == 2
+
+    // Overlap allowed: runs pile up.
+    let eager = made("eager", "* * * * *", "UTC").overlapping()
+    assert glance(eager, MIDNIGHT)?.is_none()
+    assert glance(eager, MIDNIGHT + 60_000)?.is_some()
+    assert glance(eager, MIDNIGHT + 120_000)?.is_some()
+    assert runs()? == 4
+    assert store.list_schedules(MIDNIGHT)?.len() == 2
+}
+
+fn check_pausing_running_by_hand_changing_and_forgetting() -> ()
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_schedules()?
+    let store = SqlStore.new()
+    let hourly = made("tidy", "@hourly", "UTC")
+    assert glance(hourly, MIDNIGHT)?.is_none()
+    assert store.pause_schedule("tidy")?
+    assert store.pause_schedule("tidy")?
+    assert !store.pause_schedule("none")?
+    // Paused, also for a worker that starts again.
+    assert glance(hourly, MIDNIGHT + 5 * HOUR)?.is_none()
+    assert runs()? == 0
+    let shown = record_of_schedule("tidy", MIDNIGHT + 5 * HOUR)?
+    assert shown.paused && shown.next_ms.is_none()
+    // By hand, also while paused.
+    let by_hand = store.run_schedule_now("tidy", MIDNIGHT + 5 * HOUR + 1)? ?? ""
+    assert by_hand != "" && runs()? == 1
+    assert store.run_schedule_now("none", 0)?.is_none()
+    // Resumed, the times that passed are not made up for.
+    assert store.resume_schedule("tidy", MIDNIGHT + 6 * HOUR + 1)?
+    assert !store.resume_schedule("none", 0)?
+    assert record_of_schedule("tidy", MIDNIGHT)?.next_ms == .Some(MIDNIGHT + 7 * HOUR)
+    // Resuming one that is not paused moves nothing.
+    assert store.resume_schedule("tidy", MIDNIGHT + 20 * HOUR)?
+    assert record_of_schedule("tidy", MIDNIGHT)?.next_ms == .Some(MIDNIGHT + 7 * HOUR)
+    // The run by hand is the last one, so the time is skipped until it ends.
+    assert glance(hourly, MIDNIGHT + 7 * HOUR)?.is_none()
+    finish(by_hand)?
+    assert glance(hourly, MIDNIGHT + 8 * HOUR)?.is_some()
+
+    // Changed in the code: noted anew, nothing started although the old time had come.
+    let daily = made("tidy", "0 6 * * *", "UTC")
+    assert glance(daily, MIDNIGHT + 30 * HOUR)?.is_none()
+    let changed = record_of_schedule("tidy", MIDNIGHT)?
+    assert changed.expression == "0 6 * * *" && changed.next_ms == .Some(MIDNIGHT + 2 * DAY + 6 * HOUR)
+    assert runs()? == 2
+
+    // A clock a year ahead noted a time far off: noted again, each such value once.
+    let far: i64 = MIDNIGHT + 400 * DAY
+    let _ = sql"UPDATE durable_schedules SET next_at = $far".exec()?
+    let beat = Beat {}
+    assert look_at(daily, MIDNIGHT + 30 * HOUR, mut beat)?.is_none()
+    assert beat.healed == far && record_of_schedule("tidy", MIDNIGHT)?.next_ms == changed.next_ms
+    let _ = sql"UPDATE durable_schedules SET next_at = $far".exec()?
+    assert look_at(daily, MIDNIGHT + 30 * HOUR, mut beat)?.is_none()
+    assert record_of_schedule("tidy", MIDNIGHT)?.next_ms == .Some(far)
+
+    // Not seen for a while: no longer in the code.
+    assert !record_of_schedule("tidy", MIDNIGHT + 30 * HOUR + SEEN_FOR_MS)?.active
+    assert store.forget_schedule("tidy")?
+    assert !store.forget_schedule("tidy")?
+    assert store.list_schedules(0)?.is_empty()
+}
+
+fn check_a_worker_starts_and_executes_scheduled_runs() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.sys.Clock.TestControl, Stop }
+    fails { sql.Error, StoreError } {
+    prepare_schedules()?
+    let store = SqlStore.new()
+    let every_minute: Vec<Schedule> = [made("minutely", "* * * * *", "UTC")]
+    let config = Worker { name: "w", until_idle: true, schedules: every_minute }
+    assert store.work(config, { claim => try store.run_claimed<u64, u64, ThreeWf>(claim, mut three_wf()) }).claimed == 0
+    std.sys.Clock.TestControl.advance(std.time.millis(61_000))
+    let again: Vec<Schedule> = [made("minutely", "* * * * *", "UTC")]
+    let worked = store.work(Worker { name: "w", until_idle: true, schedules: again }, { claim => try store.run_claimed<u64, u64, ThreeWf>(claim, mut three_wf()) })
+    assert worked.claimed == 1 && worked.executed == 1 && worked.errors == 0
+    let last = record_of_schedule("minutely", 61_000)?.last_run
+    let .Some(run) = store.get_run(last)? else {
+        assert false
+        return
+    }
+    assert run.status == .Completed && run.workflow == "three" && run.output_json == "9"
+
+    // What an agent sees.
+    let request = artery.mcp.ToolRequest { name: "durable_list_schedules", input: std.json.Value.Null }
+    let answer: str = match store.call_schedule_tool(request, 61_000)? {
+        .Ok(json) => json
+        .Err(failure) => failure.message.clone()
+    }
+    assert answer.contains("\"name\":\"minutely\"") && answer.contains("\"lastRun\":\"$last\"") && !answer.contains("input")
+    assert schedule_tools().has("durable_list_schedules")
+}
+
+test "a schedule starts one run for each time" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent, std.sys.Clock.Fixed } {
+        check_a_schedule_starts_one_run_for_each_time()?
+    }
+}
+
+test "schedules are paused, run by hand, changed and forgotten" {
+    provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent, std.sys.Clock.Fixed } {
+        check_pausing_running_by_hand_changing_and_forgetting()?
+    }
+}
+
+test "a worker starts and executes scheduled runs" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent, Stop.Manual } {
+        check_a_worker_starts_and_executes_scheduled_runs()?
+    }
+}
+
+test "a schedule with a mistake is not made" {
+    for case in [("0 25 * * *", "UTC", "25 is not between 0 and 23"), ("@daily", "Mars/Base", "there is no time zone")] {
+        let found: Result<Schedule, artery.cron.Bad> = try schedule("digest", case.0, case.1).runs<u64>("three", 1)
+        let why: str = match found {
+            .Ok(_) => "accepted"
+            .Err(bad) => "$bad"
+        }
+        assert why.starts_with("the schedule \"digest\": ") && why.contains(case.2)
+    }
+    let nameless: Result<Schedule, artery.cron.Bad> = try schedule("", "@daily", "UTC").runs<u64>("three", 1)
+    assert nameless.is_err()
+}

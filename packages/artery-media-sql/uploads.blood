@@ -1,0 +1,172 @@
+namespace artery.media.sql
+
+/// `artery.media.UploadRecords` over SQLite, PostgreSQL, MySQL or MariaDB: what uploads that
+/// resume need. Create the table with `sql.migrate(upload_migrations(first, dialect))`.
+pub layer SqlUploads: artery.media.UploadRecords needs { sql.Db } {
+    fn add(row: artery.media.UploadRow) -> () fails { artery.media.RecordError } { add_upload(row)? }
+    fn row(id: str) -> Option<artery.media.UploadRow> fails { artery.media.RecordError } { one_upload(id)? }
+    fn commit(id: str, step: artery.media.UploadStep) -> bool fails { artery.media.RecordError } { commit_step(id, step)? }
+    fn reserve(id: str) -> u64 fails { artery.media.RecordError } { next_number(id)? }
+    fn mark(id: str, from: artery.media.UploadState, to: artery.media.UploadState) -> bool fails { artery.media.RecordError } {
+        mark_upload(id, from, to)?
+    }
+    fn remove(id: str) -> () fails { artery.media.RecordError } { remove_upload(id)? }
+    fn open_count(holder: u64, now_ms: u64) -> u64 fails { artery.media.RecordError } { count_open(holder, now_ms)? }
+    fn owned(owner_type: str, owner_id: u64) -> Vec<artery.media.UploadRow> fails { artery.media.RecordError } {
+        uploads_of(owner_type, owner_id)?
+    }
+    fn page(after: str, limit: u64) -> Vec<artery.media.UploadRow> fails { artery.media.RecordError } { uploads_after(after, limit)? }
+}
+
+/// How many versions `upload_migrations` takes.
+pub const UPLOAD_MIGRATION_COUNT: i64 = 1
+
+/// The table of uploads, for `sql.migrate`, numbered from `first`: a number of its own,
+/// after the last your app has.
+pub fn upload_migrations(first: i64, dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let up: str = match dialect {
+        .Sqlite => upload_schema("TEXT")
+        .Postgres => upload_schema("TEXT COLLATE \"C\"")
+        .Mysql => MYSQL_UPLOADS
+        // No text for another database: this fails there instead of leaving no table.
+        .Duckdb => "artery.media has SQL for SQLite, PostgreSQL and MySQL only"
+    }
+    [sql.Migration { version: first, name: "artery_uploads", up }]
+}
+
+priv const MYSQL_UPLOADS: str = "CREATE TABLE IF NOT EXISTS artery_uploads (id VARCHAR(64) PRIMARY KEY, holder BIGINT NOT NULL, owner_type VARCHAR(191) NOT NULL, owner_id BIGINT NOT NULL, collection VARCHAR(191) NOT NULL, name TEXT NOT NULL, mime_type TEXT NOT NULL, size BIGINT NOT NULL, received BIGINT NOT NULL, first_bytes TEXT NOT NULL, object_key VARCHAR(700) NOT NULL, handle TEXT NOT NULL, pieces MEDIUMTEXT NOT NULL, numbered BIGINT NOT NULL, state BIGINT NOT NULL, metadata TEXT NOT NULL, created_ms BIGINT NOT NULL, expires_ms BIGINT NOT NULL, INDEX artery_uploads_holder (holder, state, expires_ms), INDEX artery_uploads_owner (owner_type, owner_id)) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
+
+priv fn upload_schema(text: str) -> str {
+    std.text.join([
+        "CREATE TABLE artery_uploads (id $text PRIMARY KEY, holder BIGINT NOT NULL, owner_type $text NOT NULL, owner_id BIGINT NOT NULL, collection $text NOT NULL, name TEXT NOT NULL, mime_type TEXT NOT NULL, size BIGINT NOT NULL, received BIGINT NOT NULL, first_bytes TEXT NOT NULL, object_key $text NOT NULL, handle TEXT NOT NULL, pieces TEXT NOT NULL, numbered BIGINT NOT NULL, state BIGINT NOT NULL, metadata TEXT NOT NULL, created_ms BIGINT NOT NULL, expires_ms BIGINT NOT NULL)",
+        "CREATE INDEX artery_uploads_holder ON artery_uploads (holder, state, expires_ms)",
+        "CREATE INDEX artery_uploads_owner ON artery_uploads (owner_type, owner_id)",
+    ], "; ")
+}
+
+priv fn upload_number(state: artery.media.UploadState) -> i64 {
+    match state {
+        .Open => 0
+        .Done => 1
+        .Cancelled => 2
+    }
+}
+
+priv fn upload_state(number: i64) -> artery.media.UploadState {
+    match number {
+        0 => .Open
+        1 => .Done
+        _ => .Cancelled
+    }
+}
+
+@derive(sql.Row)
+priv struct UploadFields {
+    id: str
+    holder: i64
+    owner_type: str
+    owner_id: i64
+    collection: str
+    name: str
+    mime_type: str
+    size: i64
+    received: i64
+    first_bytes: str
+    object_key: str
+    handle: str
+    pieces: str
+    state: i64
+    metadata: str
+    created_ms: i64
+    expires_ms: i64
+}
+
+priv const UPLOAD_COLUMNS: str = "id, holder, owner_type, owner_id, collection, name, mime_type, size, received, first_bytes, object_key, handle, pieces, state, metadata, created_ms, expires_ms"
+
+priv fn upload_of(f: UploadFields) -> artery.media.UploadRow {
+    artery.media.UploadRow {
+        id: f.id.clone(), holder: f.holder.to_u64(), owner_type: f.owner_type.clone(), owner_id: f.owner_id.to_u64()
+        collection: f.collection.clone(), name: f.name.clone(), mime_type: f.mime_type.clone(), size: f.size.to_u64()
+        received: f.received.to_u64(), first_bytes: f.first_bytes.clone(), key: f.object_key.clone()
+        handle: f.handle.clone(), pieces: f.pieces.clone(), state: upload_state(f.state), metadata: f.metadata.clone()
+        created_ms: f.created_ms.to_u64(), expires_ms: f.expires_ms.to_u64()
+    }
+}
+
+priv fn uploads_from(found: Vec<UploadFields>) -> Vec<artery.media.UploadRow> {
+    let out: Vec<artery.media.UploadRow> = []
+    for f in found { out.push(upload_of(f)) }
+    out
+}
+
+priv fn add_upload(row: artery.media.UploadRow) -> () needs { sql.Db } fails { artery.media.RecordError } {
+    let holder = row.holder.to_i64()
+    let owner = row.owner_id.to_i64()
+    let size = row.size.to_i64()
+    let received = row.received.to_i64()
+    let state = upload_number(row.state)
+    let created = row.created_ms.to_i64()
+    let expires = row.expires_ms.to_i64()
+    let _ = done(try sql"INSERT INTO artery_uploads (id, holder, owner_type, owner_id, collection, name, mime_type, size, received, first_bytes, object_key, handle, pieces, numbered, state, metadata, created_ms, expires_ms) VALUES (${row.id}, $holder, ${row.owner_type}, $owner, ${row.collection}, ${row.name}, ${row.mime_type}, $size, $received, ${row.first_bytes}, ${row.key}, ${row.handle}, ${row.pieces}, 0, $state, ${row.metadata}, $created, $expires)".exec())?
+}
+
+priv fn one_upload(id: str) -> Option<artery.media.UploadRow> needs { sql.Db } fails { artery.media.RecordError } {
+    let found = done(try sql"SELECT ${sql.unsafe_raw(UPLOAD_COLUMNS)} FROM artery_uploads WHERE id = $id".query_opt<UploadFields>())?
+    match found {
+        .Some(f) => .Some(upload_of(f))
+        .None => .None
+    }
+}
+
+/// The one step that says bytes are kept: it takes only while nothing else moved the upload.
+priv fn commit_step(id: str, step: artery.media.UploadStep) -> bool needs { sql.Db } fails { artery.media.RecordError } {
+    let at = step.at.to_i64()
+    let received = step.received.to_i64()
+    let expires = step.expires_ms.to_i64()
+    done(try sql"UPDATE artery_uploads SET received = $received, first_bytes = ${step.first_bytes}, mime_type = ${step.mime_type}, object_key = ${step.key}, handle = ${step.handle}, pieces = ${step.pieces}, expires_ms = $expires WHERE id = $id AND received = $at AND state = 0".exec())? == 1
+}
+
+/// The row is locked by the update until the number is read.
+priv fn next_number(id: str) -> u64 needs { sql.Db } fails { artery.media.RecordError } {
+    done(try numbered(id))?.to_u64()
+}
+
+priv fn numbered(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"UPDATE artery_uploads SET numbered = numbered + 1 WHERE id = $id")?
+        tx.query_one<Numbered>(sql"SELECT numbered FROM artery_uploads WHERE id = $id")?.numbered
+    }?
+}
+
+@derive(sql.Row, Copy)
+priv struct Numbered {
+    numbered: i64
+}
+
+priv fn mark_upload(id: str, from: artery.media.UploadState, to: artery.media.UploadState) -> bool
+    needs { sql.Db } fails { artery.media.RecordError }
+{
+    let before = upload_number(from)
+    let after = upload_number(to)
+    done(try sql"UPDATE artery_uploads SET state = $after WHERE id = $id AND state = $before".exec())? == 1
+}
+
+priv fn remove_upload(id: str) -> () needs { sql.Db } fails { artery.media.RecordError } {
+    let _ = done(try sql"DELETE FROM artery_uploads WHERE id = $id".exec())?
+}
+
+priv fn count_open(holder: u64, now_ms: u64) -> u64 needs { sql.Db } fails { artery.media.RecordError } {
+    let who = holder.to_i64()
+    let now = now_ms.to_i64()
+    done(try sql"SELECT count(*) FROM artery_uploads WHERE holder = $who AND state = 0 AND expires_ms > $now".scalar<i64>())?.to_u64()
+}
+
+priv fn uploads_of(owner_type: str, owner_id: u64) -> Vec<artery.media.UploadRow> needs { sql.Db } fails { artery.media.RecordError } {
+    let owner = owner_id.to_i64()
+    uploads_from(done(try sql"SELECT ${sql.unsafe_raw(UPLOAD_COLUMNS)} FROM artery_uploads WHERE owner_type = $owner_type AND owner_id = $owner ORDER BY id".query_as<UploadFields>())?)
+}
+
+priv fn uploads_after(after: str, limit: u64) -> Vec<artery.media.UploadRow> needs { sql.Db } fails { artery.media.RecordError } {
+    let most = limit.to_i64()
+    uploads_from(done(try sql"SELECT ${sql.unsafe_raw(UPLOAD_COLUMNS)} FROM artery_uploads WHERE id > $after ORDER BY id LIMIT $most".query_as<UploadFields>())?)
+}

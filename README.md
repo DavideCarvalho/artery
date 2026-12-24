@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-75 modules, written in Blood, released together and made to work together.
+76 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -40,7 +40,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 
 ```sh
 curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh
-artery new shop                    # --postgres or --mysql, --inertia react|vue|svelte
+artery new shop                    # --postgres or --mysql, --inertia react|vue|svelte, --redis
 cd shop && artery dev
 artery make:crud Post title:str body:str published:bool
 ```
@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.18.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.19.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -78,8 +78,9 @@ packages/
   artery-flags-sql/          artery.flags.sql           flags with versions in a database
   artery-authz-sql/          artery.authz.sql           roles and permissions in a database
   artery-durable-sql/        artery.durable.sql         workflows that survive their process
+  artery-cron/               artery.cron                cron expressions and time zones
   artery-queue/              artery.queue               background jobs and their handlers
-  artery-queue-sql/          artery.queue.sql           jobs in a database, workers, retries, periodic jobs
+  artery-queue-sql/          artery.queue.sql           jobs in a database, workers, retries, periodic and cron jobs
   artery-notify/             artery.notify              what a notification says, in the app and by e-mail
   artery-notify-sql/         artery.notify.sql          notifications in a database: bell, e-mail, live updates; MySQL too
   artery-teams/              artery.teams               teams with roles, invitations by e-mail
@@ -186,7 +187,7 @@ which includes every test that records events.
 | Shared state | `artery.state` | 8 | 0, 8 refused | 0 | a size limit for the cache |
 | Redis connection | `artery.redis` | 4 | 1, 3 refused | 0 | a pool, Cluster, Sentinel |
 | Shared state in Redis | `artery.state.redis` | 2 | 0, 2 refused | 0 | a queue (it stays in SQL), Cluster |
-| Broadcast over Redis | `artery.broadcast.redis` | 3 | 2, 1 refused | 0 | presence, a topic's own stream |
+| Broadcast over Redis | `artery.broadcast.redis` | 4 | 2, 2 refused | 0 | presence, a topic's own stream |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
 | Translations | `artery.i18n` | 26 | 2, 24 refused | 0 | artery's own words beyond English and Portuguese |
@@ -204,19 +205,20 @@ which includes every test that records events.
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
 | Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
-| Background jobs | `artery.queue` | 11 | 11 | 0 | batches, chains, rate limits |
+| Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
+| Background jobs | `artery.queue` | 13 | 13 | 0 | batches, chains, rate limits |
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 55 | 45, 10 refused | 0 | Drive/Lucid/TUS/HLS, streaming, dashboard |
 | Media on a folder | `artery.media.folder` | 4 | 0, 4 refused | 0 | streaming |
-| Media on S3 | `artery.media.s3` | 9 | 6, 3 refused | 0 | a run against AWS, R2 or MinIO, streaming, temporary AWS credentials |
-| Media records | `artery.media.sql` | 3 | 0, 3 refused | 0 | other databases |
+| Media on S3 | `artery.media.s3` | 10 | 6, 4 refused | 0 | a run against AWS, R2 or MinIO, streaming, temporary AWS credentials |
+| Media records | `artery.media.sql` | 7 | 1, 6 refused | 0 | other databases |
 | Picture sizes | `artery.media.images` | 15 | 6, 9 refused | 0 | HEIC/AVIF, lossy WebP, video, sizes on demand |
 | Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for other gateways, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Notifications | `artery.notify` | 2 | 2 | 0 | push to phones, SMS, chat apps |
-| Notifications in SQL | `artery.notify.sql` | 15 | 0, 15 refused | 0 | digests |
+| Notifications in SQL | `artery.notify.sql` | 16 | 0, 16 refused | 0 | digests |
 | Teams | `artery.teams` | 14 | 3, 11 refused | 0 | a team-scoped `make:crud` |
 | Teams in SQL | `artery.teams.sql` | 6 | 2, 4 refused | 0 | a killed database server |
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
@@ -229,32 +231,32 @@ which includes every test that records events.
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 31 | 7, 24 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
-| ORM | `artery.orm` | 109 | 11, 98 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
+| ORM | `artery.orm` | 113 | 13, 100 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | MySQL and MariaDB | `artery.mysql` | 23 | 6, 17 refused | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
 | Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
 | Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
-| Durable in SQL | `artery.durable.sql` | 42 | 1, 41 refused | 0 | a scheduler, renewing a lease during a step |
-| Controllers and inputs | `artery` | 49 | 47, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
+| Durable in SQL | `artery.durable.sql` | 46 | 2, 44 refused | 0 | renewing a lease during a step |
+| Controllers and inputs | `artery` | 50 | 48, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
-| Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
-| Jobs in SQL | `artery.queue.sql` | 7 | 0, 7 refused | 0 | cron expressions, a history of done jobs |
+| Web | `artery.web` | 10 | 10 | 0 | per-path CORS, tokens tied to a session |
+| Jobs in SQL | `artery.queue.sql` | 7 | 0, 7 refused | 0 | a history of done jobs |
 | Payments in SQL | `artery.payments.sql` | 54 | 1, 53 refused | 0 | pruning |
 | Stripe | `artery.payments.stripe` | 20 | 9, 11 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
 | Claude | `artery.ai.anthropic` | 27 | 25, 2 refused | 0 | images, server tools, Bedrock, batches |
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 5, 22 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 4 | 0, 4 refused | 0 | pruning |
-| Command line | `artery.cli` | 47 | 19, 28 refused | 0 | other databases, removing what it wrote |
+| Command line | `artery.cli` | 53 | 20, 33 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
 | Mail | `artery.mail` | 11 | 9, 2 refused | 0 | — |
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
 | Mail preview | `artery.mail.preview` | 3 | 0, 3 refused | 0 | production use |
 | SMTP | `artery.mail.smtp` | 16 | 9, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
-| Login | `artery.login` | 27 | 8, 19 refused | 0 | passkeys, "remember me" choices |
-| Login in SQL | `artery.login.sql` | 8 | 0, 8 refused | 0 | other databases |
+| Login | `artery.login` | 35 | 8, 27 refused | 0 | passkeys, "remember me" choices |
+| Login in SQL | `artery.login.sql` | 11 | 0, 11 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
-| **Total** | **75 modules** | **2,348** | **1,515, 833 refused** | **0** | |
+| **Total** | **76 modules** | **2,399** | **1,539, 860 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

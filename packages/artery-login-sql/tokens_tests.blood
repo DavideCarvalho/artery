@@ -1,0 +1,220 @@
+namespace artery.login.sql
+
+// The token store on real databases, and the limit under 12 threads, each with a connection of
+// its own.
+
+fn sample_access(hash: str, user_id: u64, slot: u64, version: u64, expires_ms: u64) -> artery.login.AccessTokenRow {
+    artery.login.AccessTokenRow {
+        hash: hash.clone(), user_id, slot, name: "phone ☎ 'x'; --", abilities: "a:read a:write", version
+        created_ms: 1000, used_ms: 0, expires_ms, ends_in: "beef"
+    }
+}
+
+fn held(user: u64) -> u64 needs { artery.login.TokenStore } fails { artery.login.StoreError } {
+    artery.login.TokenStore.of_user(user)?.len()
+}
+
+fn token_contract() -> ()
+    needs { artery.login.LoginStore, artery.login.TokenStore } fails { artery.login.StoreError }
+{
+    let ana: u64 = artery.login.LoginStore.create_user("ana@example.com", "h", 1)? ?? 0
+    let bo: u64 = artery.login.LoginStore.create_user("bo@example.com", "h", 1)? ?? 0
+    assert artery.login.TokenStore.get("h1")? is .None
+    assert artery.login.TokenStore.add(sample_access("h1", ana, 1, 1, 0))?
+    // The slot is taken, then the hash.
+    assert !artery.login.TokenStore.add(sample_access("h2", ana, 1, 1, 0))?
+    assert !artery.login.TokenStore.add(sample_access("h1", ana, 2, 1, 0))?
+    assert artery.login.TokenStore.add(sample_access("h2", ana, 2, 1, 5000))?
+    assert artery.login.TokenStore.add(sample_access("h3", bo, 1, 1, 0))?
+    let found = artery.login.TokenStore.get("h1")?
+    assert found is .Some(row) && row == sample_access("h1", ana, 1, 1, 0)
+    assert held(ana)? == 2 && held(bo)? == 1
+
+    artery.login.TokenStore.touch("h1", 100_000, 40_000)?
+    assert artery.login.TokenStore.get("h1")? is .Some(used) && used.used_ms == 100_000
+    // Noted less than a minute ago: left as it is.
+    artery.login.TokenStore.touch("h1", 130_000, 70_000)?
+    assert artery.login.TokenStore.get("h1")? is .Some(same) && same.used_ms == 100_000
+    artery.login.TokenStore.touch("h1", 160_000, 100_000)?
+    assert artery.login.TokenStore.get("h1")? is .Some(later) && later.used_ms == 160_000
+
+    // Only the owner's id removes it.
+    artery.login.TokenStore.delete(bo, "h1")?
+    assert held(ana)? == 2
+    artery.login.TokenStore.delete(ana, "h1")?
+    assert artery.login.TokenStore.get("h1")? is .None
+
+    artery.login.TokenStore.sweep(4999, true)?
+    assert held(ana)? == 1
+    artery.login.TokenStore.sweep(5000, true)?
+    assert held(ana)? == 0 && held(bo)? == 1
+    // A new password: kept with `false`, swept with `true`.
+    assert artery.login.TokenStore.add(sample_access("h4", ana, 1, 1, 0))?
+    artery.login.LoginStore.confirm(ana, 1)?
+    assert artery.login.LoginStore.set_password(ana, 1, "h2")?
+    artery.login.TokenStore.sweep(1, false)?
+    assert held(ana)? == 1
+    artery.login.TokenStore.sweep(1, true)?
+    assert held(ana)? == 0 && held(bo)? == 1
+    // Of an account that is gone.
+    assert artery.login.TokenStore.add(sample_access("h5", 999_999, 1, 1, 0))?
+    artery.login.TokenStore.sweep(1, false)?
+    assert artery.login.TokenStore.get("h5")? is .None && held(bo)? == 1
+    artery.login.TokenStore.delete_all(bo)?
+    assert held(bo)? == 0
+}
+
+fn five() -> artery.login.TokenConfig { artery.login.TokenConfig { limit: 5 } }
+
+/// 1 when a token was made, 100 when the limit refused it, 1000 for anything else.
+fn make_one(user: u64) -> u64 needs { artery.login.Tokens } {
+    let made: Result<artery.login.NewToken, artery.login.LoginError> = try artery.login.Tokens.create(user, "race", ["a:read"], .None)
+    match move made {
+        .Ok(_) => 1
+        .Err(.Refused { .. }) => 100
+        .Err(_) => 1000
+    }
+}
+
+fn token_worker(user: u64, limit: u64) -> u64 needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    provide { artery.diagnostics.Events.Silent, SqlLogins, SqlTokens } {
+        provide { artery.login.Tokens.With(artery.login.TokenConfig { limit }) } { make_one(user) }
+    }
+}
+
+fn token_crowd(path: str, user: u64, limit: u64) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..12 {
+            tasks.push_linear(fork { if path.is_empty() { token_worker(user, limit) } else { own_tokens(path, user, limit) } })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+fn own_tokens(path: str, user: u64, limit: u64) -> u64 needs { std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try opened_tokens(path, user, limit)
+        match ended {
+            .Ok(n) => return n
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    1000
+}
+
+fn opened_tokens(path: str, user: u64, limit: u64) -> u64 needs { std.sys.Random, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { token_worker(user, limit) }
+}
+
+fn rows_of(user: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let key = user.to_i64()
+    sql"SELECT count(*) FROM artery_api_tokens WHERE user_id = $key".scalar<i64>()?
+}
+
+fn token_races(path: str) -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, artery.login.LoginStore }
+    fails { sql.Error, artery.login.StoreError }
+{
+    for round in 0..6 {
+        let user: u64 = artery.login.LoginStore.create_user("race$round@example.com", "h", 1)? ?? 0
+        artery.login.LoginStore.confirm(user, 1)?
+        // Twelve at once and room for five: five are made, seven refused.
+        assert token_crowd(path, user, 5) == 705
+        assert rows_of(user)? == 5
+        // Room for all: nobody is turned away for asking at the same moment.
+        assert token_crowd(path, user, 50) == 12
+        assert rows_of(user)? == 17
+    }
+}
+
+fn contract_and_races(path: str) -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError }
+{
+    provide { SqlLogins, SqlTokens } {
+        token_contract()?
+        token_races(path)?
+    }
+}
+
+fn token_file(path: str) -> ()
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError }
+{
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        // An app that was at login 1 and security 4 adds these.
+        assert sql.migrate(migrations(1, .Sqlite))? == 1
+        assert sql.migrate(with_tokens(.Sqlite))? == 1
+        assert sql.migrate(with_tokens(.Sqlite))? == 0
+    }
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { contract_and_races(path)? }
+}
+
+fn with_tokens(dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let all = migrations(1, dialect)
+    for more in token_migrations(6, dialect) { all.push(more.clone()) }
+    all
+}
+
+test "SQLite: the token store, and twelve threads at the limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-login-tokens")?
+        defer { dir.close() ?? () }
+        token_file("${dir.path()}/tokens.db")?
+    }
+}
+
+fn tokens_on_server() -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError, artery.orm.MigrationRefused }
+{
+    for table in ["artery_users", "artery_sessions", "artery_login_tokens", "artery_login_limits", "artery_api_tokens", "schema_migrations"] {
+        sql.exec_script("DROP TABLE IF EXISTS $table")?
+    }
+    if sql.Db.dialect() is .Mysql {
+        assert artery.orm.migrate(artery.orm.with_library(with_tokens(.Mysql), []))?.len() == 2
+    } else {
+        assert sql.migrate(with_tokens(sql.Db.dialect()))? == 2
+    }
+    contract_and_races("")?
+}
+
+test "PostgreSQL: the token store, and the same races" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL_TOKENS") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks } {
+                provide { sql.pg.Pooled(pool) } { tokens_on_server()? }
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL_TOKENS") is .None
+        }
+    }
+}
+
+fn tokens_on_mysql(url: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.login.StoreError, artery.orm.MigrationRefused } {
+    let parsed: Option<artery.mysql.Config> = try artery.mysql.Config.from_url(url)
+    let .Some(config) = parsed else { fail sql.Error.Usage }
+    config.max_size = 24
+    let pool = artery.mysql.Pool.open(config)?
+    defer pool.close()
+    provide { artery.mysql.Pooled(pool) } { tokens_on_server()? }
+}
+
+test "MySQL and MariaDB: the token store, and the same races" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["ARTERY_MYSQL_URL_TOKENS", "ARTERY_MARIADB_URL_TOKENS"] {
+            if std.sys.Env.var(name) is .Some(url) {
+                tokens_on_mysql(url)?
+            } else {
+                assert std.sys.Env.var(name) is .None
+            }
+        }
+    }
+}

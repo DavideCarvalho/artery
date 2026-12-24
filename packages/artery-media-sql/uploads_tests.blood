@@ -1,0 +1,496 @@
+namespace artery.media.sql
+
+// Uploads that resume: the tus protocol over a folder and a database, on SQLite and, with
+// their addresses, PostgreSQL, MySQL and MariaDB.
+
+fn videos() -> artery.media.MediaSettings {
+    artery.media.MediaSettings {
+        collections: [
+            artery.media.MediaCollection { name: "files", max_file_size: .Some(20_000_000) },
+            artery.media.MediaCollection { name: "avatar", single: true, public: true, max_file_size: .Some(2_000_000), accepts_mime_types: ["image/png", "image/jpeg"], conversions: [artery.media.thumb(32, 32)] },
+        ]
+    }
+}
+
+fn text_bytes(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A PNG with a `tEXt` chunk that says where it was taken.
+fn png_with_a_secret() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    out.push_bytes(b"\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x00\x00\x00\x00\x3a\x7e\x9b\x55")
+    out.push_bytes(b"\x00\x00\x00\x0ctEXt")
+    out.push_str("GPS\0SECRET99")
+    out.push_bytes(b"\x00\x00\x00\x00")
+    out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn base64(text: str) -> str { encoded(std.bytes.of_str(text)) }
+
+fn encoded(data: Vec<u8>) -> str {
+    let out = Vec.new<u8>()
+    for _ in 0..std.enc.base64_encoded_len(data.len(), .Standard) { out.push(0u8) }
+    let _ = std.enc.base64_encode_into(data.view_of(), .Standard, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn http_of(method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>) -> artery.http.HttpRequest {
+    let request = a_request(method, url).with_header("tus-resumable", "1.0.0")
+    for (name, value) in headers { request = request.with_header(name, value) }
+    if !body.is_empty() { request = request.with_body_bytes(body.clone()) }
+    request
+}
+
+fn a_request(method: str, url: str) -> artery.http.HttpRequest {
+    let made: Result<artery.http.HttpRequest, artery.http.HttpError> = try artery.http.HttpRequest.create(method, url)
+    match move made {
+        .Ok(request) => request
+        .Err(_) => a_request("GET", "/")
+    }
+}
+
+fn send(person: u64, request: artery.http.HttpRequest) -> artery.http.HttpResponse needs { artery.media.Resumable } {
+    let answered = artery.media.tus.answer("/uploads", request, .Some(person), { asked =>
+        let collection: str = asked.get("collection")
+        if collection == "nowhere" { Option<artery.media.Place>.None } else {
+            .Some(artery.media.Place { owner_type: "users", owner_id: asked.person, collection })
+        }
+    })
+    answered ?? artery.http.HttpResponse.new().status(599)
+}
+
+fn header(response: artery.http.HttpResponse, name: str) -> str { response.get_header(name) ?? "" }
+
+fn create(person: u64, collection: str, name: str, kind: str, size: u64) -> artery.http.HttpResponse needs { artery.media.Resumable } {
+    let meta = "filename ${base64(name)},filetype ${base64(kind)},collection ${base64(collection)}"
+    send(person, http_of("POST", "/uploads", [("upload-length", "$size"), ("upload-metadata", meta)], []))
+}
+
+/// The path of a new upload.
+fn started(person: u64, collection: str, name: str, kind: str, size: u64) -> str needs { artery.media.Resumable } {
+    let made = create(person, collection, name, kind, size)
+    assert made.get_status() == 201
+    header(made, "location")
+}
+
+fn patch(person: u64, at: str, offset: u64, body: Vec<u8>) -> artery.http.HttpResponse needs { artery.media.Resumable } {
+    send(person, http_of("PATCH", at, [("content-type", "application/offset+octet-stream"), ("upload-offset", "$offset")], body))
+}
+
+fn head(person: u64, at: str) -> artery.http.HttpResponse needs { artery.media.Resumable } { send(person, http_of("HEAD", at, [], [])) }
+
+fn id_of(at: str) -> str { at["/uploads/".len()..at.len()].clone() }
+
+fn slice(data: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data.view_of()[from..to])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn filled(count: u64, byte: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count { out.push_byte(byte) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The protocol, one request at a time.
+fn protocol(root: str) -> () needs { sql.Db, artery.media.Resumable, artery.media.Media, artery.media.Disk, std.sys.Fs, artery.media.UploadRecords }
+    fails { sql.Error, artery.Failure, artery.media.DiskError, artery.media.RecordError, std.sys.IoError }
+{
+    let options = send(1, http_of("OPTIONS", "/uploads", [], []))
+    assert options.get_status() == 204 && header(options, "tus-version") == "1.0.0"
+    assert header(options, "tus-max-size") == "20000000"
+    assert header(options, "tus-extension").contains("termination")
+    assert send(1, http_of("GET", "/elsewhere", [], [])).get_status() == 599
+    assert send(1, http_of("GET", "/uploadsx", [], [])).get_status() == 599
+    let old = send(1, http_of("POST", "/uploads", [("tus-resumable", "0.2.2")], []))
+    assert old.get_status() == 412 && header(old, "tus-version") == "1.0.0"
+    let nobody = artery.media.tus.answer("/uploads", http_of("POST", "/uploads", [("upload-length", "3")], []), .None, { _ => Option<artery.media.Place>.None })
+    assert nobody.map { move r => r.get_status() } == .Some(401)
+
+    assert create(1, "nowhere", "a.txt", "text/plain", 10).get_status() == 403
+    assert create(1, "nothing-like-it", "a.txt", "text/plain", 10).get_status() == 422
+    assert create(1, "files", "a.txt", "text/plain", 20_000_001).get_status() == 413
+    assert create(1, "files", "a.txt", "text/plain", 0).get_status() == 422
+    assert create(1, "avatar", "a.txt", "text/plain", 10).get_status() == 422
+    assert send(1, http_of("POST", "/uploads", [], [])).get_status() == 400
+    assert send(1, http_of("POST", "/uploads", [("upload-length", "3"), ("upload-metadata", "a !!!")], [])).get_status() == 400
+
+    // Three pieces, with what may go wrong between them.
+    let whole = text_bytes("the first piece|the second piece|the end")
+    let size = whole.len()
+    let at = started(1, "files", "notes.txt", "text/plain", size)
+    let id = id_of(at)
+    assert id.len() == 32
+    let empty = head(1, at)
+    assert empty.get_status() == 200 && header(empty, "upload-offset") == "0" && header(empty, "upload-length") == "$size"
+    assert header(empty, "upload-metadata").starts_with("filename ") && header(empty, "cache-control") == "no-store"
+    // Another person sees nothing and can do nothing.
+    assert head(2, at).get_status() == 404
+    assert patch(2, at, 0, slice(whole, 0, 16)).get_status() == 404
+    assert send(2, http_of("DELETE", at, [], [])).get_status() == 404
+    assert send(2, http_of("GET", "$at/media", [], [])).get_status() == 404
+    let first = patch(1, at, 0, slice(whole, 0, 16))
+    assert first.get_status() == 204 && header(first, "upload-offset") == "16" && header(first, "upload-expires").ends_with(" GMT")
+    assert header(first, "media-id") == ""
+    let wrong = patch(1, at, 0, slice(whole, 0, 16))
+    assert wrong.get_status() == 409
+    assert patch(1, at, 20, slice(whole, 20, 30)).get_status() == 409
+    assert patch(1, at, 16, filled(size, 120)).get_status() == 413
+    assert send(1, http_of("PATCH", at, [("upload-offset", "16")], slice(whole, 16, 20))).get_status() == 415
+    assert header(head(1, at), "upload-offset") == "16"
+    // Nothing is served before the end.
+    assert artery.media.Media.find(id)?.is_none()
+    assert send(1, http_of("GET", "$at/media", [], [])).get_status() == 404
+
+    // The server died after writing and before noting: the record is right, the file is cut
+    // back to it.
+    let data_file = "$root/.uploads/$id"
+    let held = std.sys.Fs.read(data_file)?
+    for c in filled(100, 63) { held.push(c) }
+    std.sys.Fs.write(data_file, held)?
+    assert header(head(1, at), "upload-offset") == "16"
+
+    // A checksum, and the method said in a header.
+    let second = slice(whole, 16, 33)
+    let sum = encoded(sha1_of(second))
+    let headers: Vec<(str, str)> = [("content-type", "application/offset+octet-stream"), ("upload-offset", "16"), ("x-http-method-override", "PATCH")]
+    let bad = headers.clone()
+    bad.push(("upload-checksum", "sha1 ${base64("not it")}"))
+    assert send(1, http_of("POST", at, bad, second)).get_status() == 460
+    let unknown = headers.clone()
+    unknown.push(("upload-checksum", "crc99 AAAA"))
+    assert send(1, http_of("POST", at, unknown, second)).get_status() == 400
+    headers.push(("upload-checksum", "sha1 $sum"))
+    assert send(1, http_of("POST", at, headers, second)).get_status() == 204
+    let last = patch(1, at, 33, slice(whole, 33, size))
+    assert last.get_status() == 204 && header(last, "media-id") == id
+    assert artery.media.tus.finished(last) == .Some(id.clone())
+    let kept = artery.media.Media.read(id)?
+    assert kept == whole
+    // Private as `attach` would have written it.
+    assert std.sys.Fs.stat("$root/private/users/1/files/$id.txt")?.mode & 511 == 384
+    let done = head(1, at)
+    assert done.get_status() == 200 && header(done, "upload-offset") == "$size" && header(done, "media-id") == id
+    assert artery.media.tus.finished(done).is_none()
+    let asked = send(1, http_of("GET", "$at/media", [], []))
+    assert asked.get_status() == 200 && std.text.from_utf8_lossy(asked.body_bytes().view_of()).contains("\"name\":\"notes.txt\"")
+    // The last answer was lost: asking again changes nothing.
+    assert patch(1, at, size, []).get_status() == 204
+    assert !std.sys.Fs.exists(data_file)?
+    // Ending a finished upload keeps its file.
+    assert send(1, http_of("DELETE", at, [], [])).get_status() == 204
+    assert head(1, at).get_status() == 404
+    assert artery.media.Media.find(id)?.is_some()
+
+    // Created with its first piece.
+    let meta = "filename ${base64("b.txt")},collection ${base64("files")}"
+    let with = send(1, http_of("POST", "/uploads", [("upload-length", "6"), ("upload-metadata", meta.clone()), ("content-type", "application/offset+octet-stream")], text_bytes("abc")))
+    assert with.get_status() == 201 && header(with, "upload-offset") == "3"
+    let finished = patch(1, header(with, "location"), 3, text_bytes("def"))
+    assert artery.media.Media.read(header(finished, "media-id"))? == text_bytes("abcdef")
+    let at_once = send(1, http_of("POST", "/uploads", [("upload-length", "3"), ("upload-metadata", meta), ("content-type", "application/offset+octet-stream")], text_bytes("xyz")))
+    assert at_once.get_status() == 201 && artery.media.tus.finished(at_once).is_some()
+
+    // What the file says it is, against what it is.
+    let fake = started(1, "avatar", "me.png", "image/png", 400)
+    let refused = patch(1, fake, 0, filled(400, 97))
+    assert refused.get_status() == 422
+    assert head(1, fake).get_status() == 404
+    assert artery.media.Media.find(id_of(fake))?.is_none()
+    // In small pieces it is refused as soon as there is enough to see.
+    let slow = started(1, "avatar", "me.png", "image/png", 400)
+    assert patch(1, slow, 0, filled(100, 97)).get_status() == 204
+    assert patch(1, slow, 100, filled(100, 97)).get_status() == 422
+
+    // A picture is cleaned, and a second one takes its place.
+    let photo = png_with_a_secret()
+    let one = started(1, "avatar", "me.png", "image/png", photo.len())
+    assert patch(1, one, 0, slice(photo, 0, 10)).get_status() == 204
+    assert artery.media.Disk.list("public/", 100)?.is_empty() || artery.media.Media.all("users", 1, "avatar")?.is_empty()
+    assert patch(1, one, 10, slice(photo, 10, photo.len())).get_status() == 204
+    let stored = artery.media.Media.read(id_of(one))?
+    assert stored.len() == photo.len() && !std.text.from_utf8_lossy(stored.view_of()).contains("SECRET99")
+    let two = started(1, "avatar", "me.png", "image/png", photo.len())
+    assert patch(1, two, 0, photo).get_status() == 204
+    let avatars = artery.media.Media.all("users", 1, "avatar")?
+    assert avatars.len() == 1 && avatars[0].id == id_of(two)
+    // A file like any other: the job that makes sizes finds what to do.
+    assert artery.media.Media.wanted_sizes(id_of(two))?.is_some()
+    assert waiting_in(artery.media.Disk.list("", 100)?) == 0
+
+    // Ending an unfinished one.
+    let gone = started(1, "files", "c.txt", "text/plain", 10)
+    assert patch(1, gone, 0, text_bytes("abc")).get_status() == 204
+    assert send(1, http_of("DELETE", gone, [], [])).get_status() == 204
+    assert head(1, gone).get_status() == 404 && patch(1, gone, 3, text_bytes("d")).get_status() == 404
+    assert !std.sys.Fs.exists("$root/.uploads/${id_of(gone)}")?
+
+    // The finish was cut short: the next look makes the file.
+    let cut = started(1, "files", "d.txt", "text/plain", 6)
+    assert patch(1, cut, 0, text_bytes("abc")).get_status() == 204
+    let cut_id = id_of(cut)
+    std.sys.Fs.write("$root/.uploads/$cut_id", text_bytes("abcdef"))?
+    assert sql"UPDATE artery_uploads SET received = 6 WHERE id = $cut_id".exec()? == 1
+    let looked = head(1, cut)
+    assert looked.get_status() == 204 && header(looked, "media-id") == cut_id
+    assert artery.media.Media.read(cut_id)? == text_bytes("abcdef")
+    // And once more, after the object was put in place and before the file was made ready.
+    let renamed = started(1, "files", "e.txt", "text/plain", 3)
+    let renamed_id = id_of(renamed)
+    std.sys.Fs.make_dir_all("$root/private/users/1/files")?
+    std.sys.Fs.write("$root/private/users/1/files/$renamed_id.txt", text_bytes("abc"))?
+    assert sql"UPDATE artery_uploads SET received = 3, first_bytes = '616263' WHERE id = $renamed_id".exec()? == 1
+    assert head(1, renamed).get_status() == 204
+    assert artery.media.Media.read(renamed_id)? == text_bytes("abc")
+
+    // Expiry, and the sweep of what nobody finished.
+    let stale = started(1, "files", "f.txt", "text/plain", 10)
+    assert patch(1, stale, 0, text_bytes("abc")).get_status() == 204
+    let stale_id = id_of(stale)
+    assert sql"UPDATE artery_uploads SET expires_ms = 1 WHERE id = $stale_id".exec()? == 1
+    assert head(1, stale).get_status() == 410
+    assert patch(1, stale, 3, text_bytes("d")).get_status() == 410
+    std.sys.Fs.write("$root/.uploads/00000000000000000000000000000000", text_bytes("lost"))?
+    let looked_at = artery.media.Resumable.sweep_uploads(artery.media.UploadSweep {}) ?? artery.media.SweptUploads { abandoned: 99, forgotten: 99, unrecorded: [], failed: 99 }
+    assert looked_at.abandoned == 1 && looked_at.failed == 0 && looked_at.unrecorded.len() == 1
+    assert !std.sys.Fs.exists("$root/.uploads/$stale_id")? && std.sys.Fs.exists("$root/.uploads/00000000000000000000000000000000")?
+    assert artery.media.UploadRecords.row(stale_id)?.is_none()
+    let cleaned = artery.media.Resumable.sweep_uploads(artery.media.UploadSweep { delete_unrecorded: true }) ?? artery.media.SweptUploads { abandoned: 99, forgotten: 99, unrecorded: [], failed: 99 }
+    assert cleaned.unrecorded.len() == 1 && !std.sys.Fs.exists("$root/.uploads/00000000000000000000000000000000")?
+    // Records of finished ones go once they expire; the files stay.
+    let _ = sql"UPDATE artery_uploads SET expires_ms = 1 WHERE state = 1".exec()?
+    let forgot = artery.media.Resumable.sweep_uploads(artery.media.UploadSweep {}) ?? artery.media.SweptUploads { abandoned: 99, forgotten: 99, unrecorded: [], failed: 99 }
+    assert forgot.forgotten >= 4 && artery.media.Media.find(cut_id)?.is_some()
+
+    // An owner who goes takes what is on the way.
+    let coming = started(7, "files", "g.txt", "text/plain", 10)
+    assert (artery.media.Resumable.cancel_owner("users", 7) ?? 99) == 1
+    assert head(7, coming).get_status() == 404
+    let left = artery.media.Media.sweep(artery.media.Sweep { older_than_seconds: 0 })?
+    assert left.failed == 0 && left.unrecorded.is_empty() && left.missing.is_empty()
+}
+
+fn sha1_of(data: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let hash = std.crypto.sha1(data.view_of())
+    for i in 0..20 { out.push_byte(hash[i]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn waiting_in(v: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for key in v { if key.starts_with("private/incoming/") { n += 1 } }
+    n
+}
+
+/// Unfinished uploads are counted for each person.
+fn a_few(root: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    provide { artery.diagnostics.Events.Silent, artery.media.folder.FolderDisk(folder(root)), SqlRecords, SqlUploads } {
+        provide { artery.media.folder.FolderParts(folder(root)), artery.media.MediaLive(videos()) } {
+            provide { artery.media.ResumableLive(videos(), artery.media.UploadSettings { max_open: 2 }) } {
+                let one = started(9, "files", "1.txt", "text/plain", 5)
+                let _ = started(9, "files", "2.txt", "text/plain", 5)
+                assert create(9, "files", "3.txt", "text/plain", 5).get_status() == 429
+                assert create(8, "files", "3.txt", "text/plain", 5).get_status() == 201
+                assert patch(9, one, 0, text_bytes("12345")).get_status() == 204
+                assert create(9, "files", "3.txt", "text/plain", 5).get_status() == 201
+            }
+        }
+    }
+}
+
+/// A page of another site, through `artery.web`.
+fn from_another_site() -> () {
+    let origin = "https://app.example"
+    let made: Result<artery.web.Cors, artery.web.WebError> = try artery.web.Cors.new([origin.clone()])
+    let .Ok(cors) = move made else { assert false; return }
+    let web = artery.web.Web.new().cors(cors.headers(artery.media.tus.request_headers()).expose(artery.media.tus.response_headers()))
+    let asking = a_request("OPTIONS", "/uploads/x").with_header("origin", origin).with_header("access-control-request-method", "PATCH")
+        .with_header("access-control-request-headers", "content-type,tus-resumable,upload-offset")
+    let patching = a_request("PATCH", "/uploads/x").with_header("origin", origin).with_header("sec-fetch-site", "cross-site")
+    let elsewhere = a_request("POST", "/uploads").with_header("origin", "https://evil.example").with_header("sec-fetch-site", "cross-site")
+    provide { artery.http.Outlet.Whole } {
+        let preflight = web.before(asking)
+        assert preflight.map { move r => r.get_status() } == .Some(204)
+        assert web.before(patching).is_none()
+        assert web.before(elsewhere).map { move r => r.get_status() } == .Some(403)
+    }
+    let answered = web.after(patching, artery.http.HttpResponse.new().status(204))
+    assert header(answered, "access-control-expose-headers").contains("upload-offset")
+    assert header(answered, "access-control-expose-headers").contains("media-id")
+}
+
+test "a page of another site may upload, and no other" { from_another_site() }
+
+/// Each thread sends its own letter at every offset of one upload, eight at once. Whoever
+/// wins a piece, the piece is all theirs.
+fn pusher(n: u64, at: str) -> u64 needs { artery.media.Resumable } {
+    let letter = (97 + n).to_u8()
+    let odd: u64 = 0
+    loop {
+        let seen = head(1, at)
+        if seen.get_status() == 404 { return odd }
+        let offset = std.num.parse_u64(header(seen, "upload-offset")) ?? 99_999
+        if offset >= 3000 { return odd }
+        let answered = patch(1, at, offset, filled(300, letter)).get_status()
+        // 404 and 204 after the end are the others finishing it.
+        if answered != 204 && answered != 409 && answered != 423 {
+            dbg(answered)
+            odd += 1
+        }
+    }
+}
+
+fn racer(n: u64, at: str, root: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    provide { artery.diagnostics.Events.Silent, artery.media.folder.FolderDisk(folder(root)), SqlRecords, SqlUploads } {
+        provide { artery.media.folder.FolderParts(folder(root)), artery.media.MediaLive(videos()) } {
+            provide { artery.media.ResumableLive(videos(), artery.media.UploadSettings {}) } { pusher(n, at) }
+        }
+    }
+}
+
+fn race(database: str, at: str, root: str) -> u64
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+{
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for n in 0..8 {
+            tasks.push_linear(fork { if database.is_empty() { racer(n, at, root) } else { racer_file(n, at, database, root) } })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+fn racer_file(n: u64, at: str, database: str, root: str) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try racer_on(n, at, database, root)
+        match ended {
+            .Ok(odd) => return odd
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    1000
+}
+
+fn racer_on(n: u64, at: str, database: str, root: str) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { racer(n, at, root) }
+}
+
+fn unmixed(at: str) -> () needs { artery.media.Media } fails { artery.Failure } {
+    let data = artery.media.Media.read(id_of(at))?
+    assert data.len() == 3000
+    for piece in 0..10 {
+        let letter = data[piece * 300]
+        for i in 0..300 { assert data[piece * 300 + i] == letter }
+    }
+}
+
+fn scenarios(database: str, root: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.Failure, artery.media.DiskError, artery.media.RecordError, std.sys.IoError }
+{
+    a_few(root)
+    let _ = sql"DELETE FROM artery_uploads".exec()?
+    let _ = sql"DELETE FROM artery_media".exec()?
+    std.sys.Fs.remove_tree(root)?
+    provide { artery.diagnostics.Events.Silent, artery.media.folder.FolderDisk(folder(root)), SqlRecords, SqlUploads } {
+        provide { artery.media.folder.FolderParts(folder(root)), artery.media.MediaLive(videos()) } {
+            provide { artery.media.ResumableLive(videos(), artery.media.UploadSettings {}) } {
+                protocol(root)?
+                for _ in 0..3 {
+                    let at = started(1, "files", "race.txt", "text/plain", 3000)
+                    let odd = race(database, at, root)
+                    if odd != 0 { dbg(odd) }
+                    assert odd == 0
+                    unmixed(at)?
+                }
+            }
+        }
+    }
+}
+
+fn all_tables(dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let out = migrations(1, dialect)
+    for more in upload_migrations(2, dialect) { out.push(more.clone()) }
+    out
+}
+
+fn uploads_on_file(path: str, root: str) -> ()
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.Failure, artery.media.DiskError, artery.media.RecordError, std.sys.IoError }
+{
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { let _ = sql.migrate(all_tables(.Sqlite))? }
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { scenarios(path, root)? }
+}
+
+test "SQLite: uploads that resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-uploads")?
+        defer { dir.close() ?? () }
+        uploads_on_file("${dir.path()}/media.db", "${dir.path()}/files")?
+    }
+}
+
+fn uploads_fresh(root: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.Failure, artery.media.DiskError, artery.media.RecordError, std.sys.IoError }
+{
+    for table in ["artery_uploads", "artery_media", "schema_migrations"] { sql.exec_script("DROP TABLE IF EXISTS $table")? }
+    if sql.Db.dialect() is .Mysql {
+        for step in all_tables(.Mysql) { sql.exec_script(step.up)? }
+    } else {
+        assert sql.migrate(all_tables(sql.Db.dialect()))? == 2
+    }
+    scenarios("", root)?
+}
+
+test "PostgreSQL: uploads that resume" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARTERY_PG_URL_UPLOADS") is .Some(url) {
+            let dir = std.r#test.TempDir.with_prefix("artery-uploads-pg")?
+            defer { dir.close() ?? () }
+            made("${dir.path()}/files")?
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks } {
+                provide { sql.pg.Pooled(pool) } { uploads_fresh("${dir.path()}/files")? }
+            }
+        } else {
+            assert std.sys.Env.var("ARTERY_PG_URL_UPLOADS") is .None
+        }
+    }
+}
+
+fn uploads_mysql(url: str, root: str) -> ()
+    needs { std.sys.Host, std.tasks.Tasks }
+    fails { sql.Error, artery.Failure, artery.media.DiskError, artery.media.RecordError, artery.mysql.Error, std.sys.IoError }
+{
+    let config = artery.mysql.Config.from_url(url)?
+    config.max_size = 24
+    let pool = artery.mysql.Pool.open(config)?
+    defer pool.close()
+    provide { artery.mysql.Pooled(pool) } { uploads_fresh(root)? }
+}
+
+test "MySQL and MariaDB: uploads that resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["ARTERY_MYSQL_URL_UPLOADS", "ARTERY_MARIADB_URL_UPLOADS"] {
+            if std.sys.Env.var(name) is .Some(url) {
+                let dir = std.r#test.TempDir.with_prefix("artery-uploads-mysql")?
+                defer { dir.close() ?? () }
+                made("${dir.path()}/files")?
+                uploads_mysql(url, "${dir.path()}/files")?
+            } else {
+                assert std.sys.Env.var(name) is .None
+            }
+        }
+    }
+}

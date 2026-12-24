@@ -86,6 +86,9 @@ that change something want `content-type: application/json` from your own origin
   one indexed query for each 500 of them, none when nobody is connected. So a change shows
   within about a second, whichever process or machine made it. The page asks again on every
   connect, so nothing is lost while it was away.
+- **With `artery.broadcast.redis`** each server still watches the database, so a person with
+  pages open on two servers is told twice of one change, and the pages read the list again.
+  While Redis cannot be reached the change is kept and told at the next look.
 - **Kept** for `keep_ms` (90 days; `keep_notifications_ms` in `notifications/setup.blood`),
   read or not. After that the same event could notify again.
 - **Links in e-mails** start with the origin that `watch` (or `use_origin`) writes in the

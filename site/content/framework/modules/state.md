@@ -69,7 +69,7 @@ fn insert(text: str) -> () needs { sql.Db } fails { sql.Error } {
 ## Add it to an app
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.18.0 --name artery.state --path packages/artery-state
+blood pkg add github:DavideCarvalho/artery@v0.19.0 --name artery.state --path packages/artery-state
 ```
 
 It asks for `caps: [.Clock, .Random]` (time, and random session ids). `pkg add` prints the

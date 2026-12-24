@@ -54,7 +54,7 @@ const NEEDS = [
   ['Permissions', ['authz', 'authz-sql']],
   ['Payments', ['payments', 'payments-sql', 'payments-stripe']],
   ['Speed', ['state', 'state-redis', 'cache', 'limiter', 'lock']],
-  ['Work in the background', ['queue', 'queue-sql', 'durable', 'durable-sql', 'resilience']],
+  ['Work in the background', ['queue', 'queue-sql', 'cron', 'durable', 'durable-sql', 'resilience']],
   ['Real time', ['websocket', 'sse', 'broadcast', 'broadcast-redis', 'collaboration']],
   ['Files and content', ['media', 'media-folder', 'media-s3', 'media-sql', 'media-images', 'cms']],
   ['Safe releases', ['flags', 'flags-sql', 'config']],

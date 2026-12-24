@@ -1,0 +1,126 @@
+namespace artery.login.sql
+
+// `artery.login.TokenStore` over the same database as `SqlLogins`.
+
+/// How many versions `token_migrations` takes.
+pub const TOKEN_MIGRATION_COUNT: i64 = 1
+
+/// The table of API tokens, numbered `first`: the next number your app has not used.
+/// `migrations` must have run before it. Once a database has a higher number, Blood refuses a
+/// lower one, so never go back and give this a number in the middle.
+pub fn token_migrations(first: i64, dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let up: str = match dialect {
+        .Sqlite => token_schema("TEXT")
+        .Postgres => token_schema("TEXT COLLATE \"C\"")
+        .Mysql => TOKEN_MYSQL
+        .Duckdb => "artery.login has SQL for SQLite, PostgreSQL and MySQL only"
+    }
+    [sql.Migration { version: first, name: "artery_login_api_tokens", up }]
+}
+
+/// One statement that may be run again, with its indexes inside: MySQL cannot undo a schema.
+priv const TOKEN_MYSQL: str = "CREATE TABLE IF NOT EXISTS artery_api_tokens (hash VARCHAR(191) PRIMARY KEY, user_id BIGINT NOT NULL, slot BIGINT NOT NULL, name TEXT NOT NULL, abilities TEXT NOT NULL, version BIGINT NOT NULL, created_ms BIGINT NOT NULL, used_ms BIGINT NOT NULL, expires_ms BIGINT NOT NULL, ends_in VARCHAR(8) NOT NULL, UNIQUE INDEX artery_api_tokens_slot (user_id, slot), INDEX artery_api_tokens_expires (expires_ms)) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
+
+fn token_schema(text: str) -> str {
+    std.text.join([
+        "CREATE TABLE artery_api_tokens (hash $text PRIMARY KEY, user_id BIGINT NOT NULL, slot BIGINT NOT NULL, name TEXT NOT NULL, abilities TEXT NOT NULL, version BIGINT NOT NULL, created_ms BIGINT NOT NULL, used_ms BIGINT NOT NULL, expires_ms BIGINT NOT NULL, ends_in TEXT NOT NULL)",
+        // What holds the limit: two requests at once cannot both take a number.
+        "CREATE UNIQUE INDEX artery_api_tokens_slot ON artery_api_tokens (user_id, slot)",
+        "CREATE INDEX artery_api_tokens_expires ON artery_api_tokens (expires_ms)",
+    ], "; ")
+}
+
+@derive(sql.Row)
+priv struct AccessFields {
+    hash: str
+    user_id: i64
+    slot: i64
+    name: str
+    abilities: str
+    version: i64
+    created_ms: i64
+    used_ms: i64
+    expires_ms: i64
+    ends_in: str
+}
+
+priv fn access_row(f: AccessFields) -> artery.login.AccessTokenRow {
+    artery.login.AccessTokenRow {
+        hash: f.hash.clone(), user_id: f.user_id.to_u64(), slot: f.slot.to_u64(), name: f.name.clone()
+        abilities: f.abilities.clone(), version: f.version.to_u64(), created_ms: f.created_ms.to_u64()
+        used_ms: f.used_ms.to_u64(), expires_ms: f.expires_ms.to_u64(), ends_in: f.ends_in.clone()
+    }
+}
+
+priv fn insert_access(t: artery.login.AccessTokenRow) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let user = t.user_id.to_i64()
+    let slot = t.slot.to_i64()
+    let version = t.version.to_i64()
+    let created = t.created_ms.to_i64()
+    let used = t.used_ms.to_i64()
+    let expires = t.expires_ms.to_i64()
+    let ran = inserted(sql"INSERT INTO artery_api_tokens (hash, user_id, slot, name, abilities, version, created_ms, used_ms, expires_ms, ends_in) VALUES (${t.hash}, $user, $slot, ${t.name}, ${t.abilities}, $version, $created, $used, $expires, ${t.ends_in})")
+    match ran {
+        .Ok(added) => added
+        // A deadlock, or a file held by another writer: nothing was written. `Tokens` waits a
+        // moment and asks again.
+        .Err(.Busy) => false
+        .Err(_) => fail artery.login.StoreError.Unavailable
+    }
+}
+
+priv fn find_access(hash: str) -> Option<artery.login.AccessTokenRow> needs { sql.Db } fails { artery.login.StoreError } {
+    let found = done(try sql"SELECT hash, user_id, slot, name, abilities, version, created_ms, used_ms, expires_ms, ends_in FROM artery_api_tokens WHERE hash = $hash".query_opt<AccessFields>())?
+    match found {
+        .Some(f) => .Some(access_row(f))
+        .None => .None
+    }
+}
+
+priv fn user_access(user_id: u64) -> Vec<artery.login.AccessTokenRow> needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let rows = done(try sql"SELECT hash, user_id, slot, name, abilities, version, created_ms, used_ms, expires_ms, ends_in FROM artery_api_tokens WHERE user_id = $user ORDER BY created_ms, slot".query_as<AccessFields>())?
+    let out: Vec<artery.login.AccessTokenRow> = []
+    for i in 0..rows.len() { out.push(access_row(rows[i])) }
+    out
+}
+
+priv fn note_access(hash: str, now_ms: u64, not_since_ms: u64) -> () needs { sql.Db } fails { artery.login.StoreError } {
+    let now = now_ms.to_i64()
+    let since = not_since_ms.to_i64()
+    // One statement: of many requests at once, one writes.
+    let _ = done(try sql"UPDATE artery_api_tokens SET used_ms = $now WHERE hash = $hash AND used_ms <= $since".exec())?
+}
+
+priv fn drop_one_access(user_id: u64, hash: str) -> () needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let _ = done(try sql"DELETE FROM artery_api_tokens WHERE hash = $hash AND user_id = $user".exec())?
+}
+
+priv fn drop_user_access(user_id: u64) -> () needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let _ = done(try sql"DELETE FROM artery_api_tokens WHERE user_id = $user".exec())?
+}
+
+priv fn drop_dead_access(now_ms: u64, old_versions: bool) -> () needs { sql.Db } fails { artery.login.StoreError } {
+    let now = now_ms.to_i64()
+    let _ = done(try sql"DELETE FROM artery_api_tokens WHERE expires_ms > 0 AND expires_ms <= $now".exec())?
+    let _ = done(try sql"DELETE FROM artery_api_tokens WHERE NOT EXISTS (SELECT 1 FROM artery_users AS u WHERE u.id = artery_api_tokens.user_id)".exec())?
+    if old_versions {
+        let _ = done(try sql"DELETE FROM artery_api_tokens WHERE version < (SELECT u.version FROM artery_users AS u WHERE u.id = artery_api_tokens.user_id)".exec())?
+    }
+}
+
+/// `artery.login.TokenStore`, on the database `SqlLogins` is on. Like it, not inside a
+/// transaction of your own.
+pub layer SqlTokens: artery.login.TokenStore needs { sql.Db } {
+    fn add(row: artery.login.AccessTokenRow) -> bool fails { artery.login.StoreError } { insert_access(row)? }
+    fn get(hash: str) -> Option<artery.login.AccessTokenRow> fails { artery.login.StoreError } { find_access(hash)? }
+    fn of_user(user_id: u64) -> Vec<artery.login.AccessTokenRow> fails { artery.login.StoreError } { user_access(user_id)? }
+    fn touch(hash: str, now_ms: u64, not_since_ms: u64) -> () fails { artery.login.StoreError } {
+        note_access(hash, now_ms, not_since_ms)?
+    }
+    fn delete(user_id: u64, hash: str) -> () fails { artery.login.StoreError } { drop_one_access(user_id, hash)? }
+    fn delete_all(user_id: u64) -> () fails { artery.login.StoreError } { drop_user_access(user_id)? }
+    fn sweep(now_ms: u64, old_versions: bool) -> () fails { artery.login.StoreError } { drop_dead_access(now_ms, old_versions)? }
+}
