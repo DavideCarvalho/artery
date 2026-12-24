@@ -89,8 +89,10 @@ def grants_for(starter_manifest):
     for via, caps in re.findall(r"Grant\s*\{\s*via:\s*\[([^\]]*)\],\s*caps:\s*\[([^\]]*)\]", workspace):
         blood_grants.append((re.findall(r'"([^"]+)"', via), caps.strip()))
 
-    # `http` takes `tls`. workspace.blood cannot grant it: `artery.login.oauth` lists `tls` itself.
+    # `http` takes `tls` and `tls.io`. workspace.blood cannot grant them: members list both
+    # themselves (`artery.login.oauth`, `artery.mysql`).
     blood_grants.append((["http", "tls"], ".Fs"))
+    blood_grants.append((["http", "tls.io"], ".Fs, .Net"))
 
     found = {}
 

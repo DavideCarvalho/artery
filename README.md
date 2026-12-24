@@ -65,11 +65,11 @@ packages/
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits
-  artery-state/              artery.state               cache, limits, locks and sessions in SQLite or PostgreSQL
+  artery-state/              artery.state               cache, limits, locks and sessions in SQLite, PostgreSQL or MySQL
   artery-redis/              artery.redis               a connection to Redis that comes back
   artery-state-redis/        artery.state.redis         the same four stores in Redis
   artery-login/              artery.login               accounts: sign up, sign in, password reset
-  artery-login-sql/          artery.login.sql           accounts in SQLite or PostgreSQL
+  artery-login-sql/          artery.login.sql           accounts in SQLite, PostgreSQL or MySQL
   artery-login-oauth/        artery.login.oauth         sign in with Google, GitHub or OpenID Connect
   artery-session/            artery.session             session store, flash, cookies
   artery-server/             artery.server              serves the router over HTTP, and static files
@@ -85,6 +85,7 @@ packages/
   artery-payments-sql/       artery.payments.sql        charges, refunds and renewals that survive a crash
   artery-payments-stripe/    artery.payments.stripe     Stripe, tested only against a fake
   artery-orm/                artery.orm                 models, relations, transactions and migrations on SQL
+  artery-mysql/              artery.mysql               the driver for MySQL and MariaDB, written in Blood
   artery-broadcast/          artery.broadcast           topics, permissions and replay
   artery-broadcast-redis/    artery.broadcast.redis     publish in one process, heard in all
   artery-sse/                artery.sse                 server-sent events
@@ -113,7 +114,7 @@ packages/
   artery-media/              artery.media               files that stay: collections, checks, owners, uploads
   artery-media-folder/       artery.media.folder        files in a folder of the server
   artery-media-s3/           artery.media.s3            files in S3 or R2, tried only on this machine
-  artery-media-sql/          artery.media.sql           file records in SQLite or PostgreSQL
+  artery-media-sql/          artery.media.sql           file records in SQLite, PostgreSQL or MySQL
   artery-media-images/       artery.media.images        thumbnails and other sizes of pictures, made by a job
   artery-payments/           artery.payments            money, subscriptions, webhooks
   artery-cms/                artery.cms                 collections, drafts, versions
@@ -179,7 +180,7 @@ which includes every test that records events.
 | Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
-| Shared state | `artery.state` | 7 | 0, 7 refused | 0 | MySQL, a size limit for the cache |
+| Shared state | `artery.state` | 7 | 0, 7 refused | 0 | a size limit for the cache |
 | Redis connection | `artery.redis` | 4 | 1, 3 refused | 0 | a pool, Cluster, Sentinel |
 | Shared state in Redis | `artery.state.redis` | 2 | 0, 2 refused | 0 | a queue (it stays in SQL), Cluster |
 | Broadcast over Redis | `artery.broadcast.redis` | 3 | 2, 1 refused | 0 | presence, a topic's own stream |
@@ -206,7 +207,7 @@ which includes every test that records events.
 | Media | `artery.media` | 55 | 45, 10 refused | 0 | Drive/Lucid/TUS/HLS, streaming, dashboard |
 | Media on a folder | `artery.media.folder` | 4 | 0, 4 refused | 0 | streaming |
 | Media on S3 | `artery.media.s3` | 9 | 6, 3 refused | 0 | a run against AWS, R2 or MinIO, streaming, temporary AWS credentials |
-| Media records | `artery.media.sql` | 2 | 0, 2 refused | 0 | MySQL |
+| Media records | `artery.media.sql` | 2 | 0, 2 refused | 0 | |
 | Picture sizes | `artery.media.images` | 15 | 3, 12 refused | 0 | HEIC/AVIF, lossy WebP, video, sizes on demand |
 | Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for other gateways, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
@@ -231,7 +232,7 @@ which includes every test that records events.
 | Controllers and inputs | `artery` | 49 | 48, 1 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
-| Jobs in SQL | `artery.queue.sql` | 5 | 0, 5 refused | 0 | MySQL, cron expressions, a history of done jobs |
+| Jobs in SQL | `artery.queue.sql` | 5 | 0, 5 refused | 0 | cron expressions, a history of done jobs |
 | Payments in SQL | `artery.payments.sql` | 52 | 0, 52 refused | 0 | MySQL, pruning |
 | Stripe | `artery.payments.stripe` | 20 | 7, 13 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
 | Claude | `artery.ai.anthropic` | 27 | 22, 5 refused | 0 | images, server tools, Bedrock, batches |
@@ -245,7 +246,7 @@ which includes every test that records events.
 | Mail preview | `artery.mail.preview` | 3 | 0, 3 refused | 0 | production use |
 | SMTP | `artery.mail.smtp` | 16 | 9, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
 | Login | `artery.login` | 27 | 6, 21 refused | 0 | passkeys, "remember me" choices |
-| Login in SQL | `artery.login.sql` | 6 | 0, 6 refused | 0 | MySQL |
+| Login in SQL | `artery.login.sql` | 6 | 0, 6 refused | 0 | |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | **Total** | **72 modules** | **2,238** | **1,464, 774 refused** | **0** | |
 

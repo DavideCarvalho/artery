@@ -1,0 +1,284 @@
+namespace artery.mysql
+
+// A server that lies, over Blood's in-memory network: everything it will say is written
+// before the client starts, so no threads and no real socket are needed. `verify.property`
+// then damages a good conversation in thousands of ways: every one must end in an answer or
+// an error, never a trap or a wait.
+
+priv fn put_packet(mut out: std.bytes.Bytes, seq: u8, payload: [u8]) {
+    out.push_u24_le(payload.len().to_u32())
+    out.push_byte(seq)
+    out.push_bytes(payload)
+}
+
+priv fn greeting_payload(low: u16) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_byte(10)
+    p.push_str("8.4.0")
+    p.push_byte(0)
+    p.push_u32_le(7)
+    for _ in 0..8 { p.push_byte(65) }
+    p.push_byte(0)
+    p.push_u16_le(low)
+    p.push_byte(45)
+    p.push_u16_le(2)
+    p.push_u16_le(0x01bf) // PLUGIN_AUTH, DEPRECATE_EOF and the rest of the high flags
+    p.push_byte(21)
+    for _ in 0..10 { p.push_byte(0) }
+    for _ in 0..12 { p.push_byte(66) }
+    p.push_byte(0)
+    p.push_str(NATIVE)
+    p.push_byte(0)
+    std.bytes.Bytes.into_vec(move p)
+}
+
+priv fn ok_payload() -> Vec<u8> { [0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8] }
+
+/// The greeting, the answer to the login, and to the three session statements.
+priv fn good_login(mut out: std.bytes.Bytes) {
+    put_packet(mut out, 0, greeting_payload(0xf7ff).view_of())
+    put_packet(mut out, 2, ok_payload().view_of())
+    for _ in 0..3 { put_packet(mut out, 1, ok_payload().view_of()) }
+}
+
+priv fn column_payload() -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    let names: [str; 6] = ["def", "db", "t", "t", "n", "n"]
+    for name in names {
+        p.push_byte(name.len().to_u8())
+        p.push_str(name)
+    }
+    p.push_byte(12)
+    p.push_u16_le(63)
+    p.push_u32_le(20)
+    p.push_byte(8)
+    p.push_u16_le(0)
+    p.push_byte(0)
+    p.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move p)
+}
+
+/// The answers to preparing and running `SELECT n FROM t`, one row holding 5.
+priv fn good_query(mut out: std.bytes.Bytes) {
+    let prepared: Vec<u8> = [0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    put_packet(mut out, 1, prepared.view_of())
+    put_packet(mut out, 2, column_payload().view_of())
+    let count: Vec<u8> = [1u8]
+    put_packet(mut out, 1, count.view_of())
+    put_packet(mut out, 2, column_payload().view_of())
+    let row: Vec<u8> = [0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    put_packet(mut out, 3, row.view_of())
+    let done: Vec<u8> = [254u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    put_packet(mut out, 4, done.view_of())
+}
+
+priv fn test_config() -> Config {
+    Config { host: "127.0.0.1", user: "u", sslmode: .Disable, query_timeout_ms: 500, max_packet: 65_536, max_result: 65_536 }
+}
+
+priv fn open_on(config: Config, move fd: std.os.Fd) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let link = Transport.over(move fd)?
+    let conn = Conn {
+        link, rx: std.bytes.Bytes.new(), rx_at: 0, seq: 0, max_packet: config.max_packet,
+        max_result: config.max_result, query_timeout_ms: config.query_timeout_ms,
+        statements: config.statements, cache: [], status: 0, broken: false, mariadb: false, version: "",
+    }
+    conn.login_and_set_up(config, deadline_after(500))?
+}
+
+priv fn say(server: std.os.Fd, script: [u8]) needs { std.sys.Net } {
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(server, script)
+    assert sent.is_ok()
+    let shut: Result<(), std.sys.IoError> = try std.sys.Net.shutdown_write(server)
+    assert shut.is_ok()
+}
+
+/// Says `script`, then runs one query. The error, or the number it read.
+priv fn talk(script: [u8], config: Config) -> Result<i64, Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let server: std.os.Fd = try { std.sys.Net.accept(listener)? } catch {
+        problem => {
+            std.sys.Net.close_quiet(move client)
+            fail problem
+        }
+    }
+    defer std.sys.Net.close_quiet(move server)
+    say(server, script)
+    let out: Result<i64, Error> = try {
+        let conn = open_on(config, move client)?
+        let none: Vec<sql.Val> = []
+        let ran: Result<Outcome, Error> = try conn.run("SELECT n FROM t", none.view_of(), false)
+        conn.close()
+        match ran {
+            .Ok(outcome) => .Ok(if outcome.rows.is_empty() { 0 } else { outcome.rows[0].vals[0].as_i64() ?? 0 })
+            .Err(problem) => .Err(problem.clone())
+        }
+    } catch { problem => .Err(problem) }
+    out
+}
+
+priv fn talked(script: [u8], config: Config) -> Result<i64, Error> {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let heard: Result<Result<i64, Error>, std.sys.IoError> = try talk(script, config)
+        match move heard {
+            .Ok(result) => move result
+            .Err(_) => .Err(.Io { message: "the test network failed" })
+        }
+    }
+}
+
+priv fn after_login(packets: [u8]) -> Result<i64, Error> {
+    let out = std.bytes.Bytes.new()
+    good_login(mut out)
+    out.push_bytes(packets)
+    talked(out.view_of(), test_config())
+}
+
+priv fn one_packet(seq: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_packet(mut out, seq, payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn protocol_error(r: Result<i64, Error>) -> bool {
+    match r {
+        .Err(.Protocol { .. }) => true
+        _ => false
+    }
+}
+
+test "the good conversation is read" {
+    let out = std.bytes.Bytes.new()
+    good_query(mut out)
+    assert after_login(out.view_of()) == .Ok(5)
+}
+
+test "a server that asks for a local file gets nothing" {
+    let infile: Vec<u8> = [251u8, 47u8, 101u8, 116u8, 99u8]
+    assert protocol_error(after_login(one_packet(1, infile.view_of()).view_of()))
+}
+
+test "a packet longer than the limit is refused before it is read" {
+    let head: [u8; 4] = [255, 255, 255, 1]
+    assert after_login(head[0..4]) == .Err(.TooLarge)
+}
+
+test "a packet out of order, and a silent end" {
+    let ok = ok_payload()
+    assert protocol_error(after_login(one_packet(9, ok.view_of()).view_of()))
+    let nothing: [u8; 0] = []
+    assert after_login(nothing[0..0]) is .Err(.Io { .. })
+}
+
+test "impossible column and parameter counts" {
+    let many: Vec<u8> = [254u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 127u8]
+    let out = std.bytes.Bytes.new()
+    let prepared: Vec<u8> = [0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    put_packet(mut out, 1, prepared.view_of())
+    put_packet(mut out, 1, many.view_of())
+    assert protocol_error(after_login(out.view_of()))
+    let lying: Vec<u8> = [0u8, 1u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8]
+    assert after_login(one_packet(1, lying.view_of()).view_of()) is .Err(.Io { .. })
+}
+
+test "a switch to a password in the clear is refused" {
+    let out = std.bytes.Bytes.new()
+    put_packet(mut out, 0, greeting_payload(0xf7ff).view_of())
+    let switch = std.bytes.Bytes.new()
+    switch.push_byte(254)
+    switch.push_str("mysql_clear_password")
+    switch.push_byte(0)
+    for _ in 0..20 { switch.push_byte(1) }
+    switch.push_byte(0)
+    put_packet(mut out, 2, switch.view_of())
+    assert talked(out.view_of(), test_config()) is .Err(.Auth { .. })
+}
+
+test "TLS that is required is not given up" {
+    let out = std.bytes.Bytes.new()
+    // The same flags without CLIENT_SSL (0x0800).
+    put_packet(mut out, 0, greeting_payload(0xf7ff).view_of())
+    let config = test_config()
+    config.sslmode = .Require
+    assert talked(out.view_of(), config) is .Err(.Tls { .. })
+}
+
+/// The good conversation with `edits` bytes changed, then cut to `keep` bytes.
+priv fn damaged(mut t: std.Tape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    good_login(mut out)
+    good_query(mut out)
+    let edits = t.pick(6)
+    for _ in 0..edits {
+        let at = t.pick(out.len())
+        let value: u8 = match t.pick(4) {
+            0 => 0
+            1 => 255
+            2 => 251
+            _ => t.pick(256).to_u8()
+        }
+        out.set(at, value)
+    }
+    if t.pick(4) == 0 { out.truncate(t.pick(out.len() + 1)) }
+    if t.pick(8) == 0 {
+        for _ in 0..t.pick(64) { out.push_byte(t.pick(256).to_u8()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "fuzz: a damaged conversation never traps" {
+    verify.property(seed: 20_261_223, trials: 4_000) { mut t =>
+        let script = damaged(mut t)
+        let _ = talked(script.view_of(), test_config())
+        true
+    }
+}
+
+test "fuzz: bytes from nowhere never trap" {
+    verify.property(seed: 77, trials: 3_000) { mut t =>
+        let out = std.bytes.Bytes.new()
+        let stage = t.pick(3)
+        if stage > 0 { put_packet(mut out, 0, greeting_payload(0xf7ff).view_of()) }
+        if stage > 1 {
+            put_packet(mut out, 2, ok_payload().view_of())
+            for _ in 0..3 { put_packet(mut out, 1, ok_payload().view_of()) }
+        }
+        let seq: u8 = if stage == 0 { 0 } else if stage == 1 { 2 } else { 1 }
+        let body: Vec<u8> = []
+        for _ in 0..t.pick(80) { body.push(t.pick(256).to_u8()) }
+        put_packet(mut out, seq, body.view_of())
+        for _ in 0..t.pick(80) { out.push_byte(t.pick(256).to_u8()) }
+        let _ = talked(out.view_of(), test_config())
+        true
+    }
+}
+
+test "fuzz: the pure parsers take any bytes" {
+    verify.property(seed: 5, trials: 20_000) { mut t =>
+        let data: Vec<u8> = []
+        for _ in 0..t.pick(96) { data.push(t.pick(256).to_u8()) }
+        let _ = (try parse_greeting(data.clone())).is_ok()
+        let _ = (try parse_ok(data.clone())).is_ok()
+        let _ = (try parse_column(data.clone())).is_ok()
+        let _ = (try parse_prepared(data.clone())).is_ok()
+        let _ = (try parse_server_error(data.clone())).is_ok()
+        let columns: Vec<Column> = []
+        for _ in 0..t.pick(10) {
+            columns.push(Column { name: "c", charset: if t.pick(2) == 0 { 63 } else { 45 }, kind: t.pick(256).to_u8(), flags: t.pick(64).to_u16() })
+        }
+        let row: Vec<u8> = [0u8]
+        for b in data { row.push(b) }
+        let _ = (try parse_row(row, columns.view_of())).is_ok()
+        let pem = std.bytes.Bytes.new()
+        pem.push_str("-----BEGIN PUBLIC KEY-----\n")
+        pem.push_str(std.enc.base64_str(data.view_of(), std.enc.Base64.Standard))
+        pem.push_str("\n-----END PUBLIC KEY-----\n")
+        let _ = (try parse_public_key(std.bytes.Bytes.into_str_lossy(move pem))).is_ok()
+        true
+    }
+}

@@ -1,0 +1,549 @@
+namespace artery.mysql
+
+// One connection: the login, and one statement at a time.
+
+/// Errors the server may answer to `COM_STMT_EXECUTE` before running anything: the cached
+/// statement is gone and is prepared again.
+priv const ER_UNKNOWN_STATEMENT: u16 = 1243
+priv const ER_NEED_REPREPARE: u16 = 1615
+/// This statement cannot be prepared (`SAVEPOINT` and others).
+priv const ER_UNSUPPORTED_PS: u16 = 1295
+
+priv struct Cached {
+    sql: str
+    id: u32
+    params: u64
+}
+
+pub linear struct Conn {
+    priv link: Transport
+    priv rx: std.bytes.Bytes
+    priv rx_at: u64
+    priv seq: u8
+    priv max_packet: u64
+    priv max_result: u64
+    priv query_timeout_ms: u64
+    priv statements: u64
+    priv cache: Vec<Cached>
+    priv status: u16
+    priv broken: bool
+    priv mariadb: bool
+    priv version: str
+}
+
+/// What a statement did.
+pub struct Outcome {
+    pub columns: Vec<str>
+    pub rows: Vec<sql.Record>
+    pub affected: u64
+    /// Whether rows came back, even none.
+    pub result: bool
+}
+
+/// The connection cannot be used again.
+pub fn Conn.is_broken(c: Conn) -> bool { c.broken }
+
+pub fn Conn.in_transaction(c: Conn) -> bool { c.status & STATUS_IN_TRANS != 0 }
+
+/// The server's version text, such as `8.4.10` or `11.4.14-MariaDB`.
+pub fn Conn.server_version(c: Conn) -> str { c.version.clone() }
+
+/// True when the server has closed the idle connection.
+pub fn Conn.stale(mut c: Conn) -> bool needs { std.sys.Poll } {
+    c.rx_at < c.rx.len() || c.link.stirred()
+}
+
+priv fn Conn.fill(mut c: Conn, want: u64, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while c.rx.len() - c.rx_at < want {
+        c.link.read(mut c.rx, deadline)?
+    }
+}
+
+/// The next message, put together from as many packets as it took.
+priv fn Conn.receive(mut c: Conn, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let message = std.bytes.Bytes.new()
+    loop {
+        c.fill(4, deadline)?
+        let at = c.rx_at
+        let length = c.rx.byte(at).to_u64() | (c.rx.byte(at + 1).to_u64() << 8) | (c.rx.byte(at + 2).to_u64() << 16)
+        if c.rx.byte(at + 3) != c.seq { fail bad("a packet out of order") }
+        c.seq = c.seq.wrapping_add(1)
+        // Checked before anything is read into memory.
+        if message.len() + length > c.max_packet { fail Error.TooLarge }
+        c.rx_at = at + 4
+        c.fill(length, deadline)?
+        message.push_bytes(c.rx.view_range(c.rx_at, c.rx_at + length))
+        c.rx_at += length
+        if c.rx_at == c.rx.len() {
+            c.rx.clear()
+            c.rx_at = 0
+        } else if c.rx_at > 65_536 {
+            let rest = std.bytes.Bytes.with_capacity(c.rx.len() - c.rx_at)
+            rest.push_bytes(c.rx.view_range(c.rx_at, c.rx.len()))
+            c.rx = rest
+            c.rx_at = 0
+        }
+        if length < PACKET_MAX { break }
+    }
+    std.bytes.Bytes.into_vec(move message)
+}
+
+priv fn Conn.send(mut c: Conn, payload: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if payload.len() > c.max_packet { fail Error.TooLarge }
+    let at: u64 = 0
+    loop {
+        let chunk = std.num.min<u64>(payload.len() - at, PACKET_MAX)
+        let packet = std.bytes.Bytes.with_capacity(chunk + 4)
+        packet.push_u24_le(chunk.to_u32())
+        packet.push_byte(c.seq)
+        packet.push_bytes(payload[at..at + chunk])
+        c.seq = c.seq.wrapping_add(1)
+        c.link.write(packet.view_of(), deadline)?
+        at += chunk
+        // A full packet is always followed by another, empty if nothing is left.
+        if chunk < PACKET_MAX { break }
+    }
+}
+
+/// Starts a command: packets are numbered from zero again.
+priv fn Conn.command(mut c: Conn, payload: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.seq = 0
+    c.send(payload, deadline)?
+}
+
+priv fn server_failure(move payload: Vec<u8>) -> Error {
+    let parsed: Result<ServerError, Error> = try parse_server_error(payload)
+    match parsed {
+        .Ok(error) => .Server { error: error.clone() }
+        .Err(problem) => problem.clone()
+    }
+}
+
+/// Reads the answer to a query or an execution, every result of it. The last one is kept.
+priv fn Conn.answer(mut c: Conn, binary: bool, deadline: u64) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out = Outcome { columns: [], rows: [], affected: 0, result: false }
+    let weight: u64 = 0
+    loop {
+        let first = c.receive(deadline)?
+        if first.len() == 0 { fail bad("an empty answer") }
+        if first[0] == 255 { fail server_failure(first) }
+        // LOCAL INFILE was not offered. A server that asks for a file anyway gets nothing.
+        if first[0] == 251 { fail bad("the server asked for a local file") }
+        if first[0] == 0 {
+            let done = parse_ok(first)?
+            c.status = done.status
+            out.affected = done.affected
+        } else {
+            let count = parse_column_count(first)?
+            let columns: Vec<Column> = []
+            for _ in 0..count {
+                let payload = c.receive(deadline)?
+                columns.push(parse_column(payload)?)
+            }
+            out.columns = []
+            out.rows = []
+            out.result = true
+            for i in 0..columns.len() { out.columns.push(columns[i].name.clone()) }
+            loop {
+                let payload = c.receive(deadline)?
+                if payload.len() == 0 { fail bad("an empty row") }
+                if payload[0] == 255 { fail server_failure(payload) }
+                if payload[0] == 254 && payload.len() < PACKET_MAX {
+                    let done = parse_ok(payload)?
+                    c.status = done.status
+                    break
+                }
+                // A `Val` costs memory beyond its bytes, so each cell counts too.
+                weight += payload.len() + 32 * count
+                if weight > c.max_result { fail Error.TooLarge }
+                if binary {
+                    out.rows.push(sql.Record { vals: parse_row(payload, columns.view_of())? })
+                }
+            }
+        }
+        if c.status & STATUS_MORE_RESULTS == 0 { break }
+    }
+    out
+}
+
+/// Text protocol, for statements that carry no value: the session setup, transactions and
+/// scripts.
+priv fn Conn.plain_query(mut c: Conn, text: str, deadline: u64) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let payload = command(COM_QUERY, text)
+    c.command(payload.view_of(), deadline)?
+    c.answer(false, deadline)?
+}
+
+priv fn Conn.prepare(mut c: Conn, text: str, deadline: u64) -> Prepared needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let payload = command(COM_STMT_PREPARE, text)
+    c.command(payload.view_of(), deadline)?
+    let first = c.receive(deadline)?
+    if first.len() == 0 { fail bad("an empty answer") }
+    if first[0] == 255 { fail server_failure(first) }
+    let prepared = parse_prepared(first)?
+    // The definitions of the parameters and of the columns, which are not needed yet.
+    for _ in 0..prepared.params + prepared.columns { let _ = c.receive(deadline)? }
+    prepared
+}
+
+priv fn Conn.close_statement(mut c: Conn, id: u32, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(COM_STMT_CLOSE)
+    payload.push_u32_le(id)
+    // Not answered.
+    c.command(payload.view_of(), deadline)?
+}
+
+priv fn Conn.forget(mut c: Conn, text: str) -> Option<Cached> {
+    for i in 0..c.cache.len() {
+        if c.cache[i].sql == text {
+            return try c.cache.remove(i)
+        }
+    }
+    .None
+}
+
+priv fn Conn.execute_prepared(mut c: Conn, id: u32, wanted: u64, params: [sql.Val], deadline: u64) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if wanted != params.len() {
+        fail Error.Config { message: "the statement takes $wanted values and ${params.len()} came" }
+    }
+    let payload = execute(id, params, c.max_packet)?
+    c.command(payload.view_of(), deadline)?
+    c.answer(true, deadline)?
+}
+
+priv fn Conn.run_statement(mut c: Conn, text: str, params: [sql.Val], keep: bool, deadline: u64) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let held = c.forget(text)
+    if held is .Some(statement) {
+        let ran: Result<Outcome, Error> = try c.execute_prepared(statement.id, statement.params, params, deadline)
+        let gone = match ran {
+            .Err(.Server { error }) => error.code == ER_UNKNOWN_STATEMENT || error.code == ER_NEED_REPREPARE
+            _ => false
+        }
+        if !gone {
+            c.cache.push(statement.clone())
+            match move ran {
+                .Ok(out) => return out
+                .Err(problem) => fail problem.clone()
+            }
+        }
+    }
+    let prepared: Prepared = try { c.prepare(text, deadline)? } catch {
+        Error.Server { error } if error.code == ER_UNSUPPORTED_PS && params.len() == 0 => {
+            let out = c.plain_query(text, deadline)?
+            // Rows of the text protocol are not decoded, and none is expected here.
+            if out.result { fail Error.Server { error: error.clone() } }
+            return out
+        }
+        problem => fail problem
+    }
+    let ran: Result<Outcome, Error> = try c.execute_prepared(prepared.id, prepared.params, params, deadline)
+    if keep && c.statements > 0 {
+        if c.cache.len() >= c.statements {
+            let dropped: Option<Cached> = try c.cache.remove(0)
+            if dropped is .Some(oldest) {
+                c.close_statement(oldest.id, deadline)?
+            }
+        }
+        c.cache.push(Cached { sql: text.clone(), id: prepared.id, params: prepared.params })
+    } else {
+        // An I/O failure has already been seen by `ran`, which says more.
+        let closed: Result<(), Error> = try c.close_statement(prepared.id, deadline)
+        if closed.is_err() { c.broken = true }
+    }
+    ran?
+}
+
+/// A failure that leaves the two ends out of step, so the connection goes.
+priv fn breaks(problem: Error) -> bool {
+    match problem {
+        .Server { error } => error.code == 1053 || error.code == 1927 || error.code == 4031
+        .Config { .. } => false
+        .Decode { .. } => true
+        _ => true
+    }
+}
+
+priv fn Conn.settle<T>(mut c: Conn, move done: Result<T, Error>) -> T fails { Error } {
+    match move done {
+        .Ok(value) => move value
+        .Err(problem) => {
+            if breaks(problem) { c.broken = true }
+            fail problem.clone()
+        }
+    }
+}
+
+priv fn Conn.deadline(c: Conn) -> u64 needs { std.sys.Clock } { deadline_after(c.query_timeout_ms) }
+
+/// Prepares `text` and runs it with `params`. `keep` caches the prepared statement.
+pub fn Conn.run(mut c: Conn, text: str, params: [sql.Val], keep: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.broken { fail Error.Io { message: "the connection is broken" } }
+    let done: Result<Outcome, Error> = try c.run_statement(text, params, keep, c.deadline())
+    c.settle(move done)?
+}
+
+/// One statement without values, over the text protocol.
+pub fn Conn.simple(mut c: Conn, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.broken { fail Error.Io { message: "the connection is broken" } }
+    let done: Result<Outcome, Error> = try c.plain_query(text, c.deadline())
+    let _ = c.settle(move done)?
+}
+
+/// Says hello, and learns whether a transaction is still open.
+pub fn Conn.ping(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.broken { fail Error.Io { message: "the connection is broken" } }
+    let done: Result<(), Error> = try ping_once(mut c)
+    c.settle(move done)?
+}
+
+priv fn ping_once(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = c.deadline()
+    let payload: [u8; 1] = [COM_PING]
+    c.command(payload[0..1], deadline)?
+    let answer = c.receive(deadline)?
+    let done = parse_ok(answer)?
+    c.status = done.status
+}
+
+priv fn Conn.multi_statements(mut c: Conn, on: bool, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let payload: [u8; 3] = [COM_SET_OPTION, if on { 0 } else { 1 }, 0]
+    c.command(payload[0..3], deadline)?
+    let answer = c.receive(deadline)?
+    if answer.len() > 0 && answer[0] == 255 { fail server_failure(answer) }
+}
+
+priv fn script_once(mut c: Conn, script: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = c.deadline()
+    c.multi_statements(true, deadline)?
+    let ran: Result<Outcome, Error> = try c.plain_query(script, deadline)
+    // Only a script may hold several statements: it is off again for whatever comes next.
+    let off: Result<(), Error> = try c.multi_statements(false, deadline)
+    if off.is_err() { c.broken = true }
+    let _ = ran?
+}
+
+/// Several statements separated by `;`, none with values.
+pub fn Conn.script(mut c: Conn, script: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.broken { fail Error.Io { message: "the connection is broken" } }
+    let done: Result<(), Error> = try script_once(mut c, script)
+    c.settle(move done)?
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Conn { link, broken, rx: _, cache: _, version: _, .. } = move c
+    if !broken {
+        let quit: [u8; 5] = [1, 0, 0, 0, COM_QUIT]
+        let _ = (try link.write(quit[0..5], deadline_after(1_000))).ok()
+    }
+    link.close()
+}
+
+priv fn roots_for(config: Config) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    if !config.ssl_ca_pem.is_empty() {
+        let read: Result<tls.TrustStore, tls.Error> = try tls.TrustStore.from_pem(config.ssl_ca_pem)
+        match move read {
+            .Ok(roots) => return move roots
+            .Err(error) => fail tls_failed(error)
+        }
+    }
+    let system: Result<tls.TrustStore, tls.Error> = try tls.TrustStore.system()
+    match move system {
+        .Ok(roots) => move roots
+        .Err(error) => fail tls_failed(error)
+    }
+}
+
+priv fn Conn.encrypt(move c: Conn, host: str, move roots: tls.TrustStore, deadline: u64) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let Conn { link, rx, rx_at, seq, max_packet, max_result, query_timeout_ms, statements, cache, status, broken, mariadb, version } = move c
+    let secured = link.encrypt(host, move roots, deadline)?
+    Conn { link: secured, rx, rx_at, seq, max_packet, max_result, query_timeout_ms, statements, cache, status, broken, mariadb, version }
+}
+
+/// Sends what `password` proves under `plugin`, then follows the server until it says OK.
+priv fn Conn.authenticate(mut c: Conn, config: Config, plugin: str, move nonce: Vec<u8>, encrypted: bool, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let using = plugin.clone()
+    let salt = move nonce
+    let switched = false
+    let asked_key = false
+    for _ in 0..6 {
+        let packet = c.receive(deadline)?
+        if packet.len() == 0 { fail bad("an empty answer to the login") }
+        if packet[0] == 0 {
+            let done = parse_ok(packet)?
+            c.status = done.status
+            return
+        }
+        if packet[0] == 255 {
+            let error = server_failure(packet)
+            if error is .Server { error: refused } {
+                fail Error.Server { error: refused.clone() }
+            }
+            fail error
+        }
+        if packet[0] == 254 {
+            // AuthSwitchRequest: another plugin, with a new nonce.
+            if switched { fail bad("the server changed the plugin twice") }
+            switched = true
+            let r = Reader.new(packet)
+            let _ = r.byte()?
+            using = lossy(r.until_nul()?)
+            salt = r.rest()
+            if salt.len() > 0 && salt[salt.len() - 1] == 0 { salt.truncate(salt.len() - 1) }
+            if salt.len() != 20 { fail bad("a nonce of a wrong length") }
+            let answer = proof(using, config.password, salt.view_of())?
+            c.send(answer.view_of(), deadline)?
+        } else if packet[0] == 1 && using == CACHING_SHA2 && !asked_key {
+            if packet.len() == 2 && packet[1] == 3 {
+                continue // the server knows the password already: OK follows
+            }
+            if packet.len() != 2 || packet[1] != 4 { fail bad("an unknown step of caching_sha2_password") }
+            if encrypted {
+                let secret = std.bytes.Bytes.new()
+                secret.push_str(config.password)
+                secret.push_byte(0)
+                c.send(secret.view_of(), deadline)?
+                secret.zeroize()
+            } else {
+                let pem = config.server_public_key.clone()
+                if pem.is_empty() {
+                    if !config.allow_public_key_retrieval {
+                        fail Error.Auth { message: "caching_sha2_password needs TLS here, or server_public_key, or allow_public_key_retrieval" }
+                    }
+                    asked_key = true
+                    let request: [u8; 1] = [2]
+                    c.send(request[0..1], deadline)?
+                    let answer = c.receive(deadline)?
+                    if answer.len() < 2 || answer[0] != 1 { fail bad("no public key") }
+                    let text = std.bytes.Bytes.new()
+                    text.push_bytes(answer.view_of()[1..answer.len()])
+                    pem = std.bytes.Bytes.into_str_lossy(move text)
+                }
+                c.send_rsa(pem, config.password, salt.view_of(), deadline)?
+            }
+        } else {
+            fail bad("an unexpected step of the login")
+        }
+    }
+    fail bad("the login does not end")
+}
+
+priv fn Conn.send_rsa(mut c: Conn, pem: str, password: str, nonce: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let key = parse_public_key(pem)?
+    let random = try std.sys.Random.bytes(20u64)
+    let .Ok(seed) = random else { fail Error.Io { message: "no random bytes" } }
+    let hidden = scrambled(password, nonce)
+    let secret = oaep_encrypt(key, hidden.view_of(), seed.view_of())?
+    c.send(secret.view_of(), deadline)?
+}
+
+/// The settings the SQL of this repository counts on.
+priv fn Conn.settle_session(mut c: Conn, lock_timeout_ms: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = c.plain_query("SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin", deadline)?
+    // Strict, so that a value that does not fit is refused instead of cut. ANSI_QUOTES and
+    // PIPES_AS_CONCAT make `"name"` and `a || b` mean what they mean to PostgreSQL and
+    // SQLite. Backslashes still escape in strings, as `sql` expects of MySQL.
+    let lock = std.num.max<u64>(1, (lock_timeout_ms + 999) / 1_000)
+    let timeout = if c.mariadb {
+        // In seconds, and 0 is no limit: rounded up.
+        "max_statement_time = ${(c.query_timeout_ms + 999) / 1_000}"
+    } else {
+        "max_execution_time = ${c.query_timeout_ms}"
+    }
+    let settings = "SET SESSION sql_mode = 'ANSI_QUOTES,PIPES_AS_CONCAT,STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,NO_ENGINE_SUBSTITUTION', time_zone = '+00:00', autocommit = 1, innodb_lock_wait_timeout = $lock, $timeout"
+    let _ = c.plain_query(settings, deadline)?
+    // As PostgreSQL: each statement sees what was committed before it, and there are few
+    // gap locks to deadlock on.
+    let _ = c.plain_query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", deadline)?
+}
+
+fn Conn.login_and_set_up(move c: Conn, config: Config, deadline: u64) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let held = move c
+    let opening: Result<Greeting, Error> = try greet(mut held, deadline)
+    let greeting: Greeting = match move opening {
+        .Ok(g) => move g
+        .Err(problem) => {
+            held.broken = true
+            held.close()
+            fail problem.clone()
+        }
+    }
+    held.version = greeting.version.clone()
+    held.mariadb = greeting.version.contains("MariaDB")
+    let wants = !(config.sslmode is .Disable)
+    let encrypted = wants && offers_tls(greeting.capabilities)
+    if config.sslmode is .Require && !encrypted {
+        held.broken = true
+        held.close()
+        fail Error.Tls { message: "the server offers no TLS" }
+    }
+    let flags = client_flags(greeting.capabilities, Asking { tls: encrypted, database: !config.database.is_empty() })
+    if encrypted {
+        let asked: Result<tls.TrustStore, Error> = try ask_tls(mut held, config, flags, deadline)
+        match move asked {
+            .Err(problem) => {
+                held.broken = true
+                held.close()
+                fail problem.clone()
+            }
+            .Ok(roots) => held = held.encrypt(config.host, move roots, deadline)?
+        }
+    }
+    let ready: Result<(), Error> = try finish_login(mut held, config, move greeting, flags, encrypted, deadline)
+    if ready is .Err(problem) {
+        held.broken = true
+        held.close()
+        fail problem.clone()
+    }
+    held
+}
+
+priv fn greet(mut c: Conn, deadline: u64) -> Greeting needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let packet = c.receive(deadline)?
+    parse_greeting(packet)?
+}
+
+priv fn ask_tls(mut c: Conn, config: Config, flags: u32, deadline: u64) -> tls.TrustStore
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots } fails { Error } {
+    // Bytes sent before TLS starts must not be read as if they came through it.
+    if c.rx.len() != c.rx_at { fail bad("bytes after the greeting") }
+    let roots = roots_for(config)?
+    let head = login_head(flags, config.max_packet)
+    c.send(head.view_of(), deadline)?
+    move roots
+}
+
+priv fn finish_login(mut c: Conn, config: Config, move greeting: Greeting, flags: u32, encrypted: bool, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let Greeting { version: _, thread_id: _, nonce, capabilities: _, plugin } = move greeting
+    // A plugin this driver does not speak is answered with one it does: the server then
+    // switches to whatever the account needs.
+    let using = if plugin == NATIVE || plugin == CACHING_SHA2 { plugin.clone() } else { CACHING_SHA2.clone() }
+    let first = proof(using, config.password, nonce.view_of())?
+    let response = login(flags, config.max_packet, config.user, first.view_of(), config.database, using)
+    c.send(response.view_of(), deadline)?
+    c.authenticate(config, using, move nonce, encrypted, deadline)?
+    c.settle_session(config.lock_timeout_ms, deadline)?
+}
+
+/// Connects, logs in and sets the session up.
+pub fn connect(config: Config) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    config.check()?
+    let deadline = deadline_after(config.connect_timeout_ms)
+    let link = Transport.connect(config.host, config.port, deadline)?
+    let conn = Conn {
+        link, rx: std.bytes.Bytes.new(), rx_at: 0, seq: 0, max_packet: config.max_packet,
+        max_result: config.max_result, query_timeout_ms: config.query_timeout_ms,
+        statements: config.statements, cache: [], status: 0, broken: false, mariadb: false, version: "",
+    }
+    conn.login_and_set_up(config, deadline)?
+}

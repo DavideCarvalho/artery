@@ -1,0 +1,402 @@
+namespace artery.orm
+
+// What MySQL and MariaDB need that PostgreSQL and SQLite do not. They are one dialect to
+// `sql`, so nothing here may count on what only one of them has (MariaDB's `RETURNING`).
+//
+// Two differences shape the rest. A row written is read back with a second statement, in one
+// transaction. And every change to the schema commits by itself, so a migration that fails
+// half way cannot be undone: it is written down, and somebody has to look.
+
+/// Ends every `CREATE TABLE`: text compared byte by byte and with no padding, as PostgreSQL
+/// and SQLite compare it, so that `A`, `a` and `a ` are three e-mails and three tokens.
+/// Tested on MariaDB 11.4.14: the collation is recent there.
+const MYSQL_TABLE: str = " DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
+
+/// The key the row was written with, when the caller gave one.
+fn key_given<T: sql.Table>(columns: [str], values: [sql.Val], pk: str) -> Option<sql.Val> {
+    for i in 0..columns.len() {
+        if columns[i] == pk && values[i] != sql.Val.Int(0) {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+/// `INSERT`, then the row by its key: the given one, or `LAST_INSERT_ID()`, which belongs to
+/// the connection that inserted. The transaction keeps both on one.
+fn insert_and_read<T: sql.Table + sql.Row>(written: sql.Query, given: Option<sql.Val>) -> T
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { Atomic() } {
+        let table: sql.Query = sql.Table.table<T>()
+        let _ = sql"INSERT INTO $table $written".exec()?
+        let key: sql.Val = match given {
+            .Some(value) => value.clone()
+            .None => .Int(sql"SELECT LAST_INSERT_ID()".scalar<i64>()?)
+        }
+        read_row<T>(key)?
+    }
+}
+
+priv fn read_row<T: sql.Table + sql.Row>(key: sql.Val) -> T needs { sql.Db } fails { sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let cols: sql.Query = sql.Table.cols<T>()
+    let pk: str = sql.Table.pk_column<T>()
+    sql"SELECT $cols FROM $table WHERE ${sql.ident(pk)} = ${bound(key)}".returning_one<T>()?
+}
+
+/// `UPDATE`, then the row. The driver counts the rows an update matched, so 0 means gone.
+fn update_and_read<T: sql.Table + sql.Row>(update: sql.Query, key: sql.Val) -> T
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let found: Option<T> = update_and_find<T>(update, key)?
+    match found {
+        .Some(row) => row
+        .None => fail sql.Error.NotFound
+    }
+}
+
+fn update_and_find<T: sql.Table + sql.Row>(update: sql.Query, key: sql.Val) -> Option<T>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { Atomic() } {
+        if update.exec()? == 0 {
+            Option<T>.None
+        } else {
+            Option<T>.Some(read_row<T>(key)?)
+        }
+    }
+}
+
+// The schema.
+
+/// The `CREATE TABLE` of `T`. A `str` is `LONGTEXT`, which takes any length and no index:
+/// a key, a unique column or one with a default is `VARCHAR(255)`. To index another, say
+/// `@sql.Table(sql_type: "VARCHAR(255)")` on the field.
+fn mysql_table<T: sql.Table>() -> str {
+    let columns: Vec<str> = []
+    for c in sql.Table.column_defs<T>() {
+        let keyed = c.primary_key || c.unique || c.default_expr.is_some()
+        let numbered = c.sql_type == "BIGINT" || c.sql_type == "INTEGER"
+        let kind: str = if c.sql_type == "TEXT" {
+            if keyed { "VARCHAR(255)" } else { "LONGTEXT" }
+        } else if c.sql_type == "BLOB" {
+            if keyed { "VARBINARY(255)" } else { "LONGBLOB" }
+        } else {
+            c.sql_type.clone()
+        }
+        let out = "`${c.name}` $kind"
+        if c.primary_key {
+            if numbered && c.default_expr.is_none() { std.text.push(mut out, " AUTO_INCREMENT") }
+            std.text.push(mut out, " PRIMARY KEY")
+        }
+        if !c.nullable { std.text.push(mut out, " NOT NULL") }
+        if c.unique { std.text.push(mut out, " UNIQUE") }
+        if c.default_expr is .Some(value) { std.text.push(mut out, " DEFAULT $value") }
+        columns.push(out)
+    }
+    "CREATE TABLE IF NOT EXISTS `${sql.Table.table_name<T>()}` (${std.text.join(columns, ", ")})$MYSQL_TABLE"
+}
+
+/// `script` cut at the `;` that end statements, reading quotes and comments as MySQL does.
+fn split_mysql(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let has_code = false
+    let semicolon: u8 = ';'
+    let single: u8 = '\''
+    let double: u8 = '"'
+    let tick: u8 = '`'
+    let dash: u8 = '-'
+    let hash: u8 = '#'
+    let slash: u8 = '/'
+    let star: u8 = '*'
+    let back: u8 = '\\'
+    let newline: u8 = '\n'
+    let n = script.len()
+    while i < n {
+        let c = script.byte(i)
+        if c == semicolon {
+            if has_code { out.push(script[start..i].trim().clone()) }
+            i += 1
+            start = i
+            has_code = false
+        } else if c == single || c == double || c == tick {
+            i += 1
+            while i < n && script.byte(i) != c {
+                // A backslash hides the byte after it, in a string.
+                if c == single && script.byte(i) == back { i += 1 }
+                i += 1
+            }
+            i += 1
+            has_code = true
+        } else if c == hash || c == dash && i + 1 < n && script.byte(i + 1) == dash && (i + 2 >= n || script.byte(i + 2) <= ' ') {
+            while i < n && script.byte(i) != newline { i += 1 }
+        } else if c == slash && i + 1 < n && script.byte(i + 1) == star {
+            i += 2
+            while i + 1 < n && !(script.byte(i) == star && script.byte(i + 1) == slash) { i += 1 }
+            i += 2
+        } else {
+            if c > ' ' { has_code = true }
+            i += 1
+        }
+    }
+    if has_code { out.push(script[start..n].trim().clone()) }
+    out
+}
+
+priv fn first_word(statement: str) -> str {
+    let end: u64 = 0
+    while end < statement.len() && std.text.is_ascii_alpha(statement.byte(end)) { end += 1 }
+    std.text.ascii_lower_str(statement[0..end].clone())
+}
+
+/// Statements that only change rows can share a transaction, and then all of them happen or
+/// none does, as everywhere else.
+priv fn rows_only(statements: [str]) -> bool {
+    for statement in statements {
+        let word = first_word(statement)
+        if word != "insert" && word != "update" && word != "delete" && word != "replace" { return false }
+    }
+    true
+}
+
+// Running migrations.
+
+priv const RECORDS: str = "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum VARCHAR(64) NOT NULL)"
+
+/// A migration that began and did not finish. Its row is also what keeps a second migrator
+/// away while one works.
+priv const MARKS: str = "CREATE TABLE IF NOT EXISTS schema_migrations_unfinished (version BIGINT PRIMARY KEY, name TEXT NOT NULL, statement BIGINT NOT NULL, statements BIGINT NOT NULL)"
+
+/// How long to wait for another migrator before saying so, in seconds. A copy of the app
+/// that gives up is started again; a mark left by one that died stays until it is forgotten.
+priv const PATIENCE: u64 = 10
+
+@derive(sql.Row)
+priv struct Mark {
+    version: i64
+    name: str
+    statement: i64
+    statements: i64
+}
+
+priv fn prepare_records() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(RECORDS)?
+    sql.exec_script(MARKS)?
+}
+
+priv fn mark_of(version: i64) -> Option<Mark> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT version, name, statement, statements FROM schema_migrations_unfinished WHERE version = $version".query_opt<Mark>()?
+}
+
+priv fn stuck(mark: Mark) -> MigrationRefused {
+    refuse("migration ${mark.version} `${mark.name}` is marked unfinished at statement ${mark.statement} of ${mark.statements}: another copy of the app is running it, or one stopped there. MySQL and MariaDB cannot undo a change to the schema. Look at the database, finish or undo that migration by hand, then run `db:forget ${mark.version}`.")
+}
+
+/// Takes the migration. When another has it, waits for them.
+priv fn take_mark(version: i64, name: str, count: u64) needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let statements = count.to_i64()
+    for _ in 0..PATIENCE {
+        let taken: Result<i64, sql.Error> = try sql"INSERT INTO schema_migrations_unfinished (version, name, statement, statements) VALUES ($version, $name, 0, $statements)".exec()
+        match taken {
+            .Ok(_) => return
+            .Err(.UniqueViolation) => { let _ = sql.exec("SELECT SLEEP(1)", [])? }
+            .Err(problem) => fail problem
+        }
+    }
+    let held: Option<Mark> = mark_of(version)?
+    if held is .Some(mark) { fail stuck(mark) }
+    fail refuse("migration $version `$name` could not be taken: run it again")
+}
+
+priv fn drop_mark(version: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM schema_migrations_unfinished WHERE version = $version".exec()?
+}
+
+priv fn recorded(version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM schema_migrations WHERE version = $version".scalar<i64>()? > 0
+}
+
+/// The server answered, so the statement is known not to have happened.
+priv fn answered(problem: sql.Error) -> bool {
+    problem != .Connection && problem != .Timeout
+}
+
+/// Runs `statements` of a migration this process has taken, one at a time.
+priv fn run_marked(version: i64, name: str, statements: [str]) needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    for i in 0..statements.len() {
+        let at = i.to_i64() + 1
+        let _ = sql"UPDATE schema_migrations_unfinished SET statement = $at WHERE version = $version".exec()?
+        let ran: Option<sql.Error> = (try sql.exec_script(statements[i])).err()
+        if ran is .Some(problem) {
+            // The first one failed and nothing else ran: the database is as it was.
+            if i == 0 && answered(problem) {
+                drop_mark(version)?
+                fail problem
+            }
+            fail refuse("migration $version `$name` stopped at statement $at of ${statements.len()} ($problem). MySQL and MariaDB commit each change to the schema at once, so what ran before stays done. Finish or undo it by hand, then run `db:forget $version`.")
+        }
+    }
+}
+
+priv fn record(version: i64, name: str, checksum: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO schema_migrations (version, name, checksum) VALUES ($version, ${name.clone()}, ${checksum.clone()})".exec()?
+}
+
+priv fn apply_rows(step: sql.Migration, statements: [str]) needs { sql.Db } fails { sql.Error } {
+    let version = step.version
+    let name = step.name.clone()
+    let checksum = sql.Migration.checksum(step.up)
+    sql.tx_write(|mut t: sql.Tx| -> () {
+        for statement in statements {
+            let _ = t.exec(sql.unsafe_raw(statement.clone()))?
+        }
+        let _ = t.exec(sql"INSERT INTO schema_migrations (version, name, checksum) VALUES ($version, $name, $checksum)")?
+    })?
+}
+
+priv fn apply_step(step: sql.Migration) needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let statements = split_mysql(step.up)
+    if statements.is_empty() { fail sql.Error.Usage }
+    for statement in statements {
+        let word = first_word(statement)
+        if word == "begin" || word == "commit" || word == "rollback" || word == "start" || word == "savepoint" || word == "release" {
+            fail sql.Error.Usage
+        }
+    }
+    take_mark(step.version, step.name, statements.len())?
+    // Another migrator may have finished it while this one waited.
+    if recorded(step.version)? {
+        drop_mark(step.version)?
+        return
+    }
+    if rows_only(statements.view_of()) {
+        let applied: Option<sql.Error> = (try apply_rows(step, statements.view_of())).err()
+        drop_mark(step.version)?
+        if applied is .Some(problem) { fail problem }
+    } else {
+        run_marked(step.version, step.name, statements.view_of())?
+        record(step.version, step.name, sql.Migration.checksum(step.up))?
+        drop_mark(step.version)?
+    }
+}
+
+/// In place of `sql.migrate`, which refuses this dialect.
+fn migrate_mysql(steps: [sql.Migration]) needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    let last: i64 = 0
+    for step in steps {
+        if step.version <= last || step.name.trim().is_empty() { fail sql.Error.Usage }
+        last = step.version
+    }
+    prepare_records()?
+    for step in steps {
+        if !recorded(step.version)? {
+            apply_step(step)?
+        }
+    }
+}
+
+/// Undoes one applied migration with `statements`.
+fn undo_mysql(version: i64, name: str, statements: [str]) needs { sql.Db } fails { sql.Error, MigrationRefused } {
+    prepare_records()?
+    take_mark(version, name, statements.len())?
+    if !recorded(version)? {
+        drop_mark(version)?
+        fail refuse("migration $version `$name` was rolled back by somebody else")
+    }
+    if rows_only(statements) {
+        let undone: Option<sql.Error> = (try undo_rows(version, statements)).err()
+        drop_mark(version)?
+        if undone is .Some(problem) { fail problem }
+    } else {
+        // The record stays until the last statement: a rollback that stopped is still applied.
+        run_marked(version, name, statements)?
+        let _ = sql"DELETE FROM schema_migrations WHERE version = $version".exec()?
+        drop_mark(version)?
+    }
+}
+
+priv fn undo_rows(version: i64, statements: [str]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> () {
+        let _ = t.exec(sql"DELETE FROM schema_migrations WHERE version = $version")?
+        for statement in statements {
+            let _ = t.exec(sql.unsafe_raw(statement.clone()))?
+        }
+    })?
+}
+
+/// One line for each migration that began and did not finish.
+fn unfinished_mysql() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let there: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'schema_migrations_unfinished'", [])?
+    let out: Vec<str> = []
+    if there == 0 { return out }
+    for mark in sql"SELECT version, name, statement, statements FROM schema_migrations_unfinished ORDER BY version".query_as<Mark>()? {
+        out.push("${mark.version}  ${mark.name}  UNFINISHED at statement ${mark.statement} of ${mark.statements}")
+    }
+    out
+}
+
+/// Forgets that migration `version` stopped half way, after somebody put the database right.
+/// False when nothing was marked. PostgreSQL and SQLite never have anything to forget.
+pub fn forget_unfinished(version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !(sql.Db.dialect() is .Mysql) || unfinished_mysql()?.is_empty() {
+        return false
+    }
+    sql"DELETE FROM schema_migrations_unfinished WHERE version = $version".exec()? > 0
+}
+
+@derive(sql.Row)
+priv struct Found {
+    name: str
+    kind: str
+}
+
+/// Every table and view of this database, gone.
+fn drop_mysql() needs { sql.Db } fails { sql.Error } {
+    let found = sql.query_as<Found>("SELECT table_name AS name, CASE table_type WHEN 'VIEW' THEN 'view' ELSE 'table' END AS kind FROM information_schema.tables WHERE table_schema = DATABASE()", [])?
+    if found.is_empty() { return }
+    let script = "SET FOREIGN_KEY_CHECKS = 0"
+    for one in found {
+        let quoted_name = one.name.replace("`", "``")
+        let what = if one.kind == "view" { "VIEW" } else { "TABLE" }
+        std.text.push(mut script, "; DROP $what IF EXISTS `$quoted_name`")
+    }
+    std.text.push(mut script, "; SET FOREIGN_KEY_CHECKS = 1")
+    // One script runs on one connection, which is closed if it fails.
+    sql.exec_script(script)?
+}
+
+/// `ORDER BY`. `sql.asc` and `sql.desc` write `NULLS LAST`, which MySQL does not have: it puts
+/// NULL first going up and last going down, so only going up needs a second term.
+fn ordering(orders: [sql.Query]) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    if !(sql.Db.dialect() is .Mysql) {
+        return sql.order_by(orders)
+    }
+    let terms: Vec<sql.Query> = []
+    for order in orders {
+        let (text, params) = order.build(.Mysql)?
+        if !params.is_empty() {
+            terms.push(order.clone())
+            continue
+        }
+        terms.push(sql.unsafe_raw(without_nulls(text)))
+    }
+    sql.order_by(terms.view_of())
+}
+
+priv fn without_nulls(term: str) -> str {
+    if term.ends_with(" ASC NULLS LAST") {
+        let column = term[0..term.len() - 15].clone()
+        return "$column IS NULL, $column ASC"
+    }
+    if term.ends_with(" DESC NULLS FIRST") {
+        let column = term[0..term.len() - 17].clone()
+        return "$column IS NOT NULL, $column DESC"
+    }
+    if term.ends_with(" DESC NULLS LAST") {
+        return term[0..term.len() - 11].clone()
+    }
+    if term.ends_with(" ASC NULLS FIRST") {
+        return term[0..term.len() - 12].clone()
+    }
+    term.clone()
+}

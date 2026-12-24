@@ -1,0 +1,551 @@
+namespace artery.mysql
+
+// The packets of the client/server protocol, as the MySQL and MariaDB documentation describes
+// them. Nothing here touches a socket: every function reads bytes a server chose, so each one
+// checks a length before it takes or reserves anything.
+
+/// The largest payload of one packet. A payload this long says another packet follows.
+pub const PACKET_MAX: u64 = 16_777_215
+
+/// Columns a result may have. MySQL tables stop at 4096.
+priv const MAX_COLUMNS: u64 = 4_096
+
+priv const CLIENT_LONG_PASSWORD: u32 = 1
+priv const CLIENT_FOUND_ROWS: u32 = 2
+priv const CLIENT_LONG_FLAG: u32 = 4
+priv const CLIENT_CONNECT_WITH_DB: u32 = 8
+priv const CLIENT_PROTOCOL_41: u32 = 512
+priv const CLIENT_SSL: u32 = 2048
+priv const CLIENT_TRANSACTIONS: u32 = 8192
+priv const CLIENT_SECURE_CONNECTION: u32 = 32768
+priv const CLIENT_MULTI_RESULTS: u32 = 131072
+priv const CLIENT_PS_MULTI_RESULTS: u32 = 262144
+priv const CLIENT_PLUGIN_AUTH: u32 = 524288
+priv const CLIENT_PLUGIN_AUTH_LENENC: u32 = 2097152
+priv const CLIENT_DEPRECATE_EOF: u32 = 16777216
+
+/// What a server must offer for this driver to speak to it.
+priv const NEEDED: u32 = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF
+
+pub const STATUS_IN_TRANS: u16 = 1
+pub const STATUS_MORE_RESULTS: u16 = 8
+
+/// Reads a payload from its start.
+pub struct Reader {
+    priv data: Vec<u8>
+    priv at: u64
+}
+
+pub fn Reader.new(move data: Vec<u8>) -> Reader { Reader { data, at: 0 } }
+
+pub fn Reader.remaining(r: Reader) -> u64 { r.data.len() - r.at }
+
+/// Fails unless `n` more bytes are there.
+priv fn need(r: Reader, n: u64) -> () fails { Error } {
+    if n > r.data.len() - r.at {
+        fail bad("a packet ends before its fields do")
+    }
+}
+
+fn Reader.byte(mut r: Reader) -> u8 fails { Error } {
+    need(r, 1)?
+    let out = r.data[r.at]
+    r.at += 1
+    out
+}
+
+/// A little-endian integer of `width` bytes, at most 8.
+fn Reader.int(mut r: Reader, width: u64) -> u64 fails { Error } {
+    need(r, width)?
+    let out: u64 = 0
+    for i in 0..width {
+        out = out | (r.data[r.at + i].to_u64() << (8 * i))
+    }
+    r.at += width
+    out
+}
+
+/// A length-encoded integer. `None` is the NULL mark `0xFB`.
+fn Reader.lenenc(mut r: Reader) -> Option<u64> fails { Error } {
+    let first = r.byte()?
+    if first < 251 { return .Some(first.to_u64()) }
+    if first == 251 { return .None }
+    if first == 252 { return .Some(r.int(2)?) }
+    if first == 253 { return .Some(r.int(3)?) }
+    if first == 254 { return .Some(r.int(8)?) }
+    fail bad("0xFF is not a length")
+}
+
+priv fn Reader.length(mut r: Reader) -> u64 fails { Error } {
+    let .Some(n) = r.lenenc()? else { fail bad("NULL where a number is") }
+    n
+}
+
+priv fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> fails { Error } {
+    need(r, n)?
+    let out = copy_of(r.data.view_of()[r.at..r.at + n])
+    r.at += n
+    out
+}
+
+priv fn Reader.skip(mut r: Reader, n: u64) -> () fails { Error } {
+    need(r, n)?
+    r.at += n
+}
+
+fn Reader.rest(mut r: Reader) -> Vec<u8> {
+    let out = copy_of(r.data.view_of()[r.at..r.data.len()])
+    r.at = r.data.len()
+    out
+}
+
+fn Reader.until_nul(mut r: Reader) -> Vec<u8> fails { Error } {
+    let end = r.at
+    while end < r.data.len() && r.data[end] != 0 { end += 1 }
+    if end == r.data.len() { fail bad("a string without its end") }
+    let out = copy_of(r.data.view_of()[r.at..end])
+    r.at = end + 1
+    out
+}
+
+/// A length-encoded string.
+fn Reader.string(mut r: Reader) -> Vec<u8> fails { Error } {
+    let n = r.length()?
+    r.take(n)?
+}
+
+fn copy_of(view: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(view.len())
+    out.push_bytes(view)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn utf8(data: Vec<u8>) -> str fails { Error } {
+    let text = std.bytes.Bytes.from_vec(data.clone())
+    let out: Result<str, std.Malformed> = try text.into_str()
+    let .Ok(value) = out else { fail Error.Decode { message: "text that is not UTF-8" } }
+    value
+}
+
+/// Text for a person, whatever the server sent.
+fn lossy(data: Vec<u8>) -> str {
+    std.bytes.Bytes.from_vec(data.clone()).into_str_lossy()
+}
+
+/// The first packet of a connection (`HandshakeV10`).
+pub struct Greeting {
+    pub version: str
+    pub thread_id: u32
+    pub nonce: Vec<u8>
+    pub capabilities: u32
+    pub plugin: str
+}
+
+pub fn parse_greeting(move payload: Vec<u8>) -> Greeting fails { Error } {
+    let r = Reader.new(payload)
+    let protocol = r.byte()?
+    if protocol == 255 {
+        // A server that refuses before the handshake (too many connections, a blocked host).
+        let code = r.int(2)?.to_u16()
+        fail Error.Server { error: ServerError { code, sqlstate: "", message: lossy(r.rest()) } }
+    }
+    if protocol != 10 { fail bad("not protocol 10") }
+    let version = lossy(r.until_nul()?)
+    let thread_id = r.int(4)?.to_u32()
+    let nonce = r.take(8)?
+    r.skip(1)?
+    let low = r.int(2)?
+    r.skip(1)?
+    r.skip(2)?
+    let high = r.int(2)?
+    let capabilities = (low | (high << 16)).to_u32()
+    if capabilities & NEEDED != NEEDED {
+        fail bad("the server is older than MySQL 5.7 or MariaDB 10.2")
+    }
+    let nonce_len = r.byte()?.to_u64()
+    r.skip(10)?
+    // At least 13 bytes, the last a zero.
+    let second = r.take(if nonce_len > 21 { nonce_len - 8 } else { 13 })?
+    for i in 0..12 { nonce.push(second[i]) }
+    let plugin = lossy(r.until_nul()?)
+    Greeting { version, thread_id, nonce, capabilities, plugin }
+}
+
+/// The flags this driver asks for. `CLIENT_LOCAL_FILES` (LOAD DATA LOCAL) is not among them,
+/// ever. `FOUND_ROWS` makes an UPDATE count the rows it matched, as PostgreSQL and SQLite do.
+/// What the login asks for besides the fixed set.
+@derive(Copy)
+pub struct Asking {
+    pub tls: bool
+    pub database: bool
+}
+
+pub fn client_flags(offered: u32, asking: Asking) -> u32 {
+    let wanted = CLIENT_LONG_PASSWORD | CLIENT_FOUND_ROWS | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41
+        | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS
+        | CLIENT_PLUGIN_AUTH | CLIENT_PLUGIN_AUTH_LENENC | CLIENT_DEPRECATE_EOF
+    if asking.database { wanted = wanted | CLIENT_CONNECT_WITH_DB }
+    if asking.tls { wanted = wanted | CLIENT_SSL }
+    wanted & offered
+}
+
+pub fn offers_tls(capabilities: u32) -> bool { capabilities & CLIENT_SSL != 0 }
+
+/// utf8mb4_general_ci: what the handshake speaks until `SET NAMES`.
+priv const HANDSHAKE_CHARSET: u8 = 45
+
+/// The 32 bytes that begin a login, and that alone ask for TLS.
+pub fn login_head(flags: u32, max_packet: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(flags)
+    out.push_u32_le(std.num.min<u64>(max_packet, 1_073_741_824).to_u32())
+    out.push_byte(HANDSHAKE_CHARSET)
+    for _ in 0..23 { out.push_byte(0) }
+    out
+}
+
+/// `HandshakeResponse41`.
+pub fn login(flags: u32, max_packet: u64, user: str, proof: [u8], database: str, plugin: str) -> std.bytes.Bytes {
+    let out = login_head(flags, max_packet)
+    out.push_str(user)
+    out.push_byte(0)
+    if flags & CLIENT_PLUGIN_AUTH_LENENC != 0 {
+        push_lenenc(mut out, proof.len())
+    } else {
+        out.push_byte(proof.len().to_u8())
+    }
+    out.push_bytes(proof)
+    if flags & CLIENT_CONNECT_WITH_DB != 0 {
+        out.push_str(database)
+        out.push_byte(0)
+    }
+    out.push_str(plugin)
+    out.push_byte(0)
+    out
+}
+
+fn push_lenenc(mut out: std.bytes.Bytes, n: u64) {
+    if n < 251 {
+        out.push_byte(n.to_u8())
+    } else if n < 65_536 {
+        out.push_byte(252)
+        out.push_u16_le(n.to_u16())
+    } else if n < 16_777_216 {
+        out.push_byte(253)
+        out.push_u24_le(n.to_u32())
+    } else {
+        out.push_byte(254)
+        out.push_u64_le(n)
+    }
+}
+
+/// The server's error packet, whose first byte is `0xFF`.
+pub fn parse_server_error(move payload: Vec<u8>) -> ServerError fails { Error } {
+    let r = Reader.new(payload)
+    if r.byte()? != 255 { fail bad("not an error packet") }
+    let code = r.int(2)?.to_u16()
+    let state = ""
+    let rest = r.rest()
+    let from: u64 = 0
+    if rest.len() >= 6 && rest[0] == '#' {
+        state = lossy(copy_of(rest.view_of()[1..6]))
+        from = 6
+    }
+    ServerError { code, sqlstate: state, message: lossy(copy_of(rest.view_of()[from..rest.len()])) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Done {
+    pub affected: u64
+    pub last_insert_id: u64
+    pub status: u16
+}
+
+/// An OK packet: header `0x00`, or `0xFE` where it ends a result.
+pub fn parse_ok(move payload: Vec<u8>) -> Done fails { Error } {
+    let r = Reader.new(payload)
+    let header = r.byte()?
+    if header != 0 && header != 254 { fail bad("not an OK packet") }
+    let affected = r.length()?
+    let last_insert_id = r.length()?
+    let status = r.int(2)?.to_u16()
+    Done { affected, last_insert_id, status }
+}
+
+/// What the server answers to `COM_STMT_PREPARE`.
+@derive(Copy, Eq, Show)
+pub struct Prepared {
+    pub id: u32
+    pub columns: u64
+    pub params: u64
+}
+
+pub fn parse_prepared(move payload: Vec<u8>) -> Prepared fails { Error } {
+    let r = Reader.new(payload)
+    if r.byte()? != 0 { fail bad("not a prepare answer") }
+    let id = r.int(4)?.to_u32()
+    let columns = r.int(2)?
+    let params = r.int(2)?
+    Prepared { id, columns, params }
+}
+
+pub struct Column {
+    pub name: str
+    pub charset: u16
+    pub kind: u8
+    pub flags: u16
+}
+
+/// `ColumnDefinition41`.
+pub fn parse_column(move payload: Vec<u8>) -> Column fails { Error } {
+    let r = Reader.new(payload)
+    // catalog, schema, table, original table
+    for _ in 0..4 { let _ = r.string()? }
+    let name = lossy(r.string()?)
+    let _ = r.string()?
+    if r.length()? < 10 { fail bad("a short column definition") }
+    let charset = r.int(2)?.to_u16()
+    r.skip(4)?
+    let kind = r.byte()?
+    let flags = r.int(2)?.to_u16()
+    Column { name, charset, kind, flags }
+}
+
+/// How many columns follow, from the first packet of a result.
+pub fn parse_column_count(move payload: Vec<u8>) -> u64 fails { Error } {
+    let r = Reader.new(payload)
+    let n = r.length()?
+    if n == 0 || n > MAX_COLUMNS || r.remaining() != 0 { fail bad("an impossible number of columns") }
+    n
+}
+
+priv const BINARY_CHARSET: u16 = 63
+priv const FLAG_UNSIGNED: u16 = 32
+
+priv const T_DECIMAL: u8 = 0
+priv const T_TINY: u8 = 1
+priv const T_SHORT: u8 = 2
+priv const T_LONG: u8 = 3
+priv const T_FLOAT: u8 = 4
+priv const T_DOUBLE: u8 = 5
+priv const T_NULL: u8 = 6
+priv const T_TIMESTAMP: u8 = 7
+priv const T_LONGLONG: u8 = 8
+priv const T_INT24: u8 = 9
+priv const T_DATE: u8 = 10
+priv const T_TIME: u8 = 11
+priv const T_DATETIME: u8 = 12
+priv const T_YEAR: u8 = 13
+priv const T_BIT: u8 = 16
+priv const T_JSON: u8 = 245
+priv const T_NEWDECIMAL: u8 = 246
+priv const T_GEOMETRY: u8 = 255
+
+/// One row of the binary protocol.
+///
+/// Integers are `Int`, floats `Real`; DECIMAL, dates, times and JSON are `Text`, as they are
+/// written; strings are `Text`, or `Bytes` when their character set is `binary`. An unsigned
+/// BIGINT above `i64`'s largest is refused rather than wrapped.
+pub fn parse_row(move payload: Vec<u8>, columns: [Column]) -> Vec<sql.Val> fails { Error } {
+    let r = Reader.new(payload)
+    if r.byte()? != 0 { fail bad("not a row") }
+    let nulls = r.take((columns.len() + 9) / 8)?
+    let out: Vec<sql.Val> = []
+    for i in 0..columns.len() {
+        let bit = i + 2
+        if nulls[bit / 8] & (1u8 << (bit % 8).to_u8()) != 0 {
+            out.push(sql.Val.Null)
+            continue
+        }
+        out.push(parse_value(mut r, columns[i].kind, columns[i].charset, columns[i].flags)?)
+    }
+    if r.remaining() != 0 { fail bad("a row longer than its columns") }
+    out
+}
+
+priv fn parse_value(mut r: Reader, kind: u8, charset: u16, flags: u16) -> sql.Val fails { Error } {
+    let unsigned = flags & FLAG_UNSIGNED != 0
+    if kind == T_TINY { return integer(mut r, 1, unsigned)? }
+    if kind == T_SHORT || kind == T_YEAR { return integer(mut r, 2, unsigned)? }
+    if kind == T_LONG || kind == T_INT24 { return integer(mut r, 4, unsigned)? }
+    if kind == T_LONGLONG { return integer(mut r, 8, unsigned)? }
+    if kind == T_FLOAT { return .Real(std.f32.from_bits(r.int(4)?.to_u32()).to_f64()) }
+    if kind == T_DOUBLE { return .Real(std.f64.from_bits(r.int(8)?)) }
+    if kind == T_NULL { return .Null }
+    if kind == T_DATE || kind == T_DATETIME || kind == T_TIMESTAMP {
+        return .Text(date_text(mut r, kind == T_DATE)?)
+    }
+    if kind == T_TIME { return .Text(time_text(mut r)?) }
+    let data = r.string()?
+    if kind == T_DECIMAL || kind == T_NEWDECIMAL || kind == T_JSON {
+        return .Text(utf8(data)?)
+    }
+    if charset == BINARY_CHARSET || kind == T_BIT || kind == T_GEOMETRY {
+        return .Bytes(data)
+    }
+    .Text(utf8(data)?)
+}
+
+priv fn integer(mut r: Reader, width: u64, unsigned: bool) -> sql.Val fails { Error } {
+    let raw = r.int(width)?
+    if unsigned {
+        if raw > 9_223_372_036_854_775_807 {
+            fail Error.Decode { message: "an unsigned number too large for i64" }
+        }
+        return .Int(raw.to_i64())
+    }
+    .Int(signed(raw, width))
+}
+
+@overflow(wrap)
+priv fn signed(raw: u64, width: u64) -> i64 {
+    let shift = 64 - 8 * width
+    (raw << shift).to_i64() >> shift.to_i64()
+}
+
+priv fn pad(mut out: str, n: u64, width: u64) {
+    let low: u64 = 1
+    for _ in 1..width {
+        low = low * 10
+        if n < low { std.text.push(mut out, "0") }
+    }
+    std.text.push_u64(mut out, n)
+}
+
+/// `YYYY-MM-DD[ HH:MM:SS[.ffffff]]`
+priv fn date_text(mut r: Reader, date_only: bool) -> str fails { Error } {
+    let len = r.byte()?
+    if len != 0 && len != 4 && len != 7 && len != 11 { fail bad("a date of a wrong length") }
+    let year: u64 = 0
+    let month: u64 = 0
+    let day: u64 = 0
+    let hour: u64 = 0
+    let minute: u64 = 0
+    let second: u64 = 0
+    let micro: u64 = 0
+    if len >= 4 {
+        year = r.int(2)?
+        month = r.int(1)?
+        day = r.int(1)?
+    }
+    if len >= 7 {
+        hour = r.int(1)?
+        minute = r.int(1)?
+        second = r.int(1)?
+    }
+    if len == 11 { micro = r.int(4)? }
+    let out = ""
+    pad(mut out, year, 4)
+    std.text.push(mut out, "-")
+    pad(mut out, month, 2)
+    std.text.push(mut out, "-")
+    pad(mut out, day, 2)
+    if date_only { return out }
+    std.text.push(mut out, " ")
+    clock(mut out, hour, minute, second, micro)
+    out
+}
+
+priv fn clock(mut out: str, hour: u64, minute: u64, second: u64, micro: u64) {
+    pad(mut out, hour, 2)
+    std.text.push(mut out, ":")
+    pad(mut out, minute, 2)
+    std.text.push(mut out, ":")
+    pad(mut out, second, 2)
+    if micro > 0 {
+        std.text.push(mut out, ".")
+        pad(mut out, micro, 6)
+    }
+}
+
+/// `[-]HHH:MM:SS[.ffffff]`
+priv fn time_text(mut r: Reader) -> str fails { Error } {
+    let len = r.byte()?
+    if len != 0 && len != 8 && len != 12 { fail bad("a time of a wrong length") }
+    let negative = false
+    let days: u64 = 0
+    let hour: u64 = 0
+    let minute: u64 = 0
+    let second: u64 = 0
+    let micro: u64 = 0
+    if len >= 8 {
+        negative = r.byte()? == 1
+        days = r.int(4)?
+        hour = r.int(1)?
+        minute = r.int(1)?
+        second = r.int(1)?
+    }
+    if len == 12 { micro = r.int(4)? }
+    let out = if negative { "-" } else { "" }
+    clock(mut out, days * 24 + hour, minute, second, micro)
+    out
+}
+
+pub const COM_QUIT: u8 = 1
+pub const COM_QUERY: u8 = 3
+pub const COM_PING: u8 = 14
+pub const COM_STMT_PREPARE: u8 = 22
+pub const COM_STMT_EXECUTE: u8 = 23
+pub const COM_STMT_CLOSE: u8 = 25
+pub const COM_SET_OPTION: u8 = 27
+
+/// A command that is a byte and a text: a query or a statement to prepare.
+pub fn command(code: u8, text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_byte(code)
+    out.push_str(text)
+    out
+}
+
+/// `COM_STMT_EXECUTE`: the values travel here, typed, and never inside the SQL.
+pub fn execute(id: u32, params: [sql.Val], limit: u64) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(COM_STMT_EXECUTE)
+    out.push_u32_le(id)
+    out.push_byte(0) // no cursor
+    out.push_u32_le(1) // once
+    if params.len() == 0 { return out }
+    let nulls_at = out.len()
+    for _ in 0..(params.len() + 7) / 8 { out.push_byte(0) }
+    out.push_byte(1) // the types follow
+    let values = std.bytes.Bytes.new()
+    for i in 0..params.len() {
+        let kind: u8 = match params[i] {
+            .Null => {
+                let at = nulls_at + i / 8
+                out.set(at, out.byte(at) | (1u8 << (i % 8).to_u8()))
+                T_NULL
+            }
+            .Bool(flag) => {
+                values.push_byte(if flag { 1 } else { 0 })
+                T_TINY
+            }
+            .Int(n) => {
+                values.push_u64_le(n.to_u64())
+                T_LONGLONG
+            }
+            .Real(x) => {
+                values.push_u64_le(std.f64.to_bits(x))
+                T_DOUBLE
+            }
+            .Text(text) => {
+                if text.len() > limit { fail Error.TooLarge }
+                push_lenenc(mut values, text.len())
+                values.push_str(text)
+                253u8 // VAR_STRING
+            }
+            .Bytes(data) => {
+                if data.len() > limit { fail Error.TooLarge }
+                push_lenenc(mut values, data.len())
+                values.push_bytes(data.view_of())
+                252u8 // BLOB
+            }
+            .Ext { .. } => fail Error.Config { message: "this database takes no extension values" }
+        }
+        out.push_byte(kind)
+        out.push_byte(0)
+    }
+    if out.len() + values.len() > limit { fail Error.TooLarge }
+    out.push_bytes(values.view_of())
+    out
+}

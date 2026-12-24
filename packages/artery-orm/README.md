@@ -50,6 +50,37 @@ with `Grant { via: ["sql.pg", "tls"], caps: [.Fs] }` and
 `provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) }` around your program
 opens a file. Tests use `sql.sqlite.Memory`.
 
+## MySQL and MariaDB
+
+With [`artery.mysql`](../artery-mysql): provide `artery.mysql.Open(config)` and pass `.Mysql`
+to `create_table` and the other migrations. The ORM's whole test suite passes on MySQL 8.4
+and MariaDB 11.4. What differs:
+
+- **Migrate with `artery.orm.migrate`** (or `db:migrate`): `sql.migrate` refuses MySQL.
+- **A schema change cannot be undone.** Each `CREATE` or `ALTER` commits by itself. When a
+  migration stops after its first statement, it is written down as unfinished and nothing
+  runs it again: `db:status` shows it, and the message says which statement. Put the database
+  right by hand, then `db:forget <number>`. A migration made only of `INSERT`, `UPDATE` and
+  `DELETE` is undone as a whole, as elsewhere.
+- A second copy of the app that migrates at the same time waits 10 s, then fails.
+- **Text is compared byte by byte** in tables made here (`utf8mb4_0900_bin`): `A`, `a` and
+  `a ` differ, as on PostgreSQL. A table you write by hand takes the database's collation,
+  which usually ignores case.
+- **A `str` column takes any length and no index** (`LONGTEXT`), unless it is a key, unique
+  or has a default (then `VARCHAR(255)`). To index one later, say its size where it is made:
+  `t.text("title", length: .Some(200))`, or `@sql.Table(sql_type: "VARCHAR(200)")` on the
+  field, before `add_index`.
+- `UPDATE ... SET a = b, b = a` uses the new `a` for `b`: MySQL sets left to right.
+- `sql.asc` and `sql.desc` write `NULLS LAST`, which MySQL lacks. `Select.order_by` rewrites
+  it; in SQL of your own write the order out.
+- `create` and `save` are two statements in one transaction: MySQL has no `RETURNING`.
+- `raw` SQL is yours: keys are not `TEXT`, and a column's `REFERENCES` is ignored by MySQL
+  (write `FOREIGN KEY (...) REFERENCES ...`).
+- The migrations of `artery.chat.sql`, `config.sql`, `authz.sql`, `flags.sql`, `durable.sql`
+  and `payments.sql` are refused: those libraries do not run on MySQL yet.
+
+`artery new` has no MySQL option.
+
 ## Models
 
 ```blood
@@ -390,3 +421,12 @@ blood test packages/artery-orm
 They use a database, so they need the native engine. With
 `PG_URL=postgres://user:password@host/scratch` the migrations also run on PostgreSQL, which
 **drops every table** of that database.
+
+On MySQL or MariaDB, the same tests and a few of their own:
+
+```sh
+ARTERY_ORM_DB='mysql://user:password@127.0.0.1:PORT/db?ssl-mode=disabled' python3 tools/orm-on-mysql.py
+```
+
+Each test makes a database `artery_orm_*` and drops it, so the account needs
+``GRANT ALL ON `artery%`.*``.

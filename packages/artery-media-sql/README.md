@@ -1,6 +1,7 @@
 # artery.media.sql
 
-The records of [`artery.media`](../artery-media) in SQLite or PostgreSQL.
+The records of [`artery.media`](../artery-media) in SQLite, PostgreSQL, MySQL or MariaDB
+(with [`artery.mysql`](../artery-mysql); create the table with `artery.orm.migrate`).
 
 ```blood
 let _ = sql.migrate(artery.media.sql.migrations(1, sql.Db.dialect()))?     // an app with no other tables
@@ -52,3 +53,6 @@ On SQLite, open with a `busy_ms` of seconds.
 
 `blood test packages/artery-media-sql`; with `PG_URL` also on PostgreSQL (it drops
 `artery_media` and `schema_migrations` there).
+
+MySQL and MariaDB: `ARTERY_MYSQL_URL_MEDIA`, `ARTERY_MARIADB_URL_MEDIA`, each a database of
+its own, emptied by the test.

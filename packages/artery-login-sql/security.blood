@@ -12,10 +12,13 @@ pub fn security_migrations(first: i64, dialect: sql.Dialect) -> Vec<sql.Migratio
     let up: str = match dialect {
         .Sqlite => security_schema("TEXT")
         .Postgres => security_schema("TEXT COLLATE \"C\"")
-        _ => "artery.login has SQL for SQLite and PostgreSQL only"
+        .Mysql => SECURITY_MYSQL
+        .Duckdb => "artery.login has SQL for SQLite, PostgreSQL and MySQL only"
     }
     [sql.Migration { version: first, name: "artery_login_security", up }]
 }
+
+priv const SECURITY_MYSQL: str = "CREATE TABLE IF NOT EXISTS artery_login_totp (user_id BIGINT PRIMARY KEY, secret TEXT NOT NULL, confirmed BIGINT NOT NULL, last_step BIGINT NOT NULL, recovery TEXT NOT NULL) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin; CREATE TABLE IF NOT EXISTS artery_login_identities (provider VARCHAR(100) NOT NULL, subject VARCHAR(400) NOT NULL, user_id BIGINT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (provider, subject), UNIQUE INDEX artery_login_identities_user (user_id, provider)) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
 
 fn security_schema(text: str) -> str {
     std.text.join([
@@ -54,6 +57,13 @@ priv fn totp_of(user_id: u64) -> Option<artery.login.TotpRow> needs { sql.Db } f
 
 priv fn begin_totp(user_id: u64, secret: str) -> bool needs { sql.Db } fails { artery.login.StoreError } {
     let user = user_id.to_i64()
+    if sql.Db.dialect() is .Mysql {
+        if done(inserted(sql"INSERT INTO artery_login_totp (user_id, secret, confirmed, last_step, recovery) VALUES ($user, $secret, 0, 0, '')"))? {
+            return true
+        }
+        // A row is there: it takes the new secret while nobody has confirmed the old one.
+        return done(try sql"UPDATE artery_login_totp SET secret = $secret WHERE user_id = $user AND confirmed = 0".exec())? == 1
+    }
     let changed = done(try sql"INSERT INTO artery_login_totp (user_id, secret, confirmed, last_step, recovery) VALUES ($user, $secret, 0, 0, '') ON CONFLICT (user_id) DO UPDATE SET secret = excluded.secret WHERE artery_login_totp.confirmed = 0".exec())?
     changed == 1
 }
@@ -106,6 +116,9 @@ priv fn all_identities(user_id: u64) -> Vec<artery.login.IdentityRow> needs { sq
 
 priv fn insert_identity(i: artery.login.IdentityRow) -> bool needs { sql.Db } fails { artery.login.StoreError } {
     let user = i.user_id.to_i64()
+    if sql.Db.dialect() is .Mysql {
+        return done(inserted(sql"INSERT INTO artery_login_identities (provider, subject, user_id, email) VALUES (${i.provider}, ${i.subject}, $user, ${i.email})"))?
+    }
     // Without a target: either of the two unique keys refuses it.
     let changed = done(try sql"INSERT INTO artery_login_identities (provider, subject, user_id, email) VALUES (${i.provider}, ${i.subject}, $user, ${i.email}) ON CONFLICT DO NOTHING".exec())?
     changed == 1
@@ -132,13 +145,25 @@ priv fn user_sessions(user_id: u64) -> Vec<artery.login.SessionRow> needs { sql.
 priv fn drop_links(user_id: u64, prefix: str) -> () needs { sql.Db } fails { artery.login.StoreError } {
     let user = user_id.to_i64()
     let length = prefix.len().to_i64()
-    let _ = done(try sql"DELETE FROM artery_login_tokens WHERE user_id = $user AND substr(kind, 1, CAST($length AS INTEGER)) = $prefix".exec())?
+    let statement = if sql.Db.dialect() is .Mysql {
+        sql"DELETE FROM artery_login_tokens WHERE user_id = $user AND substr(kind, 1, $length) = $prefix"
+    } else {
+        sql"DELETE FROM artery_login_tokens WHERE user_id = $user AND substr(kind, 1, CAST($length AS INTEGER)) = $prefix"
+    }
+    let _ = done(try statement.exec())?
 }
 
 priv fn move_email(id: u64, version: u64, email: str) -> bool needs { sql.Db } fails { artery.login.StoreError } {
     let key = id.to_i64()
     let at = version.to_i64()
-    let written: Result<i64, sql.Error> = try sql"UPDATE artery_users SET email = $email, version = version + 1 WHERE id = $key AND version = $at AND confirmed = 1 AND NOT EXISTS (SELECT 1 FROM artery_users AS other WHERE other.email = $email)".exec()
+    // MySQL cannot ask about the table it is updating: there the unique key alone refuses an
+    // address that is taken, and `email <> $email` one that is already this account's.
+    let statement = if sql.Db.dialect() is .Mysql {
+        sql"UPDATE artery_users SET email = $email, version = version + 1 WHERE id = $key AND version = $at AND confirmed = 1 AND email <> $email"
+    } else {
+        sql"UPDATE artery_users SET email = $email, version = version + 1 WHERE id = $key AND version = $at AND confirmed = 1 AND NOT EXISTS (SELECT 1 FROM artery_users AS other WHERE other.email = $email)"
+    }
+    let written: Result<i64, sql.Error> = try statement.exec()
     let changed: i64 = match move written {
         .Ok(count) => count
         // Somebody took the address between the look and the write: the unique key refused.

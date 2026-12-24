@@ -1,6 +1,7 @@
 # artery.login.sql
 
-Keeps the accounts of [`artery.login`](../artery-login) in SQLite or PostgreSQL.
+Keeps the accounts of [`artery.login`](../artery-login) in SQLite, PostgreSQL, MySQL or
+MariaDB (with [`artery.mysql`](../artery-mysql); create the tables with `artery.orm.migrate`).
 
 ```blood
 let _ = sql.migrate(artery.login.sql.migrations(1, sql.Db.dialect()))?
@@ -54,3 +55,8 @@ PG_URL_SECURITY=postgres://user:password@localhost/scratch2 blood test packages/
 
 `PG_URL_SECURITY` must be another database. With these, the PostgreSQL tests **drop** the login tables and `schema_migrations` of that
 database. Without it they pass without doing anything.
+
+MySQL and MariaDB: `ARTERY_MYSQL_URL_LOGIN`, `ARTERY_MARIADB_URL_LOGIN`,
+`ARTERY_MYSQL_URL_SECURITY`, `ARTERY_MARIADB_URL_SECURITY`, each a database of its own,
+emptied by the tests. Threads race there; no run with `kill -9` was made for this package
+on MySQL.

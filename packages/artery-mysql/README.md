@@ -1,0 +1,155 @@
+# artery.mysql
+
+A MySQL and MariaDB driver written in Blood: `sql.Db` over TCP or TLS, with a pool.
+
+Tested against **MySQL 8.4.10** and **MariaDB 11.4.14**. Nothing else was tried. Blood's TLS
+is early and unaudited (its own words).
+
+## Install
+
+It is not part of the `artery` package. In `package.blood`, with `artery` and the rest taken
+the same way:
+
+```blood
+Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "sql", source: .Blood, caps: [.Clock] }
+```
+
+Installing from Git was not tried: the program below was built inside this repository.
+
+It uses `std.sys.Net`, `Dns`, `Poll`, `Clock`, `Random` and `TlsRoots` (which needs `.Fs`).
+
+## A whole program
+
+```blood
+namespace app
+
+@derive(sql.Table, sql.Params, artery.orm.Model)
+@sql.Table(name: "posts")
+struct Post {
+    id: i64 = 0
+    title: str
+}
+
+fn schema() -> Vec<artery.orm.Migration> {
+    [artery.orm.new_table(1, "posts") { mut t =>
+        t.id()
+        t.text("title")
+    }]
+}
+
+fn write_and_read() needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events }
+    fails { sql.Error, artery.orm.MigrationRefused, artery.orm.Rejected } {
+    let _ = artery.orm.migrate(schema())?
+    let post = artery.orm.create(Post { title: "hello" })?
+    let all = artery.orm.query<Post>().count()?
+    std.sys.Stdio.eprintln("post ${post.id} written, $all in all")
+}
+
+fn run(url: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, artery.diagnostics.Events }
+    fails { sql.Error, artery.mysql.Error, artery.orm.MigrationRefused, artery.orm.Rejected } {
+    provide { artery.mysql.Open(artery.mysql.Config.from_url(url)?) } { write_and_read()? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent } {
+        let url = std.sys.Env.var("DATABASE_URL") ?? ""
+        let ran: Option<()> = try run(url)
+        if ran.is_some() { 0 } else { 1 }
+    }
+}
+```
+
+`DATABASE_URL=mysql://app:secret@127.0.0.1:3306/blog?ssl-mode=disabled` (or `mariadb://`).
+
+`Open` gives the program one pool, closed when the block ends. For threads that share a pool,
+`artery.mysql.Pool.open(config)` and `artery.mysql.Pooled(pool)`.
+
+## TLS and passwords
+
+| `ssl-mode` | |
+| --- | --- |
+| `preferred` (default) | TLS when the server offers it, and then the certificate must be good |
+| `required`, `verify_identity` | TLS or nothing; the certificate must be good |
+| `disabled` | no TLS |
+
+There is no mode that encrypts without checking. **A server with the certificate it made for
+itself is refused by the default**: give `Config.ssl_ca_pem` the authority's PEM text, or say
+`ssl-mode=disabled` on a network you trust.
+
+- `mysql_native_password` and `caching_sha2_password`. No other plugin, and never a password
+  in the clear.
+- `caching_sha2_password` without TLS needs the server's RSA key the first time: set
+  `server_public_key`, or `allow-public-key-retrieval=true`. The second takes the key from
+  whoever answers, so somebody in between can read the password.
+- MariaDB 11.4 has no `caching_sha2_password`: that plugin was tested on MySQL only.
+
+## What the session is set to
+
+`utf8mb4` with `utf8mb4_0900_bin`, time zone `+00:00`, `READ COMMITTED`, strict mode, and
+`ANSI_QUOTES,PIPES_AS_CONCAT`: `"name"` is a name and `a || b` joins text, as in PostgreSQL
+and SQLite. **Strings take single quotes.** The collation is recent in MariaDB: an older one than tested may not have it.
+
+## Values
+
+| MySQL | `sql.Val` |
+| --- | --- |
+| integers, `BOOLEAN`, `YEAR` | `Int`. An unsigned `BIGINT` above `i64`'s largest is `Error.Decode` |
+| `FLOAT`, `DOUBLE` | `Real` |
+| `DECIMAL` (also `SUM` and `AVG` of integers) | `Text`: cast to `SIGNED` or `DOUBLE` to read a number |
+| `DATE`, `DATETIME`, `TIMESTAMP`, `TIME`, `JSON` | `Text` |
+| text | `Text` |
+| `BINARY`, `BLOB`, `BIT` | `Bytes` |
+
+Values travel apart from the SQL, in the binary protocol of prepared statements.
+
+## When things fail
+
+`sql.Error`: `UniqueViolation`, `ForeignKeyViolation`, `Constraint`, `Busy` (deadlock, or a
+row lock not given in `lock_timeout_ms`), `Timeout`, `Connection`, `Syntax`, `Usage`,
+`Decode`. The server's number and words are in `Mysql.last_server_error()`; they may quote
+a value, so think before you log them.
+
+- **Nothing that may have happened is sent twice.** A `Connection` or `Timeout` on a write or a
+  commit means it may or may not have happened.
+- InnoDB deadlocks even single statements. One outside a transaction that loses was rolled
+  back whole, and the driver sends it again, up to five times in all (never a `CALL`). Inside
+  a transaction you get `Busy`: run the transaction again.
+- A connection the server closed while idle is replaced without an error. After a restart of
+  the server the pool makes new ones.
+- After `query_timeout_ms` (30 s) the connection is closed. The server may still finish the
+  statement: MariaDB is told the same limit; MySQL applies it to `SELECT` only.
+- **A deadlock ends your transaction.** The next statement and the commit fail `Transaction`;
+  nothing runs outside it by accident.
+- **DDL commits.** `CREATE TABLE` inside a transaction commits what came before it; the
+  statement fails `Transaction` to say so, though it ran.
+
+## Limits
+
+- `max_packet` (64 MB) bounds one message either way, and the server's `max_allowed_packet`
+  applies too. Messages over 16 MB are split and put together.
+- `max_result` (256 MB) bounds one result. Results are read whole: there is no cursor.
+- IPv4 only. No Unix socket, compression, `LOAD DATA LOCAL` (never), or `CALL` result sets
+  beyond the last.
+- `sql.migrate` refuses MySQL: use `artery.orm.migrate`.
+
+## Tests
+
+```sh
+blood test packages/artery-mysql          # no server: protocol, a lying server, fuzzing
+ARTERY_MYSQL_URL=mysql://... ARTERY_MARIADB_URL=mariadb://... blood test packages/artery-mysql
+```
+
+The server tests create and drop tables named `live_*`. Also read by them:
+`ARTERY_MYSQL_CA` (path of the authority's PEM; a certificate of another authority is
+expected beside it as `<path>.other`), `ARTERY_MYSQL_NATIVE` (password of an account
+`artery_native` using `mysql_native_password`), and an account `artery_open` with no password
+must exist. The test of full `caching_sha2_password` needs `RELOAD`, to make the server
+forget passwords.
+
+The protocol was written from the MySQL and MariaDB documentation. Checked against both
+servers: the handshake, `mysql_native_password`, TLS 1.3, prepared statements and the binary
+rows, the types above, packets past 16 MB, errors, transactions, savepoints and a deadlock.
+Against MySQL only: `caching_sha2_password`, short and full, with RSA and with TLS, and the
+switch between plugins.

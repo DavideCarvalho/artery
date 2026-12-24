@@ -1,6 +1,6 @@
 # artery.queue.sql
 
-Keeps the jobs of [`artery.queue`](../artery-queue/README.md) in SQLite or PostgreSQL and runs
+Keeps the jobs of [`artery.queue`](../artery-queue/README.md) in SQLite, PostgreSQL, MySQL or MariaDB and runs
 them, on threads of your program or in a process of their own.
 
 **A job runs at least once, not exactly once.** A process that dies, or cannot reach the database,
@@ -330,6 +330,7 @@ Tables: `artery_jobs` and `artery_periods`.
 ```sh
 blood test packages/artery-queue-sql                      # SQLite
 PG_URL=postgres://... blood test packages/artery-queue-sql   # and PostgreSQL; drops its tables
+ARTERY_MYSQL_URL_QUEUE=mysql://... ARTERY_MARIADB_URL_QUEUE=mariadb://... blood test packages/artery-queue-sql
 ```
 
 Also tried with real processes: 3 workers of 3 threads and a process pushing in transactions,
@@ -337,6 +338,13 @@ killed with `kill -9` (now and then SIGTERM) every 30 to 250 ms, on SQLite and P
 committed job was lost, no job of a rolled back transaction ran, no job ran in two places at once,
 and no period pushed twice. With the database cut for up to 2.5 s and a 1 s lease, jobs longer
 than the lease did run twice at once, as said above.
+
+On MySQL 8.4 and on MariaDB 11.4, for 60 s each: two processes pushing a job with a row of
+their own in one transaction and three running them, one of the five killed with `kill -9`
+every 50 to 300 ms, and the database server killed once and started again. Of over 16 000
+jobs on each, none was lost or left behind; about 30 ran twice (delivery is at least once).
+
+On MySQL create the tables with `artery.orm.migrate`.
 
 ## Missing
 
