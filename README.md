@@ -167,10 +167,10 @@ which includes every test that records events.
 | Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
-| Shared state | `artery.state` | 0 | 0 | 0 | Redis, MySQL, a size limit for the cache |
+| Shared state | `artery.state` | 6 | 0, 6 refused | 0 | Redis, MySQL, a size limit for the cache |
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
-| Inertia | `artery.inertia` | 35 | 35 | 0 | SSR runtime |
+| Inertia | `artery.inertia` | 35 | 34, 1 refused | 0 | SSR runtime |
 | Hash | `artery.hash` | 32 | 5, 27 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 3, 17 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |
@@ -219,16 +219,16 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 3 | 0, 3 refused | 0 | MySQL, pruning |
-| Command line | `artery.cli` | 30 | 17, 13 refused | 0 | other databases, removing what it wrote |
-| Testing | `artery.testing` | 0 | 0 | 0 | the server around the routes |
-| Mail | `artery.mail` | 2 | 1, 1 refused | 0 | — |
-| Mail in the terminal | `artery.mail.terminal` | 2 | 1, 1 refused | 0 | — |
-| Mail preview | `artery.mail.preview` | 0 | 0 | 0 | production use |
-| SMTP | `artery.mail.smtp` | 14 | 7, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
-| Login | `artery.login` | 15 | 2, 13 refused | 0 | passkeys, "remember me" choices |
-| Login in SQL | `artery.login.sql` | 4 | 0, 4 refused | 0 | MySQL |
-| Sign in with a provider | `artery.login.oauth` | 0 | 0 | 0 | a run against Google or GitHub |
-| **Total** | **58 modules** | **2,085** | **1,411, 674 refused** | **0** | |
+| Command line | `artery.cli` | 32 | 19, 13 refused | 0 | other databases, removing what it wrote |
+| Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
+| Mail | `artery.mail` | 10 | 8, 2 refused | 0 | — |
+| Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
+| Mail preview | `artery.mail.preview` | 3 | 0, 3 refused | 0 | production use |
+| SMTP | `artery.mail.smtp` | 16 | 9, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
+| Login | `artery.login` | 26 | 5, 21 refused | 0 | passkeys, "remember me" choices |
+| Login in SQL | `artery.login.sql` | 6 | 0, 6 refused | 0 | MySQL |
+| Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
+| **Total** | **65 modules** | **2,165** | **1,441, 724 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
