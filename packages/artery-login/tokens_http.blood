@@ -1,0 +1,179 @@
+namespace artery.login
+
+// Which routes of an app a token may call, and the routes by which a person makes and ends them.
+
+/// Who is calling: a signed in session, or an API token that has `ability`. 401 without either,
+/// 403 for a token without the ability, both with `WWW-Authenticate: Bearer`.
+///
+/// A request that carries `Authorization: Bearer` is judged by that token alone: a session cookie
+/// beside it is not looked at. A request on the session that changes something must come from
+/// this app, so no second check is needed here.
+pub fn require_ability(ctx: artery.http.HttpContext, ability: str) -> User needs { Login, Tokens } fails { artery.Failure } {
+    if bearer_of(ctx.request) is .Some(secret) {
+        let found: Option<TokenAccess> = try { Tokens.verify(secret)? } catch {
+            error => fail refused(error)
+        }
+        let .Some(access) = found else {
+            fail artery.Failure.Unauthorized { message: "that token does not work", challenge: "Bearer error=\"invalid_token\"" }
+        }
+        if !access.abilities.contains(ability.clone()) {
+            let scope: str = if good_ability(ability) { ", scope=\"$ability\"" } else { "" }
+            fail artery.Failure.Forbidden { message: "this token may not do that", challenge: "Bearer error=\"insufficient_scope\"$scope" }
+        }
+        return User { id: access.user.id, email: access.user.email.clone() }
+    }
+    let config = Login.config()
+    let token: str = config.token_of(ctx.request) ?? ""
+    let found: Option<User> = try { Login.user(token)? } catch {
+        error => fail refused(error)
+    }
+    let .Some(user) = found else { fail artery.Failure.Unauthorized { message: "sign in first", challenge: "Bearer" } }
+    if !from_the_app(config, ctx.request) {
+        fail artery.Failure.Forbidden { message: "send application/json from this app" }
+    }
+    user
+}
+
+/// The token of `Authorization: Bearer ...`. `None` without that scheme: another one, such as the
+/// `Basic` a browser sends by itself, leaves the session to speak. Never the query or a cookie.
+/// Several headers, one of them `Bearer`, give a token that works nowhere.
+fn bearer_of(request: artery.http.HttpRequest) -> Option<str> {
+    let headers = request.header_all("authorization")
+    for header in headers {
+        let text: str = header.trim().clone()
+        let cut: u64 = text.find(" ") ?? text.len()
+        if !text[0..cut].eq_ignore_ascii_case("bearer") { continue }
+        if headers.len() != 1 { return .Some("") }
+        return .Some(text[cut..text.len()].trim().clone())
+    }
+    .None
+}
+
+/// Whether the session cookie may be acted on. A request that only reads may always. One that
+/// changes something must not say it comes from elsewhere. A `POST` that says nothing about where
+/// it comes from must pass `Config.allows`, since a form of another site can send one; a browser
+/// sends no `PUT`, `PATCH` or `DELETE` to another site without an `Origin`.
+fn from_the_app(config: Config, request: artery.http.HttpRequest) -> bool {
+    let method: str = request.intended()
+    if method == "GET" || method == "HEAD" || method == "OPTIONS" { return true }
+    if config.allows(request) { return true }
+    if request.header("sec-fetch-site") is .Some(site) && site != "same-origin" && site != "none" { return false }
+    let origins = request.header_all("origin")
+    if origins.is_empty() { return method != "POST" }
+    for origin in origins {
+        if !origin.eq_ignore_ascii_case(config.origin) { return false }
+    }
+    true
+}
+
+// ── Routes ───────────────────────────────────────────────────────────────────
+
+@derive(artery.Input)
+pub struct TokenRequest {
+    @artery.Input(trim: true, min: 1, max: 100) pub name: str
+    @artery.Input(max_items: 20) pub abilities: Vec<str>
+    /// Left out, the token works until it is revoked.
+    @artery.Input(min: 1, max: 3650) pub expires_in_days: Option<u64> = .None
+    /// Left out for an account that has no password.
+    pub password: str = ""
+}
+
+@derive(artery.Input)
+pub struct TokenId {
+    @artery.Input(max: 64) pub id: str
+}
+
+/// What the account has, and what this app lets a token be able to do.
+@derive(Eq, std.Json)
+pub struct TokenList {
+    pub tokens: Vec<TokenInfo>
+    pub abilities: Vec<str>
+}
+
+/// The routes of API tokens. Only a session reaches them: a token cannot make, list or end
+/// tokens.
+@derive(artery.Controller)
+pub service AccessTokens {
+    /// Your API tokens.
+    @artery.get(path: "/auth/tokens")
+    fn list_tokens(ctx: artery.http.HttpContext) -> artery.Reply<TokenList> fails { artery.Failure }
+
+    /// Make an API token. The answer holds it, once.
+    @artery.post(path: "/auth/tokens", status: 201)
+    fn create_token(body: TokenRequest, ctx: artery.http.HttpContext) -> artery.Reply<NewToken> fails { artery.Failure }
+
+    /// Revoke one token.
+    @artery.delete(path: "/auth/tokens/:id")
+    fn revoke_token(params: TokenId, ctx: artery.http.HttpContext) -> Said fails { artery.Failure }
+
+    /// Revoke every token.
+    @artery.delete(path: "/auth/tokens")
+    fn revoke_all_tokens(ctx: artery.http.HttpContext) -> Said fails { artery.Failure }
+}
+
+/// Who the session cookie of a request belongs to, or 401.
+fn token_owner(config: Config, ctx: artery.http.HttpContext) -> User needs { Login } fails { artery.Failure } {
+    let found: Option<User> = try { Login.user(token_of(config, ctx))? } catch {
+        error => fail refused(error)
+    }
+    found ?? fail artery.Failure.Unauthorized { message: "sign in first" }
+}
+
+/// `AccessTokens` over `Login.Full` and `Tokens.With`. Making a token asks for what
+/// `Security.prove` asks: the password, or a new session for an account that has none.
+pub layer AccessTokens.Live: AccessTokens needs { Login, Security, Tokens, artery.diagnostics.Events } {
+    fn list_tokens(ctx: artery.http.HttpContext) -> artery.Reply<TokenList> fails { artery.Failure } {
+        let config = Login.config()
+        let user = token_owner(config, ctx)?
+        let tokens = try { Tokens.list(user.id)? } catch {
+            error => fail refused(error)
+        }
+        let settings = Tokens.settings()
+        private(TokenList { tokens, abilities: settings.abilities.clone() })
+    }
+
+    fn create_token(body: TokenRequest, ctx: artery.http.HttpContext) -> artery.Reply<NewToken> fails { artery.Failure } {
+        let config = Login.config()
+        guarded(config, ctx)?
+        let session = token_of(config, ctx)
+        let user = try { Security.prove(session, body.password)? } catch {
+            error => fail refused(error)
+        }
+        let lasts: Option<u64> = match body.expires_in_days {
+            .Some(days) => .Some(days * 86_400)
+            .None => .None
+        }
+        let made = try { Tokens.create(user.id, body.name, body.abilities, lasts)? } catch {
+            error => fail refused(error)
+        }
+        // The password may have been changed between the proof and the token: the session is then
+        // dead, and the token made for the new password must not be theirs.
+        let still: Result<User, artery.Failure> = try token_owner(config, ctx)
+        if still.is_err() {
+            let _ = (try Tokens.revoke(user.id, made.info.id)).is_ok()
+            fail artery.Failure.Unauthorized { message: "sign in first" }
+        }
+        private(made)
+    }
+
+    fn revoke_token(params: TokenId, ctx: artery.http.HttpContext) -> Said fails { artery.Failure } {
+        let config = Login.config()
+        guarded(config, ctx)?
+        let user = token_owner(config, ctx)?
+        let found = try { Tokens.revoke(user.id, params.id)? } catch {
+            error => fail refused(error)
+        }
+        if !found { fail artery.Failure.NotFound { message: "no such token" } }
+        Said { message: "the token is revoked" }
+    }
+
+    fn revoke_all_tokens(ctx: artery.http.HttpContext) -> Said fails { artery.Failure } {
+        let config = Login.config()
+        guarded(config, ctx)?
+        let user = token_owner(config, ctx)?
+        try { Tokens.revoke_all(user.id)? } catch {
+            error => fail refused(error)
+        }
+        Said { message: "every token is revoked" }
+    }
+}

@@ -282,9 +282,15 @@ def inertia_changes(starter):
     )
     change(
         "routes.blood",
-        ("        // artery:endpoints\n", "        Pages.endpoints(),\n        // artery:endpoints\n"),
-        ("        // artery:layers\n", "        PagesController,\n        // artery:layers\n"),
-        ("            // artery:handlers\n", "            ?? Pages.handle(ctx)\n            // artery:handlers\n"),
+        (
+            "        // artery:endpoints\n",
+            "        Pages.endpoints(),\n        NotesApi.endpoints(),\n        // artery:endpoints\n",
+        ),
+        ("        // artery:layers\n", "        PagesController,\n        NotesApiController,\n        // artery:layers\n"),
+        (
+            "            // artery:handlers\n",
+            "            ?? Pages.handle(ctx)\n            ?? NotesApi.handle(ctx)\n            // artery:handlers\n",
+        ),
     )
     # Tests see pages as a browser does, without the files of a build.
     change(
@@ -296,7 +302,15 @@ def inertia_changes(starter):
     )
     made[".gitignore"] = starter[".gitignore"] + "node_modules/\npublic/build/\n"
     made[".dockerignore"] = "node_modules\npublic/build\n.blood\n.env\n*.db*\n"
-    made["README.md"] = starter["README.md"] + PAGES_README
+    # The notes are pages here: a token reads and writes them as JSON under /api.
+    change(
+        "README.md",
+        ("as `controllers/notes.blood`\ndoes", "as `controllers/notes_api.blood`\ndoes"),
+        ("localhost:3333/notes\ncurl", "localhost:3333/api/notes\ncurl"),
+        ("-d '{\"title\":\"Milk\"}' http://localhost:3333/notes\n", "-d '{\"title\":\"Milk\"}' http://localhost:3333/api/notes\n"),
+        ("client.as_user(\"ana@example.com\")?   // the notes are for who is signed in\n", "client.as_user(\"ana@example.com\")?\n"),
+    )
+    made["README.md"] += PAGES_README
     return made
 
 

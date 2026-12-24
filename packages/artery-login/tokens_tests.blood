@@ -1,0 +1,465 @@
+namespace artery.login
+
+// API tokens over the memory stores, with a clock the test moves. Each refusal has a line here.
+
+/// The routes of an app that lets tokens in.
+@derive(artery.Controller)
+service Scribbles {
+    @artery.get(path: "/scribbles")
+    fn list_scribbles(ctx: artery.http.HttpContext) -> Said fails { artery.Failure }
+
+    @artery.post(path: "/scribbles")
+    fn add_scribble(ctx: artery.http.HttpContext) -> Said fails { artery.Failure }
+
+    @artery.delete(path: "/scribbles")
+    fn drop_scribbles(ctx: artery.http.HttpContext) -> Said fails { artery.Failure }
+}
+
+layer ScribblesController: Scribbles needs { Login, Tokens } {
+    fn list_scribbles(ctx: artery.http.HttpContext) -> Said fails { artery.Failure } {
+        let user = require_ability(ctx, "notes:read")?
+        Said { message: user.email.clone() }
+    }
+
+    fn add_scribble(ctx: artery.http.HttpContext) -> Said fails { artery.Failure } {
+        let user = require_ability(ctx, "notes:write")?
+        Said { message: user.email.clone() }
+    }
+
+    fn drop_scribbles(ctx: artery.http.HttpContext) -> Said fails { artery.Failure } {
+        let user = require_ability(ctx, "notes:write")?
+        Said { message: user.email.clone() }
+    }
+}
+
+fn all_routes() -> artery.http.Router {
+    let made: Option<artery.http.Router> = try artery.router([Accounts.endpoints(), AccountSecurity.endpoints(), AccessTokens.endpoints(), Scribbles.endpoints()])
+    assert made.is_some()
+    made ?? artery.http.Router.new()
+}
+
+fn call(request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { Accounts, AccountSecurity, AccessTokens, Scribbles, artery.diagnostics.Events } {
+    all_routes().dispatch_with(request) { ctx =>
+        Accounts.handle(ctx) ?? AccountSecurity.handle(ctx) ?? AccessTokens.handle(ctx) ?? Scribbles.handle(ctx) ?? artery.not_found()
+    }.response.clone()
+}
+
+/// A request with no body, no origin and no content type, as a script writes it.
+fn bare(method: str, path: str) -> artery.http.HttpRequest {
+    let made: Option<artery.http.HttpRequest> = try artery.http.HttpRequest.create(method, path)
+    made ?? loop_forever()
+}
+
+fn bearing(move request: artery.http.HttpRequest, token: str) -> artery.http.HttpRequest {
+    request.with_header("authorization", "Bearer $token")
+}
+
+fn challenge_of(response: artery.http.HttpResponse) -> str { response.get_header("www-authenticate") ?? "" }
+
+fn plain_config() -> TokenConfig { TokenConfig { abilities: ["notes:read", "notes:write"] } }
+
+fn made(user: u64, name: str, abilities: Vec<str>, lasts: Option<u64>) -> str needs { Tokens } fails { LoginError } {
+    let new = Tokens.create(user, name, abilities, lasts)?
+    new.token.clone()
+}
+
+fn speaks(secret: str) -> bool needs { Tokens } fails { LoginError } { Tokens.verify(secret)?.is_some() }
+
+fn refused_as<T>(move result: Result<T, LoginError>) -> str { outcome_of(move result) }
+
+fn id_of(email: str) -> u64 needs { LoginStore } {
+    let found: Result<Option<UserRow>, StoreError> = try LoginStore.user_by_email(email)
+    match move found {
+        .Ok(.Some(user)) => user.id
+        _ => 0
+    }
+}
+
+/// The text with the byte at `at` made another.
+fn altered(text: str, at: u64) -> str {
+    let other: str = if text.byte(at) == 'b' { "c" } else { "b" }
+    "${text[0..at]}$other${text[at + 1..text.len()]}"
+}
+
+fn formats() needs { std.sys.Random } fails { LoginError } {
+    let secret = make_secret("art_")?
+    assert secret.len() == 4 + 43 + 8 && secret.starts_with("art_")
+    assert well_formed("art_", secret)
+    for at in 0..secret.len() {
+        assert !well_formed("art_", altered(secret, at))
+    }
+    assert !well_formed("art_", secret[0..secret.len() - 1])
+    assert !well_formed("art_", "${secret}a")
+    assert !well_formed("other_", secret)
+    assert !well_formed("art_", "")
+    assert !well_formed("art_", "as_${secret[4..secret.len()]}")
+    // Characters of more than one byte, of the right length in bytes, stop nothing.
+    assert !well_formed("art_", "art_ééééééééééééééééééééééééé!")
+    assert !well_formed("art_", "é${secret[2..secret.len()]}")
+    // A prefix that cannot be one.
+    assert !well_formed("", secret) && !good_prefix("a b") && !good_prefix("") && good_prefix("ghp_") && !good_prefix("123456789012345678901")
+    let other = make_secret("art_")?
+    assert other != secret
+}
+
+test "a secret has a prefix, 256 bits and a checksum, and a mistyped one is refused without the store" {
+    provide { std.sys.Random.Live } {
+        let ended: Result<(), LoginError> = try formats()
+        assert outcome_of(move ended) == "ok"
+    }
+}
+
+fn making(at: std.sync.Atomic<u64>)
+    needs { Login, Tokens, LoginStore, TokenStore, std.sys.Random, artery.mail.Outbox } fails { LoginError }
+{
+    let _ = joined("ana@example.com")
+    let _ = joined("bob@example.com")
+    let ana = id_of("ana@example.com")
+    let bob = id_of("bob@example.com")
+
+    let new = Tokens.create(ana, "  phone  ", ["notes:write", "notes:read", "notes:write"], .None)?
+    let secret = new.token.clone()
+    assert new.info.name == "phone" && new.info.abilities == ["notes:read", "notes:write"]
+    assert new.info.ends_in == secret[secret.len() - 4..secret.len()].clone()
+    assert new.info.used_ms is .None && new.info.expires_ms is .None
+    assert new.info.id.len() == 32
+    let listed = Tokens.list(ana)?
+    assert listed.len() == 1 && !std.json.encode(listed).contains(secret[4..30])
+    let kept: Result<Vec<AccessTokenRow>, StoreError> = try TokenStore.of_user(ana)
+    assert kept.is_ok()
+    if kept is .Ok(rows) {
+        assert rows.len() == 1 && rows[0].hash == artery.authkit.hash_opaque_token(secret)
+        assert !rows[0].hash.contains(secret) && !rows[0].name.contains(secret) && rows[0].ends_in.len() == 4
+    }
+    let access = Tokens.verify(secret)?
+    assert access.is_some()
+    if access is .Some(found) {
+        assert found.user.id == ana && found.user.email == "ana@example.com" && found.abilities == ["notes:read", "notes:write"]
+    }
+    assert !speaks(make_secret("art_")?)?
+
+    // What is not taken.
+    assert refused_as(try Tokens.create(ana, "", ["notes:read"], .None)) == "invalid name"
+    assert refused_as(try Tokens.create(ana, "   ", ["notes:read"], .None)) == "invalid name"
+    assert refused_as(try Tokens.create(ana, "a\nb", ["notes:read"], .None)) == "invalid name"
+    assert refused_as(try Tokens.create(ana, std.text.join(Vec.filled(101, "a"), ""), ["notes:read"], .None)) == "invalid name"
+    assert refused_as(try Tokens.create(ana, "x", [], .None)) == "invalid abilities"
+    assert refused_as(try Tokens.create(ana, "x", ["admin"], .None)) == "invalid abilities"
+    assert refused_as(try Tokens.create(ana, "x", ["notes:read notes:write"], .None)) == "invalid abilities"
+    assert refused_as(try Tokens.create(ana, "x", ["*"], .None)) == "invalid abilities"
+    assert refused_as(try Tokens.create(ana, "x", ["notes:read"], .Some(0))) == "invalid expires"
+    assert refused_as(try Tokens.create(ana, "x", ["notes:read"], .Some(MAX_TOKEN_SECONDS + 1))) == "invalid expires"
+    assert refused_as(try Tokens.create(99, "x", ["notes:read"], .None)) == "refused"
+    Login.sign_up("unconfirmed@example.com", PASSWORD, "")?
+    assert refused_as(try Tokens.create(id_of("unconfirmed@example.com"), "x", ["notes:read"], .None)) == "refused"
+    assert Tokens.list(ana)?.len() == 1
+
+    // Another account's token is not found, and ending all of one's leaves the other's.
+    let theirs = made(bob, "script", ["notes:read"], .None)?
+    assert !Tokens.revoke(bob, new.info.id)? && !Tokens.revoke(ana, "nope")? && !Tokens.revoke(ana, "")?
+    assert speaks(secret)?
+    Tokens.revoke_all(bob)?
+    assert !speaks(theirs)? && speaks(secret)?
+    assert Tokens.revoke(ana, new.info.id)?
+    assert !speaks(secret)? && !Tokens.revoke(ana, new.info.id)? && Tokens.list(ana)?.is_empty()
+
+    // Used: noted at once, then not again for a minute.
+    let watched = made(ana, "watched", ["notes:read"], .None)?
+    pass(at, 5)
+    assert speaks(watched)?
+    let first = Tokens.list(ana)?[0].used_ms
+    assert first == .Some(at.load(.Relaxed))
+    pass(at, 59)
+    assert speaks(watched)?
+    assert Tokens.list(ana)?[0].used_ms == first
+    pass(at, 1)
+    assert speaks(watched)?
+    assert Tokens.list(ana)?[0].used_ms == .Some(at.load(.Relaxed))
+    Tokens.revoke_all(ana)?
+
+    // Expiry, to the millisecond, and swept.
+    let brief = made(ana, "brief", ["notes:read"], .Some(60))?
+    pass(at, 59)
+    assert speaks(brief)?
+    pass(at, 1)
+    assert !speaks(brief)? && Tokens.list(ana)?.is_empty()
+    Tokens.sweep()?
+    let left: Result<Vec<AccessTokenRow>, StoreError> = try TokenStore.of_user(ana)
+    assert left is .Ok(rows) && rows.is_empty()
+}
+
+fn limited(at: std.sync.Atomic<u64>)
+    needs { Login, Tokens, artery.mail.Outbox, LoginStore } fails { LoginError }
+{
+    let _ = joined("ana@example.com")
+    let ana = id_of("ana@example.com")
+    let first = Tokens.create(ana, "one", ["notes:read"], .None)?
+    let _ = made(ana, "two", ["notes:read"], .Some(60))?
+    assert refused_as(try Tokens.create(ana, "three", ["notes:read"], .None)) == "refused"
+    // An expired one, and a revoked one, each make room.
+    pass(at, 61)
+    let _ = made(ana, "three", ["notes:read"], .None)?
+    assert refused_as(try Tokens.create(ana, "four", ["notes:read"], .None)) == "refused"
+    assert Tokens.revoke(ana, first.info.id)?
+    let _ = made(ana, "four", ["notes:read"], .None)?
+    assert Tokens.list(ana)?.len() == 2
+}
+
+/// What a new password, a reset, a new address and deleting do to tokens.
+fn passwords(at: std.sync.Atomic<u64>, keeps: bool)
+    needs { Login, Security, Tokens, LoginStore, TokenStore, artery.mail.Outbox } fails { LoginError }
+{
+    let ana = joined("ana@example.com")
+    let id = id_of("ana@example.com")
+    let one = made(id, "one", ["notes:read"], .None)?
+    // Signing out everywhere ends sessions, not tokens.
+    Login.sign_out_everywhere(id)?
+    assert speaks(one)?
+
+    let again = Login.sign_in("ana@example.com", PASSWORD, "", "")?
+    let changed = Login.change_password(again.token, PASSWORD, "another long one", "")?
+    assert speaks(one)? == keeps
+    assert Tokens.list(id)?.len() == (if keeps { 1 } else { 0 })
+
+    let two = made(id, "two", ["notes:read"], .None)?
+    pass(at, 1000)
+    Login.forgot("ana@example.com", "")?
+    let session = Login.reset(mailed_token(), "a third long one", "")?
+    assert speaks(two)? == keeps
+
+    let three = made(id, "three", ["notes:read"], .None)?
+    pass(at, 1000)
+    Security.change_email(session.token, "a third long one", "anna@example.com", "")?
+    assert speaks(three)?
+    let moved = Security.confirm_email(session.token, mailed_token())?
+    assert speaks(three)? == keeps
+
+    let four = made(id, "four", ["notes:read"], .None)?
+    Security.delete_account(moved.token, "a third long one")?
+    assert !speaks(four)? && !speaks(one)? && !speaks(two)? && !speaks(three)?
+    let left: Result<Vec<AccessTokenRow>, StoreError> = try TokenStore.of_user(id)
+    assert left is .Ok(rows) && rows.is_empty()
+    let _ = changed
+    let _ = ana
+}
+
+fn over_http(at: std.sync.Atomic<u64>)
+    needs { Login, Security, Tokens, LoginStore, artery.mail.Outbox, artery.diagnostics.Events } fails { LoginError }
+{
+    let ana = joined("ana@example.com")
+    let cookie = "__Host-artery_session=${ana.token}"
+    let id = id_of("ana@example.com")
+    provide { Accounts.Live, AccountSecurity.Live, AccessTokens.Live, ScribblesController } {
+        // Nobody.
+        let nobody = call(get("/scribbles"))
+        assert nobody.get_status() == 401 && challenge_of(nobody) == "Bearer"
+        // The session, which needs no ability, and must be from here to change anything.
+        assert said(call(with_cookie(get("/scribbles"), cookie))) == "200 {\"message\":\"ana@example.com\"}"
+        assert call(with_cookie(post("/scribbles", "{}"), cookie)).get_status() == 200
+        assert call(with_cookie(bare("DELETE", "/scribbles").with_header("origin", "https://app.example"), cookie)).get_status() == 200
+        assert call(with_cookie(bare("POST", "/scribbles"), cookie)).get_status() == 403
+        assert call(with_cookie(bare("DELETE", "/scribbles"), cookie)).get_status() == 200
+        assert call(with_cookie(post("/scribbles", "{}"), cookie).with_header("sec-fetch-site", "cross-site")).get_status() == 403
+        assert call(with_cookie(bare("DELETE", "/scribbles").with_header("origin", "https://evil.example"), cookie)).get_status() == 403
+        assert call(with_cookie(bare("POST", "/scribbles").with_header("origin", "https://app.example").with_header("sec-fetch-site", "same-site"), cookie)).get_status() == 403
+
+        // Make one.
+        let ask = "{\"name\":\"phone\",\"abilities\":[\"notes:read\"],\"password\":\"$PASSWORD\"}"
+        assert call(post("/auth/tokens", ask)).get_status() == 401
+        assert call(with_cookie(post("/auth/tokens", ask), cookie).with_header("sec-fetch-site", "cross-site")).get_status() == 403
+        assert call(with_cookie(post("/auth/tokens", ask.replace(PASSWORD, "not it")), cookie)).get_status() == 422
+        assert call(with_cookie(post("/auth/tokens", "{\"name\":\"phone\",\"abilities\":[\"notes:read\"]}"), cookie)).get_status() == 422
+        assert call(with_cookie(post("/auth/tokens", ask.replace("notes:read", "admin")), cookie)).get_status() == 422
+        assert Tokens.list(id)?.is_empty()
+        let answer = call(with_cookie(post("/auth/tokens", ask), cookie))
+        assert answer.get_status() == 201 && answer.get_header("cache-control") == .Some("no-store")
+        let body = answer.body_text()
+        let start: u64 = body.find("art_") ?? 0
+        let secret: str = body[start..start + 55].clone()
+        assert well_formed("art_", secret)
+
+        let listed = call(with_cookie(get("/auth/tokens"), cookie))
+        assert listed.get_status() == 200 && listed.body_text().contains("\"phone\"") && listed.body_text().contains("\"notes:write\"")
+        assert !listed.body_text().contains(secret)
+
+        // The token: may read, may not write.
+        assert said(call(bearing(get("/scribbles"), secret))) == "200 {\"message\":\"ana@example.com\"}"
+        assert call(get("/scribbles").with_header("authorization", "bearer   $secret")).get_status() == 200
+        let short = call(bearing(bare("POST", "/scribbles"), secret))
+        assert short.get_status() == 403
+        assert challenge_of(short) == "Bearer error=\"insufficient_scope\", scope=\"notes:write\""
+        // It does not fall back on a cookie beside it, good as that is.
+        let both = call(with_cookie(bearing(post("/scribbles", "{}"), secret), cookie))
+        assert both.get_status() == 403
+        let wrong = call(with_cookie(bearing(get("/scribbles"), "art_nothing"), cookie))
+        assert wrong.get_status() == 401 && challenge_of(wrong) == "Bearer error=\"invalid_token\""
+        assert call(with_cookie(get("/scribbles").with_header("authorization", "Bearer"), cookie)).get_status() == 401
+        assert call(bearing(get("/scribbles"), altered(secret, 10))).get_status() == 401
+        // Two headers name nobody.
+        let twice = bearing(get("/scribbles"), secret)
+        twice.headers.add("authorization", "Basic dXNlcjpwYXNz")
+        assert call(twice).get_status() == 401
+        // Another scheme, which a browser may add by itself, leaves the session to speak.
+        assert call(with_cookie(get("/scribbles").with_header("authorization", "Basic dXNlcjpwYXNz"), cookie)).get_status() == 200
+        assert call(get("/scribbles").with_header("authorization", "Basic $secret")).get_status() == 401
+        assert call(get("/scribbles").with_header("authorization", secret)).get_status() == 401
+        // Never from the query string or a cookie.
+        assert call(get("/scribbles?token=$secret&access_token=$secret")).get_status() == 401
+        assert call(with_cookie(get("/scribbles"), "__Host-artery_session=$secret")).get_status() == 401
+        assert call(with_cookie(get("/scribbles"), "token=$secret")).get_status() == 401
+
+        // No route of the account takes a token.
+        for (method, path, sent) in [
+            ("GET", "/auth/tokens", ""), ("POST", "/auth/tokens", ask.clone()), ("DELETE", "/auth/tokens", "{}"),
+            ("DELETE", "/auth/tokens/0123456789abcdef0123456789abcdef", "{}"), ("GET", "/auth/me", ""), ("GET", "/auth/security", ""),
+            ("POST", "/auth/password", "{\"current_password\":\"$PASSWORD\",\"password\":\"another long one\"}"),
+            ("POST", "/auth/email", "{\"email\":\"eve@example.com\",\"password\":\"$PASSWORD\"}"),
+            ("POST", "/auth/account/delete", "{\"password\":\"$PASSWORD\"}"),
+            ("POST", "/auth/sessions/end-others", "{}"), ("POST", "/auth/second/setup", "{\"password\":\"$PASSWORD\"}"),
+        ] {
+            let request = if method == "GET" { get(path) }
+                else if method == "POST" { post(path, sent) }
+                else { bare(method, path).with_header("content-type", "application/json") }
+            assert call(bearing(request, secret)).get_status() == 401
+        }
+        assert Tokens.list(id)?.len() == 1 && me(cookie) == 200
+
+        // Revoked by its id, from the session, sent as JSON from here.
+        let ids = Tokens.list(id)?
+        let one = ids[0].id.clone()
+        assert call(with_cookie(bare("DELETE", "/auth/tokens/$one"), cookie)).get_status() == 403
+        let gone = with_cookie(bare("DELETE", "/auth/tokens/$one").with_header("content-type", "application/json"), cookie)
+        assert call(gone.with_header("origin", "https://evil.example")).get_status() == 403
+        let done = with_cookie(bare("DELETE", "/auth/tokens/$one").with_header("content-type", "application/json"), cookie)
+        assert call(done).get_status() == 200
+        assert call(bearing(get("/scribbles"), secret)).get_status() == 401
+        let missing = with_cookie(bare("DELETE", "/auth/tokens/$one").with_header("content-type", "application/json"), cookie)
+        assert call(missing).get_status() == 404
+
+        // All of them.
+        let other = made(id, "other", ["notes:write"], .None)?
+        assert call(bearing(bare("DELETE", "/scribbles"), other)).get_status() == 200
+        assert call(with_cookie(bare("DELETE", "/auth/tokens").with_header("content-type", "application/json"), cookie)).get_status() == 200
+        assert !speaks(other)?
+
+        // Guessing the password here is counted like anywhere else.
+        for _ in 0..6 { let _ = call(with_cookie(post("/auth/tokens", ask.replace(PASSWORD, "not it")), cookie)) }
+        assert call(with_cookie(post("/auth/tokens", ask), cookie)).get_status() == 429
+        pass(at, 100_000)
+    }
+}
+
+/// An account with no password is asked for a sign in of the last minutes instead.
+fn no_password(at: std.sync.Atomic<u64>)
+    needs { Login, Security, Tokens, artery.diagnostics.Events } fails { LoginError }
+{
+    let zed = Security.enter(stranger("google", "1", "zed@example.com", true), "")?
+    let cookie = "__Host-artery_session=${zed.token}"
+    let ask = "{\"name\":\"phone\",\"abilities\":[\"notes:read\"]}"
+    provide { Accounts.Live, AccountSecurity.Live, AccessTokens.Live, ScribblesController } {
+        assert call(with_cookie(post("/auth/tokens", ask), cookie)).get_status() == 201
+        pass(at, 601)
+        assert call(with_cookie(post("/auth/tokens", ask), cookie)).get_status() == 403
+        assert Tokens.list(zed.user.id)?.len() == 1
+    }
+}
+
+/// A `TokenStore` under which the sessions end while the token is written, as a new password
+/// made meanwhile would end them.
+layer Meddled(logins: MemoryLogins): TokenStore {
+    fn add(row: AccessTokenRow) -> bool fails { StoreError } {
+        logins.state.with({ mut t => t.drop_sessions(row.user_id) })
+        add_access_in(logins.state, row)
+    }
+    fn get(hash: str) -> Option<AccessTokenRow> fails { StoreError } { access_in(logins.state, hash) }
+    fn of_user(user_id: u64) -> Vec<AccessTokenRow> fails { StoreError } { logins.state.with({ mut t => t.accesses(user_id) }) }
+    fn touch(hash: str, now_ms: u64, not_since_ms: u64) -> () fails { StoreError } {
+        touch_access_in(logins.state, hash, now_ms, not_since_ms)
+    }
+    fn delete(user_id: u64, hash: str) -> () fails { StoreError } { drop_access_in(logins.state, user_id, hash) }
+    fn delete_all(user_id: u64) -> () fails { StoreError } { logins.state.with({ mut t => t.drop_accesses(user_id) }) }
+    fn sweep(now_ms: u64, old_versions: bool) -> () fails { StoreError } {
+        logins.state.with({ mut t => t.sweep_access(now_ms, old_versions) })
+    }
+}
+
+fn meddled() needs { Login, Security, Tokens, LoginStore, artery.mail.Outbox, artery.diagnostics.Events } fails { LoginError } {
+    let ana = joined("ana@example.com")
+    let ask = "{\"name\":\"phone\",\"abilities\":[\"notes:read\"],\"password\":\"$PASSWORD\"}"
+    provide { Accounts.Live, AccountSecurity.Live, AccessTokens.Live, ScribblesController } {
+        let answer = call(with_cookie(post("/auth/tokens", ask), "__Host-artery_session=${ana.token}"))
+        assert answer.get_status() == 401 && !answer.body_text().contains("art_")
+    }
+    assert Tokens.list(id_of("ana@example.com"))?.is_empty()
+}
+
+fn with_tokens(which: str, config: TokenConfig, logins: MemoryLogins, at: std.sync.Atomic<u64>)
+    needs { std.sys.Clock, std.sys.Random, TokenStore } fails { LoginError }
+{
+    provide { LoginStore.Memory(logins), SecurityStore.Memory(logins), artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+        provide { Login.Full(cheap(), with_key(), std.sync.Semaphore.new(2)) } {
+            provide { Tokens.With(config) } {
+                if which == "making" { making(at)? }
+                if which == "limit" { limited(at)? }
+                if which == "passwords" { passwords(at, false)? }
+                if which == "passwords kept" { passwords(at, true)? }
+                if which == "http" { over_http(at)? }
+                if which == "no password" { no_password(at)? }
+                if which == "meddled" { meddled()? }
+            }
+        }
+    }
+}
+
+fn run_tokens(which: str, config: TokenConfig) needs { std.sys.Random } {
+    let logins = MemoryLogins.new()
+    let at = std.sync.Atomic.new(START_MS)
+    timed_tokens(which, config, logins, at)
+    logins.close()
+}
+
+fn timed_tokens(which: str, config: TokenConfig, logins: MemoryLogins, at: std.sync.Atomic<u64>) needs { std.sys.Random } {
+    provide { Timed(at) } {
+        let ended: Result<(), LoginError> = try in_store(which, config, logins, at)
+        assert outcome_of(move ended) == "ok"
+    }
+}
+
+fn in_store(which: str, config: TokenConfig, logins: MemoryLogins, at: std.sync.Atomic<u64>)
+    needs { std.sys.Clock, std.sys.Random } fails { LoginError }
+{
+    if which == "meddled" {
+        provide { Meddled(logins) } { with_tokens(which, config, logins, at)? }
+    } else {
+        provide { TokenStore.Memory(logins) } { with_tokens(which, config, logins, at)? }
+    }
+}
+
+test "a token is shown once, speaks for its account, expires, is noted and is revoked" {
+    provide { std.sys.Random.Live } { run_tokens("making", plain_config()) }
+}
+
+test "an account has no more tokens than the limit" {
+    provide { std.sys.Random.Live } { run_tokens("limit", TokenConfig { limit: 2 }) }
+}
+
+test "a new password, a reset, a new address and deleting end tokens" {
+    provide { std.sys.Random.Live } { run_tokens("passwords", plain_config()) }
+}
+
+test "with end_with_password false only deleting ends them" {
+    provide { std.sys.Random.Live } { run_tokens("passwords kept", TokenConfig { end_with_password: false }) }
+}
+
+test "who may call a route: the session, a token with the ability, and every refusal" {
+    provide { std.sys.Random.Live } { run_tokens("http", plain_config()) }
+}
+
+test "an account with no password makes a token only just after signing in" {
+    provide { std.sys.Random.Live } { run_tokens("no password", plain_config()) }
+}
+
+test "a token made while the sessions ended is taken back" {
+    provide { std.sys.Random.Live } { run_tokens("meddled", plain_config()) }
+}

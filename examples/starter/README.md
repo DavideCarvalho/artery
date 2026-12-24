@@ -50,6 +50,37 @@ operation, `artery.login.Login` to the controller's `needs`, and:
 let user = artery.login.require(ctx)?
 ```
 
+## API tokens
+
+A phone app or a script sends a token in place of the session cookie. `require` takes sessions
+only. A route lets tokens in by naming what they must be able to do, as `controllers/notes.blood`
+does (the controller then `needs` `artery.login.Tokens` too):
+
+```blood
+let user = artery.login.require_ability(ctx, "notes:write")?
+```
+
+The abilities of this app are listed in `token_settings` in `settings.blood`. A person makes and
+revokes their tokens on `/account` (shown with `AUTH_KEY`, see below), or with the routes
+`/auth/tokens`, which work without it. With a session from the sign in, `curl` does:
+
+```sh
+# Sign in (the account must be confirmed: the link is in the terminal), keeping the cookie.
+curl -c jar -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"your password"}' http://localhost:3333/auth/login
+# Make a token: the answer holds it, once.
+curl -b jar -H 'content-type: application/json' \
+  -d '{"name":"script","abilities":["notes:read","notes:write"],"expires_in_days":90,"password":"your password"}' \
+  http://localhost:3333/auth/tokens
+# Use it. No cookie, no other header.
+curl -H 'authorization: Bearer art_...' http://localhost:3333/notes
+curl -H 'authorization: Bearer art_...' -H 'content-type: application/json' \
+  -d '{"title":"Milk"}' http://localhost:3333/notes
+```
+
+A new password, a reset or a new e-mail address ends the account's tokens. More in
+[artery.login](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-login).
+
 ## Languages
 
 The app speaks English and Brazilian Portuguese: the words are in `messages/`, one file for each
@@ -81,7 +112,7 @@ A test asks the app's own routes, on a database of its own:
 
 ```blood
 let client = artery.testing.Client.new()
-client.as_user("ana@example.com")?
+client.as_user("ana@example.com")?   // the notes are for who is signed in
 let _ = client.post("/notes", NewNote { title: "Hi" })?.status(201)?.has("title", "Hi")?
 ```
 

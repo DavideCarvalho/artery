@@ -333,8 +333,90 @@ curl -H 'cookie: artery_session=as_...' localhost:3000/
 `login:signed_up`, `signed_in`, `signed_out`, `failed`, `confirmed`, `password_reset`,
 `password_changed`, `mail_failed`, `purge_failed`, and with `Login.Full`: `second_enabled`,
 `second_disabled`, `second_failed`, `recovery_used`, `email_change_asked`, `email_changed`,
-`session_ended`, `deleted`, `linked`, `unlinked`, `provider_refused`. At most a `user_id`: no e-mail, password or
+`session_ended`, `deleted`, `linked`, `unlinked`, `provider_refused`, and for tokens
+`token_created`, `token_revoked`, `tokens_revoked`, `token_note_failed`. At most a `user_id`: no e-mail, password or
 token.
+
+## API tokens
+
+For a phone app or a script, which send `Authorization: Bearer ...` in place of the session
+cookie. A route lets tokens in by naming the ability it needs:
+
+```blood
+let user = artery.login.require_ability(ctx, "notes:write")?
+```
+
+It answers the `User` for a live token that has the ability, or for a signed in session (a
+session needs no ability). Otherwise 401, or 403 for a token without it, both with
+`WWW-Authenticate: Bearer`. `require` and `current` still take sessions only, and so does every
+route of this package.
+
+Beside what you have for accounts, the app provides:
+
+```blood
+provide { artery.login.sql.SqlLogins, artery.login.sql.SqlSecurity, artery.login.sql.SqlTokens, your_mailer } {
+    provide {
+        artery.login.Login.Full(config, security, hashing),
+        artery.login.Tokens.With(artery.login.TokenConfig { abilities: ["notes:read", "notes:write"] }),
+    } { .. }
+}
+```
+
+with `AccessTokens.endpoints()` among the routes, `AccessTokens.Live` and
+`AccessTokens.handle(ctx)` beside the other controllers, and the table:
+`artery.login.sql.token_migrations(first, dialect)`, numbered with the next number your app has
+not used.
+
+| Route | Body | Good answer |
+| --- | --- | --- |
+| `GET /auth/tokens` | | the tokens, and the abilities the app gives |
+| `POST /auth/tokens` | `name`, `abilities`, `password`, `expires_in_days` if it should end | 201; `token`, which is not shown again |
+| `DELETE /auth/tokens/:id` | | that one stops |
+| `DELETE /auth/tokens` | | all stop |
+
+These four take the session cookie only, and the ones that change something take
+`content-type: application/json` from this app. Making a token asks what `Security.prove` asks:
+the password, or for an account without one a sign in of the last `fresh_sec`. So the routes need
+`Login.Full`. In code, `Tokens` does the same for a `user_id` you have checked: `create`, `list`,
+`revoke`, `revoke_all`, `verify`, `sweep`.
+
+`TokenConfig`: `prefix` (`art_`), `abilities` (with none listed, any name of letters, digits,
+`_ - : .` is taken), `limit` (50 for an account), `end_with_password` (`true`).
+
+* **The secret** is the prefix, 256 random bits and a checksum. Only its SHA-256 is kept, with
+  the last four characters to tell tokens apart. A mistyped or foreign one is refused without
+  asking the database. Nothing limits guesses, and nothing needs to: there are 2^256.
+* **A request with `Bearer` is judged by the token alone.** A cookie beside it is not looked at,
+  so a wrong token answers 401 also when the cookie is good. Another scheme, such as the `Basic`
+  a browser adds by itself, leaves the session to speak. A token in the query string or in a
+  cookie is not read.
+* **Other sites.** On the session, `require_ability` refuses a `POST`, `PUT`, `PATCH` or `DELETE`
+  that comes from elsewhere. A token needs no such check, and `artery.web` asks none of a request
+  with `Bearer` and no cookie.
+* **A new password, a reset or a new e-mail address ends the tokens**, as it ends sessions: it is
+  what somebody does who fears another has got in. GitHub and Laravel Sanctum list no new
+  password among what ends a token; `end_with_password: false` does the same. Deleting the
+  account ends them whatever the setting. "Sign out everywhere" does not.
+* **A second factor is not asked of a token**, and turning one on does not end those made before:
+  look at the list, or call `revoke_all`.
+* An ability only narrows. A token with `admin:write` in the hands of somebody who is no admin
+  makes them none: check what the person may do as you do for a session.
+* `used_ms` is written at most once a minute. Expired rows go when tokens are made, now and then,
+  or with `Tokens.sweep()`. Rows of a deleted account stay until then and let nobody in.
+
+GraphQL and MCP servers of an app use the same check: ask before you handle the request, and
+answer the failure with `artery.failed`, which carries the header.
+
+```blood
+let who: Result<artery.login.User, artery.Failure> = try artery.login.require_ability(ctx, "notes:read")
+match move who {
+    .Ok(user) => viewer.id = .Some("${user.id}")
+    .Err(failure) => return .Some(artery.failed(failure))
+}
+```
+
+In `/docs`, give the route `security: "token"` and the document
+`[artery.openapi.Scheme.bearer("token")]`.
 
 ## Second factor, sessions, e-mail, deleting
 
