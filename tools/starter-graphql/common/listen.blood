@@ -1,0 +1,118 @@
+namespace starter
+
+// Written by `artery make:graphql` and `artery make:notification`. The server keeps the
+// connections of open pages. The thread that does also resolves subscriptions, and what is asked
+// over a WebSocket, one at a time: a slow one holds back the others. A query or mutation sent
+// with POST is answered by the threads, as any request.
+
+/// The server alone, until Ctrl+C or SIGTERM.
+fn listen(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    serve_pages(app, hashing, config, failed, false)
+}
+
+/// The server and the jobs, which stop together.
+fn listen_and_work(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    serve_pages(app, hashing, config, failed, true)
+}
+
+/// The server, which watches the signals. The workers, when `working`, run from one of its
+/// threads and stop when it does.
+///
+/// What is published here reaches the pages of this server only. A job run by `work` in a
+/// process of its own, or a second server, reaches nobody: provide `artery.broadcast.redis`
+/// in place of `Broadcast.Memory` for that.
+fn serve_pages(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, working: bool)
+    needs { std.sys.Host, std.tasks.Tasks } {
+    if !graphql_ready() {
+        failed.store(true, .Release)
+        return
+    }
+    // Set when the workers end by themselves: the server then ends too.
+    let gone = std.sync.Atomic.new(false)
+    provide { artery.broadcast.Broadcast.Memory(artery.broadcast.Config { start_id: artery.server.start_id() }), artery.diagnostics.Events.Silent, artery.server.Sockets.Quiet } {
+        try {
+            serve_live(app, hashing, config, failed, gone, working)?
+        } catch {
+            artery.server.CrewError.Threads { limit, .. } => no_server("this machine runs $limit threads at most", failed)
+            artery.server.CrewError.Deserted => failed.store(true, .Release)
+            std.sys.IoError { kind, .. } => no_server(cannot_listen(config.port, kind), failed)
+            _ => no_server("the database at ${config.database} did not open", failed)
+        }
+    }
+}
+
+/// The thread that keeps the connections, with a database connection of its own.
+fn serve_live(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, gone: std.sync.Atomic<bool>, working: bool)
+    needs { artery.broadcast.Broadcast, artery.broadcast.Topics, artery.diagnostics.Events, artery.server.Sockets, std.sys.Host, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, artery.server.CrewError } {
+    // 16 threads answer requests, one more watches for notifications, one runs the jobs.
+    let extra: u64 = 0
+    if working { extra = 1 }
+    // if notify
+    let keep = keep_notifications_ms()
+    let watchers: u64 = 1
+    // else
+    let watchers: u64 = 0
+    // end
+    let threads = 16 + watchers + extra
+    provide { __OPEN__ } {
+        provide { artery.app.App.Over(app), artery.login.sql.SqlLogins, artery.login.sql.SqlSecurity, artery.mail.Mailer.Memory, artery.http.Outlet.Whole } {
+            provide { artery.login.Login.Full(accounts(config), security_config(config), hashing), http.DnsLookup, http.ClientFetch(fetching(config)) } {
+                provide { GraphSite(policy().dev(config.dev), config.words, config.dev.is_some(), production(config)) } {
+                    artery.server.serve_live_many_until(config.port, artery.server.Options { public: config.public }, open_pages(), artery.server.Crew { threads }, { _ => greet(config) }, { seat =>
+                        if seat.number() < 16 {
+                            work(seat, app, hashing, config)
+                        } else if seat.number() < 16 + watchers {
+                            // if notify
+                            watch_notifications(seat, config, keep)
+                            // end
+                        } else {
+                            work_beside(seat, app, config, failed, gone)
+                        }
+                    }, { => gone.load(.Acquire) })?
+                }
+            }
+        }
+    }
+}
+
+fn work_beside(seat: artery.server.Seat, app: artery.app.AppState, config: Settings, failed: std.sync.Atomic<bool>, gone: std.sync.Atomic<bool>)
+    needs { artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let ended: Result<(), artery.queue.sql.RunError> = try artery.queue.sql.run_until(worker_settings(config), { one => work_jobs(one, app, config) }, { => seat.closing() })
+    if ended.is_err() { failed.store(true, .Release) }
+    if !seat.closing() { gone.store(true, .Release) }
+}
+
+/// Where a page may open a WebSocket, from this same site. Who may listen to what is asked of
+/// the controller.
+fn open_pages() -> artery.server.Realtime {
+    // if notify
+    let live = artery.server.Realtime.new(artery.notify.sql.rules())
+    // else
+    let live = artery.server.Realtime.new(artery.broadcast.Rules.new())
+    // end
+    live.socket_paths = ["/graphql"]
+    live
+}
+// if notify
+
+fn watch_notifications(seat: artery.server.Seat, config: Settings, keep: u64)
+    needs { artery.broadcast.Broadcast, artery.broadcast.Topics, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // A database that cannot be opened now is tried again.
+    while !seat.closing() {
+        let ended: Result<(), sql.Error> = try watch_database(seat, config, keep)
+        if ended.is_err() { std.sys.Clock.sleep(std.time.millis(200)) }
+    }
+}
+
+fn watch_database(seat: artery.server.Seat, config: Settings, keep: u64)
+    needs { artery.broadcast.Broadcast, artery.broadcast.Topics, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    provide { __WATCH__, artery.diagnostics.Events.Silent } {
+        // So that the server sends at once what is found.
+        provide { artery.server.Publishing.At(seat) } {
+            artery.notify.sql.watch(artery.notify.sql.Watch { origin: config.origin.clone(), keep_ms: keep }, { => seat.closing() })
+        }
+    }
+}
+// end

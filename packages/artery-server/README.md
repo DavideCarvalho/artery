@@ -341,10 +341,12 @@ It takes the grants of `http` listed under Install. `examples/live` is a complet
 ### The two sides
 
 - **The threads** call `seat.attend_live()`, with `Publishing.At(seat)` and `Outlet.At(seat)`
-  around the `Site`. They answer every request except those on a socket path.
+  around the `Site`. They answer every request except those that may open a
+  connection on a socket path.
 - **The calling thread** upgrades sockets, on `Realtime.socket_paths` only, with the `Site`,
-  `Sockets`, `Events` and `Broadcast` provided around `serve_live_many`. Every method on such a
-  path is answered there, one at a time, so keep what it does there quick. If that `Site`
+  `Sockets`, `Events` and `Broadcast` provided around `serve_live_many`. `GET`, and whatever
+  asks for an event stream, is answered there on such a path, one at a time, so keep it quick.
+  The threads answer the rest, such as a `POST` with a GraphQL query. If that `Site`
   declares `artery.http.Outlet`, provide `Outlet.Whole` for it.
 - A socket asked for on another path is answered 500, with a text that says to add the path.
   `socket_paths` are exact paths; a pattern such as `/ws/:room` makes the server fail at start.

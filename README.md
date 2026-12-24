@@ -222,7 +222,7 @@ which includes every test that records events.
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
-| GraphQL | `artery.graphql` | 96 | 86, 10 refused | 0 | interfaces and unions from derives, uploads, the single connection mode of graphql-sse |
+| GraphQL | `artery.graphql` | 100 | 90, 10 refused | 0 | interfaces and unions from derives, uploads, the single connection mode of graphql-sse |
 | Library API | `artery.api` | 18 | 17, 1 refused | 0 | writes, CORS, an OpenAPI page |
 | MCP | `artery.mcp` | 55 | 53, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |

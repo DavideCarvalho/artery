@@ -27,6 +27,8 @@ INERTIA_OUTPUT = ROOT / "packages" / "artery-cli" / "inertia_template.blood"
 FRAMEWORKS = ("react", "vue", "svelte")
 NOTIFY = ROOT / "tools" / "starter-notify"
 NOTIFY_OUTPUT = ROOT / "packages" / "artery-cli" / "notify_template.blood"
+GRAPHQL = ROOT / "tools" / "starter-graphql"
+GRAPHQL_OUTPUT = ROOT / "packages" / "artery-cli" / "graphql_template.blood"
 TEAMS = ROOT / "tools" / "starter-teams"
 TEAMS_OUTPUT = ROOT / "packages" / "artery-cli" / "teams_template.blood"
 # What an app with pages does not have: they are pages of the app instead.
@@ -480,6 +482,19 @@ def generate_notify():
     return "\n".join(out)
 
 
+def generate_graphql():
+    out = [
+        "namespace artery.cli",
+        "",
+        "// Written by tools/sync-starter.py from tools/starter-graphql. Do not edit: change those.",
+        "",
+    ]
+    common = dict(files(GRAPHQL / "common"))
+    for name, path in (("graphql_listen", "listen.blood"), ("graphql_setup", "setup.blood")):
+        out += ["fn %s_text() -> str {" % name, "    " + raw(common[path]), "}", ""]
+    return "\n".join(out)
+
+
 def generate_teams():
     """What `make:teams` writes: one function for each file of tools/starter-teams."""
     out = [
@@ -507,7 +522,7 @@ def main(arguments):
         print("usage: sync-starter.py [--check]", file=sys.stderr)
         return 2
     try:
-        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify()), (TEAMS_OUTPUT, generate_teams())]
+        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify()), (TEAMS_OUTPUT, generate_teams()), (GRAPHQL_OUTPUT, generate_graphql())]
     except (Stale, OSError, KeyError) as problem:
         print(f"sync-starter: {problem}", file=sys.stderr)
         return 1

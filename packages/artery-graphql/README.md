@@ -40,6 +40,122 @@ Without HTTP, or for other limits, use `Blog.graphql()`, `Blog.resolve` and `Api
 
 `examples/blog` serves one over HTTP with the ORM behind it.
 
+## In an app made by `artery new`
+
+```sh
+artery make:graphql Post   # for a model that exists: make:model or make:crud
+```
+
+It writes `graphql/posts.blood`, a controller that is yours to edit, and its test: the queries
+`listPosts` and `findPost`, the mutations `createPost`, `editPost` and `deletePost`, and the
+subscription `postChanged`, which tells of posts created, edited and deleted. Input is checked
+by the rules of `artery.Input`, the same `NewPost` the REST controller of `make:crud` reads.
+As with those REST routes, **anybody who reaches the app may do all of it**: put
+`authorized: true` or `roles: ".."` on an operation to ask who they are. The viewer is the
+person `artery.login` signed in; signing out ends their subscriptions, at the next event or
+within 30 seconds.
+
+The first time it also adds the package, `graphql/setup.blood`, the route, and writes
+`listen.blood`, the server that keeps open pages, which `make:notification` shares: either
+command first, or either alone, gives one server. An app made with `--from` needs
+`--from <checkout>` here too. Nothing is written when something it needs is missing.
+
+The REST controller tells of its changes too, when it is as `make:crud` wrote it. Otherwise
+the command says what to add, after each save or delete:
+
+```blood
+announce_post(made.id, "created")   // and "edited", "deleted"
+```
+
+Call it after the change is committed, never inside a transaction.
+
+A `listen.blood` you changed is left alone: queries and mutations then work and subscriptions
+do not. Serve with `artery.server.serve_live_many_until`, put `"/graphql"` in
+`Realtime.socket_paths`, provide `artery.broadcast.Broadcast.Memory` around it and
+`GraphSite` of `graphql/setup.blood` around the call.
+
+**The playground** is at `/graphql` while you work. In production (`APP_ENV=production`, or an
+app that answers other machines) a browser gets 404 there, because the page loads scripts from
+a CDN onto your origin. **Introspection stays on**: it says what `/docs` already says about the
+REST routes, and client tools read it. To turn it off, set `api.schema.introspection = false`
+in `graphql_api`.
+
+**One thread keeps the connections**, resolves every subscription and answers what is asked over
+a WebSocket, so a slow operation there holds back the others. Queries and mutations sent with
+`POST`, as most clients do, are answered by the threads of the server, side by side, and are
+listed in Telescope.
+
+### From a job
+
+A job that changes a post can call `announce_post` too, when it runs in the server's process
+(`WORKERS` above 0). The job's function then needs `artery.broadcast.Broadcast` and
+`artery.diagnostics.Events`, and so does everything above it:
+
+- add them to the `needs` of `run_job` (jobs/run.blood);
+- add `artery.broadcast.Broadcast` to the `needs` of `serve_jobs` (workers.blood), and of
+  `attend_jobs` and `work_jobs` (database.blood);
+- in `work_only` (workers.blood), put `provide { artery.broadcast.Broadcast.Silent } { .. }`
+  around `artery.queue.sql.run`: that process reaches no page;
+- in tests that run jobs, provide `artery.broadcast.Broadcast.Silent`, in `bundle Testing` and
+  in the `provide` of the others.
+
+### Several servers
+
+What is published stays in one process: a second server, or `work` in a process of its own,
+reaches nobody. Replace `artery.broadcast.Broadcast.Memory` in `listen.blood` with
+[`artery.broadcast.redis`](../artery-broadcast-redis), which also needs a thread that follows
+Redis. That has not been tried with this server.
+
+### A React page
+
+With `--inertia` no page is written. This reads a list again when a post changes
+(`npm install graphql-ws`):
+
+```tsx
+import { router } from '@inertiajs/react'
+import { createClient } from 'graphql-ws'
+import { useEffect } from 'react'
+
+// inside the component of pages/Posts/List.tsx
+useEffect(() => {
+  const client = createClient({ url: location.origin.replace(/^http/, 'ws') + '/graphql' })
+  client.subscribe(
+    { query: 'subscription { postChanged { id what } }' },
+    { next: () => router.reload({ only: ['posts'] }), error: () => {}, complete: () => {} },
+  )
+  return () => void client.dispose()
+}, [])
+```
+
+Without a package, with the browser's `EventSource`:
+
+```tsx
+useEffect(() => {
+  const query = 'subscription { postChanged { id what } }'
+  const events = new EventSource('/graphql?query=' + encodeURIComponent(query))
+  events.addEventListener('next', () => router.reload({ only: ['posts'] }))
+  events.addEventListener('complete', () => events.close())
+  return () => events.close()
+}, [])
+```
+
+## Several services
+
+`artery.graphql.join` makes one API, on one `/graphql`, of several services. `make:graphql`
+does this for you; by hand, each service's `joined` answers its own operations:
+
+```blood
+let api = artery.graphql.join([Posts.graphql(), Comments.graphql()])
+
+artery.graphql.handle(ctx, api) { op, input =>
+    Posts.joined(op, input) ?? Comments.joined(op, input) ?? artery.graphql.unjoined(op)
+}
+```
+
+Two services may describe the same type, with the same fields, and one may add a field
+operation to the other's. `api.check()` says when two answer the same field, or give one name
+two shapes: check it at start, as the generated app does.
+
 ## Subscriptions
 
 Subscriptions are real time: a client asks to be told, and gets a result each time something
@@ -201,7 +317,7 @@ connections, one after another: a slow method holds back all of them. With
 
 Delivery is at most once: nothing is replayed to a client that reconnects. It should subscribe
 and then read what it has with a query. Over plain `serve` or `serve_many`, subscriptions do not
-work. An app made by `artery new` is not wired for them.
+work. In an app made by `artery new`, `artery make:graphql` sets this up.
 
 ## From Blood to GraphQL
 

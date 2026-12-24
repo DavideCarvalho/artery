@@ -47,6 +47,7 @@ sees them.
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
 | `artery make:notification <Name> field:type ...` | `notifications/<name>.blood` and its test; the first one wires notifications into the app, see [artery.notify.sql](../artery-notify-sql/README.md) |
 | `artery make:teams` | Teams with roles and invitations by e-mail: tables, `controllers/teams.blood`, `teams/`, messages, and with `--inertia` the pages and a switcher in the menu; see [artery.teams](../artery-teams/README.md) |
+| `artery make:graphql <Model>` | `graphql/<names>.blood` and its test, for a model that exists; the first one wires `/graphql` into the app (below) |
 | `artery make:email <Name> field:type ...` | `emails/<name>.blood`, a function that makes the e-mail, and its test. Types: `str`, `i64`, `bool`, `f64` |
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
 | `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |
@@ -102,6 +103,16 @@ the `artery:nav` comment of `pages/Layout`.
 The plural adds `s`, turns a final consonant and `y` into `ies`, and adds `es` after `s`, `x`,
 `ch` and `sh`. For anything else say it: `artery make:model Person name:str --plural people`.
 `make:controller` takes the plural from the model's table name.
+
+### GraphQL
+
+```sh
+artery make:graphql Post
+```
+
+For a model that exists: a GraphQL controller with queries, mutations and the subscription
+`postChanged` in `graphql/posts.blood`, its test, and, the first time, `/graphql` wired into
+the app. See "In an app" in the README of [artery.graphql](../artery-graphql).
 
 ## `artery dev`
 
