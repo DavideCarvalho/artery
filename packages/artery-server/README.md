@@ -30,8 +30,8 @@ run `blood pkg lock`:
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
@@ -341,11 +341,17 @@ It takes the grants of `http` listed under Install. `examples/live` is a complet
 ### The two sides
 
 - **The threads** call `seat.attend_live()`, with `Publishing.At(seat)` and `Outlet.At(seat)`
-  around the `Site`. They answer every request except those on a socket path.
+  around the `Site`. They answer every request except a `GET` on a socket
+  path.
 - **The calling thread** upgrades sockets, on `Realtime.socket_paths` only, with the `Site`,
-  `Sockets`, `Events` and `Broadcast` provided around `serve_live_many`. Every method on such a
-  path is answered there, one at a time, so keep what it does there quick. If that `Site`
+  `Sockets`, `Events` and `Broadcast` provided around `serve_live_many`. A `GET` on such a path
+  is answered there, one at a time, so keep it quick; the threads answer other methods. If that
+  `Site`
   declares `artery.http.Outlet`, provide `Outlet.Whole` for it.
+- **Connections the app drives** (`artery.websocket.Turn`, as GraphQL subscriptions do) are
+  opened by the calling thread; each message and event on them is answered by the threads, by
+  half of them at most, in order for each connection. The `Site` of the threads must know the
+  path too.
 - A socket asked for on another path is answered 500, with a text that says to add the path.
   `socket_paths` are exact paths; a pattern such as `/ws/:room` makes the server fail at start.
 - `seat.attend()` instead of `attend_live()` answers 500 to a request for a stream.

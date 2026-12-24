@@ -14,9 +14,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-orm" }, caps: [.Clock] }
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-orm" }, caps: [.Clock] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-diagnostics" } }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     grants: [
@@ -143,8 +143,9 @@ a value, so think before you log them.
 
 ## What runs on it
 
-`artery.orm`, `login.sql`, `queue.sql`, `state`, `media.sql`, `notify.sql` and `chat.sql`.
-`config.sql`, `authz.sql`, `flags.sql`, `durable.sql` and `payments.sql` refuse it.
+`artery.orm` and every module that keeps data in SQL: `login.sql`, `queue.sql`, `state`,
+`media.sql`, `notify.sql`, `chat.sql`, `teams.sql`, `durable.sql`, `config.sql`, `flags.sql`,
+`authz.sql` and `payments.sql`.
 
 ## How fast
 

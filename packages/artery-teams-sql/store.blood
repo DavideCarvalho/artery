@@ -57,13 +57,26 @@ priv fn invite_row(f: InviteFields) -> artery.teams.InviteRow {
 priv fn join(team_id: i64, user_id: u64, role: str, since_ms: u64) -> () needs { sql.Db } fails { sql.Error } {
     let user = user_id.to_i64()
     let since = since_ms.to_i64()
-    let _ = sql"INSERT INTO artery_team_members (team_id, user_id, role, since_ms) VALUES ($team_id, $user, $role, $since) ON CONFLICT (team_id, user_id) DO NOTHING".exec()?
+    let add: sql.Query = if sql.Db.dialect() is .Mysql {
+        sql"INSERT INTO artery_team_members (team_id, user_id, role, since_ms) VALUES ($team_id, $user, $role, $since) ON DUPLICATE KEY UPDATE user_id = user_id"
+    } else {
+        sql"INSERT INTO artery_team_members (team_id, user_id, role, since_ms) VALUES ($team_id, $user, $role, $since) ON CONFLICT (team_id, user_id) DO NOTHING"
+    }
+    let _ = add.exec()?
 }
 
 priv fn create_team(name: str, owner: artery.teams.MemberRow) -> i64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
     let now = owner.since_ms.to_i64()
     provide { artery.orm.Atomic() } {
-        let id = sql"INSERT INTO artery_teams (name, version, created_ms) VALUES ($name, 1, $now) RETURNING id".scalar<i64>()?
+        let insert = sql"INSERT INTO artery_teams (name, version, created_ms) VALUES ($name, 1, $now)"
+        // MySQL has no `RETURNING`; `LAST_INSERT_ID()` is the connection's, which this
+        // transaction keeps.
+        let id: i64 = if sql.Db.dialect() is .Mysql {
+            let _ = insert.exec()?
+            sql"SELECT LAST_INSERT_ID()".scalar<i64>()?
+        } else {
+            sql"$insert RETURNING id".scalar<i64>()?
+        }
         join(id, owner.user_id, owner.role, owner.since_ms)?
         id
     }
@@ -89,7 +102,15 @@ priv fn change(team_id: i64, one: artery.teams.Change) -> ()
             let by = row.invited_by.to_i64()
             let created = row.created_ms.to_i64()
             let expires = row.expires_ms.to_i64()
-            let _ = sql"INSERT INTO artery_team_invitations (team_id, email, hash, role, invited_by, created_ms, expires_ms) VALUES ($team_id, ${row.email}, ${row.hash}, ${row.role}, $by, $created, $expires) ON CONFLICT (team_id, email) DO UPDATE SET hash = excluded.hash, role = excluded.role, invited_by = excluded.invited_by, created_ms = excluded.created_ms, expires_ms = excluded.expires_ms".exec()?
+            let put: sql.Query = sql"INSERT INTO artery_team_invitations (team_id, email, hash, role, invited_by, created_ms, expires_ms) VALUES ($team_id, ${row.email}, ${row.hash}, ${row.role}, $by, $created, $expires)"
+            if sql.Db.dialect() is .Mysql {
+                // MySQL's upsert would also write over a row with the same hash. This team's row
+                // is locked, so the old invitation can simply go first.
+                let _ = sql"DELETE FROM artery_team_invitations WHERE team_id = $team_id AND email = ${row.email}".exec()?
+                let _ = put.exec()?
+            } else {
+                let _ = sql"$put ON CONFLICT (team_id, email) DO UPDATE SET hash = excluded.hash, role = excluded.role, invited_by = excluded.invited_by, created_ms = excluded.created_ms, expires_ms = excluded.expires_ms".exec()?
+            }
         }
         .Uninvite { email } => {
             let _ = sql"DELETE FROM artery_team_invitations WHERE team_id = $team_id AND email = $email".exec()?
@@ -131,12 +152,26 @@ priv fn committed(team_id: i64, version: u64, changes: [artery.teams.Change]) ->
     }
 }
 
-priv fn counted(subject: str, window_ms: u64, now_ms: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+priv fn counted(subject: str, window_ms: u64, now_ms: u64) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
     let now = now_ms.to_i64()
     let since = now - window_ms.to_i64()
     // One statement, so that a hundred at once are counted as a hundred.
+    if sql.Db.dialect() is .Mysql { return counted_mysql(subject, now, since)? }
     let hits = sql"INSERT INTO artery_team_counters (subject, started_ms, hits) VALUES ($subject, $now, 1) ON CONFLICT (subject) DO UPDATE SET hits = CASE WHEN artery_team_counters.started_ms <= $since THEN 1 ELSE artery_team_counters.hits + 1 END, started_ms = CASE WHEN artery_team_counters.started_ms <= $since THEN $now ELSE artery_team_counters.started_ms END RETURNING hits".scalar<i64>()?
     hits.to_u64()
+}
+
+/// MySQL has no `RETURNING`: the upsert locks the row until the commit, so the number read
+/// after it is this caller's own. It sets left to right, so `hits` sees the old `started_ms`.
+priv fn counted_mysql(subject: str, now: i64, since: i64) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    artery.orm.again_when_busy({ => try counted_once(subject, now, since) })?
+}
+
+priv fn counted_once(subject: str, now: i64, since: i64) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let _ = sql"INSERT INTO artery_team_counters (subject, started_ms, hits) VALUES ($subject, $now, 1) ON DUPLICATE KEY UPDATE hits = CASE WHEN started_ms <= $since THEN 1 ELSE hits + 1 END, started_ms = CASE WHEN started_ms <= $since THEN $now ELSE started_ms END".exec()?
+        sql"SELECT hits FROM artery_team_counters WHERE subject = $subject".scalar<i64>()?.to_u64()
+    }
 }
 
 priv fn members_of(team_id: i64) -> Vec<artery.teams.MemberRow> needs { sql.Db } fails { sql.Error } {
@@ -207,13 +242,14 @@ priv fn drop_old(now_ms: u64) -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM artery_team_counters WHERE started_ms <= $old".exec()?
 }
 
-/// `artery.teams.TeamStore` over SQLite or PostgreSQL, beside the tables of `artery.login.sql`
+/// `artery.teams.TeamStore` over a database, beside the tables of `artery.login.sql`
 /// (the address of a member is read from `artery_users`) and of `artery.queue.sql`. Create them
 /// with `sql.migrate(migrations(first, dialect))`. Any number of threads and processes can share
 /// the database, each with its own connection.
 pub layer SqlTeams: artery.teams.TeamStore needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
     fn create(name: str, owner: artery.teams.MemberRow) -> i64 fails { artery.teams.TeamError } {
-        done(try create_team(name, owner))?
+        // On MySQL two teams made at once can deadlock: one starts over.
+        done(try artery.orm.again_when_busy({ => try create_team(name, owner) }))?
     }
     fn team(id: i64) -> Option<artery.teams.TeamRow> fails { artery.teams.TeamError } { done(try found_team(id))? }
     fn members(team_id: i64) -> Vec<artery.teams.MemberRow> fails { artery.teams.TeamError } {

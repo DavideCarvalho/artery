@@ -19,7 +19,7 @@ Source files ported:
 ## In a SQL database
 
 [`artery.authz.sql`](../artery-authz-sql/README.md) keeps roles, permissions and assignments in
-SQLite or PostgreSQL, with the checks and management operations of `AuthzService`. The rules stay
+SQLite, PostgreSQL, MySQL or MariaDB, with the checks and management operations of `AuthzService`. The rules stay
 here: a check reads one subject's rows into a `MemoryStore`, and this package decides.
 
 ## Ported API

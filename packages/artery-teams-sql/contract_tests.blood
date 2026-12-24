@@ -6,13 +6,22 @@ fn carl() -> artery.login.User { artery.login.User { id: 3, email: "carl@example
 
 /// The accounts, as `artery.login.sql` keeps what is read here, the jobs and the teams.
 fn clean() -> () needs { sql.Db } fails { sql.Error } {
-    for table in ["artery_teams", "artery_team_members", "artery_team_invitations", "artery_team_counters", "artery_jobs", "artery_periods", "artery_users", "schema_migrations"] {
+    for table in ["artery_teams", "artery_team_members", "artery_team_invitations", "artery_team_counters", "artery_jobs", "artery_periods", "artery_users", "schema_migrations", "schema_migrations_unfinished"] {
         sql.exec_script("DROP TABLE IF EXISTS $table")?
     }
     let all = artery.queue.sql.migrations(1, sql.Db.dialect())
     for mine in migrations(2, sql.Db.dialect()) { all.push(mine.clone()) }
-    let _ = sql.migrate(all)?
-    let _ = sql"CREATE TABLE artery_users (id BIGINT PRIMARY KEY, email TEXT NOT NULL)".exec()?
+    let users = "CREATE TABLE artery_users (id BIGINT PRIMARY KEY, email TEXT NOT NULL)"
+    if sql.Db.dialect() is .Mysql {
+        // `sql.migrate` refuses this dialect; an app migrates with the ORM.
+        let made: Option<Vec<str>> = try artery.orm.migrate(artery.orm.with_library(all, []))
+        assert made.is_some()
+        // As `artery.login.sql` makes it.
+        users = "CREATE TABLE artery_users (id BIGINT PRIMARY KEY, email VARCHAR(255) NOT NULL) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
+    } else {
+        let _ = sql.migrate(all)?
+    }
+    sql.exec_script(users)?
     let _ = sql"INSERT INTO artery_users (id, email) VALUES (1, 'ana@example.com'), (2, 'bia@example.com'), (3, 'carl@example.com')".exec()?
 }
 
@@ -99,10 +108,51 @@ test "SQLite: the story of a team" {
     provide { std.sys.Host, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
         clean()?
         run_story()?
+        clean()?
+        provide { SqlTeams, artery.teams.Teams.With(config()) } { compared()? }
     }
 }
 
-test "only SQLite and PostgreSQL have tables" {
+/// Databases out there hold the checksum of these: not a byte of them may change.
+test "the SQL of SQLite and PostgreSQL is what it was" {
     assert migrations(1, .Sqlite).len() == MIGRATION_COUNT
-    assert migrations(1, .Mysql)[0].up == "artery.teams has SQL for SQLite and PostgreSQL only"
+    assert migrations(1, .Sqlite)[0].up == "CREATE TABLE artery_teams (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, version BIGINT NOT NULL, created_ms BIGINT NOT NULL); CREATE TABLE artery_team_members (team_id BIGINT NOT NULL, user_id BIGINT NOT NULL, role TEXT NOT NULL, since_ms BIGINT NOT NULL, PRIMARY KEY (team_id, user_id)); CREATE INDEX artery_team_members_of ON artery_team_members (user_id); CREATE TABLE artery_team_invitations (team_id BIGINT NOT NULL, email TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, role TEXT NOT NULL, invited_by BIGINT NOT NULL, created_ms BIGINT NOT NULL, expires_ms BIGINT NOT NULL, PRIMARY KEY (team_id, email)); CREATE INDEX artery_team_invitations_age ON artery_team_invitations (expires_ms); CREATE TABLE artery_team_counters (subject TEXT PRIMARY KEY, started_ms BIGINT NOT NULL, hits BIGINT NOT NULL)"
+    assert migrations(1, .Postgres)[0].up == "CREATE TABLE artery_teams (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL, version BIGINT NOT NULL, created_ms BIGINT NOT NULL); CREATE TABLE artery_team_members (team_id BIGINT NOT NULL, user_id BIGINT NOT NULL, role TEXT NOT NULL, since_ms BIGINT NOT NULL, PRIMARY KEY (team_id, user_id)); CREATE INDEX artery_team_members_of ON artery_team_members (user_id); CREATE TABLE artery_team_invitations (team_id BIGINT NOT NULL, email TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, role TEXT NOT NULL, invited_by BIGINT NOT NULL, created_ms BIGINT NOT NULL, expires_ms BIGINT NOT NULL, PRIMARY KEY (team_id, email)); CREATE INDEX artery_team_invitations_age ON artery_team_invitations (expires_ms); CREATE TABLE artery_team_counters (subject TEXT PRIMARY KEY, started_ms BIGINT NOT NULL, hits BIGINT NOT NULL)"
+}
+
+test "only DuckDB has no tables" {
+    assert migrations(1, .Duckdb)[0].up == "artery.teams has SQL for SQLite, PostgreSQL and MySQL only"
+}
+
+/// What MySQL and MariaDB could get wrong on their own: text is compared byte by byte, and a
+/// number is counted where it cannot be returned by the statement that made it.
+fn compared() -> ()
+    needs { sql.Db, artery.teams.TeamStore, artery.teams.Teams, artery.diagnostics.Events, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, artery.teams.TeamError }
+{
+    let team = artery.teams.create(ana(), "Acme")?
+    let token = asked(ana(), team, "bia@example.com", "member")?
+    // An accent is another address.
+    let _ = asked(ana(), team, "b\u{ed}a@example.com", "member")?
+    assert number(sql"SELECT count(*) FROM artery_team_invitations")? == 2
+    artery.teams.revoke(ana(), team, "b\u{ed}a@example.com")?
+    assert number(sql"SELECT count(*) FROM artery_team_invitations WHERE email = 'bia@example.com'")? == 1
+    assert artery.teams.TeamStore.invitation(artery.authkit.hash_opaque_token(token))?.is_some()
+    assert artery.teams.TeamStore.invitation(artery.authkit.hash_opaque_token(token).upper())?.is_none()
+    assert artery.teams.TeamStore.invitation("${artery.authkit.hash_opaque_token(token)} ")?.is_none()
+    // The longest address there is, and a name of sixty letters of four bytes.
+    let longest = "${"a".repeat(64)}@${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(57)}.com"
+    assert longest.len() == 254
+    let long_token = asked(ana(), team, longest, "member")?
+    assert artery.teams.look(long_token)?.email == longest
+    let too_long: Result<str, artery.teams.TeamError> = try asked(ana(), team, "a$longest", "member")
+    assert too_long is .Err(.BadEmail)
+    let wide = "\u{1f600}".repeat(60)
+    artery.teams.rename(ana(), team, wide)?
+    assert artery.teams.find(ana(), team)?.name == wide
+    // Two subjects that differ only in case are counted apart, and a window ends.
+    assert artery.teams.TeamStore.hit("s", 1000, 10_000)? == 1
+    assert artery.teams.TeamStore.hit("s", 1000, 10_001)? == 2
+    assert artery.teams.TeamStore.hit("S", 1000, 10_002)? == 1
+    assert artery.teams.TeamStore.hit("s", 1000, 11_000)? == 1
 }

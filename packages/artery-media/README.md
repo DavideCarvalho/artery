@@ -1,7 +1,7 @@
 # artery.media
 
 Files that stay. An app keeps them in a folder of its server or in S3, R2 or anything that
-speaks S3, and the records in SQLite or PostgreSQL. The controller is the same either way:
+speaks S3, and the records in SQLite, PostgreSQL, MySQL or MariaDB. The controller is the same either way:
 
 ```blood
 @derive(Copy, artery.Input)
@@ -169,7 +169,7 @@ are the ones `Media` uses, which gained one field: `public`.
 
 | File | Purpose |
 | --- | --- |
-| `package.blood` | Package manifest (`artery.media`, `0.15.0`). |
+| `package.blood` | Package manifest (`artery.media`, `0.16.0`). |
 | `disk.blood`, `service.blood`, `records.blood`, `live.blood` | `Disk`, `Media`, `MediaRecords` and `MediaLive`. |
 | `clean.blood` | `strip_metadata` and `orientation_of`. |
 | `fakes.blood` | `MemoryFiles` and `MemoryRecords`, for the tests of an app. |

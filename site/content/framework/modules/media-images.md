@@ -100,7 +100,7 @@ left alone.
 
 A size is a file like any other, with the same owner, kept by the same rules: record first,
 object second, and replaced in one step. So `delete`, `delete_owner`, `release_owner` inside
-your transaction and `sweep` cover sizes too, on a folder or S3, SQLite or PostgreSQL. There is
+your transaction and `sweep` cover sizes too, on a folder or S3, in any of the databases. There is
 no new table and no migration. In the records a size has the collection
 `<id of the picture>:<size name>`, a name no collection of yours can have.
 

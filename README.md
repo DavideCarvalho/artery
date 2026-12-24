@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.15.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.16.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -83,7 +83,7 @@ packages/
   artery-notify/             artery.notify              what a notification says, in the app and by e-mail
   artery-notify-sql/         artery.notify.sql          notifications in a database: bell, e-mail, live updates; MySQL too
   artery-teams/              artery.teams               teams with roles, invitations by e-mail
-  artery-teams-sql/          artery.teams.sql           teams in SQLite or PostgreSQL
+  artery-teams-sql/          artery.teams.sql           teams in SQLite, PostgreSQL or MySQL
   artery-payments-sql/       artery.payments.sql        charges, refunds and renewals that survive a crash
   artery-payments-stripe/    artery.payments.stripe     Stripe, tested only against a fake
   artery-orm/                artery.orm                 models, relations, transactions and migrations on SQL
@@ -217,35 +217,35 @@ which includes every test that records events.
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Yjs/Hocuspocus, Redis, HTTP/WS routes, React client |
 | Notifications | `artery.notify` | 2 | 2 | 0 | push to phones, SMS, chat apps |
 | Notifications in SQL | `artery.notify.sql` | 15 | 0, 15 refused | 0 | digests |
-| Teams | `artery.teams` | 14 | 3, 11 refused | 0 | a team-scoped `make:crud`, MySQL |
-| Teams in SQL | `artery.teams.sql` | 4 | 1, 3 refused | 0 | MySQL |
+| Teams | `artery.teams` | 14 | 3, 11 refused | 0 | a team-scoped `make:crud` |
+| Teams in SQL | `artery.teams.sql` | 6 | 2, 4 refused | 0 | a killed database server |
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
 | WebSocket | `artery.websocket` | 20 | 20 | 0 | binary messages, compression, subprotocols |
-| GraphQL | `artery.graphql` | 96 | 86, 10 refused | 0 | interfaces and unions from derives, uploads, the single connection mode of graphql-sse |
+| GraphQL | `artery.graphql` | 100 | 90, 10 refused | 0 | interfaces and unions from derives, uploads, the single connection mode of graphql-sse |
 | Library API | `artery.api` | 18 | 17, 1 refused | 0 | writes, CORS, an OpenAPI page |
 | MCP | `artery.mcp` | 55 | 53, 2 refused | 0 | resources, prompts, sessions, streaming |
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| Server | `artery.server` | 28 | 3, 25 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
+| Server | `artery.server` | 29 | 3, 26 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
 | ORM | `artery.orm` | 109 | 11, 98 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | MySQL and MariaDB | `artery.mysql` | 23 | 6, 17 refused | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
-| Config in SQL | `artery.config.sql` | 10 | 0, 10 refused | 0 | MySQL, tenant keys |
-| Flags in SQL | `artery.flags.sql` | 18 | 0, 18 refused | 0 | MySQL, storing exposures |
-| Permissions in SQL | `artery.authz.sql` | 18 | 0, 18 refused | 0 | MySQL, parallel writes |
-| Durable in SQL | `artery.durable.sql` | 34 | 1, 33 refused | 0 | MySQL, a scheduler, renewing a lease during a step |
+| Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
+| Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
+| Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
+| Durable in SQL | `artery.durable.sql` | 42 | 1, 41 refused | 0 | a scheduler, renewing a lease during a step |
 | Controllers and inputs | `artery` | 49 | 48, 1 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 8 | 8 | 0 | per-path CORS, tokens tied to a session |
-| Jobs in SQL | `artery.queue.sql` | 6 | 0, 6 refused | 0 | cron expressions, a history of done jobs |
-| Payments in SQL | `artery.payments.sql` | 52 | 0, 52 refused | 0 | MySQL, pruning |
+| Jobs in SQL | `artery.queue.sql` | 7 | 0, 7 refused | 0 | cron expressions, a history of done jobs |
+| Payments in SQL | `artery.payments.sql` | 54 | 1, 53 refused | 0 | pruning |
 | Stripe | `artery.payments.stripe` | 20 | 7, 13 refused | 0 | a run against Stripe itself, Connect, Checkout, Pix, boleto |
 | Claude | `artery.ai.anthropic` | 27 | 22, 5 refused | 0 | images, server tools, Bedrock, batches |
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 4, 23 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 4 | 0, 4 refused | 0 | pruning |
-| Command line | `artery.cli` | 43 | 19, 24 refused | 0 | other databases, removing what it wrote |
+| Command line | `artery.cli` | 47 | 19, 28 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
 | Mail | `artery.mail` | 11 | 9, 2 refused | 0 | — |
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
@@ -254,7 +254,7 @@ which includes every test that records events.
 | Login | `artery.login` | 27 | 6, 21 refused | 0 | passkeys, "remember me" choices |
 | Login in SQL | `artery.login.sql` | 8 | 0, 8 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
-| **Total** | **75 modules** | **2,306** | **1,483, 823 refused** | **0** | |
+| **Total** | **75 modules** | **2,341** | **1,492, 849 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

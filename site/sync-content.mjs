@@ -61,10 +61,10 @@ const modules = [
   { id: 'api',       folder: 'artery-api',             title: 'Library API',      group: 'Web',                   ns: 'artery.api',             blurb: 'The libraries in your REST and GraphQL API, from one declaration.' },
   // Security
   { id: 'login', folder: 'artery-login', title: 'Login', group: 'Security', ns: 'artery.login', blurb: 'Sign up, sign in, sessions and forgotten passwords, ready to use.' },
-  { id: 'login-sql', folder: 'artery-login-sql', title: 'Login in SQL', group: 'Security', ns: 'artery.login.sql', blurb: 'Accounts and sessions in SQLite or PostgreSQL.' },
+  { id: 'login-sql', folder: 'artery-login-sql', title: 'Login in SQL', group: 'Security', ns: 'artery.login.sql', blurb: 'Accounts and sessions in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'login-oauth', folder: 'artery-login-oauth', title: 'Google and GitHub', group: 'Security', ns: 'artery.login.oauth', blurb: 'Sign in with Google, GitHub or any OpenID Connect provider.' },
   { id: 'teams', folder: 'artery-teams', title: 'Teams', group: 'Security', ns: 'artery.teams', blurb: 'Roles, and invitations by e-mail that only the invited person can use.' },
-  { id: 'teams-sql', folder: 'artery-teams-sql', title: 'Teams in SQL', group: 'Security', ns: 'artery.teams.sql', blurb: 'Who is in which team, in SQLite or PostgreSQL.' },
+  { id: 'teams-sql', folder: 'artery-teams-sql', title: 'Teams in SQL', group: 'Security', ns: 'artery.teams.sql', blurb: 'Who is in which team, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'hash',      folder: 'artery-hash',            title: 'Hash',             group: 'Security',              ns: 'artery.hash',            blurb: 'Password hashing, verification and rehash checks.' },
   { id: 'encryption',folder: 'artery-encryption',      title: 'Encryption',       group: 'Security',              ns: 'artery.encryption',      blurb: 'Authenticated encryption with key rotation.' },
   { id: 'crypto',    folder: 'artery-crypto',          title: 'Crypto',           group: 'Security',              ns: 'artery.crypto',          blurb: 'Versioned keys, encrypt/sign/HMAC and sealed envelopes.' },
@@ -86,7 +86,7 @@ const modules = [
   { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Files people send: checked, kept, and removed with their owner.' },
   { id: 'media-folder', folder: 'artery-media-folder', title: 'Media in a folder', group: 'Product', ns: 'artery.media.folder', blurb: 'Files on your server, private ones behind links that expire.' },
   { id: 'media-s3', folder: 'artery-media-s3', title: 'Media in S3', group: 'Product', ns: 'artery.media.s3', blurb: 'Files in AWS S3, Cloudflare R2 or anything that speaks S3.' },
-  { id: 'media-sql', folder: 'artery-media-sql', title: 'Media in SQL', group: 'Product', ns: 'artery.media.sql', blurb: 'Which file is whose, in SQLite or PostgreSQL.' },
+  { id: 'media-sql', folder: 'artery-media-sql', title: 'Media in SQL', group: 'Product', ns: 'artery.media.sql', blurb: 'Which file is whose, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'media-images', folder: 'artery-media-images', title: 'Thumbnails', group: 'Product', ns: 'artery.media.images', blurb: 'The sizes of a picture, made in the background.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              group: 'Product',               ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
   // Realtime
@@ -101,7 +101,7 @@ const modules = [
   { id: 'ai-openai', folder: 'artery-ai-openai',       title: 'OpenAI',           group: 'AI',                    ns: 'artery.ai.openai',       blurb: 'OpenAI models, and any server that speaks the same format.' },
   { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'AI',                    ns: 'artery.agent',           blurb: 'The agent loop, with budgets, approvals and guardrails.' },
   { id: 'chat',      folder: 'artery-chat',            title: 'Chat',             group: 'AI',                    ns: 'artery.chat',            blurb: 'The server of useChat: streamed answers, and actions that ask first.' },
-  { id: 'chat-sql',  folder: 'artery-chat-sql',        title: 'Chat in SQL',      group: 'AI',                    ns: 'artery.chat.sql',        blurb: 'Chats that outlive the process, in SQLite or PostgreSQL.' },
+  { id: 'chat-sql',  folder: 'artery-chat-sql',        title: 'Chat in SQL',      group: 'AI',                    ns: 'artery.chat.sql',        blurb: 'Chats that outlive the app, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   // Ops
   { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },
 ]

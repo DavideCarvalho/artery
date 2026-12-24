@@ -71,9 +71,10 @@ pub fn SqlStore.start<In: std.Json>(s: SqlStore, workflow: str, input: In, now_m
 /// first, also when both happen at once. Four queries, one when the key is known.
 pub fn SqlStore.start_with_key<In: std.Json>(s: SqlStore, workflow: str, input: In, now_ms: i64, idempotency_key: str) -> str
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    check_start(workflow, idempotency_key)?
     let input_json = std.json.encode(input)
     try {
-        insert_run(workflow, input_json, now_ms, idempotency_key)?
+        artery.orm.again_when_busy({ => try insert_run(workflow, input_json, now_ms, idempotency_key) })?
     } catch {
         sql.Error.UniqueViolation => {
             if idempotency_key.is_empty() { fail sql.Error.UniqueViolation }
@@ -115,7 +116,21 @@ fn insert_run(workflow: str, input_json: str, now_ms: i64, key: str) -> str
 /// next wait, also while a worker is executing it. Four queries and the writes.
 pub fn SqlStore.signal<P: std.Json>(s: SqlStore, run_id: str, name: str, payload: P, now_ms: i64) -> artery.durable.SignalOutcome
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    if too_long(name, SIGNAL_CHARS) {
+        fail artery.durable.WorkflowError.InvalidInput { message: "a signal name has at most $SIGNAL_CHARS characters on MySQL and MariaDB" }
+    }
     let payload_json = std.json.encode(payload)
+    retried<artery.durable.SignalOutcome>({ => try {
+        Result<artery.durable.SignalOutcome, sql.Error>.Ok(deliver(run_id, name, payload_json, now_ms)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+fn deliver(run_id: str, name: str, payload_json: str, now_ms: i64) -> artery.durable.SignalOutcome
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     provide { artery.orm.Atomic() } {
         if !lock_run(run_id)? {
             fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" }
@@ -130,6 +145,17 @@ pub fn SqlStore.signal<P: std.Json>(s: SqlStore, run_id: str, name: str, payload
 /// Cancel a run, as `Engine.cancel`. A worker executing it writes nothing more; the
 /// step it is in still runs to its end, unrecorded. Four queries and the writes.
 pub fn SqlStore.cancel(s: SqlStore, run_id: str, now_ms: i64) -> artery.durable.RunResult
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    retried<artery.durable.RunResult>({ => try {
+        Result<artery.durable.RunResult, sql.Error>.Ok(stop_run(run_id, now_ms)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+fn stop_run(run_id: str, now_ms: i64) -> artery.durable.RunResult
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     provide { artery.orm.Atomic() } {
         if !lock_run(run_id)? {
@@ -148,6 +174,17 @@ pub fn SqlStore.cancel(s: SqlStore, run_id: str, now_ms: i64) -> artery.durable.
 
 /// A run with its steps, read while no writer can change it. Three queries.
 pub fn SqlStore.get_run(s: SqlStore, run_id: str) -> Option<artery.durable.RunRecord>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    retried<Option<artery.durable.RunRecord>>({ => try {
+        Result<Option<artery.durable.RunRecord>, sql.Error>.Ok(read_run(run_id)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+fn read_run(run_id: str) -> Option<artery.durable.RunRecord>
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
     provide { artery.orm.Atomic() } {
         if lock_run(run_id)? {
@@ -228,6 +265,10 @@ fn with_steps(rows: [RunRow], steps: [DataRow]) -> Vec<artery.durable.RunRecord>
 /// Delete a run with its steps, signals and events. Five queries.
 pub fn SqlStore.delete_run(_s: SqlStore, run_id: str) -> bool
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    artery.orm.again_when_busy({ => try remove_run(run_id) })?
+}
+
+fn remove_run(run_id: str) -> bool needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
     provide { artery.orm.Atomic() } {
         if lock_run(run_id)? {
             let _ = sql"DELETE FROM durable_steps WHERE run_id = $run_id".exec()?
@@ -245,6 +286,10 @@ pub fn SqlStore.delete_run(_s: SqlStore, run_id: str) -> bool
 /// Five queries, however many runs there are.
 pub fn SqlStore.prune(_s: SqlStore, before_ms: i64) -> u64
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    artery.orm.again_when_busy({ => try remove_finished(before_ms) })?
+}
+
+fn remove_finished(before_ms: i64) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
     provide { artery.orm.Atomic() } {
         // Marking locks the rows first, so a run cannot be resumed halfway through.
         let marked = sql"UPDATE durable_runs SET pruning = 1 WHERE status IN ('completed', 'failed', 'cancelled') AND updated_at <= $before_ms".exec()?

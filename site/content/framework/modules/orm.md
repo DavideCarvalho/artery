@@ -10,7 +10,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -30,7 +30,7 @@ Package {
 
 Only the driver may touch the disk. Then run `blood pkg lock`.
 
-It works on SQLite and PostgreSQL, and its tests ran on both. For PostgreSQL use Blood's
+It works on SQLite, PostgreSQL, MySQL and MariaDB, and its tests ran on all four. For PostgreSQL use Blood's
 `sql.pg` instead of `sql.sqlite`:
 
 ```blood
@@ -71,8 +71,6 @@ and MariaDB 11.4. What differs:
 - `create` and `save` are two statements in one transaction: MySQL has no `RETURNING`.
 - `raw` SQL is yours: keys are not `TEXT`, and a column's `REFERENCES` is ignored by MySQL
   (write `FOREIGN KEY (...) REFERENCES ...`).
-- The migrations of `artery.config.sql`, `authz.sql`, `flags.sql`, `durable.sql` and
-  `payments.sql` are refused: those libraries do not run on MySQL yet.
 
 `artery new <name> --mysql` writes an app set up for this.
 

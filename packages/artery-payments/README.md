@@ -9,14 +9,14 @@ This package ships no gateway for a real provider.
 [`artery.payments.stripe`](../artery-payments-stripe/README.md) is one for Stripe, not yet run
 against Stripe itself. For another provider, see [Writing a gateway](#writing-a-gateway).
 
-Package: `artery.payments` (`0.15.0`). Namespace: `artery.payments`. No external Blood dependencies
+Package: `artery.payments` (`0.16.0`). Namespace: `artery.payments`. No external Blood dependencies
 beyond `std` (time formatting, crypto HMAC-SHA256, hex/base64 encoding).
 
 ## Files
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | Package manifest (`name: "artery.payments"`, `version: "0.15.0"`). |
+| `package.blood` | Package manifest (`name: "artery.payments"`, `version: "0.16.0"`). |
 | `money.blood` | `Money`, `MoneyError`, ISO 4217 exponent table, decimal format/parse, arithmetic, comparisons, allocation. |
 | `domain.blood` | Errors, statuses, payment methods, domain records, inputs, `SubscriptionsConfig`, `BillingStore`. |
 | `period.blood` | `DAY_MS`, retry backoff table, UTC date formatting, cycle period arithmetic, cycle idempotency key. |
@@ -28,8 +28,8 @@ beyond `std` (time formatting, crypto HMAC-SHA256, hex/base64 encoding).
 
 ## In a database
 
-[`artery.payments.sql`](../artery-payments-sql/README.md) keeps these records in SQLite or
-PostgreSQL: charges and refunds that survive a crash, renewals for several workers and
+[`artery.payments.sql`](../artery-payments-sql/README.md) keeps these records in SQLite, PostgreSQL,
+MySQL or MariaDB: charges and refunds that survive a crash, renewals for several workers and
 webhooks processed once.
 
 ## Quick start

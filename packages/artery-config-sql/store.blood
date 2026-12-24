@@ -14,6 +14,8 @@ pub enum StoreError {
     Conflict
     /// The system gave no randomness to encrypt with.
     NoRandomness
+    /// MySQL and MariaDB only: a name of the scope is longer than its column.
+    TooLong { what: str, limit: u64 }
 }
 
 /// How many times a write starts over after losing a race for the next version.
@@ -23,7 +25,8 @@ pub const WRITE_ATTEMPTS: u64 = 5
 ///
 /// Secret values are encrypted before they reach the database, each bound to its app,
 /// environment, label and key. The audit trail records that a secret changed, never
-/// its value. Create the tables with `sql.migrate(migrations())`.
+/// its value. Create the tables with `sql.migrate(migrations())`, or on MySQL with
+/// `artery.orm.migrate` and `migrations_for`.
 pub struct SqlStore {
     encryption: Option<artery.encryption.Encryption>
 }
@@ -42,17 +45,45 @@ pub fn SqlStore.new(encryption: artery.encryption.Encryption) -> SqlStore {
 /// How many versions `migrations_from` uses.
 pub const MIGRATION_COUNT: i64 = 1
 
+/// Characters of each name of a scope on MySQL and MariaDB, where a key has a stated length.
+pub const MAX_APP_CHARS: u64 = 191
+pub const MAX_SCOPE_CHARS: u64 = 128
+
 /// The tables, for `sql.migrate`, in a database that holds nothing else.
 pub fn migrations() -> Vec<sql.Migration> { migrations_from(1) }
 
 /// The tables, as version `first`, to join them with the migrations of your app and of other
 /// libraries. Keep `first` the same for good: a database remembers what each version was.
-pub fn migrations_from(first: i64) -> Vec<sql.Migration> {
+pub fn migrations_from(first: i64) -> Vec<sql.Migration> { migrations_for(first, .Sqlite) }
+
+/// `migrations_from`, for the database there is: pass `sql.Db.dialect()`. MySQL and MariaDB
+/// need their own text, and `artery.orm.migrate` runs it; `sql.migrate` refuses them.
+pub fn migrations_for(first: i64, dialect: sql.Dialect) -> Vec<sql.Migration> {
     [sql.Migration {
         version: first
         name: "artery_config"
-        up: "CREATE TABLE config_versions (app TEXT NOT NULL, environment TEXT NOT NULL, label TEXT NOT NULL, version BIGINT NOT NULL, entries TEXT NOT NULL, message TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (app, environment, label, version)); CREATE TABLE config_audit (app TEXT NOT NULL, environment TEXT NOT NULL, label TEXT NOT NULL, seq BIGINT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, entry_key TEXT, version BIGINT NOT NULL, message TEXT, before_entry TEXT, after_entry TEXT, at TEXT NOT NULL, PRIMARY KEY (app, environment, label, seq))"
+        up: if dialect is .Mysql { MYSQL.clone() } else { "CREATE TABLE config_versions (app TEXT NOT NULL, environment TEXT NOT NULL, label TEXT NOT NULL, version BIGINT NOT NULL, entries TEXT NOT NULL, message TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (app, environment, label, version)); CREATE TABLE config_audit (app TEXT NOT NULL, environment TEXT NOT NULL, label TEXT NOT NULL, seq BIGINT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, entry_key TEXT, version BIGINT NOT NULL, message TEXT, before_entry TEXT, after_entry TEXT, at TEXT NOT NULL, PRIMARY KEY (app, environment, label, seq))" }
     }]
+}
+
+/// Each table is one statement that may be run again: MySQL cannot undo a schema half made.
+priv const MYSQL: str = "CREATE TABLE IF NOT EXISTS config_versions (app VARCHAR(191) NOT NULL, environment VARCHAR(128) NOT NULL, label VARCHAR(128) NOT NULL, version BIGINT NOT NULL, entries LONGTEXT NOT NULL, message LONGTEXT, created_by LONGTEXT NOT NULL, created_at LONGTEXT NOT NULL, PRIMARY KEY (app, environment, label, version)) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin; CREATE TABLE IF NOT EXISTS config_audit (app VARCHAR(191) NOT NULL, environment VARCHAR(128) NOT NULL, label VARCHAR(128) NOT NULL, seq BIGINT NOT NULL, actor LONGTEXT NOT NULL, action VARCHAR(16) NOT NULL, entry_key LONGTEXT, version BIGINT NOT NULL, message LONGTEXT, before_entry LONGTEXT, after_entry LONGTEXT, at LONGTEXT NOT NULL, PRIMARY KEY (app, environment, label, seq)) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
+
+priv fn chars_of(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        // Every byte that does not continue a character starts one.
+        if text.byte(i) < 128 || text.byte(i) >= 192 { n += 1 }
+    }
+    n
+}
+
+/// Before MySQL answers with its own error.
+priv fn check_lengths(scope: artery.config.ConfigScope) -> () needs { sql.Db } fails { StoreError } {
+    if !(sql.Db.dialect() is .Mysql) { return }
+    if chars_of(scope.app) > MAX_APP_CHARS { fail StoreError.TooLong { what: "app", limit: MAX_APP_CHARS } }
+    if chars_of(scope.environment) > MAX_SCOPE_CHARS { fail StoreError.TooLong { what: "environment", limit: MAX_SCOPE_CHARS } }
+    if chars_of(scope.label) > MAX_SCOPE_CHARS { fail StoreError.TooLong { what: "label", limit: MAX_SCOPE_CHARS } }
 }
 
 @derive(sql.Row)
@@ -219,18 +250,44 @@ fn SqlStore.commit(s: SqlStore, scope: artery.config.ConfigScope, planned: arter
     if !planned.result.changed {
         return true
     }
+    check_lengths(scope)?
     let doc = planned.result.document.clone()
     let entries = encode_entries(s.encryption, scope, doc.entries)?
     try {
-        sql.tx_write({ mut tx =>
-            let _ = tx.exec(sql"INSERT INTO config_versions (app, environment, label, version, entries, message, created_by, created_at) VALUES (${scope.app}, ${scope.environment}, ${scope.label}, ${doc.version}, $entries, ${doc.message}, ${doc.created_by}, ${doc.created_at})")?
-            insert_audit(tx, planned.audit)?
-        })?
+        // Writers of one version can deadlock on MySQL: one of them starts over.
+        again_when_busy({ => try store_version(scope, doc, entries, planned.audit) })?
         true
     } catch {
         sql.Error.UniqueViolation => false
         _ => ?
     }
+}
+
+/// `artery.orm.again_when_busy`, here so that an app need not grant this module the clock of
+/// `artery.orm` for it: a transaction MySQL ended to break a deadlock runs again.
+priv fn again_when_busy<T>(body: () -> Result<T, sql.Error> from {}) -> T needs { sql.Db } fails { sql.Error } {
+    let mysql = sql.Db.dialect() is .Mysql
+    let tries: u64 = 1
+    loop {
+        match move body() {
+            .Ok(value) => return move value
+            .Err(problem) => {
+                // The caller's transaction is gone, so no other could begin inside it.
+                if tries > 1 && problem == .Transaction { fail sql.Error.Busy }
+                if !mysql || problem != .Busy || tries == 5 { fail problem }
+                tries += 1
+            }
+        }
+    }
+}
+
+/// One version and its audit rows, or neither.
+priv fn store_version(scope: artery.config.ConfigScope, doc: artery.config.ConfigDocument, entries: str, audit: [artery.config.ConfigAuditRecord]) -> ()
+    needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"INSERT INTO config_versions (app, environment, label, version, entries, message, created_by, created_at) VALUES (${scope.app}, ${scope.environment}, ${scope.label}, ${doc.version}, $entries, ${doc.message}, ${doc.created_by}, ${doc.created_at})")?
+        insert_audit(tx, audit)?
+    })?
 }
 
 /// Apply changes atomically and store the next version. A write that changes nothing
@@ -299,12 +356,29 @@ pub fn SqlStore.rollback(s: SqlStore, scope: artery.config.ConfigScope, to_versi
     fail StoreError.Conflict
 }
 
-/// Record that somebody read a secret value in a console.
+/// Record that somebody read a secret value in a console. On MySQL and MariaDB a scope whose
+/// names are too long fails `sql.Error.Constraint`: nothing can be stored under it.
 pub fn SqlStore.record_reveal(_s: SqlStore, scope: artery.config.ConfigScope, key: str, version: u64, actor: str, now: str) -> ()
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let fits: Result<(), StoreError> = try check_lengths(scope)
+    if fits.is_err() { fail sql.Error.Constraint }
     let row = artery.config.reveal_record(scope, key, version, actor, now)
-    sql.tx_write({ mut tx => insert_audit(tx, [row.clone()])? })?
+    append_reveal(row)?
     artery.config.publish_reveal(row)
+}
+
+/// The number of an audit row is read and then written, so two at once can pick the same one.
+priv const AUDIT_ATTEMPTS: u64 = 32
+
+priv fn append_reveal(row: artery.config.ConfigAuditRecord) -> () needs { sql.Db } fails { sql.Error } {
+    for _ in 1..AUDIT_ATTEMPTS {
+        let ran: Result<(), sql.Error> = try sql.tx_write({ mut tx => insert_audit(tx, [row.clone()])? })
+        match ran {
+            .Ok(_) => return
+            .Err(problem) => if problem != .UniqueViolation && problem != .Busy { fail problem }
+        }
+    }
+    sql.tx_write({ mut tx => insert_audit(tx, [row.clone()])? })?
 }
 
 /// The audit trail of a scope, newest first. Secret values are not in it.

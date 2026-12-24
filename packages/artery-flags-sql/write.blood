@@ -85,10 +85,58 @@ pub fn SqlStore.rollback(s: SqlStore, scope: Scope, number: u64, seen: u64, auth
 
 /// Takes the scope's row, making it when missing, until the transaction ends.
 fn lock_scope(scope: Scope) -> () needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO flags_heads (app, environment, version) VALUES (${scope.app}, ${scope.environment}, 0) ON CONFLICT (app, environment) DO UPDATE SET version = flags_heads.version".exec()?
+    let upsert: sql.Query = if sql.Db.dialect() is .Mysql {
+        sql"INSERT INTO flags_heads (app, environment, version) VALUES (${scope.app}, ${scope.environment}, 0) ON DUPLICATE KEY UPDATE version = version"
+    } else {
+        sql"INSERT INTO flags_heads (app, environment, version) VALUES (${scope.app}, ${scope.environment}, 0) ON CONFLICT (app, environment) DO UPDATE SET version = flags_heads.version"
+    }
+    let _ = upsert.exec()?
+}
+
+/// Before MySQL answers with its own error.
+fn check_scope(scope: Scope) -> () needs { sql.Db } fails { StoreError } {
+    if !(sql.Db.dialect() is .Mysql) { return }
+    if too_long(scope.app) { fail StoreError.TooLong { what: "app", limit: MAX_NAME_CHARS } }
+    if too_long(scope.environment) { fail StoreError.TooLong { what: "environment", limit: MAX_NAME_CHARS } }
+}
+
+fn check_keys(ruleset: artery.flags.Ruleset) -> () needs { sql.Db } fails { StoreError } {
+    if !(sql.Db.dialect() is .Mysql) { return }
+    for key in ruleset.flags.keys_view() {
+        if too_long(key) { fail StoreError.TooLong { what: "flag key", limit: MAX_NAME_CHARS } }
+    }
 }
 
 fn SqlStore.apply(s: SqlStore, scope: Scope, edit: Edit, seen: u64, author: Author) -> Written
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    check_scope(scope)?
+    // The first two writers of a scope can deadlock on MySQL: one of them starts over.
+    let ended: Result<Written, StoreError> = artery.orm.again_when_busy({ => try s.attempt(scope, edit, seen, author) })?
+    match move ended {
+        .Ok(written) => written
+        .Err(problem) => fail problem
+    }
+}
+
+/// `apply_once`, with a refusal of the store as a value: only a database failure is retried.
+fn SqlStore.attempt(s: SqlStore, scope: Scope, edit: Edit, at: u64, author: Author) -> Result<Written, StoreError>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    try {
+        .Ok(s.apply_once(scope, edit, at, author)?)
+    } catch {
+        StoreError.Invalid { issues } => .Err(.Invalid { issues })
+        StoreError.Conflict { flag, seen, changed_in } => .Err(.Conflict { flag, seen, changed_in })
+        StoreError.FlagNotFound { key } => .Err(.FlagNotFound { key })
+        StoreError.VersionNotFound { version } => .Err(.VersionNotFound { version })
+        StoreError.NotJson => .Err(.NotJson)
+        StoreError.Corrupt => .Err(.Corrupt)
+        StoreError.Unreadable => .Err(.Unreadable)
+        StoreError.TooLong { what, limit } => .Err(.TooLong { what, limit })
+        _ => ?
+    }
+}
+
+fn SqlStore.apply_once(s: SqlStore, scope: Scope, edit: Edit, seen: u64, author: Author) -> Written
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
     provide { artery.orm.Atomic() } {
         lock_scope(scope)?
@@ -114,6 +162,7 @@ fn SqlStore.apply(s: SqlStore, scope: Scope, edit: Edit, seen: u64, author: Auth
             if !issues.is_empty() {
                 fail StoreError.Invalid { issues }
             }
+            check_keys(next)?
             let made = number + 1
             next.version = "$made"
             let text = std.json.encode(next)

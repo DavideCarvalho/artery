@@ -1,0 +1,257 @@
+namespace artery.flags.sql
+
+// Eight writers of one scope at once, each with a connection of its own.
+
+priv const WRITERS: u64 = 8
+priv const EACH: u64 = 10
+
+fn key_of(n: u64, i: u64) -> str { "w$n.f$i" }
+
+/// Adds `EACH` flags of its own, then turns each one off with whatever version it has seen:
+/// other writers' flags are no conflict. Answers how many calls failed.
+fn writer(n: u64) -> u64 needs { sql.Db } {
+    let bad: u64 = 0
+    provide { artery.diagnostics.Events.Silent } {
+        let store = SqlStore.new()
+        for i in 0..EACH {
+            if !wrote(store, key_of(n, i), "w$n") { bad += 1 }
+        }
+    }
+    bad
+}
+
+fn wrote(store: SqlStore, key: str, actor: str) -> bool needs { sql.Db, artery.diagnostics.Events } {
+    let made: Option<Written> = try store.set_flag(shop(), key, flag(true), 0, by(actor))
+    if made is .Some(written) { written.changed } else { false }
+}
+
+/// Every one of these read version `seen`, and each wants the same flag another way.
+/// 1 when it wrote, 100 when told of the conflict, 10000 otherwise.
+fn rival(n: u64, seen: u64) -> u64 needs { sql.Db } {
+    provide { artery.diagnostics.Events.Silent } {
+        let ran: Option<u64> = try rival_once(n, seen)
+        ran ?? 10000
+    }
+}
+
+fn rival_once(n: u64, seen: u64) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    let wanted = artery.flags.FlagDefinition { salt: .Some("from $n"), ..flag(true) }
+    try {
+        let _ = SqlStore.new().set_flag(shop(), "w0.f0", wanted, seen, by("r$n"))?
+        1
+    } catch {
+        StoreError.Conflict { .. } => 100
+        _ => ?
+    }
+}
+
+/// Eight first publishes of one new scope: one wins, the rest are told. As `rival`.
+fn first(n: u64) -> u64 needs { sql.Db } {
+    provide { artery.diagnostics.Events.Silent } {
+        let ran: Option<u64> = try first_once(n)
+        ran ?? 10000
+    }
+}
+
+fn first_once(n: u64) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    try {
+        let _ = SqlStore.new().publish(Scope { app: "new", environment: "test" }, rules(["f$n"]), 0, by("p$n"))?
+        1
+    } catch {
+        StoreError.Conflict { .. } => 100
+        _ => ?
+    }
+}
+
+fn job(what: u64, n: u64, seen: u64) -> u64 needs { sql.Db } {
+    if what == 0 { writer(n) } else if what == 1 { rival(n, seen) } else { first(n) }
+}
+
+fn own_file(path: str, what: u64, n: u64, seen: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try opened(path, what, n, seen)
+        match ended {
+            .Ok(found) => return found
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    10000
+}
+
+fn opened(path: str, what: u64, n: u64, seen: u64) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { job(what, n, seen) }
+}
+
+/// `WRITERS` threads of kind `what`. `path` is a SQLite file, or `""` for the `Db` there is.
+fn crowd(path: str, what: u64, seen: u64) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for n in 0..WRITERS {
+            tasks.push_linear(fork { if path.is_empty() { job(what, n, seen) } else { own_file(path, what, n, seen) } })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+/// Every version from 1 to `head` exists once, and each has its audit rows.
+fn complete(head: u64) -> () needs { sql.Db } fails { sql.Error } {
+    assert sql"SELECT COUNT(*) FROM flags_rulesets WHERE app = 'shop'".scalar<u64>()? == head
+    assert sql"SELECT MAX(version) FROM flags_rulesets WHERE app = 'shop'".scalar<u64>()? == head
+    assert sql"SELECT version FROM flags_heads WHERE app = 'shop'".scalar<u64>()? == head
+    assert sql"SELECT COUNT(DISTINCT version) FROM flags_audit WHERE app = 'shop'".scalar<u64>()? == head
+}
+
+fn every_race(path: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, StoreError } {
+    provide { artery.diagnostics.Events.Silent } {
+        fresh()?
+        let store = SqlStore.new()
+        // The scope does not exist yet: its first writers race to make it.
+        assert crowd(path, 0, 0) == 0
+        let made = WRITERS * EACH
+        assert store.latest_version(shop())? == made
+        complete(made)?
+        let .Some(found) = store.read(shop())? else { fail StoreError.Corrupt }
+        assert found.ruleset.flags.len() == made
+        for n in 0..WRITERS {
+            for i in 0..EACH {
+                assert found.ruleset.flags.contains(key_of(n, i))
+                let of_one = store.list_audit(shop(), AuditQuery { flag: .Some(key_of(n, i)) })?
+                assert of_one.len() == 1 && of_one[0].actor == "w$n"
+            }
+        }
+
+        // One flag, eight editors of the same version: one wins and seven are told.
+        assert crowd(path, 1, made) == 701
+        assert store.latest_version(shop())? == made + 1
+        complete(made + 1)?
+        assert store.list_audit(shop(), AuditQuery { flag: .Some("w0.f0") })?.len() == 2
+
+        assert crowd(path, 2, 0) == 701
+        assert sql"SELECT COUNT(*) FROM flags_rulesets WHERE app = 'new'".scalar<u64>()? == 1
+        assert sql"SELECT COUNT(*) FROM flags_audit WHERE app = 'new'".scalar<u64>()? == 1
+    }
+}
+
+fn migrated(path: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        let _ = sql.migrate(migrations(1, .Sqlite))?
+    }
+}
+
+fn on_file(path: str) -> () needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { sql.Error, StoreError } {
+    migrated(path)?
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { every_race(path)? }
+}
+
+test "SQLite: eight writers lose nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-flags-race")?
+        defer { dir.close() ?? () }
+        on_file("${dir.path()}/flags.db")?
+    }
+}
+
+
+fn on_server() -> () needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { sql.Error, StoreError, std.json.Bad } {
+    provide { artery.diagnostics.Events.Silent } { every_test()? }
+    every_race("")?
+}
+
+test "PostgreSQL: the same tests and the races" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks } {
+                provide { sql.pg.Pooled(pool) } { on_server()? }
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL") is .None
+        }
+    }
+}
+
+fn on_mysql(url: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, StoreError, std.json.Bad } {
+    let parsed: Option<artery.mysql.Config> = try artery.mysql.Config.from_url(url)
+    let .Some(config) = parsed else { fail sql.Error.Usage }
+    config.max_size = 16
+    let pool = artery.mysql.Pool.open(config)?
+    defer pool.close()
+    provide { artery.mysql.Pooled(pool) } {
+        on_server()?
+        provide { artery.diagnostics.Events.Silent } {
+            fresh()?
+            names_are_bytes_and_have_a_length()?
+        }
+    }
+}
+
+test "MySQL and MariaDB: the same tests and the races" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["ARTERY_MYSQL_URL_FLAGS", "ARTERY_MARIADB_URL_FLAGS"] {
+            if std.sys.Env.var(name) is .Some(url) {
+                on_mysql(url)?
+            } else {
+                assert std.sys.Env.var(name) is .None
+            }
+        }
+    }
+}
+
+// --- MySQL and MariaDB only ---
+
+fn publish_to(scope: Scope, key: str) -> str needs { sql.Db, artery.diagnostics.Events } {
+    let said: Option<str> = try publish_once(scope, key)
+    said ?? "another failure"
+}
+
+fn publish_once(scope: Scope, key: str) -> str needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    try {
+        let _ = SqlStore.new().publish(scope, rules([key.clone()]), 0, by("ana"))?
+        "stored"
+    } catch {
+        StoreError.TooLong { what, limit } => "$what over $limit"
+        _ => ?
+    }
+}
+
+fn names_are_bytes_and_have_a_length() -> () needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    let store = SqlStore.new()
+    // Case, accent and a trailing space each make another scope, and another flag.
+    for app in ["shop", "Shop", "shóp", "shop "] {
+        assert publish_to(Scope { app: app.clone(), environment: "production" }, app) == "stored"
+    }
+    for app in ["shop", "Shop", "shóp", "shop "] {
+        let scope = Scope { app: app.clone(), environment: "production" }
+        let .Some(found) = store.read(scope)? else { fail StoreError.Corrupt }
+        assert found.ruleset.flags.len() == 1 && found.ruleset.flags.contains(app)
+    }
+    let other = Scope { app: "keys", environment: "production" }
+    assert store.publish(other, rules(["a", "A", "á"]), 0, by("ana"))?.changed
+    for key in ["a", "A", "á"] { assert store.list_audit(other, AuditQuery { flag: .Some(key.clone()) })?.len() == 1 }
+
+    let most = "é".repeat(MAX_NAME_CHARS)
+    let over = "${most}é"
+    assert publish_to(Scope { app: most.clone(), environment: most.clone() }, most) == "stored"
+    assert publish_to(Scope { app: over.clone(), environment: "production" }, "a") == "app over 191"
+    assert publish_to(Scope { app: "x", environment: over.clone() }, "a") == "environment over 191"
+    assert publish_to(Scope { app: "x", environment: "production" }, over) == "flag key over 191"
+    let long = Scope { app: over.clone(), environment: "production" }
+    assert store.read(long)?.is_none()
+    assert store.latest_version(long)? == 0
+    assert store.prune(long, 1, by("ana"))? == 0
+    assert sql"SELECT COUNT(*) FROM flags_heads WHERE app = 'x'".scalar<u64>()? == 0
+
+    // A ruleset well past the 64 KB of `TEXT`.
+    let many: Vec<str> = []
+    for i in 0..600 { many.push("flag$i") }
+    let big = Scope { app: "big", environment: "production" }
+    assert store.publish(big, rules(many), 0, by("ana"))?.number == 1
+    assert (store.export_json(big)? ?? "").len() > 65_536
+    let .Some(read) = store.read(big)? else { fail StoreError.Corrupt }
+    assert read.ruleset.flags.len() == 600
+}

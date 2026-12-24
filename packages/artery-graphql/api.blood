@@ -13,6 +13,9 @@ pub struct Api {
     priv enums: Map<str, EnumType>
     priv scalars: Map<str, str>
     priv problems: Vec<SchemaProblem>
+    /// The service it was derived from, and the fields each type has of its own: for `join`.
+    priv service: str
+    priv shapes: Map<str, str>
 }
 
 priv struct Binding {
@@ -50,6 +53,8 @@ priv fn Api.empty() -> Api {
         enums: Map.new()
         scalars: Map.new()
         problems: []
+        service: ""
+        shapes: Map.new()
     }
 }
 
@@ -139,6 +144,7 @@ pub fn derived_add_property<T: Type>(
     }
     let name = if given.is_empty() { camel_case(key) } else { given.clone() }
     let full = if input { input_name(owner) } else { owner.clone() }
+    api.shaped(full, "$name:${type_ref.to_str()} ")
     api.bindings.insert(member(full, name), Binding { op: "", key: key.clone(), params: Map.new(), numeric_id })
     api.add_field(full, input, FieldDef {
         name
@@ -164,11 +170,21 @@ pub fn derived_add_enum_value(mut api: Api, found_value: DerivedValue) {
         found.values.push(EnumValue { name: value.clone(), description: value_description.clone() })
         api.enum_names.insert("$owner:$variant", value.clone())
         api.enum_names.insert(member(owner, value), variant.clone())
+        api.shaped(owner, "$value ")
     }
     api.enums.insert(owner.clone(), found)
 }
 
-pub fn derived_new_api() -> Api { Api.empty() }
+priv fn Api.shaped(mut api: Api, type_name: str, more: str) {
+    let before: str = api.shapes.get_cloned(type_name) ?? ""
+    api.shapes.insert(type_name.clone(), "$before$more")
+}
+
+pub fn derived_new_api(service: str) -> Api {
+    let api = Api.empty()
+    api.service = service.clone()
+    api
+}
 
 /// Adds an operation, for a field of `P` when it has no root kind. `R` is what
 /// the field answers: for a field of `P`, one element of what the operation returns.
@@ -414,4 +430,131 @@ pub fn Api.add_resolved(mut api: Api, owner: str, field: FieldDef, resolver: Res
     fields.push(field.clone())
     api.schema.types.insert(owner.clone(), .Object(ObjectType { name: owner.clone(), fields, description }))
     if owner == "Mutation" { api.schema.mutation = .Some("Mutation") }
+}
+
+
+// Several services as one API, on one `/graphql`.
+
+/// One API of several services. A type that two of them describe must have the same shape in
+/// both, and no two may answer the same field: `check()` says where.
+///
+/// ```blood
+/// let api = artery.graphql.join([Posts.graphql(), Comments.graphql()])
+/// artery.graphql.handle(ctx, api) { op, input =>
+///     Posts.joined(op, input) ?? Comments.joined(op, input) ?? artery.graphql.unjoined(op)
+/// }
+/// ```
+pub fn join(parts: Vec<Api>) -> Api {
+    let out = Api.empty()
+    for part in parts { out.take(part) }
+    out
+}
+
+/// What answers an operation that no joined service has: a service left out of the `??` chain.
+pub fn unjoined(_op: str) -> Result<std.json.Value, Failure> {
+    .Err(Failure { message: "Internal server error.", code: "INTERNAL_SERVER_ERROR" })
+}
+
+/// Called by the derive: nothing for an operation of another service. `answered` is then the
+/// refusal of an operation this one does not have, and is dropped.
+pub fn derived_mine(service: str, op: str, move answered: Result<std.json.Value, Failure>) -> Option<Result<std.json.Value, Failure>> {
+    if derived_own(service, op).is_empty() { .None } else { .Some(move answered) }
+}
+
+/// Called by the derive: the operation without the name of its service, or empty when it is
+/// another's.
+pub fn derived_own(service: str, op: str) -> str {
+    let prefix = "$service."
+    if op.starts_with(prefix) { op[prefix.len()..op.len()].clone() } else { "" }
+}
+
+priv fn is_root(name: str) -> bool { name == "Query" || name == "Mutation" || name == "Subscription" }
+
+priv fn sorted_keys<V>(map: Map<str, V>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for key in map.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn Api.answers(api: Api, at: str) -> bool {
+    if api.bindings.get_view(at) is .Some(bound) { return !bound.op.is_empty() }
+    false
+}
+
+priv fn Api.report(mut api: Api, path: str, message: str) {
+    api.problems.push(SchemaProblem { path: path.clone(), message: message.clone() })
+}
+
+priv fn Api.take(mut out: Api, part: Api) {
+    for problem in part.problems { out.problems.push(problem.clone()) }
+    for name in sorted_keys(part.schema.types) {
+        let .Some(found) = part.schema.types.get_view(name) else { continue }
+        let incoming: TypeDef = found.to_owned()
+        let shape: str = part.shapes.get_cloned(name) ?? ""
+        if !out.schema.types.contains(name) {
+            out.schema.types.insert(name.clone(), incoming)
+            out.shapes.insert(name.clone(), shape)
+            continue
+        }
+        // The scalars and the types of introspection, which every API has.
+        if is_builtin_scalar(name) || name.starts_with("__") { continue }
+        out.merge(name, incoming, shape, part)
+    }
+    if part.schema.mutation is .Some(root) { out.schema.mutation = .Some(root.clone()) }
+    if part.schema.subscription is .Some(root) { out.schema.subscription = .Some(root.clone()) }
+    for key in sorted_keys(part.enum_names) {
+        out.enum_names.insert(key.clone(), part.enum_names.get_cloned(key) ?? "")
+    }
+    for key in sorted_keys(part.bindings) {
+        let .Some(bound) = part.bindings.get_view(key) else { continue }
+        if bound.op.is_empty() {
+            if !out.bindings.contains(key) { out.bindings.insert(key.clone(), bound.to_owned()) }
+        } else if out.answers(key) {
+            out.report(key, "Two services answer this field.")
+        } else {
+            let mine: Binding = bound.to_owned()
+            out.bindings.insert(key.clone(), Binding { op: "${part.service}.${mine.op}", ..mine })
+        }
+    }
+}
+
+/// A type both describe. Called before the bindings of `part` are taken, so that a field an
+/// operation answers in one is told from a property of the same name in the other.
+priv fn Api.merge(mut out: Api, name: str, incoming: TypeDef, shape: str, part: Api) {
+    let .Some(found) = out.schema.types.get_view(name) else { return }
+    let existing: TypeDef = found.to_owned()
+    if existing.kind_name() != incoming.kind_name() {
+        out.report(name, "Two services use this name for different kinds of type.")
+        return
+    }
+    if !is_root(name) && (out.shapes.get_cloned(name) ?? "") != shape {
+        out.report(name, "Two services have a type of this name with different fields.")
+        return
+    }
+    let .Object(mine) = existing else { return }
+    let .Object(theirs) = incoming else { return }
+    let fields: Vec<FieldDef> = []
+    for field in mine.fields {
+        let at = member(name, field.name)
+        let replaced = false
+        if !out.answers(at) && part.answers(at) {
+            for other in theirs.fields {
+                if other.name == field.name {
+                    fields.push(other.clone())
+                    replaced = true
+                }
+            }
+        }
+        if !replaced { fields.push(field.clone()) }
+    }
+    for other in theirs.fields {
+        let known = false
+        for field in mine.fields {
+            if field.name == other.name { known = true }
+        }
+        if !known { fields.push(other.clone()) }
+    }
+    out.schema.types.remove(name)
+    out.schema.types.insert(name.clone(), .Object(ObjectType { name: name.clone(), fields, description: mine.description.clone() }))
 }

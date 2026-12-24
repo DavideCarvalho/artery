@@ -41,8 +41,9 @@ pub struct Realtime {
     /// Whether the `publish` op is accepted at all. Rules still apply.
     pub client_publish: bool = false
     /// The paths that may answer with a socket under `serve_live_many`, such as `/ws`.
-    /// Exact paths, not patterns: every request to one is answered by the server's own
-    /// thread, with the `Site` provided around `serve_live_many`.
+    /// Exact paths, not patterns: a `GET` to one is answered by the server's own
+    /// thread, with the `Site` provided around `serve_live_many`. The threads answer the
+    /// other methods, and all that happens later on a connection the app drives.
     pub socket_paths: Vec<str> = []
 }
 
@@ -73,7 +74,24 @@ struct Talk {
     state: str
     /// When a `tick` is due.
     wake: Option<u64> = .None
+    /// What happened and was not asked yet, the oldest first, and its bytes.
+    pending: Vec<artery.websocket.Turn> = []
+    held: u64 = 0
+    /// The app has a turn of it now. One at a time, so that they are answered in order and
+    /// each sees the state the one before left.
+    busy: bool = false
+    /// The last id published when that turn was asked: what comes after it on a topic the
+    /// turn joins is not missed.
+    mark: u64 = 0
+    /// The topics it listens to, with the last id asked about on joining: up to it, an event
+    /// may come again.
+    floors: Map<str, u64> = Map.new()
 }
+
+/// What may wait on one connection the app drives. Past it, the app is too slow for what it
+/// is sent, and the connection is dropped, as one that does not read is.
+const MAX_PENDING: u64 = 1_024
+const MAX_PENDING_BYTES: u64 = 1_048_576
 
 /// How long a driven socket may go before the app is asked about it the first time.
 const FIRST_TICK_MS: u64 = 10_000
@@ -231,11 +249,12 @@ layer Gateway(live: Realtime): http.Exchange, Inbox needs { Site, Sockets, arter
             .Ok(r) => r.clone()
             .Err(status) => return http.Outcome.Reply(http.Response.status(status))
         }
+        let before = artery.broadcast.Broadcast.last_id()
         let response = Site.answer(request)
         if artery.sse.requested(response) is .Some(stream) {
             let head = carried_head(response.get_status(), response, false)
             let resume = artery.sse.resume_after(request)
-            let mark = artery.broadcast.Broadcast.last_id()
+            let mark = if stream.driven { before } else { artery.broadcast.Broadcast.last_id() }
             let asked: Option<artery.http.HttpRequest> = if stream.driven { .Some(request.clone()) } else { .None }
             return open_stream(live, meta.conn_id, request.method() == "GET", stream, move head, resume, mark, state, asked)
         }
@@ -281,12 +300,8 @@ layer Gateway(live: Realtime): http.Exchange, Inbox needs { Site, Sockets, arter
     fn ended(conn: u64) { state.with({ mut s => { let _ = s.streams.remove(conn) } }) }
 
     fn admit(conn: http.ConnId, move ask: StreamAsk) -> http.Outcome {
-        let StreamAsk { get, stream, head, resume, mark, parting } = move ask
-        // A thread does not keep the request, and only the loop can ask it again.
-        if stream.driven {
-            return status_reply(500, "add the path of this stream to Realtime.socket_paths, so that the loop answers it")
-        }
-        match open_stream(live, conn, get, stream, move head, resume, mark, state, .None) {
+        let StreamAsk { get, stream, head, resume, mark, parting, asked } = move ask
+        match open_stream(live, conn, get, stream, move head, resume, mark, state, asked) {
             .Sse { head, config } => if state.with({ mut s => s.stopping }) {
                 state.with({ mut s =>
                     let _ = s.streams.remove(conn.raw())

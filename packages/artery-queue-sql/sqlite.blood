@@ -1,0 +1,55 @@
+namespace artery.queue.sql
+
+// Taking a job from a long queue on SQLite. Blood's SQLite follows an index only for a plain
+// one and one `ORDER BY` column. `ORDER BY priority DESC, due_at, id` over the partial index of
+// the migration reads every waiting job: with 10,000 of them, 50 ms for each job taken, while
+// it holds the one write lock.
+
+/// A job that failed for good waits behind all others, so that finding the next one does not
+/// pass over it.
+const NEVER: i64 = 9_223_372_036_854_775_807
+
+/// The indexes the claim follows, made by the first worker that starts: the migration, which
+/// databases have already run, cannot change. Without them a claim is slower and no less right.
+fn index_sqlite() needs { sql.Db } {
+    if !(sql.Db.dialect() is .Sqlite) { return }
+    let _made: Result<(), sql.Error> = try {
+        let known = sql"SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('artery_jobs_due', 'artery_jobs_queue_due')".scalar<i64>()?
+        if known < 2 {
+            let _ = sql"UPDATE artery_jobs SET due_at = $NEVER WHERE failed_at IS NOT NULL".exec()?
+            let _ = sql"CREATE INDEX IF NOT EXISTS artery_jobs_due ON artery_jobs (priority, due_at)".exec()?
+            let _ = sql"CREATE INDEX IF NOT EXISTS artery_jobs_queue_due ON artery_jobs (queue, priority, due_at)".exec()?
+        }
+    }
+}
+
+@derive(Copy, sql.Row)
+struct Number { n: i64 }
+
+/// The job to take next: the highest priority first, then the one due first.
+fn next_on_sqlite(queue: str, now: i64) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    let of = if queue.is_empty() { sql.frag("") } else { sql"queue = $queue AND" }
+    let below = NEVER
+    loop {
+        let .Some(top) = sql"SELECT priority AS n FROM artery_jobs WHERE $of priority < $below ORDER BY priority DESC LIMIT 1".query_opt<Number>()? else { return .None }
+        let priority = top.n
+        if sql"SELECT due_at AS n FROM artery_jobs WHERE $of priority = $priority AND due_at <= $now ORDER BY due_at LIMIT 1".query_opt<Number>()? is .Some(first) {
+            let due = first.n
+            let found = sql"SELECT id FROM artery_jobs WHERE $of priority = $priority AND due_at = $due AND failed_at IS NULL ORDER BY id LIMIT 1".scalar_opt<u64>()?
+            if found.is_some() { return found }
+            // One that a version before this one gave up on is in the way.
+            return sql"SELECT id FROM artery_jobs WHERE $of failed_at IS NULL AND due_at <= $now ORDER BY priority DESC, due_at, id LIMIT 1".scalar_opt<u64>()?
+        }
+        below = priority
+    }
+}
+
+fn take_on_sqlite(queue: str, owner: str, now: i64, until: i64) -> Option<JobRow> needs { sql.Db } fails { sql.Error } {
+    loop {
+        // Looking takes no lock; an `UPDATE` of nothing would.
+        let .Some(id) = next_on_sqlite(queue, now)? else { return .None }
+        let taken = sql"UPDATE artery_jobs SET fence = fence + 1, stalls = stalls + 1, due_at = $until, owner = $owner WHERE id = $id AND failed_at IS NULL AND due_at <= $now RETURNING id, queue, name, payload, failures, tries, stalls, fence".query_opt<JobRow>()?
+        if taken.is_some() { return taken }
+        // Another worker was quicker: look again.
+    }
+}

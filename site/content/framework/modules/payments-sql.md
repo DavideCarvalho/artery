@@ -8,9 +8,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.payments", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-payments" } }
-        Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.payments", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-payments" } }
+        Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
@@ -23,6 +23,83 @@ Package {
 
 For PostgreSQL, use `sql.pg` in place of `sql.sqlite`, with the grants of Blood's `sql.pg`. A
 gateway of your own that uses `http` needs that dependency and its grants too.
+
+## On MySQL and MariaDB
+
+With [`artery.mysql`](../artery-mysql) in place of `sql.sqlite`. The tables are made with
+`artery.orm.migrate` (or `db:migrate`): `sql.migrate` refuses. This is a whole program:
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-orm" }, caps: [.Clock] }
+        Dep { name: "artery.payments", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-payments" } }
+        Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    grants: [
+        Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
+        Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+```blood
+namespace app
+
+fn charge_once() -> ()
+    needs { sql.Db, artery.payments.Gateway, artery.diagnostics.Events, std.sys.Stdio }
+    fails { sql.Error, artery.orm.MigrationRefused, artery.orm.Rejected, artery.payments.sql.StoreError, artery.payments.PaymentError } {
+    let tables = artery.payments.sql.migrations(1, sql.Db.dialect())
+    let _ = artery.orm.migrate(artery.orm.with_library(tables, []))?
+
+    let store = artery.payments.sql.SqlStore.new()
+    let input = artery.payments.CreateCustomerInput { idempotency_key: .Some("signup:1"), ..artery.payments.CreateCustomerInput.new() }
+    let customer = store.create_customer("memory", input, 1_768_478_400_000)?
+    let payment = store.charge(
+        "memory",
+        customer.id,
+        artery.payments.Money.new(2990, "brl"),
+        artery.payments.ChargeOptions { idempotency_key: .Some("order:1001"), ..artery.payments.ChargeOptions.new() },
+        1_768_478_400_000,
+    )?
+    std.sys.Stdio.eprintln("payment ${payment.id} of ${payment.amount.amount}")
+}
+
+fn run(url: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, artery.diagnostics.Events }
+    fails { sql.Error, artery.mysql.Error, artery.orm.MigrationRefused, artery.orm.Rejected, artery.payments.sql.StoreError, artery.payments.PaymentError } {
+    provide {
+        artery.mysql.Open(artery.mysql.Config.from_url(url)?),
+        artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]),
+    } { charge_once()? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent } {
+        let url = std.sys.Env.var("DATABASE_URL") ?? ""
+        let ran: Option<()> = try run(url)
+        if ran.is_some() { 0 } else { 1 }
+    }
+}
+```
+
+What differs there:
+
+- A key of MySQL has a length. A provider's name has at most 64 characters, an idempotency key
+  500, and a gateway's id, an event id, a customer id and a subscription id 255. A longer one
+  fails `StoreError.TooLong` and nothing is written. SQLite and PostgreSQL take any length. Keep
+  your gateway's ids within 255: one that is longer is refused after the gateway was asked, and
+  the attempt stays open.
+- Ids, keys and event ids are compared byte by byte, as on PostgreSQL.
+- A number for a new row is taken with one statement more.
+- Two writers that deadlock: the store starts its own transaction over. Do not wrap a call in a
+  transaction of yours: what you cannot do anywhere for `charge`, you also cannot here for
+  `apply_webhook` without running your transaction again when it fails `sql.Error`.
 
 ## Usage
 
@@ -67,7 +144,7 @@ before the gateway is asked has to be committed by then. The store cannot detect
 
 | Function | What it does |
 | --- | --- |
-| `migrations(first, dialect)`, `MIGRATION_COUNT` | The tables, for `sql.migrate` |
+| `migrations(first, dialect)`, `MIGRATION_COUNT` | The tables, for `sql.migrate` (MySQL: `artery.orm.migrate`) |
 | `SqlStore.new()` | Fields `lease_ms` (60 s), `gateway_key_ttl_ms` (23 h), `subscriptions` (the mode config) |
 | `create_customer`, `customer` | Customers |
 | `charge`, `refund` | Money. Both require an idempotency key |
@@ -147,7 +224,7 @@ together: a delivery that fails can be delivered again. The body is not stored.
 
 ## Queries
 
-Measured on both databases, without begin and commit: a new charge 9 (customer by local id),
+Measured on SQLite and PostgreSQL, without begin and commit: a new charge 9 (customer by local id),
 its repeat 3, a partial refund 14, opening a managed subscription 16, a renewal pass with one
 due row 16, a webhook for a stored payment 5, a duplicate event 2, a tool list 2.
 
@@ -162,7 +239,7 @@ good for that request only.
 
 ## Deliberately left out
 
-MySQL, routing by payment method (name the provider you want; `PaymentsManager.driver` picks
+Routing by payment method (name the provider you want; `PaymentsManager.driver` picks
 one), `sync_payment`, gateway customer lookup, pruning of old attempts and events, and reading
 webhook bodies. Gateway-owned `cancel`, `resume` and `update_subscription` keep no attempt:
 repeat the call after a crash. A customer id at one provider is not checked against the
@@ -178,6 +255,23 @@ The same tests run on PostgreSQL once their `sql.sqlite` layers are replaced by 
 On SQLite the parallel tests mostly take turns; on PostgreSQL the workers connect first and
 start together.
 
+On MySQL and MariaDB the whole suite runs with each test in a scratch database of its own:
+
+```sh
+ARTERY_MYSQL_URL_PAYMENTS='mysql://user:password@127.0.0.1:PORT/db?ssl-mode=disabled&allow-public-key-retrieval=true' \
+ARTERY_MARIADB_URL_PAYMENTS='mariadb://user:password@127.0.0.1:PORT/db?ssl-mode=disabled' \
+    python3 tools/payments-on-mysql.py
+```
+
+`blood test packages/artery-payments-sql` with the same variables also races threads in the
+database of each address, whose payments tables it drops.
+
+Six processes charging, refunding, delivering events and renewing against one database, with a
+fake gateway that kept its own record, were also killed with `kill -9` about 650 times on each of
+MySQL 8.4 and MariaDB 11.4: no charge was made twice or lost, no payment gave back more than was
+paid, no period was billed twice and no event applied twice. The servers themselves were not
+killed.
+
 ## Module layout
 
-Package `artery-payments-sql` (implementation in `attempts.blood`, `charges.blood`, `migrations.blood`, `refunds.blood`, `renewals.blood`, `rows.blood`, `store.blood`, `subscriptions.blood`, `tools.blood`, `webhooks.blood`; tests in `charge_tests.blood`, `commit_tests.blood`, `gateway_tests.blood`, `race_tests.blood`, `refund_tests.blood`, `subscription_tests.blood`, `support_tests.blood`, `tools_tests.blood`, `webhook_tests.blood`).
+Package `artery-payments-sql` (implementation in `attempts.blood`, `charges.blood`, `migrations.blood`, `mysql.blood`, `refunds.blood`, `renewals.blood`, `rows.blood`, `store.blood`, `subscriptions.blood`, `tools.blood`, `webhooks.blood`; tests in `charge_tests.blood`, `commit_tests.blood`, `gateway_tests.blood`, `race_tests.blood`, `refund_tests.blood`, `schema_tests.blood`, `subscription_tests.blood`, `support_tests.blood`, `tools_tests.blood`, `webhook_tests.blood`).

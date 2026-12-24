@@ -266,3 +266,220 @@ test "one event delivered twenty times at once is applied once" {
         }
     }
 }
+
+// MySQL and MariaDB: `ARTERY_MYSQL_URL_PAYMENTS`, `ARTERY_MARIADB_URL_PAYMENTS`, each a
+// database of this test's own, whose payments tables it drops. The rest of the package's
+// tests run on a server with `tools/payments-on-mysql.py`.
+
+fn server_pool(url: str) -> artery.mysql.Pool fails { sql.Error } {
+    let parsed: Option<artery.mysql.Config> = try artery.mysql.Config.from_url(url)
+    let .Some(server) = parsed else { fail sql.Error.Usage }
+    let config = server.clone()
+    config.max_size = 24
+    artery.mysql.Pool.open(config)?
+}
+
+fn clean_server() -> () needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    // The refunds first: they refer to the payments.
+    for table in ["payments_refunds", "payments_sequences", "payments_customers", "payments_payments", "payments_subscriptions", "payments_attempts", "payments_invoices", "payments_disputes", "payments_events", "schema_migrations", "schema_migrations_unfinished"] {
+        sql.exec_script("DROP TABLE IF EXISTS $table")?
+    }
+    install()?
+}
+
+fn server_worker(pool: artery.mysql.Pool, job: Job, index: u64, ready: std.sync.Atomic<u64>) -> Tally
+    needs { artery.payments.Gateway, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let out = empty_tally()
+    try {
+        provide { artery.mysql.Pooled(pool), artery.diagnostics.Events.Silent } {
+            let _ = ready.fetch_add(1, .SeqCst)
+            out = work(job, index)?
+        }
+    } catch {
+        StoreError.InProgress => { out.busy = 1 }
+        artery.payments.PaymentError.RefundExceedsPayment => { out.short = 1 }
+        sql.Error.Busy => { out.other = 1; let _ = dbg("worker $index: busy") }
+        _ => {
+            out.other = 1
+            let _ = dbg("worker $index failed")
+        }
+    }
+    out
+}
+
+fn together_server(pool: artery.mysql.Pool, job: Job, n: u64) -> Tally
+    needs { std.tasks.Tasks, artery.payments.Gateway, artery.payments.MemoryGateways, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let ready = std.sync.Atomic.new(0u64)
+    let out = empty_tally()
+    let before = asked_charges() + asked_refunds()
+    scope {
+        let tasks = Vec.new()
+        for i in 0..n {
+            tasks.push(fork { server_worker(pool, job, i, ready) })
+        }
+        for task in move tasks {
+            let seen: Tally = std.tasks.Task.join_ok(move task)
+            add(mut out, seen)
+        }
+    }
+    assert_all_met(ready.load(.SeqCst), n)
+    out.asked = asked_charges() + asked_refunds() - before
+    out
+}
+
+fn server_races(pool: artery.mysql.Pool) -> ()
+    needs { sql.Db, std.tasks.Tasks, artery.diagnostics.Events, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    for round in 0..5 {
+        // A gateway of its own: one remembers the keys it was asked under.
+        provide { artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } { one_round(pool, round)? }
+    }
+}
+
+fn one_round(pool: artery.mysql.Pool, round: u64) -> ()
+    needs { sql.Db, std.tasks.Tasks, artery.payments.Gateway, artery.payments.MemoryGateways, artery.diagnostics.Events, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    // Twenty charges with one key.
+    clean_server()?
+    let customer = ana()?.id.clone()
+    let seen = together_server(pool, Job.Charge { customer }, 20)
+    assert seen.asked == 1 && seen.other == 0
+    assert seen.done >= 1 && seen.done + seen.busy == 20
+    assert distinct(seen.ids) == 1
+    assert rows("payments_payments")? == 1 && rows("payments_attempts")? == 1 && open_count()? == 0
+
+    // Twenty partial refunds of one payment.
+    let payment = SqlStore.new().charge("memory", ana()?.id, brl(1000), keyed("order"), NOW)?.id.clone()
+    let _ = sql"DELETE FROM payments_attempts WHERE idempotency_key = 'one'".exec()?
+    let back = together_server(pool, Job.Refund { payment: payment.clone() }, 20)
+    assert back.done == 10 && back.short == 10 && back.other == 0 && back.asked == 10
+    assert distinct(back.ids) == 10
+    let .Some(done) = SqlStore.new().payment(payment)? else {
+        assert false
+        return
+    }
+    assert done.refunded_amount == 1000 && done.status == .Refunded
+    assert rows("payments_refunds")? == 10 && reserved()? == 0 && open_count()? == 0
+
+    // Four renewal workers.
+    clean_server()?
+    let due = ana()?
+    for i in 0..40 {
+        let _ = SqlStore.new().create_subscription("memory", monthly(due.gateway_id, "open:$round:$i"), NOW)?
+    }
+    let renewed = together_server(pool, Job.Renew, 4)
+    assert renewed.other == 0 && renewed.busy == 0
+    assert renewed.asked == 40 && renewed.done == 40
+    assert distinct(renewed.ids) == 40
+    assert rows("payments_payments")? == 80 && rows("payments_attempts")? == 120
+    assert rows_due()? == 0 && open_count()? == 0
+
+    // One event delivered twenty times at once.
+    clean_server()?
+    let told = together_server(pool, Job.Deliver, 20)
+    assert told.done == 1 && told.busy == 19 && told.other == 0
+    assert rows("payments_events")? == 1 && rows("payments_payments")? == 1
+}
+
+/// What a key of MySQL has room for, and one character more.
+fn server_limits() -> ()
+    needs { sql.Db, artery.payments.Gateway, artery.payments.MemoryGateways, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    clean_server()?
+    let customer = ana()?
+    let store = SqlStore.new()
+    // Characters are counted, not bytes.
+    let longest = "\u{e9}".repeat(500)
+    let paid = store.charge("memory", customer.id, brl(100), keyed(longest), NOW)?
+    assert store.charge("memory", customer.id, brl(100), keyed(longest), NOW)?.id == paid.id
+    let asked = asked_charges()
+    let over: bool = try {
+        let _ = store.charge("memory", customer.id, brl(100), keyed("${longest}x"), NOW)?
+        false
+    } catch {
+        StoreError.TooLong { most } => most == 500
+        _ => ?
+    }
+    assert over && asked_charges() == asked
+    let refused: bool = try {
+        let _ = store.refund("memory", paid.id, .None, "r".repeat(501), NOW)?
+        false
+    } catch {
+        StoreError.TooLong { most: _ } => true
+        _ => ?
+    }
+    assert refused && reserved()? == 0 && asked_refunds() == 0
+    let event_refused: bool = try {
+        let _ = store.apply_webhook(event("e".repeat(256), NOW), reported("pi_long", .Paid), NOW)?
+        false
+    } catch {
+        StoreError.TooLong { most } => most == 255
+        _ => ?
+    }
+    assert event_refused && rows("payments_events")? == 0
+    let id_refused: bool = try {
+        let _ = store.apply_webhook(event("short", NOW), reported("p".repeat(256), .Paid), NOW)?
+        false
+    } catch {
+        StoreError.TooLong { most: _ } => true
+        _ => ?
+    }
+    assert id_refused && rows("payments_events")? == 0 && rows("payments_payments")? == 1
+    // Keys, event ids and gateway ids differ by case, accent and a space at the end.
+    for id in ["evt", "EVT", "\u{e9}vt", "evt "] {
+        assert store.apply_webhook(event(id, NOW), reported("pi_$id", .Paid), NOW)? is .Applied
+    }
+    assert rows("payments_events")? == 4 && rows("payments_payments")? == 5
+    // The largest amount there is comes back as it went.
+    let most: i64 = 9_223_372_036_854_775_807
+    let huge = store.charge("memory", customer.id, brl(most), keyed("huge"), NOW)?
+    assert huge.amount.amount == most
+    let .Some(read) = store.payment(huge.id)? else {
+        assert false
+        return
+    }
+    assert read.amount.amount == most
+    let part = store.refund("memory", huge.id, .Some(brl(most - 1)), "most", NOW)?
+    assert part.amount.amount == most - 1
+    let rest = store.refund("memory", huge.id, .None, "rest", NOW)?
+    assert rest.amount.amount == 1 && reserved()? == 0
+}
+
+/// A caller's own transaction: nothing of a charge's refund stays when it is rolled back.
+fn server_migration_again() -> () needs { sql.Db } fails { sql.Error } {
+    // Running the statements again over the tables is harmless: a stopped migration is finished.
+    for step in migrations(1, .Mysql) {
+        for statement in step.up.split("; ") { sql.exec_script(statement)? }
+    }
+    assert sql"SELECT COUNT(*) FROM payments_sequences".scalar<u64>()? == 5
+}
+
+fn on_mysql(url: str) -> ()
+    needs { std.sys.Host, std.tasks.Tasks }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    let pool = server_pool(url)?
+    defer pool.close()
+    provide { artery.mysql.Pooled(pool), artery.diagnostics.Events.Silent, artery.payments.Gateway.Memory([artery.payments.MemoryGateway.new("memory")]) } {
+        run_server(pool)?
+    }
+}
+
+fn run_server(pool: artery.mysql.Pool) -> ()
+    needs { sql.Db, std.tasks.Tasks, artery.payments.Gateway, artery.payments.MemoryGateways, artery.diagnostics.Events, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error, StoreError, artery.payments.PaymentError } {
+    server_limits()?
+    server_migration_again()?
+    server_races(pool)?
+}
+
+test "MySQL and MariaDB: many at once, and what fits in a key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["ARTERY_MYSQL_URL_PAYMENTS", "ARTERY_MARIADB_URL_PAYMENTS"] {
+            if std.sys.Env.var(name) is .Some(url) {
+                on_mysql(url)?
+            } else {
+                assert std.sys.Env.var(name) is .None
+            }
+        }
+    }
+}

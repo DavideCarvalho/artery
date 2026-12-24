@@ -2,7 +2,9 @@
 
 An order that survives its process. A durable workflow charges it, waits for an approval,
 packs it and ships it; permissions say who may approve, and a feature flag picks the carrier.
-Everything is in one SQLite file. One binary is the API, the worker, or both.
+Everything is in one SQLite file, or in a MySQL or MariaDB database: say which with `DATABASE`,
+a path or a `mysql://` or `mariadb://` URL (empty, and made by `./orders setup`). One binary is the
+API, the worker, or both.
 
 ```sh
 blood build artery.examples.orders.main -o orders
@@ -33,4 +35,4 @@ ends. The step that was running runs again, which is why `charge` uses `ctx.step
 
 `examples/orders/try.sh` starts one API and two workers, kills one in the middle of packing and
 stops another. There is no authentication (the caller says who approves) and no real payment
-provider: `charge` writes a row.
+provider: `charge` writes a row. `ORDERS_DATABASE=<url> examples/orders/try.sh` runs it on a server.

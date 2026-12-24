@@ -86,7 +86,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.15.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -119,7 +119,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.15.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.16.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -140,9 +140,8 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.15.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
-> state, workflows and payments keep their data in SQLite or PostgreSQL, and most of them in MySQL
-> and MariaDB too. The CMS, collaboration
+> **What 0.16.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> state, workflows and payments keep their data in SQLite, PostgreSQL, MySQL or MariaDB. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
 > only tested against servers of our own, not the real services. The server has no TLS: put
@@ -243,7 +242,7 @@ let team = artery.teams.current(ctx)?                          // 404 for a team
 Post.query().where(sql"team_id = ${team.id}").rows()?
 ```
 
-See [Teams](/docs/modules/teams/). They need SQLite or PostgreSQL.
+See [Teams](/docs/modules/teams/).
 
 ## Speak their language
 
@@ -310,6 +309,15 @@ key until you allow it.
 
 ## Offer an API
 
+```sh
+artery make:graphql Post
+```
+
+It writes `graphql/posts.blood`, a controller for a model you have: `list_posts`, `find_post`,
+`create_post`, `edit_post`, `delete_post`, and `post_changed`, which tells open pages when a post
+changes, also from your ordinary routes. Open `/graphql` for the playground. Anybody may use them
+until you put `authorized: true` on an operation.
+
 [GraphQL](/docs/modules/graphql/) builds one from your structs and services, next to your controllers, with a
 playground. [MCP](/docs/modules/mcp/) does the same for agents.
 
@@ -322,8 +330,8 @@ Telescope, and they answer over REST, GraphQL and MCP with one set of permission
 transactions. It comes with the framework; add the database driver you want.
 `examples/blog` is a small API built with it.
 
-Twelve modules keep theirs there too, on SQLite or PostgreSQL. Login, jobs, shared state, media,
-notifications and chat also run on [MySQL and MariaDB](/docs/modules/mysql/). Each has a `migrations` function
+Twelve modules keep theirs there too, on SQLite, PostgreSQL, or
+[MySQL and MariaDB](/docs/modules/mysql/). Each has a `migrations` function
 to add its tables to yours, and several processes may share the database:
 
 | Module | What stays |
