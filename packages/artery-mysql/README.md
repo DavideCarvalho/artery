@@ -7,15 +7,24 @@ is early and unaudited (its own words).
 
 ## Install
 
-It is not part of the `artery` package. In `package.blood`, with `artery` and the rest taken
-the same way:
+It is not part of the `artery.all` bundle. The `package.blood` of the program below:
 
 ```blood
-Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-Dep { name: "sql", source: .Blood, caps: [.Clock] }
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-orm" }, caps: [.Clock] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.14.1", path: "packages/artery-diagnostics" } }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    grants: [
+        Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
+        Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
 ```
-
-Installing from Git was not tried: the program below was built inside this repository.
 
 It uses `std.sys.Net`, `Dns`, `Poll`, `Clock`, `Random` and `TlsRoots` (which needs `.Fs`).
 
