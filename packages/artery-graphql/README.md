@@ -166,12 +166,12 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery" } }
-        Dep { name: "artery.broadcast", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-broadcast" } }
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.graphql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-graphql" } }
-        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-http" } }
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery" } }
+        Dep { name: "artery.broadcast", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-broadcast" } }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.graphql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-graphql" } }
+        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-http" } }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["artery.server", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -299,6 +299,53 @@ A browser sends its cookies with the WebSocket. Another client says who it is wi
 your own on `GET /graphql`. An app that picks by route name has two: `graphql.answer` and
 `graphql.listen`.
 
+### Coming back after a dropped connection
+
+A client that comes back is sent what it missed, in order.
+
+**`EventSource`** needs nothing from you: the browser reconnects and says where it stopped.
+
+```js
+const query = "subscription { postChanged { what id post { title } } }"
+const source = new EventSource("/graphql?query=" + encodeURIComponent(query))
+source.addEventListener("next", event => {
+	const result = JSON.parse(event.data)
+	if (result.extensions?.gap) readAgain()
+	if (result.data) show(result.data.postChanged)
+})
+source.addEventListener("complete", () => source.close())
+```
+
+**`graphql-ws`** reconnects by itself too. Put `after` in the payload and keep it up to date:
+
+```js
+const payload = { query, extensions: { after: "" } }
+client.subscribe(payload, {
+	next(result) {
+		payload.extensions.after = result.extensions.eventId
+		if (result.extensions.gap) readAgain()
+		if (result.data) show(result.data.postChanged)
+	},
+	error: console.error,
+	complete() {},
+})
+```
+
+With `after`, the first result has `data: null` and only says where the client is. Without it,
+nothing changes: results have no `extensions`, and what happens while the client is away is lost.
+The library `graphql-sse` does not send its place back, so it does not resume.
+
+`gap: true` means that some events are gone for good. `readAgain` is yours: run the query that
+filled the page. It happens when
+
+- more than 100 events were published on the topic meanwhile (`replay` and `replay_bytes` of
+  `artery.broadcast.Config`), or more than 512 events or 512 KB wait for that connection;
+- the server restarted, with `Broadcast.Memory`. With `artery.broadcast.redis` they are kept.
+
+A missed event goes through your method like a new one, so who may see it is judged when the
+client comes back. A client can also ask for what is still kept from before it first subscribed:
+if that must stay hidden, decide it in the method.
+
 ### The server, and limits
 
 The server must be `artery.server.serve_live`, or `serve_live_many` with `"/graphql"` in
@@ -319,9 +366,7 @@ be quick. Under `serve_live`, one thread does it all. With `artery.broadcast.red
 | Messages and events waiting for the app | 1,024 or 1 MB for each connection, then it is dropped |
 | Depth, cost and items of a document | as for a query |
 
-Delivery is at most once: nothing is replayed to a client that reconnects. It should subscribe
-and then read what it has with a query. Over plain `serve` or `serve_many`, subscriptions do not
-work. In an app made by `artery new`, `artery make:graphql` sets this up.
+Over plain `serve` or `serve_many`, subscriptions do not work. In an app made by `artery new`, `artery make:graphql` sets this up.
 
 ## From Blood to GraphQL
 

@@ -7,9 +7,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-queue" } }
-        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-queue" } }
+        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

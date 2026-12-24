@@ -127,14 +127,19 @@ fn tell(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: 
     }
 }
 
+/// The turn that tells the app of `event`.
+fn happened(event: artery.broadcast.Event, tag: str) -> artery.websocket.Turn {
+    artery.websocket.Turn { kind: "event", state: "", text: event.data.clone(), topic: event.topic.clone(), id: event.id, tag: tag.clone() }
+}
+
 /// Something happened on a connection the app drives: ask it once what came before is done.
-fn converse(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, kind: str, text: str, topic: str) needs { Turns, artery.broadcast.Broadcast, artery.diagnostics.Events, Inbox, std.sys.Net, std.sys.Poll } {
+fn converse(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, turn: artery.websocket.Turn) needs { Turns, artery.broadcast.Broadcast, artery.diagnostics.Events, Inbox, std.sys.Net, std.sys.Poll } {
     let found = peers.talks.remove(id)
     let .Some(talk) = move found else {
         return
     }
-    talk.pending.push(artery.websocket.Turn { kind: kind.clone(), state: "", text: text.clone(), topic: topic.clone() })
-    talk.held += text.len()
+    talk.pending.push(turn.clone())
+    talk.held += turn.text.len()
     let behind = talk.pending.len() > MAX_PENDING || (talk.pending.len() > 1 && talk.held > MAX_PENDING_BYTES)
     peers.talks.insert(id, move talk)
     if !behind {
@@ -159,7 +164,8 @@ fn ask_next(mut peers: Peers, id: u64) needs { Turns, artery.broadcast.Broadcast
             talk.busy = true
             talk.mark = artery.broadcast.Broadcast.last_id()
             let request = talk.request.clone()
-            request.turn = .Some(std.json.encode(artery.websocket.Turn { kind: turn.kind.clone(), state: talk.state.clone(), text: turn.text.clone(), topic: turn.topic.clone() }))
+            let at = if turn.kind == "tick" { talk.mark } else { turn.id }
+            request.turn = .Some(std.json.encode(artery.websocket.Turn { kind: turn.kind.clone(), state: talk.state.clone(), text: turn.text.clone(), topic: turn.topic.clone(), id: at, tag: turn.tag.clone() }))
             Turns.ask(id, request)
         }
     }
@@ -224,6 +230,9 @@ fn obey(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: 
     for wanted in told.join {
         join_topic(mut reactor, transport, mut poller, mut peers, id, wanted, mark)
     }
+    for wanted in told.resume {
+        resume_topic(mut reactor, transport, mut poller, mut peers, id, wanted, mark)
+    }
     if told.close > 0 && peers.sockets.contains(id) {
         let found = peers.sockets.remove(id)
         let .Some(peer) = move found else {
@@ -256,7 +265,50 @@ fn join_topic(mut reactor: http.Reactor, transport: http.SocketTransport, mut po
     let missed = artery.broadcast.Broadcast.replay([topic.clone()], mark)
     note_floor(mut peers, id, topic, .Some(floor_of(missed)))
     for event in missed.events {
-        converse(mut reactor, transport, mut poller, mut peers, id, "event", event.data, event.topic)
+        converse(mut reactor, transport, mut poller, mut peers, id, happened(event, ""))
+    }
+}
+
+/// What a listener that stopped at `after` is to be told.
+struct Missed {
+    /// The id it goes on after.
+    at: u64
+    /// Some of it is gone.
+    gap: bool
+    events: Vec<artery.broadcast.Event>
+}
+
+/// Judge a replay for a connection the app drives, which has `waiting` turns of `held` bytes
+/// already. `last` is the newest id from before the replay was read.
+fn missed_by(replay: artery.broadcast.Replay, after: u64, last: u64, waiting: u64, held: u64) -> Missed {
+    let bytes = held
+    for event in replay.events { bytes += event.data.len() }
+    if replay.events.len() > 0 && (waiting + replay.events.len() > MAX_MISSED || bytes > MAX_MISSED_BYTES) {
+        return Missed { at: floor_of(replay), gap: true, events: [] }
+    }
+    if replay.complete { return Missed { at: after, gap: false, events: replay.events.clone() } }
+    let at = if replay.events.len() > 0 { replay.events[0].id - 1 } else { last }
+    Missed { at, gap: true, events: replay.events.clone() }
+}
+
+/// Listen to a topic from where the client stopped, and tell the app what it missed.
+fn resume_topic(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, wanted: artery.websocket.Resume, mark: u64) needs { Turns, artery.broadcast.Broadcast, artery.diagnostics.Events, Inbox, std.sys.Net, std.sys.Poll } {
+    let topic: str = wanted.topic.clone()
+    let (listens, waiting, held) = match peers.talks.get_view(id) {
+        .Some(talk) => (talk.floors.contains(topic), talk.pending.len(), talk.held)
+        .None => return
+    }
+    if !listens && !artery.broadcast.subscribe(topic, id) { return }
+    let after = wanted.after ?? mark
+    let last = artery.broadcast.Broadcast.last_id()
+    let replay = artery.broadcast.Broadcast.replay([topic.clone()], after)
+    // Another subscription may listen to this topic already, and is still to hear what this
+    // one is told now: only a topic that is new to the connection gets a floor.
+    if !listens { note_floor(mut peers, id, topic, .Some(floor_of(replay))) }
+    let missed = missed_by(replay, after, last, waiting, held)
+    converse(mut reactor, transport, mut poller, mut peers, id, artery.websocket.Turn { kind: "resumed", state: "", text: if missed.gap { "gap" } else { "" }, topic: topic.clone(), id: missed.at, tag: wanted.tag.clone() })
+    for event in missed.events {
+        converse(mut reactor, transport, mut poller, mut peers, id, happened(event, wanted.tag))
     }
 }
 
@@ -283,7 +335,7 @@ fn asked_already(peers: Peers, id: u64, event: artery.broadcast.Event) -> bool {
 /// Act on one message of a client.
 fn handle_message(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, principal: str, text: str, now_ms: u64) needs { Turns, Sockets, Inbox, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
     if peers.talks.contains(id) {
-        converse(mut reactor, transport, mut poller, mut peers, id, "message", text, "")
+        converse(mut reactor, transport, mut poller, mut peers, id, artery.websocket.Turn { kind: "message", state: "", text: text.clone() })
         return
     }
     let parsed = artery.websocket.parse(text)
@@ -398,10 +450,17 @@ fn welcome(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTran
                     let held = driven.clone()
                     held.wake = .Some(now_ms + STREAM_TICK_MS)
                     peers.talks.insert(id, move held)
-                    let missed = artery.broadcast.Broadcast.replay(topics, after)
-                    for topic in topics { note_floor(mut peers, id, topic, .Some(floor_of(missed))) }
+                    let replay = artery.broadcast.Broadcast.replay(topics, after)
+                    for topic in topics { note_floor(mut peers, id, topic, .Some(floor_of(replay))) }
+                    let start = std.bytes.Bytes.new()
+                    artery.sse.encode_start(mut start, retry_ms, if resumed { .None } else { .Some(after) })
+                    push_stream(mut reactor, transport, mut peers, id, start.view_of(), now_ms)
+                    let missed = missed_by(replay, after, mark, 0, 0)
+                    if missed.gap {
+                        converse(mut reactor, transport, mut poller, mut peers, id, artery.websocket.Turn { kind: "resumed", state: "", text: "gap", id: missed.at })
+                    }
                     for event in missed.events {
-                        converse(mut reactor, transport, mut poller, mut peers, id, "event", event.data, event.topic)
+                        converse(mut reactor, transport, mut poller, mut peers, id, happened(event, ""))
                     }
                     continue
                 }
@@ -526,7 +585,7 @@ fn deliver(mut reactor: http.Reactor, transport: http.SocketTransport, mut polle
     for d in batch.deliveries {
         if peers.talks.contains(d.member) {
             if asked_already(peers, d.member, d.event) { continue }
-            converse(mut reactor, transport, mut poller, mut peers, d.member, "event", d.event.data, d.event.topic)
+            converse(mut reactor, transport, mut poller, mut peers, d.member, happened(d.event, ""))
         } else if peers.streams.contains(d.member) {
             if d.event.id <= (peers.stream_floors.lookup(d.member) ?? 0) { continue }
             let out = std.bytes.Bytes.new()
@@ -563,7 +622,7 @@ fn settle(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTrans
             }
             talk.wake = .None
             peers.talks.insert(id, move talk)
-            converse(mut reactor, transport, mut poller, mut peers, id, "tick", "", "")
+            converse(mut reactor, transport, mut poller, mut peers, id, artery.websocket.Turn { kind: "tick", state: "" })
         }
     }
     let ids: Vec<u64> = []

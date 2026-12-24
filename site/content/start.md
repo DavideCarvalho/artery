@@ -86,7 +86,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.16.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.17.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -119,7 +119,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.16.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.17.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -140,7 +140,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.16.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> **What 0.17.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite, PostgreSQL, MySQL or MariaDB. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
@@ -317,6 +317,8 @@ It writes `graphql/posts.blood`, a controller for a model you have: `list_posts`
 `create_post`, `edit_post`, `delete_post`, and `post_changed`, which tells open pages when a post
 changes, also from your ordinary routes. Open `/graphql` for the playground. Anybody may use them
 until you put `authorized: true` on an operation.
+A page whose connection drops is sent what it missed when it
+[comes back](/docs/modules/graphql/#coming-back-after-a-dropped-connection).
 
 [GraphQL](/docs/modules/graphql/) builds one from your structs and services, next to your controllers, with a
 playground. [MCP](/docs/modules/mcp/) does the same for agents.

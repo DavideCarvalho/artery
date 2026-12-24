@@ -13,7 +13,7 @@ Pure, adapter-free cryptographic and protocol primitives ported from
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | Package manifest (`name: "artery.authkit"`, `version: "0.16.0"`). |
+| `package.blood` | Package manifest (`name: "artery.authkit"`, `version: "0.17.0"`). |
 | `authkit.blood` | Errors, ASCII helpers, SHA-256 / HMAC-SHA256 / constant-time compare, base64url, opaque tokens, PATs, OTP unlock tokens, scope helpers, e-mail normalisation. |
 | `pkce.blood` | PKCE S256/plain, verifier validation, state/nonce, device-flow user codes, device codes, device polling state machine. |
 | `password.blood` | Password policy, common-password check, HIBP range helpers, pepper helpers, Argon2id PHC encode/decode/verify/rehash and the verify-with-peppers loop. |
