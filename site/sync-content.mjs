@@ -53,7 +53,7 @@ const modules = [
   { id: 'durable',   folder: 'artery-durable',         title: 'Durable',ns: 'artery.durable',         blurb: 'Replayable steps, signals, timers and scheduled runs.' },
   // Web
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             ns: 'artery.http',            blurb: 'Controllers, routes, requests and responses, and the server that answers.' },
-  { id: 'client', folder: 'artery-client', title: 'HTTP client', ns: 'artery.client', blurb: 'Another service\'s API, declared like a controller and called like a service.' },
+  { id: 'client', folder: 'artery-client', title: 'HTTP client', ns: 'artery.client', blurb: 'Another service\'s API, declared like a controller.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          ns: 'artery.inertia',         blurb: 'Pages in React, Vue or Svelte, answered by a controller.' },
   { id: 'controller', folder: 'artery', title: 'Controller', ns: 'artery', blurb: 'Routes from a service, with inputs checked and docs written for you.' },
   { id: 'web', folder: 'artery-web', title: 'CORS and CSRF', ns: 'artery.web', blurb: 'Which other sites may read yours, and which may not touch it.' },
@@ -77,7 +77,7 @@ const modules = [
   { id: 'events',    folder: 'artery-diagnostics',     title: 'Events & diagnostics', ns: 'artery.diagnostics',     blurb: 'The built-in event bus every module publishes to.' },
   { id: 'telescope', folder: 'artery-telescope',       title: 'Recording and alerts', ns: 'artery.telescope',       blurb: 'Entry store, sampling, redaction, fingerprints and alerts.' },
   { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Telescope', ns: 'artery.telescope.ui', blurb: 'Telemetry: every request, its queries and what failed.' },
-  { id: 'telescope-fleet', folder: 'artery-telescope-fleet', title: 'Telescope for several apps', ns: 'artery.telescope.fleet', blurb: 'One dashboard for all your apps: they send what they record, or are read.' },
+  { id: 'telescope-fleet', folder: 'artery-telescope-fleet', title: 'Several apps', ns: 'artery.telescope.fleet', blurb: 'One Telescope for all your apps.' },
   { id: 'apps', folder: 'artery-apps', title: 'Apps that call each other', ns: 'artery.apps', blurb: 'Who may call whom: keys, tokens and what each may do.' },
   { id: 'telescope-otlp', folder: 'artery-telescope-otlp', title: 'OpenTelemetry', ns: 'artery.telescope.otlp', blurb: 'Traces, metrics and logs in Grafana, Datadog or any collector.' },
   { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
