@@ -47,6 +47,7 @@ sees them.
 | `artery make:crud <Name> field:type ...` | Both, and `<names>_tests.blood`, which asks the app's routes with `artery.testing` (in an app without its `Testing` bundle, the controller alone). With `--inertia`, the pages too |
 | `artery make:crud <Name> field:type ... --full-text` | The same, with a [full-text index](../artery-orm/README.md#full-text-search) on the `str` and `text` fields, which the list searches. It needs Artery 0.19 |
 | `artery make:job <Name> field:type ...` | `jobs/<name>.blood`, `<name>_tests.blood` and its line in `run_job`. No fields is allowed |
+| `artery make:command <name> field:type ...` | `commands/<name>.blood`, `<name>_tests.blood` and its line in `run_app_command`. `close_month` is typed `close-month`. A `bool` is a flag. No fields is allowed |
 | `artery make:notification <Name> field:type ...` | `notifications/<name>.blood` and its test; the first one wires notifications into the app, see [artery.notify.sql](../artery-notify-sql/README.md) |
 | `artery make:teams` | Teams with roles and invitations by e-mail: tables, `controllers/teams.blood`, `teams/`, messages, and with `--inertia` the pages and a switcher in the menu; see [artery.teams](../artery-teams/README.md) |
 | `artery make:graphql <Model>` | `graphql/<names>.blood` and its test, for a model that exists; the first one wires `/graphql` into the app (below) |
@@ -55,6 +56,8 @@ sees them.
 | `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |
 | `artery make:seeder <name>` | `seeders/<name>.blood` and its call in `seeders.blood` |
 | `artery db:status`, `db:migrate`, `db:rollback [n]`, `db:fresh`, `db:seed` | Builds the app and runs the command in it |
+| `artery run <name> ...` | Builds the app and runs one of its commands. Every word after `run` goes to the app as it is, and its exit status (0, 1 or 2) is `artery`'s. `run` alone lists them |
+| `artery routes [text]` | Builds the app and lists its routes, or those with `text` |
 | `artery help`, `artery version` | |
 
 Field types are `str`, `text`, `i64`, `bool`, `f64`, and `Option` of these. A `str` is trimmed
@@ -258,6 +261,17 @@ The migrations are the app's code, so `artery db:*` builds the app and runs `blo
 `./shop db:migrate`. They use the variables the app reads (`DATABASE`, ...), from `.env` too. The app migrates
 when it starts; `MIGRATE=no` turns that off. `db:fresh` refuses when `APP_ENV=production`,
 `PUBLIC=yes` or `ORIGIN` is not `http://localhost...`.
+
+## Commands and routes
+
+`artery run` and `artery routes` build the app and run it, as the database commands do: see
+"Commands" in the [README of artery](../artery/README.md). `run` opens the database and runs the
+migrations that did not, as the server does.
+
+An app made before 0.21 does not handle them, and `artery` says so. To add them, copy from
+`examples/starter`: `commands.blood`; in `db_commands.blood`, `run_app`, `print_lines` and the
+line for `run`; in `main.blood`, the lines for `run` and `routes`; in `routes.blood`,
+`all_endpoints` and `print_routes`; in `account.blood`, `account_endpoints`.
 
 ## Where new code goes
 
