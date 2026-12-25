@@ -1,0 +1,89 @@
+namespace artery.telescope.otlp
+
+// Calls the app makes to other services: a span for each, and `traceparent` on the way out.
+
+fn status_of(problem: http.ClientError) -> (u16, str) {
+    match problem {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => (0, "timeout")
+            http.RequestError.Tls { .. } => (0, "tls")
+            _ => (0, "connection_error")
+        }
+        http.ClientError.Response { status, .. } => (status, "")
+    }
+}
+
+fn carrying(req: http.ClientRequest, call: Option<Call>) -> http.ClientRequest {
+    let out = req.clone()
+    if call is .Some(c) && !out.headers.contains("traceparent") {
+        // A trace id and a span id are always a good header value.
+        let put: Option<()> = try out.headers.set("traceparent", c.traceparent())
+        let _ = put.is_some()
+    }
+    out
+}
+
+/// Wraps an `http.Client`: provide it after the client it wraps, inside `Collect`, with the
+/// thread it works for.
+///
+/// ```blood
+/// let here = artery.telescope.otlp.Current.here()
+/// provide { http.DnsLookup, http.ClientFetch(config), artery.telescope.otlp.Calls(here) } { .. }
+/// ```
+pub layer Calls(move here: Here): http.Client needs { http.Client, std.sys.Clock } {
+    defer Here.release(move here)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let call = here.call_began()
+        let sent = carrying(req, call)
+        let ended: Result<http.OpenedResponse, http.ClientError> = try http.Client.open(sent)
+        match move ended {
+            .Ok(opened) => {
+                if call is .Some(c) { here.call_ended(c, http.method_name(req.method), req.url, opened.status, "") }
+                opened
+            }
+            .Err(problem) => {
+                if call is .Some(c) {
+                    let (status, error) = status_of(problem)
+                    here.call_ended(c, http.method_name(req.method), req.url, status, error)
+                }
+                fail problem
+            }
+        }
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        if reqs.len() == 1 {
+            let call = here.call_began()
+            let results = http.Client.execute_all([carrying(reqs[0], call)], max_in_flight)
+            if call is .Some(c) && results.len() == 1 {
+                let (status, error) = match results[0] {
+                    .Ok(response) => (response.status, "")
+                    .Err(problem) => status_of(problem)
+                }
+                here.call_ended(c, http.method_name(reqs[0].method), reqs[0].url, status, error)
+            }
+            return results
+        }
+        // Several at once end at times nobody tells: one span for all of them.
+        let call = here.call_began()
+        let sent: Vec<http.ClientRequest> = []
+        for req in reqs { sent.push(carrying(req, call)) }
+        let results = http.Client.execute_all(sent.view_of(), max_in_flight)
+        if call is .Some(c) {
+            let failed: u64 = 0
+            for result in results {
+                match result {
+                    .Ok(response) => if response.status >= 400 { failed += 1 }
+                    .Err(_) => failed += 1
+                }
+            }
+            here.batch_ended(c, sent.len(), failed)
+        }
+        results
+    }
+}

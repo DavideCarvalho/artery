@@ -1,0 +1,212 @@
+namespace artery.telescope.otlp
+
+// What becomes of one event, and of the request or job it happened in. Nothing here reads a
+// clock: the times are given.
+
+/// The most child spans, and the most span events, of one request or job.
+pub const MAX_PER_SPAN: u64 = 128
+
+const MAX_VALUE_BYTES: u64 = 256
+
+/// A request or a job that is running.
+pub struct Active {
+    pub trace_id: str
+    pub span_id: str
+    pub parent_id: str = ""
+    pub sampled: bool = true
+    pub start_ns: u64
+    pub start_mono: u64
+    /// The pattern of the matched route.
+    pub route: str = ""
+    pub events: Vec<Moment> = []
+    pub children: Vec<Span> = []
+    pub dropped: u64 = 0
+}
+
+/// The time now as this request counts it: its wall time at the start and what the monotonic
+/// clock says went by, so that nothing inside it falls outside it.
+pub fn Active.at(a: Active, mono: u64) -> u64 {
+    a.start_ns + (if mono > a.start_mono { mono - a.start_mono } else { 0 })
+}
+
+/// What an event is to us.
+pub enum Noted {
+    Skip
+    /// The pattern of the route that answers.
+    Route(str)
+    /// Something that took `took_ns`: a span of its own.
+    Child { name: str, kind: u64, took_ns: u64, attrs: Vec<Attr>, failed: bool }
+    /// Something that happened.
+    Plain { name: str, attrs: Vec<Attr>, warning: bool }
+}
+
+fn clip(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = text.floor_char_boundary(most)
+    text[0..end].clone()
+}
+
+fn field_text(fields: [artery.diagnostics.Field], key: str) -> str {
+    for f in fields {
+        if f.key == key && f.value is .Text(t) { return t.clone() }
+    }
+    ""
+}
+
+/// The name of an error, without what it says: a database's message may quote a value.
+fn error_type(problem: str) -> str {
+    let end: u64 = 0
+    while end < problem.len() && end < 64 {
+        let c: u8 = problem.byte(end)
+        if !is_word(c) && c != '.' { break }
+        end += 1
+    }
+    if end == 0 { "error" } else { problem[0..end].clone() }
+}
+
+fn is_text_field(config: Config, lib: str, key: str) -> bool {
+    for safe in SAFE_FIELDS {
+        if key == safe { return true }
+    }
+    // A queue's and a flag's name are written in the code; a lock's or a cache's is not.
+    if key == "name" && (lib == "queue" || lib == "flags") { return true }
+    config.fields.contains(key.clone())
+}
+
+fn query_of(config: Config, ev: artery.diagnostics.DiagnosticEvent, fields: [artery.diagnostics.Field]) -> Noted {
+    let statement = without_values(field_text(fields, "sql"), config.database)
+    let system: str = if config.database.is_empty() { "other_sql" } else { config.database.clone() }
+    let short = summary(statement)
+    let attrs: Vec<Attr> = [text_attr("db.system.name", system), text_attr("db.query.text", statement)]
+    if !short.is_empty() { attrs.push(text_attr("db.query.summary", short)) }
+    let problem = field_text(fields, "error")
+    if !problem.is_empty() { attrs.push(text_attr("error.type", error_type(problem))) }
+    let took = (ev.duration_ms ?? 0) * 1_000_000
+    for f in fields {
+        if f.key == "us" && f.value is .Uint(us) { took = us * 1000 }
+    }
+    let name: str = if short.is_empty() { system.clone() } else { short.clone() }
+    .Child { name, kind: CLIENT, took_ns: took, attrs, failed: !problem.is_empty() }
+}
+
+/// The mask of this exporter: what Telescope masks, and `Config.redact`.
+pub fn mask_of(config: Config) -> artery.telescope.RedactSpec {
+    artery.telescope.compile_redact_spec(artery.telescope.RedactOptions { keys: config.redact.clone() })
+}
+
+/// Read one event. Telescope's mask applies first; then only numbers, yes and no, and the
+/// text fields of `SAFE_FIELDS` are kept, and no `user_id`.
+pub fn read_event(config: Config, spec: artery.telescope.RedactSpec, ev: artery.diagnostics.DiagnosticEvent) -> Noted {
+    if ev.lib == "telescope" || ev.lib == "context" { return .Skip }
+    let fields: Vec<artery.diagnostics.Field> = match ev.payload {
+        .Map(found) => found.clone()
+        _ => []
+    }
+    if ev.lib == "http" {
+        // The request is a span already. `unmatched` holds the raw path: never sent.
+        if ev.event != "matched" { return .Skip }
+        let key = field_text(fields.view_of(), "route")
+        let at = key.find("-") ?? key.len()
+        if at >= key.len() { return .Skip }
+        return .Route(clip(key[at + 1..key.len()].clone(), MAX_VALUE_BYTES))
+    }
+    if ev.lib == "orm" && ev.event == "query" { return query_of(config, ev, fields.view_of()) }
+
+    let attrs: Vec<Attr> = []
+    for f in fields {
+        if attrs.len() >= 32 { break }
+        // Who did it goes to another company's service only when the app says so.
+        if f.key == "user_id" && !config.fields.contains("user_id") { continue }
+        let masked = artery.telescope.key_is_masked(spec, f.key)
+        let key = "artery.${f.key}"
+        match f.value {
+            .Text(t) => if is_text_field(config, ev.lib, f.key) {
+                attrs.push(Attr { key, value: .Text(if masked { artery.telescope.DEFAULT_MASK.clone() } else { clip(t, MAX_VALUE_BYTES) }) })
+            }
+            .Uint(n) => if !masked { attrs.push(Attr { key, value: .Int(std.num.min<u64>(n, 9_223_372_036_854_775_807).to_i64()) }) }
+            .Int(n) => if !masked { attrs.push(Attr { key, value: .Int(n) }) }
+            .Bool(b) => if !masked { attrs.push(Attr { key, value: .Flag(b) }) }
+            _ => {}
+        }
+    }
+    let said: str = match ev.phase {
+        .Some(p) => "artery.${ev.lib}.${ev.event}.${p.name()}"
+        .None => "artery.${ev.lib}.${ev.event}"
+    }
+    let warning = ev.phase == .Some(.Error) || ev.event.contains("fail") || ev.event.contains("error") || ev.event.contains("refused") || ev.event == "dead"
+    if ev.duration_ms is .Some(ms) {
+        return .Child { name: "artery.${ev.lib}.${ev.event}", kind: INTERNAL, took_ns: ms * 1_000_000, attrs, failed: warning }
+    }
+    .Plain { name: said, attrs, warning }
+}
+
+/// Keep an event of a running request. `now_ns` is when it arrived, which is when it happened:
+/// events are published as their work ends. `span_id` is for the span it may become.
+pub fn Active.note(mut a: Active, move noted: Noted, now_ns: u64, span_id: str) {
+    match move noted {
+        .Skip => {}
+        .Route(pattern) => a.route = pattern
+        .Child { name, kind, took_ns, attrs, failed } => {
+            if a.children.len() >= MAX_PER_SPAN {
+                a.dropped += 1
+                return
+            }
+            let start = if now_ns > a.start_ns + took_ns { now_ns - took_ns } else { a.start_ns }
+            a.children.push(Span { trace_id: a.trace_id.clone(), span_id: span_id.clone(), parent_id: a.span_id.clone(), name, kind, start_ns: start, end_ns: now_ns, attrs, failed })
+        }
+        .Plain { name, attrs, warning: _ } => {
+            if a.events.len() >= MAX_PER_SPAN {
+                a.dropped += 1
+                return
+            }
+            a.events.push(Moment { name, at_ns: now_ns, attrs })
+        }
+    }
+}
+
+/// Only the methods the conventions know keep their name: the rest is anybody's text.
+pub fn known_method(method: str) -> str {
+    match method.clone() {
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "CONNECT" | "TRACE" => method.clone()
+        _ => "_OTHER"
+    }
+}
+
+/// The span of a finished request, after its children.
+fn Active.request_spans(move a: Active, method: str, status: u64, scheme: str, end_ns: u64) -> Vec<Span> {
+    let Active { trace_id, span_id, parent_id, sampled: _, start_ns, start_mono: _, route, events, children, dropped } = move a
+    let name: str = if method == "_OTHER" { "HTTP" } else { method.clone() }
+    let attrs: Vec<Attr> = [text_attr("http.request.method", method), int_attr("http.response.status_code", status), text_attr("url.scheme", scheme)]
+    if !route.is_empty() {
+        attrs.push(text_attr("http.route", route))
+        name = "$name $route"
+    }
+    if status >= 500 { attrs.push(text_attr("error.type", "$status")) }
+    let spans = children
+    spans.push(Span { trace_id, span_id, parent_id, name, kind: SERVER, start_ns, end_ns, attrs, events, dropped_events: dropped, failed: status >= 500 })
+    spans
+}
+
+/// The span of a finished job. `error` is `""` when it worked.
+fn Active.job_spans(move a: Active, job: str, queue: str, attempt: u64, error: str, end_ns: u64) -> Vec<Span> {
+    let Active { trace_id, span_id, parent_id, sampled: _, start_ns, start_mono: _, route: _, events, children, dropped } = move a
+    let attrs: Vec<Attr> = [text_attr("artery.job.name", job), text_attr("artery.job.queue", queue), int_attr("artery.job.attempt", attempt)]
+    if !error.is_empty() { attrs.push(text_attr("error.type", error)) }
+    let spans = children
+    spans.push(Span { trace_id, span_id, parent_id, name: "job $job", kind: CONSUMER, start_ns, end_ns, attrs, events, dropped_events: dropped, failed: !error.is_empty() })
+    spans
+}
+
+/// Whether a trace started here is sent: decided by its id, so that all who look at it agree.
+pub fn sampled_by_ratio(trace_id: str, ratio: f64) -> bool {
+    if ratio >= 1.0 { return true }
+    if !(ratio > 0.0) || trace_id.len() != 32 { return false }
+    let low: u64 = 0
+    for i in 18..32 {
+        let c: u8 = trace_id.byte(i)
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { 0 }
+        low = low * 16 + v.to_u64()
+    }
+    // The last 56 bits, against the same part of 2 to the 56th.
+    low.to_f64() < ratio * 72057594037927936.0
+}

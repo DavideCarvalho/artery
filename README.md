@@ -111,6 +111,7 @@ packages/
   artery-telescope/          artery.telescope           entries, sampling, redaction, alerts
   artery-telescope-server/   artery.telescope.server    ingest, dedupe, retention, traces
   artery-telescope-ui/       artery.telescope.ui        the dashboard at /telescope
+  artery-telescope-otlp/     artery.telescope.otlp      traces, metrics and logs to OpenTelemetry
   artery-durable/            artery.durable             replayable workflows, signals, timers
   artery-crypto/             artery.crypto              versioned keys, envelopes, audit
   artery-authkit/            artery.authkit             PATs, PKCE, passwords, lockout

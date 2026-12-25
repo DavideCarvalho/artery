@@ -1,0 +1,361 @@
+namespace artery.telescope.otlp
+
+// The one thread that talks to the collector. Requests and jobs only put things in the
+// `Exporter`; a collector that is slow, down or wrong is felt here and nowhere else.
+
+/// One batch on its way.
+struct Pending {
+    body: str
+    count: u64
+    made_ms: u64
+    not_before_ms: u64 = 0
+    tries: u32 = 0
+}
+
+/// Traces, logs or metrics.
+struct Lane {
+    path: str
+    pending: Option<Pending> = .None
+    taken_ms: u64 = 0
+}
+
+/// What a try ended in.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Delivered
+    /// Try again, not before this many milliseconds.
+    Again { wait_ms: u64 }
+    Refused
+}
+
+/// What to do after a status: 2xx is done; 429, 502, 503 and 504 are tried again, after
+/// `Retry-After` or twice the wait before; anything else is given up.
+pub fn after(config: Config, status: u16, retry_after_s: Option<u64>, tries: u32) -> Verdict {
+    if status >= 200 && status < 300 { return .Delivered }
+    if status != 429 && status != 502 && status != 503 && status != 504 { return .Refused }
+    match retry_after_s {
+        .Some(seconds) => .Again { wait_ms: std.num.min<u64>(seconds, 86_400) * 1000 }
+        .None => .Again { wait_ms: backoff(config, tries) }
+    }
+}
+
+fn backoff(config: Config, tries: u32) -> u64 {
+    let wait = std.num.max<u64>(config.retry_ms, 1)
+    for _ in 0..std.num.min<u64>(tries.to_u64(), 20) {
+        if wait >= config.max_retry_ms { break }
+        wait *= 2
+    }
+    std.num.min<u64>(wait, config.max_retry_ms)
+}
+
+fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The next batch of a lane, when one is due.
+fn Hub.take(e: Hub, path: str, last_ms: u64, now_ms: u64, last: bool) -> Option<Pending> needs { std.sys.Clock } {
+    let config_interval = if path == "/v1/metrics" { e.config.metrics_ms } else { e.config.interval_ms }
+    let due = last || now_ms >= last_ms + config_interval
+    let most = e.config.max_queue
+    let batch = std.num.max<u64>(e.config.max_batch, 1)
+    if path == "/v1/metrics" {
+        if !due || !e.config.metrics { return .None }
+        let now = wall_ns()
+        // Copied under the lock, written outside it.
+        let (series, spans, logs, counted) = e.outbox.with { mut o =>
+            let copy: Vec<Series> = []
+            for s in o.series {
+                copy.push(Series { method: s.method.clone(), route: s.route.clone(), status: s.status, scheme: s.scheme.clone(), overflow: s.overflow, count: s.count, sum_us: s.sum_us, buckets: s.buckets.clone() })
+            }
+            let counted = o.counted
+            o.counted = false
+            (copy, o.dropped_spans, o.dropped_logs, counted)
+        }
+        if !counted && spans == 0 && logs == 0 { return .None }
+        let body = encode_metrics(e.resource().view_of(), series.view_of(), spans, logs, e.since_ns, now)
+        return .Some(Pending { body, count: 0, made_ms: now_ms })
+    }
+    if path == "/v1/traces" {
+        let taken: Vec<Span> = e.outbox.with { mut o =>
+            trim(mut o.spans, most, mut o.dropped_spans)
+            let out: Vec<Span> = []
+            if o.spans.len() > 0 && (due || o.spans.len() >= batch) { out = front(mut o.spans, batch) }
+            out
+        }
+        if taken.is_empty() { return .None }
+        return .Some(Pending { body: encode_traces(e.resource().view_of(), taken.view_of()), count: taken.len(), made_ms: now_ms })
+    }
+    let taken: Vec<LogRecord> = e.outbox.with { mut o =>
+        trim(mut o.logs, most, mut o.dropped_logs)
+        let out: Vec<LogRecord> = []
+        if o.logs.len() > 0 && (due || o.logs.len() >= batch) { out = front(mut o.logs, batch) }
+        out
+    }
+    if taken.is_empty() { return .None }
+    .Some(Pending { body: encode_logs(e.resource().view_of(), taken.view_of()), count: taken.len(), made_ms: now_ms })
+}
+
+/// The first `n` of a list, taken out of it.
+fn front<T: std.Storable>(mut list: Vec<T>, n: u64) -> Vec<T> {
+    if list.len() <= n { return std.mem.take(mut list) }
+    let all = std.mem.take(mut list)
+    let out: Vec<T> = []
+    for one in move all {
+        if out.len() < n { out.push(one) } else { list.push(one) }
+    }
+    out
+}
+
+/// What the collector said it would not keep of a batch it took.
+pub fn rejected_of(body: str) -> u64 {
+    // A collector that answers something else still took the batch.
+    let read: Option<u64> = try { rejected_in(body)? }
+    read ?? 0
+}
+
+fn rejected_in(body: str) -> u64 fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let root = std.json.Cursor.new(body)
+    let found: u64 = 0
+    if root.get_field("partialSuccess")? is .Some(part) {
+        for name in ["rejectedSpans", "rejectedLogRecords"] {
+            if part.get_field(name)? is .Some(value) {
+                found = if value.kind()? is .Str { std.text.parse_u64(value.as_str()?)? } else { value.as_u64()? }
+            }
+        }
+    }
+    found
+}
+
+fn Hub.settle(e: Hub, path: str, count: u64, rejected: u64, delivered: bool, why: str) {
+    let lost = if delivered { std.num.min<u64>(rejected, count) } else { count }
+    e.outbox.with { mut o =>
+        if path == "/v1/traces" {
+            o.sent_spans += count - lost
+            o.dropped_spans += lost
+        } else if path == "/v1/logs" {
+            o.sent_logs += count - lost
+            o.dropped_logs += lost
+        }
+        if !why.is_empty() { o.last_error = why.clone() }
+    }
+}
+
+/// One `POST`. Never says what was sent or with which headers.
+fn post(e: Hub, path: str, body: str, limit_ms: u64, tries: u32) -> (Verdict, u64, str)
+    needs { http.Client, std.sys.Clock } {
+    let base: str = e.config.endpoint.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let request = http.ClientRequest.new(http.Method.Post, "$base$path")
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min<u64>(limit_ms, 10_000), headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+        .with_max_response_bytes(65_536)
+        .with_json_body(body)
+    let ready: Option<http.ClientRequest> = .Some(request)
+    for h in e.config.headers {
+        let so_far = std.mem.replace(mut ready, .None)
+        if move so_far is .Some(one) { ready = try one.with_header(h.name, h.value) }
+    }
+    let .Some(made) = move ready else { return (.Refused, 0, "a header of the collector cannot be sent") }
+    match (try http.Client.execute(made)) {
+        .Ok(response) => {
+            let retry: Option<u64> = match response.header("retry-after") {
+                .Some(text) => seconds_of(text)
+                .None => .None
+            }
+            let verdict = after(e.config, response.status, retry, tries)
+            let rejected: u64 = 0
+            if verdict == .Delivered {
+                // An answer that cannot be read still says it was taken.
+                let text: Option<str> = try { response.text()? }
+                rejected = rejected_of(text ?? "")
+            }
+            let why: str = if verdict != .Delivered { "status ${response.status}" } else if rejected > 0 { "the collector rejected $rejected" } else { "" }
+            (verdict, rejected, why)
+        }
+        .Err(problem) => match problem {
+            http.ClientError.Request { kind, .. } => match kind {
+                http.RequestError.Connect { .. } => (.Again { wait_ms: backoff(e.config, tries) }, 0, "cannot connect")
+                http.RequestError.Dns { .. } => (.Again { wait_ms: backoff(e.config, tries) }, 0, "the host has no address")
+                http.RequestError.Timeout { .. } => (.Again { wait_ms: backoff(e.config, tries) }, 0, "timed out")
+                http.RequestError.Transport { .. } => (.Again { wait_ms: backoff(e.config, tries) }, 0, "the connection failed")
+                http.RequestError.BodyRead { .. } => (.Again { wait_ms: backoff(e.config, tries) }, 0, "the answer was cut")
+                http.RequestError.Tls { .. } => (.Refused, 0, "TLS failed")
+                _ => (.Refused, 0, "the call could not be made")
+            }
+            _ => (.Refused, 0, "the answer could not be read")
+        }
+    }
+}
+
+fn seconds_of(text: str) -> Option<u64> needs { std.sys.Clock } {
+    let number: Option<u64> = try std.text.parse_u64(text.trim())
+    if number.is_some() { return number }
+    let .Some(at) = http.parse_date(text.trim()) else { return .None }
+    let left = at.ns - std.sys.Clock.wall().ns
+    .Some(if left <= 0 { 0 } else { (left / 1_000_000_000).to_u64() })
+}
+
+/// Send what is in the lane if it is time. `deadline_ms` is 0 while the program runs. True
+/// when a batch was delivered: there may be another waiting.
+fn Hub.serve_lane(e: Hub, mut lane: Lane, deadline_ms: u64) -> bool
+    needs { http.Client, std.sys.Clock } {
+    let now = mono_ms()
+    let last = deadline_ms != 0
+    if lane.pending.is_none() {
+        lane.pending = e.take(lane.path, lane.taken_ms, now, last)
+        if lane.pending.is_none() {
+            if now >= lane.taken_ms + (if lane.path == "/v1/metrics" { e.config.metrics_ms } else { e.config.interval_ms }) { lane.taken_ms = now }
+            return false
+        }
+        lane.taken_ms = now
+    }
+    let .Some(batch) = std.mem.replace(mut lane.pending, .None) else { return false }
+    // A stop does not wait out a long `Retry-After`.
+    if now < batch.not_before_ms && (!last || batch.not_before_ms >= deadline_ms) {
+        if last { e.settle(lane.path, batch.count, 0, false, "") } else { lane.pending = .Some(batch) }
+        return false
+    }
+    if now < batch.not_before_ms {
+        lane.pending = .Some(batch)
+        return false
+    }
+    let limit = if last { std.num.min<u64>(e.config.timeout_ms, if deadline_ms > now { deadline_ms - now } else { 0 }) } else { e.config.timeout_ms }
+    if limit == 0 {
+        e.settle(lane.path, batch.count, 0, false, "")
+        return false
+    }
+    let (verdict, rejected, why) = post(e, lane.path, batch.body, limit, batch.tries)
+    match verdict {
+        .Delivered => e.settle(lane.path, batch.count, rejected, true, why)
+        .Refused => e.settle(lane.path, batch.count, 0, false, why)
+        .Again { wait_ms } => {
+            let then = mono_ms()
+            if then + wait_ms > batch.made_ms + e.config.give_up_ms {
+                e.settle(lane.path, batch.count, 0, false, why)
+            } else {
+                e.settle(lane.path, 0, 0, true, why)
+                batch.not_before_ms = then + wait_ms
+                batch.tries += 1
+                lane.pending = .Some(batch)
+            }
+        }
+    }
+    verdict == .Delivered
+}
+
+fn Hub.full(e: Hub) -> bool {
+    let batch = std.num.max<u64>(e.config.max_batch, 1)
+    e.outbox.with { mut o => o.spans.len() >= batch || o.logs.len() >= batch }
+}
+
+fn Hub.waiting(e: Hub) -> bool {
+    e.outbox.with { mut o => o.spans.len() > 0 || o.logs.len() > 0 }
+}
+
+/// Send until told to stop, then send what waits, for at most `flush_ms`.
+fn Hub.send(e: Hub) needs { http.Client, std.sys.Clock } {
+    let now = mono_ms()
+    let traces = Lane { path: "/v1/traces", taken_ms: now }
+    let logs = Lane { path: "/v1/logs", taken_ms: now }
+    let metrics = Lane { path: "/v1/metrics", taken_ms: now }
+    let deadline: u64 = 0
+    loop {
+        if deadline == 0 && e.stopping.load(.Acquire) {
+            deadline = mono_ms() + e.config.flush_ms
+            // The metrics of the whole run go once more.
+            e.outbox.with { mut o => o.counted = o.series.len() > 0 }
+            metrics.taken_ms = 0
+        }
+        let traced = e.serve_lane(mut traces, deadline)
+        let logged = e.serve_lane(mut logs, deadline)
+        if deadline == 0 || !e.waiting() { let _ = e.serve_lane(mut metrics, deadline) }
+        if deadline != 0 {
+            let done = traces.pending.is_none() && logs.pending.is_none() && metrics.pending.is_none() && !e.waiting()
+            if done || mono_ms() >= deadline { break }
+        }
+        // A full batch behind the one just sent goes at once.
+        if !(traced || logged) || !e.full() { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    // What never left is lost, and counted.
+    e.outbox.with { mut o =>
+        o.dropped_spans += o.spans.len()
+        o.dropped_logs += o.logs.len()
+        o.spans.clear()
+        o.logs.clear()
+    }
+    for lane in [traces.pending_count(), logs.pending_count()] {
+        e.settle(lane.0, lane.1, 0, false, "")
+    }
+}
+
+fn Lane.pending_count(l: Lane) -> (str, u64) {
+    let n: u64 = match l.pending {
+        .Some(p) => p.count
+        .None => 0
+    }
+    (l.path.clone(), n)
+}
+
+/// The thread of the sender.
+fn drive(move e: Exporter)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    let fetching = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    defer e.release()
+    provide { http.DnsLookup, http.ClientFetch(fetching) } {
+        std.sync.Shared.with<Hub, ()>(e.hub, |h: Hub| { h.send() })
+    }
+}
+
+/// Ctrl+C and SIGTERM, held while the sender runs: its thread, and every thread started after
+/// it, leaves them to whoever watches them in the program.
+fn hold_signals(otel: Exporter) -> Option<std.sys.SignalWatcher> needs { std.sys.Signals, std.sys.Stdio } {
+    let misspelt = std.sync.Shared.with<Hub, bool>(otel.hub, |h: Hub| -> bool { !h.config.endpoint.is_empty() && !h.config.enabled() })
+    if misspelt { std.sys.Stdio.eprintln("otlp: the endpoint must begin with http:// or https://; nothing is sent") }
+    if !otel.enabled() { return .None }
+    let watching: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
+    match move watching {
+        .Ok(signals) => .Some(signals)
+        .Err(_) => {
+            std.sys.Stdio.eprintln("otlp: signals cannot be watched; nothing is sent")
+            .None
+        }
+    }
+}
+
+fn let_go(move signals: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move signals is .Some(held) { std.sys.Signals.close(move held) ?? () }
+}
+
+fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    tasks.drain_with({ move task => std.tasks.Task.join_ok(move task) })
+}
+
+/// Run the program with the sender beside it. When `body` returns, what waits is sent: a call
+/// that is under way may take up to `timeout_ms` more, and the rest up to `flush_ms`. Without
+/// an endpoint it only runs `body`.
+///
+/// Call it before the server or the workers start their threads, around a `body` that ends on
+/// Ctrl+C or SIGTERM, as `serve_many` and `artery.queue.sql.run` do.
+@inline
+pub fn run<T>(otel: Exporter, body: () -> T fails E) -> T
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { E } {
+    let signals = hold_signals(otel)
+    let sending = signals.is_some()
+    defer let_go(move signals)
+    scope {
+        let sender = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if sending { sender.push_linear(fork { drive(otel.share()) }) }
+        defer {
+            std.sync.Shared.with<Hub, ()>(otel.hub, |h: Hub| { h.stopping.store(true, .Release) })
+            join_all(move sender)
+            if sending { otel.report() }
+        }
+        body()?
+    }
+}
+
+fn Exporter.report(e: Exporter) needs { std.sys.Stdio } {
+    let stats = e.stats()
+    if stats.dropped_spans > 0 || stats.dropped_logs > 0 {
+        let why: str = if stats.last_error.is_empty() { "too many were waiting" } else { stats.last_error.clone() }
+        std.sys.Stdio.eprintln("otlp: ${stats.dropped_spans} spans and ${stats.dropped_logs} log records were not delivered ($why)")
+    }
+}
