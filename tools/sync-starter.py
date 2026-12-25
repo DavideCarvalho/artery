@@ -551,8 +551,6 @@ def redis_manifest(manifest, database):
 
 def redis_edits(database):
     """(path, old, new, times) for each change a `--redis` app has; an empty `old` appends."""
-    needs = "    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }"
-    wider = "    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }"
     edits = [
         (
             "settings.blood",
@@ -578,9 +576,7 @@ def redis_edits(database):
         ("Dockerfile", "-v starter-data:/data starter\n", "-v starter-data:/data starter\n# and -e REDIS_URL=redis://your-redis:6379\n", 1),
         ("README.md", "", (REDIS / "README.md").read_text(encoding="utf-8"), 1),
     ]
-    if database == "sqlite":
-        edits.append(("database.blood", needs, wider, 2))
-    else:
+    if database != "sqlite":
         redis = dict(files(REDIS))["compose.yaml"]
         service = redis[redis.index("  redis:") :]
         # Whole lines only: what comes before is not the same in the two files.
