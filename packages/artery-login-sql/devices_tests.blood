@@ -1,0 +1,214 @@
+namespace artery.login.sql
+
+// The store of remembered devices on real databases, the whole flow over it, and one sign in
+// that waits, finished by twelve threads at once.
+
+fn device_row(hash: str, user_id: u64, expires_ms: u64) -> artery.login.DeviceRow {
+    artery.login.DeviceRow {
+        hash: hash.clone(), user_id, version: 2, factor: "abc", label: "Firefox ☎ 'x'; --"
+        created_ms: 1000, used_ms: 1000, expires_ms
+    }
+}
+
+fn devices_of(user: u64) -> u64 needs { artery.login.DeviceStore } fails { artery.login.StoreError } {
+    artery.login.DeviceStore.of_user(user)?.len()
+}
+
+fn device_contract() -> () needs { artery.login.DeviceStore } fails { artery.login.StoreError } {
+    assert artery.login.DeviceStore.get("h1")? is .None
+    artery.login.DeviceStore.add(device_row("h1", 1, 9000))?
+    artery.login.DeviceStore.add(device_row("h2", 1, 5000))?
+    artery.login.DeviceStore.add(device_row("h3", 2, 9000))?
+    let found = artery.login.DeviceStore.get("h1")?
+    assert found is .Some(row) && row == device_row("h1", 1, 9000)
+    assert devices_of(1)? == 2 && devices_of(2)? == 1
+    artery.login.DeviceStore.touch("h1", 4000)?
+    assert artery.login.DeviceStore.get("h1")? is .Some(used) && used.used_ms == 4000 && used.created_ms == 1000
+    // Only the owner's id removes it.
+    artery.login.DeviceStore.delete(2, "h1")?
+    assert devices_of(1)? == 2
+    artery.login.DeviceStore.delete(1, "h1")?
+    assert artery.login.DeviceStore.get("h1")? is .None
+    artery.login.DeviceStore.sweep(4999)?
+    assert devices_of(1)? == 1
+    artery.login.DeviceStore.sweep(5000)?
+    assert devices_of(1)? == 0 && devices_of(2)? == 1
+    artery.login.DeviceStore.delete_all(2)?
+    assert devices_of(2)? == 0
+}
+
+/// 1 when the device finished the sign in, 0 when it did not.
+fn skip_one(pending: str, device: str) -> u64 needs { artery.login.Devices } {
+    let ended: Result<Option<artery.login.Session>, artery.login.LoginError> = try artery.login.Devices.skip_second(pending, device, "")
+    match move ended {
+        .Ok(.Some(_)) => 1
+        .Ok(.None) => 0
+        .Err(.BadToken) => 0
+        _ => 1000
+    }
+}
+
+fn device_worker(pending: str, device: str, hashing: std.sync.Semaphore) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    provide { artery.diagnostics.Events.Silent, artery.mail.Mailer.Memory, SqlLogins, SqlSecurity, SqlDevices } {
+        provide { artery.login.Login.Full(cheap_full(), more(), hashing) } {
+            provide { artery.login.Devices.Remember(artery.login.DeviceConfig {}) } { skip_one(pending, device) }
+        }
+    }
+}
+
+fn device_opened(path: str, pending: str, device: str, hashing: std.sync.Semaphore) -> u64
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs } fails { sql.Error }
+{
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { device_worker(pending, device, hashing) }
+}
+
+fn device_own_file(path: str, pending: str, device: str, hashing: std.sync.Semaphore) -> u64
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs }
+{
+    for _ in 0..200 {
+        let ended: Result<u64, sql.Error> = try device_opened(path, pending, device, hashing)
+        match ended {
+            .Ok(n) => return n
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    1000
+}
+
+fn device_crowd(path: str, pending: str, device: str, hashing: std.sync.Semaphore) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..12 {
+            tasks.push_linear(fork { if path.is_empty() { device_worker(pending, device, hashing) } else { device_own_file(path, pending, device, hashing) } })
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+fn device_flow(path: str, hashing: std.sync.Semaphore) -> ()
+    needs {
+        sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks,
+        artery.login.Login, artery.login.Security, artery.login.Devices, artery.mail.Outbox
+    }
+    fails { sql.Error, artery.login.LoginError }
+{
+    let member = with_factor("dev@example.com")?
+    // The next step's code: the one that turned the factor on is spent.
+    let code = code_in(member.secret, 30)
+    let done = artery.login.Devices.second_step_remembering(half("dev@example.com"), code, "", "", "Firefox")?
+    let artery.login.Trusted { session, device } = move done
+    let kept: str = device ?? ""
+    assert kept.starts_with("ad_")
+    let listed = artery.login.Devices.list(session.token, kept)?
+    assert listed.len() == 1 && listed[0].current && listed[0].label == "Firefox"
+    for _ in 0..3 {
+        // Twelve requests with one waiting sign in: one session.
+        let pending = half("dev@example.com")
+        assert device_crowd(path, pending, kept, hashing) == 1
+    }
+    artery.login.Security.end_other_sessions(session.token)?
+    assert artery.login.Devices.list(session.token, kept)?.len() == 0
+    // Forgotten: nobody gets in with it.
+    assert device_crowd(path, half("dev@example.com"), kept, hashing) == 0
+}
+
+fn device_tables(dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let all = migrations(1, dialect)
+    for more in security_migrations(4, dialect) { all.push(more.clone()) }
+    for more in token_migrations(6, dialect) { all.push(more.clone()) }
+    for more in device_migrations(8, dialect) { all.push(more.clone()) }
+    all
+}
+
+fn device_provided(path: str, hashing: std.sync.Semaphore) -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError, artery.login.LoginError }
+{
+    provide { artery.diagnostics.Events.Silent, artery.mail.Mailer.Memory, SqlLogins, SqlSecurity, SqlDevices } {
+        device_contract()?
+        provide { artery.login.Login.Full(cheap_full(), more(), hashing) } {
+            provide { artery.login.Devices.Remember(artery.login.DeviceConfig {}) } { device_flow(path, hashing)? }
+        }
+    }
+}
+
+fn device_file(path: str) -> ()
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError, artery.login.LoginError }
+{
+    let hashing = std.sync.Semaphore.new(4)
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        // An app as the starter was: login 1, security 4, tokens 6. Devices are number 8.
+        let before = migrations(1, .Sqlite)
+        for more in security_migrations(4, .Sqlite) { before.push(more.clone()) }
+        for more in token_migrations(6, .Sqlite) { before.push(more.clone()) }
+        assert sql.migrate(before)? == 3
+        assert sql.migrate(device_tables(.Sqlite))? == 1
+        assert sql.migrate(device_tables(.Sqlite))? == 0
+    }
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { device_provided(path, hashing)? }
+}
+
+test "SQLite: remembered devices, and one waiting sign in among twelve threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-login-devices")?
+        defer { dir.close() ?? () }
+        device_file("${dir.path()}/devices.db")?
+    }
+}
+
+fn devices_on_server() -> ()
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { sql.Error, artery.login.StoreError, artery.login.LoginError, artery.orm.MigrationRefused }
+{
+    for table in ["artery_users", "artery_sessions", "artery_login_tokens", "artery_login_limits", "artery_login_totp", "artery_login_identities", "artery_api_tokens", "artery_login_devices", "schema_migrations"] {
+        sql.exec_script("DROP TABLE IF EXISTS $table")?
+    }
+    if sql.Db.dialect() is .Mysql {
+        assert artery.orm.migrate(artery.orm.with_library(device_tables(.Mysql), []))?.len() == 4
+    } else {
+        assert sql.migrate(device_tables(sql.Db.dialect()))? == 4
+    }
+    device_provided("", std.sync.Semaphore.new(4))?
+}
+
+test "PostgreSQL: remembered devices, and the same race" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PG_URL_DEVICES") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { std.tasks.PoolTasks } {
+                provide { sql.pg.Pooled(pool) } { devices_on_server()? }
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL_DEVICES") is .None
+        }
+    }
+}
+
+fn devices_on_mysql(url: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.login.StoreError, artery.login.LoginError, artery.orm.MigrationRefused } {
+    let parsed: Option<artery.mysql.Config> = try artery.mysql.Config.from_url(url)
+    let .Some(config) = parsed else { fail sql.Error.Usage }
+    config.max_size = 24
+    let pool = artery.mysql.Pool.open(config)?
+    defer pool.close()
+    provide { artery.mysql.Pooled(pool) } { devices_on_server()? }
+}
+
+test "MySQL and MariaDB: remembered devices, and the same race" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["ARTERY_MYSQL_URL_DEVICES", "ARTERY_MARIADB_URL_DEVICES"] {
+            if std.sys.Env.var(name) is .Some(url) {
+                devices_on_mysql(url)?
+            } else {
+                assert std.sys.Env.var(name) is .None
+            }
+        }
+    }
+}

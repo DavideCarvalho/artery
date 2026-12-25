@@ -78,6 +78,7 @@ curl -H 'authorization: Bearer art_...' -H 'content-type: application/json' \
   -d '{"title":"Milk"}' http://localhost:3333/notes
 ```
 
+The account gets an e-mail about each new token (`Tokens.Announced` in `server.blood`).
 A new password, a reset or a new e-mail address ends the account's tokens. More in
 [artery.login](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-login).
 
@@ -99,6 +100,8 @@ e-mail address and deleting the account. Set `GOOGLE_CLIENT_ID`/`_SECRET`, `GITH
 or `OIDC_ISSUER`/`OIDC_CLIENT_ID`/`_SECRET` for a button on the sign in page: see `.env.example`.
 The code is in `account.blood`, the pages in `account-pages/`. Without any of them the app looks as
 it did. Keep `AUTH_KEY`: whoever turned a second factor on needs it to sign in.
+The second factor is set up with a QR code, and whoever signs in with a code may tick
+"remember this device" (30 days): `DeviceConfig` in `account.blood`.
 
 E-mails are printed in the terminal, and shown as they look at `/telescope/mail` (in
 development only; the copies are in `.mail/`). `artery make:email Welcome name:str` writes one

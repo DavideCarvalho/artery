@@ -1,0 +1,145 @@
+namespace artery.login
+
+@derive(artery.Input)
+pub struct RememberCode {
+    @artery.Input(max: 64) pub code: str
+    /// The box on the page, off unless ticked.
+    pub remember: bool = false
+}
+
+@derive(artery.Input)
+pub struct DeviceId {
+    @artery.Input(max: 64) pub id: str
+}
+
+/// Whether a remembered device finished the sign in, and for how many days one would be kept
+/// (0: the box is not offered).
+@derive(Copy, Eq, std.Json)
+pub struct DeviceAnswer {
+    pub signed_in: bool
+    pub days: u64
+}
+
+@derive(Eq, std.Json)
+pub struct DeviceList {
+    pub devices: Vec<DeviceInfo>
+    pub days: u64
+}
+
+/// The routes of remembered devices, under `/auth`. Provide `AccountDevices.Live` over
+/// `Devices.Remember` and add `AccountDevices.endpoints()` to the router.
+@derive(artery.Controller)
+pub service AccountDevices {
+    /// The second half of a sign in, with the box "remember this device".
+    @artery.post(path: "/auth/second/device")
+    fn second_device(body: RememberCode, ctx: artery.http.HttpContext) -> artery.Reply<User> fails { artery.Failure }
+
+    /// Finish a sign in without a code, if this device is remembered.
+    @artery.post(path: "/auth/second/remembered")
+    fn second_remembered(ctx: artery.http.HttpContext) -> artery.Reply<DeviceAnswer> fails { artery.Failure }
+
+    /// The remembered devices.
+    @artery.get(path: "/auth/devices")
+    fn list_devices(ctx: artery.http.HttpContext) -> artery.Reply<DeviceList> fails { artery.Failure }
+
+    /// Forget one device.
+    @artery.post(path: "/auth/devices/forget")
+    fn forget_device(body: DeviceId, ctx: artery.http.HttpContext) -> Said fails { artery.Failure }
+
+    /// Forget every device.
+    @artery.post(path: "/auth/devices/forget-all")
+    fn forget_devices(ctx: artery.http.HttpContext) -> Said fails { artery.Failure }
+}
+
+/// The name of the cookie that holds a remembered device, with `__Host-` as the session's has.
+pub fn Config.device_name(c: Config) -> str { "${c.cookie_name()}_device" }
+
+/// The `Set-Cookie` of a remembered device. Signing out leaves it, which is its purpose.
+pub fn Config.device_cookie(c: Config, token: str, days: u64) -> str {
+    let secure: str = if c.secure() { "; Secure" } else { "" }
+    "${c.device_name()}=$token; Path=/; Max-Age=${days * 86_400}; HttpOnly; SameSite=Lax$secure"
+}
+
+pub fn Config.cleared_device_cookie(c: Config) -> str {
+    let secure: str = if c.secure() { "; Secure" } else { "" }
+    "${c.device_name()}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax$secure"
+}
+
+fn device_cookie_of(config: Config, ctx: artery.http.HttpContext) -> str { config.cookie_of(ctx.request, config.device_name()) ?? "" }
+
+fn waiting_of(config: Config, ctx: artery.http.HttpContext) -> str { config.cookie_of(ctx.request, config.second_name()) ?? "" }
+
+/// `AccountDevices` over `Devices.Remember`.
+pub layer AccountDevices.Live: AccountDevices needs { Login, Security, Devices } {
+    fn second_device(body: RememberCode, ctx: artery.http.HttpContext) -> artery.Reply<User> fails { artery.Failure } {
+        let config = Login.config()
+        guarded(config, ctx)?
+        let pending = waiting_of(config, ctx)
+        let old = token_of(config, ctx)
+        // Unticked, it is the plain second step: nothing is made that could be kept.
+        if !body.remember {
+            let session = try { Security.second_step(pending, body.code, old)? } catch {
+                error => fail refused(error)
+            }
+            return signed_in(config, move session).header("set-cookie", config.cleared_second_cookie())
+        }
+        let previous = device_cookie_of(config, ctx)
+        let label: str = ctx.request.header("user-agent") ?? ""
+        let done = try { Devices.second_step_remembering(pending, body.code, old, previous, label)? } catch {
+            error => fail refused(error)
+        }
+        let Trusted { session, device } = move done
+        let reply = signed_in(config, move session).header("set-cookie", config.cleared_second_cookie())
+        match device {
+            .Some(token) => reply.header("set-cookie", config.device_cookie(token, Devices.device_settings().days))
+            .None => reply
+        }
+    }
+
+    fn second_remembered(ctx: artery.http.HttpContext) -> artery.Reply<DeviceAnswer> fails { artery.Failure } {
+        let config = Login.config()
+        guarded(config, ctx)?
+        let days = Devices.device_settings().days
+        let skipped: Option<Session> = try {
+            Devices.skip_second(waiting_of(config, ctx), device_cookie_of(config, ctx), token_of(config, ctx))?
+        } catch {
+            error => fail refused(error)
+        }
+        match move skipped {
+            .Some(session) => private(DeviceAnswer { signed_in: true, days })
+                .header("set-cookie", config.session_cookie(session.token))
+                .header("set-cookie", config.cleared_second_cookie())
+            .None => private(DeviceAnswer { signed_in: false, days })
+        }
+    }
+
+    fn list_devices(ctx: artery.http.HttpContext) -> artery.Reply<DeviceList> fails { artery.Failure } {
+        let config = Login.config()
+        let found = try { Devices.list(token_of(config, ctx), device_cookie_of(config, ctx))? } catch {
+            error => fail refused(error)
+        }
+        private(DeviceList { devices: found, days: Devices.device_settings().days })
+    }
+
+    fn forget_device(body: DeviceId, ctx: artery.http.HttpContext) -> Said fails { artery.Failure } {
+        let config = Login.config()
+        guarded(config, ctx)?
+        try { Devices.forget(token_of(config, ctx), body.id)? } catch {
+            error => fail refused(error)
+        }
+        Said { message: "the device is forgotten" }
+    }
+
+    fn forget_devices(ctx: artery.http.HttpContext) -> Said fails { artery.Failure } {
+        let config = Login.config()
+        guarded(config, ctx)?
+        let found: Option<User> = try { Login.user(token_of(config, ctx))? } catch {
+            error => fail refused(error)
+        }
+        let .Some(user) = found else { fail artery.Failure.Unauthorized { message: "sign in first" } }
+        try { Devices.forget_all(user.id)? } catch {
+            error => fail refused(error)
+        }
+        Said { message: "every device is forgotten" }
+    }
+}

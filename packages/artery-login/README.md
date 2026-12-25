@@ -19,7 +19,8 @@ let _ = try { artery.login.Security.prove(token, body.password)? } catch {
 ```
 
 A second factor, sessions, e-mail change and deleting are in
-[their own section](#second-factor-sessions-e-mail-deleting); signing in with Google, GitHub or
+[their own section](#second-factor-sessions-e-mail-deleting), with
+[remember this device](#remember-this-device); signing in with Google, GitHub or
 OpenID Connect in [`artery.login.oauth`](../artery-login-oauth/README.md), whose README has a
 complete program with all of it.
 
@@ -107,6 +108,7 @@ reader's language.
 | `login.email_confirm` | the same, to the new one | confirms it |
 | `login.email_taken`, `login.email_changed` | the new address is taken; the address changed | |
 | `login.deleted` | an account is deleted | |
+| `login.token_made` | an API token is made, with `Tokens.Announced` | your page of tokens |
 
 ```blood
 fn worded(message: artery.mail.Message) -> artery.mail.Message {
@@ -334,7 +336,8 @@ curl -H 'cookie: artery_session=as_...' localhost:3000/
 `password_changed`, `mail_failed`, `purge_failed`, and with `Login.Full`: `second_enabled`,
 `second_disabled`, `second_failed`, `recovery_used`, `email_change_asked`, `email_changed`,
 `session_ended`, `deleted`, `linked`, `unlinked`, `provider_refused`, and for tokens
-`token_created`, `token_revoked`, `tokens_revoked`, `token_note_failed`. At most a `user_id`: no e-mail, password or
+`token_created`, `token_revoked`, `tokens_revoked`, `token_note_failed`, and for remembered devices
+`device_remembered`, `device_used`, `device_forgotten`, `devices_forgotten`, `device_not_kept`. At most a `user_id`: no e-mail, password or
 token.
 
 ## API tokens
@@ -404,6 +407,26 @@ the password, or for an account without one a sign in of the last `fresh_sec`. S
 * `used_ms` is written at most once a minute. Expired rows go when tokens are made, now and then,
   or with `Tokens.sweep()`. Rows of a deleted account stay until then and let nobody in.
 
+### An e-mail for each new token
+
+```blood
+provide { artery.login.Login.Full(config, security, hashing), artery.login.Tokens.With(token_config) } {
+    provide { artery.login.Tokens.Announced(artery.login.TokenNotice {}) } { .. }
+}
+```
+
+Provide what uses `Tokens`, such as `AccessTokens.Live`, inside it. It needs the `LoginStore`
+and the `Mailer` beside it. The account gets `login.token_made`: the token's name, its
+abilities, when it was made (UTC), and a link to `TokenNotice.path` (`/account`) to revoke it.
+Never the token, and no part of it.
+
+* `TokenNotice { send: false }` sends nothing.
+* At most `Config.mails` of these go to one address in `mail_window_sec` (3 in 15 minutes);
+  further tokens are made without one. They are counted apart, so they cannot use up the
+  e-mail of a forgotten password.
+* A mailer or a store that fails here does not undo the token: `login:mail_failed`.
+* `Tokens.create` in your own code sends it too.
+
 GraphQL and MCP servers of an app use the same check: ask before you handle the request, and
 answer the failure with `artery.failed`, which carries the header.
 
@@ -466,10 +489,70 @@ What it defends:
 
 Times are the server's clock, with one step (30 s) of tolerance for the phone.
 
+### The QR code
+
+`POST /auth/second/setup` also answers `secret_qr`: the `otpauth:` link as a QR code, in SVG
+text, dark on light with its clear border also on a dark page. It is drawn here; the secret goes
+to no other service, and it is in no event. Its name has `secret` in it so that Telescope's
+redaction hides it. Show it as an image:
+
+```js
+img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(said.secret_qr)}`;
+```
+
+A page with a `Content-Security-Policy` must allow `data:` in `img-src`. For your own use,
+`artery.login.qr_svg(text)` draws any text up to 2331 bytes (byte mode, level M).
+
+## Remember this device
+
+After a code, a person may tick a box, and for 30 days that browser needs the password alone.
+It takes the place of the code only, never of the password, a link or a provider.
+
+```blood
+provide { artery.login.sql.SqlLogins, artery.login.sql.SqlSecurity, artery.login.sql.SqlDevices, your_mailer } {
+    provide { artery.login.Login.Full(config, security, hashing) } {
+        provide { artery.login.Devices.Remember(artery.login.DeviceConfig {}) } {
+            provide { artery.login.Accounts.Live, artery.login.AccountSecurity.Live, artery.login.AccountDevices.Live } { .. }
+        }
+    }
+}
+```
+
+Add `AccountDevices.endpoints()` to your routes, `AccountDevices.handle(ctx)` to your dispatch,
+and the table: `artery.login.sql.device_migrations(first, dialect)`, numbered with the next
+number your app has not used (`DeviceStore.Memory` for tests). `Devices.Remember` also provides
+`Login` and `Security`: **provide what uses them inside it**, or ending the other sessions there
+forgets no device.
+
+| Route | Body | Good answer |
+| --- | --- | --- |
+| `POST /auth/second/device` | `code`, `remember` (false if left out) | as `/auth/second`; with `remember`, the device cookie |
+| `POST /auth/second/remembered` | `{}` | `signed_in`, and `days` (0: offer no box) |
+| `GET /auth/devices` | | `devices`, `days` |
+| `POST /auth/devices/forget` | `id` | that one is forgotten |
+| `POST /auth/devices/forget-all` | `{}` | all are |
+
+A sign in still answers 202. Your page of the code first posts to `/auth/second/remembered`: with
+`signed_in` the person is in; otherwise ask for the code, and show the box (off) when `days` is
+not 0. The starter does this in `account-pages/remember.js`.
+
+* The cookie, `__Host-artery_session_device`, is `HttpOnly; Secure; SameSite=Lax` and holds 256
+  random bits; only their SHA-256 is kept. Signing out leaves it. A browser holds one, so of two
+  accounts used in it, the one remembered last.
+* All of an account's devices stop on a new password (changed or reset), a new e-mail address,
+  the second factor turned off or on again, "end other sessions", `sign_out_everywhere` and
+  deleting the account. Ending one session does not.
+* A password, e-mail address or second factor changed, or an account deleted, by code that does
+  not have this layer stops them too: each row is bound to the account's version and to the
+  factor's secret. Its row, with the browser's name, stays until it expires and some device is
+  remembered after that. **Ending other sessions without the layer forgets nothing.**
+* `DeviceConfig`: `days` (30; 0 turns it off, also for devices remembered before; a lower number
+  applies to them too), `limit` (20 for an account; the one used longest ago makes room).
+* Somebody with a copy of the cookie still needs the password.
+
 ## Not there
 
-"Remember this device", passkeys, a QR picture (the page shows the secret and the `otpauth:`
-link), names for sessions, a list of common passwords, other languages for the e-mails.
+Passkeys, names for sessions, a list of common passwords, other languages for the e-mails.
 
 ## Upgrading to 0.13
 

@@ -1,0 +1,414 @@
+namespace artery.login
+
+// Remembered devices. Each test says which rule it is for, and fails without it.
+
+const DAY_SEC: u64 = 86_400
+
+fn half(email: str) -> str needs { Login } { pending_of(enter_password(email, PASSWORD)) }
+
+/// The next code of the authenticator: a step of its own, since a code is taken once.
+fn next_code(secret: Vec<u8>, at: std.sync.Atomic<u64>) -> str needs { std.sys.Clock } {
+    pass(at, 30)
+    totp_code(secret.view_of(), now_ms())
+}
+
+/// Sign in with a code and the box ticked; the device token.
+fn remembered(email: str, secret: Vec<u8>, at: std.sync.Atomic<u64>, previous: str) -> str
+    needs { Login, Devices, std.sys.Clock } fails { LoginError }
+{
+    let done = Devices.second_step_remembering(half(email), next_code(secret.clone(), at), "", previous, "Firefox")?
+    let Trusted { session, device } = move done
+    assert signed_in_as(session.token)
+    match device {
+        .Some(token) => token.clone()
+        .None => ""
+    }
+}
+
+fn skips(email: str, device: str) -> bool needs { Login, Devices } fails { LoginError } {
+    Devices.skip_second(half(email), device, "")?.is_some()
+}
+
+/// An account with its second factor on: the session and the secret.
+struct Guarded {
+    token: str
+    secret: Vec<u8>
+}
+
+fn guarded_member(email: str) -> Guarded needs { Login, Security, artery.mail.Outbox, std.sys.Clock } fails { LoginError } {
+    let session = joined(email)
+    let factor = turn_on(session.token)?
+    Guarded { token: session.token.clone(), secret: factor.secret.clone() }
+}
+
+fn basics(at: std.sync.Atomic<u64>)
+    needs { Login, Security, Devices, LoginStore, DeviceStore, std.sys.Clock, artery.mail.Outbox } fails { LoginError }
+{
+    let ana = guarded_member("ana@example.com")?
+    let bob = guarded_member("bob@example.com")?
+    let device = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    assert device.starts_with("ad_") && device.len() > 40
+    // Only the hash is kept.
+    let kept: Result<Vec<DeviceRow>, StoreError> = try DeviceStore.of_user(1)
+    let rows: Vec<DeviceRow> = match move kept {
+        .Ok(found) => found
+        .Err(_) => []
+    }
+    assert rows.len() == 1 && rows[0].hash == artery.authkit.hash_opaque_token(device)
+    assert rows[0].label == "Firefox" && rows[0].factor.len() == 64 && !rows[0].hash.contains(device)
+
+    // In place of the code, and only once for each sign in.
+    let pending = half("ana@example.com")
+    let done = Devices.skip_second(pending, device, "")?
+    assert done is .Some(session) && signed_in_as(session.token)
+    assert outcome_of(try Devices.skip_second(pending, device, "")) == "bad link"
+    // Never in place of the password: a session, a link or a made up string is no sign in that waits.
+    assert outcome_of(try Devices.skip_second(ana.token, device, "")) == "bad link"
+    assert outcome_of(try Devices.skip_second("al_nothing", device, "")) == "bad link"
+    Login.forgot("ana@example.com", "")?
+    assert outcome_of(try Devices.skip_second(mailed_token(), device, "")) == "bad link"
+    assert enter_password("ana@example.com", "not the password") == "wrong"
+
+    // Another token, or none, takes nothing and leaves the sign in waiting.
+    let waiting = half("ana@example.com")
+    for wrong in ["", "ad_nothing", "${device}x", ana.token.clone()] {
+        assert Devices.skip_second(waiting, wrong, "")? is .None
+    }
+    assert Devices.skip_second(waiting, device, "")? is .Some(_)
+    // Bound to its account.
+    assert !skips("bob@example.com", device)?
+
+    // The list: who asks is marked, and another account's devices are not in it.
+    let other = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    let mine = Devices.list(ana.token, device)?
+    assert mine.len() == 2 && count_current(mine) == 1
+    assert !std.json.encode(mine).contains(device[3..30])
+    assert Devices.list(bob.token, device)?.len() == 0
+    assert outcome_of(try Devices.list("", device)) == "signed out"
+    // Another account's id is not found by it.
+    let first_id: str = mine[1].id.clone()
+    Devices.forget(bob.token, first_id)?
+    assert skips("ana@example.com", device)?
+    Devices.forget(ana.token, first_id)?
+    assert !skips("ana@example.com", device)? && skips("ana@example.com", other)?
+
+    // Remembering the same browser again replaces its token.
+    let renewed = remembered("ana@example.com", ana.secret.clone(), at, other)?
+    assert !skips("ana@example.com", other)? && skips("ana@example.com", renewed)?
+    assert Devices.list(ana.token, "")?.len() == 1
+
+    Devices.forget_all(1)?
+    assert !skips("ana@example.com", renewed)?
+}
+
+fn count_current(all: Vec<DeviceInfo>) -> u64 {
+    let n: u64 = 0
+    for one in all { if one.current { n += 1 } }
+    n
+}
+
+/// 30 days, from when it was made and not from when it was last used, and at most `limit` of them.
+fn ageing(at: std.sync.Atomic<u64>)
+    needs { Login, Security, Devices, std.sys.Clock, artery.mail.Outbox } fails { LoginError }
+{
+    let ana = guarded_member("ana@example.com")?
+    let device = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    pass(at, 29 * DAY_SEC)
+    assert skips("ana@example.com", device)?
+    pass(at, DAY_SEC)
+    assert !skips("ana@example.com", device)?
+
+    // The limit is 2: the one used longest ago goes.
+    let one = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    let two = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    pass(at, 60)
+    assert skips("ana@example.com", one)?
+    let three = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    assert skips("ana@example.com", one)? && !skips("ana@example.com", two)? && skips("ana@example.com", three)?
+}
+
+/// What ends every device, through the layer that forgets.
+fn ended_by(at: std.sync.Atomic<u64>)
+    needs { Login, Security, Devices, DeviceStore, std.sys.Clock, artery.mail.Outbox } fails { LoginError }
+{
+    let ana = guarded_member("ana@example.com")?
+    let session: str = ana.token.clone()
+
+    let device = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    Security.end_other_sessions(session)?
+    assert !skips("ana@example.com", device)? && rows_of(1) == 0
+
+    let device = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    Login.sign_out_everywhere(1)?
+    assert !skips("ana@example.com", device)? && rows_of(1) == 0
+
+    // Signing out of one session leaves it.
+    let device = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    Login.sign_out("nothing")?
+    assert skips("ana@example.com", device)?
+
+    let fresh = signed_again("ana@example.com", ana.secret.clone(), at)?
+    let changed = Login.change_password(fresh, PASSWORD, "another password", "")?
+    assert rows_of(1) == 0
+    let back = Login.change_password(changed.token, "another password", PASSWORD, "")?
+
+    let device = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    Login.forgot("ana@example.com", "")?
+    let got = try Login.reset(mailed_token(), PASSWORD, "")
+    assert outcome_of(move got) == "second"
+    assert rows_of(1) == 0 && !skips("ana@example.com", device)?
+
+    let now_in = signed_again("ana@example.com", ana.secret.clone(), at)?
+    let device = remembered("ana@example.com", ana.secret.clone(), at, "")?
+    Security.change_email(now_in, PASSWORD, "new@example.com", "")?
+    // Only asked for: nothing has changed yet.
+    assert skips("ana@example.com", device)?
+    let moved = Security.confirm_email(now_in, mailed_token())?
+    assert rows_of(1) == 0 && !skips("new@example.com", device)?
+
+    let device = remembered("new@example.com", ana.secret.clone(), at, "")?
+    Security.disable_second(moved.token, PASSWORD, next_code(ana.secret.clone(), at))?
+    assert rows_of(1) == 0
+    let factor = turn_on(moved.token)?
+    assert !skips("new@example.com", device)?
+
+    let device = remembered("new@example.com", factor.secret.clone(), at, "")?
+    assert skips("new@example.com", device)?
+    Security.remove_second(1)?
+    assert rows_of(1) == 0
+
+    let _ = turn_on(moved.token)?
+    let _ = back
+    Security.delete_account(moved.token, PASSWORD)?
+    assert rows_of(1) == 0
+}
+
+fn rows_of(user_id: u64) -> u64 needs { DeviceStore } {
+    let found: Result<Vec<DeviceRow>, StoreError> = try DeviceStore.of_user(user_id)
+    match move found {
+        .Ok(rows) => rows.len()
+        .Err(_) => 999
+    }
+}
+
+fn signed_again(email: str, secret: Vec<u8>, at: std.sync.Atomic<u64>) -> str
+    needs { Login, Security, std.sys.Clock } fails { LoginError }
+{
+    let done = Security.second_step(half(email), next_code(secret.clone(), at), "")?
+    done.token.clone()
+}
+
+// The same changes made without the layer that forgets: the rows stay, and are dead.
+
+fn plain_password(token: str) -> () needs { Login } fails { LoginError } {
+    let _ = Login.change_password(token, PASSWORD, "another password", "")?
+    let done = try Login.sign_in("ana@example.com", "another password", "", "")
+    assert outcome_of(move done) == "second"
+}
+
+fn plain_factor(secret: Vec<u8>, at: std.sync.Atomic<u64>) -> Vec<u8>
+    needs { Login, Security, std.sys.Clock } fails { LoginError }
+{
+    let got = try Login.sign_in("ana@example.com", "another password", "", "")
+    let pending: str = match move got {
+        .Err(.SecondStep { token, .. }) => token.clone()
+        _ => ""
+    }
+    let session = Security.second_step(pending, next_code(secret.clone(), at), "")?
+    Security.disable_second(session.token, "another password", next_code(secret.clone(), at))?
+    let setup = Security.setup_second(session.token, "another password")?
+    let fresh = unbase32(setup.secret)
+    let _ = Security.enable_second(session.token, next_code(fresh.clone(), at))?
+    fresh
+}
+
+fn skips_with(email: str, password: str, device: str) -> bool needs { Login, Devices } fails { LoginError } {
+    let pending = pending_of(enter_password(email, password))
+    Devices.skip_second(pending, device, "")?.is_some()
+}
+
+fn under_plain(at: std.sync.Atomic<u64>, config: DeviceConfig)
+    needs { LoginStore, SecurityStore, DeviceStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events, artery.mail.Outbox }
+    fails { LoginError }
+{
+    provide { Login.Full(cheap(), with_key(), std.sync.Semaphore.new(2)) } {
+        let ana = guarded_member("ana@example.com")?
+        let device: str = provide { Devices.Remember(config) } { remembered("ana@example.com", ana.secret.clone(), at, "")? }
+        // A new password, by a layer that knows nothing of devices.
+        plain_password(ana.token)?
+        assert rows_of(1) == 1
+        provide { Devices.Remember(config) } { assert !skips_with("ana@example.com", "another password", device)? }
+        // And a second factor turned off and on again.
+        let second: str = provide { Devices.Remember(config) } {
+            let done = Devices.second_step_remembering(
+                pending_of(enter_password("ana@example.com", "another password")), next_code(ana.secret.clone(), at), "", "", "x")?
+            done.device ?? ""
+        }
+        let _ = plain_factor(ana.secret.clone(), at)?
+        provide { Devices.Remember(config) } { assert !skips_with("ana@example.com", "another password", second)? }
+    }
+}
+
+/// A shorter setting reaches the devices remembered before, and 0 turns it all off.
+fn settings_change(at: std.sync.Atomic<u64>)
+    needs { LoginStore, SecurityStore, DeviceStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events, artery.mail.Outbox }
+    fails { LoginError }
+{
+    provide { Login.Full(cheap(), with_key(), std.sync.Semaphore.new(2)) } {
+        let ana = guarded_member("ana@example.com")?
+        let device: str = provide { Devices.Remember(DeviceConfig {}) } { remembered("ana@example.com", ana.secret.clone(), at, "")? }
+        pass(at, 2 * DAY_SEC)
+        provide { Devices.Remember(DeviceConfig { days: 1 }) } {
+            assert !skips("ana@example.com", device)? && Devices.list(ana.token, device)?.len() == 0
+        }
+        provide { Devices.Remember(DeviceConfig { days: 0 }) } {
+            assert !skips("ana@example.com", device)? && Devices.list(ana.token, device)?.len() == 0
+            assert remembered("ana@example.com", ana.secret.clone(), at, "")? == ""
+        }
+        provide { Devices.Remember(DeviceConfig {}) } { assert skips("ana@example.com", device)? }
+    }
+}
+
+fn device_routes() -> artery.http.Router {
+    let made: Option<artery.http.Router> = try artery.router([Accounts.endpoints(), AccountSecurity.endpoints(), AccountDevices.endpoints()])
+    assert made.is_some()
+    made ?? artery.http.Router.new()
+}
+
+fn knock(request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { Accounts, AccountSecurity, AccountDevices, artery.diagnostics.Events }
+{
+    device_routes().dispatch_with(request) { ctx =>
+        Accounts.handle(ctx) ?? AccountSecurity.handle(ctx) ?? AccountDevices.handle(ctx) ?? artery.not_found()
+    }.response.clone()
+}
+
+/// `name=value` of the cookie of that name, or `""`, and its attributes.
+fn set_named(response: artery.http.HttpResponse, name: str) -> str {
+    for one in response.get_headers().get_all("set-cookie") {
+        if one.starts_with("$name=") { return one.clone() }
+    }
+    ""
+}
+
+fn pair(cookie: str) -> str { cookie.split(";")[0].clone() }
+
+fn devices_over_http(at: std.sync.Atomic<u64>)
+    needs { Login, Security, Devices, std.sys.Clock, artery.mail.Outbox, artery.diagnostics.Events } fails { LoginError }
+{
+    let ana = guarded_member("ana@example.com")?
+    provide { Accounts.Live, AccountSecurity.Live, AccountDevices.Live } {
+        let signin = credentials("ana@example.com", PASSWORD)
+        let second = "__Host-artery_session_second"
+        let device = "__Host-artery_session_device"
+        // Off unless ticked: no cookie, and nothing kept.
+        let waiting = pair(set_named(knock(post("/auth/login", signin)), second))
+        let code = next_code(ana.secret.clone(), at)
+        let plain = knock(with_cookie(post("/auth/second/device", "{\"code\":\"$code\"}"), waiting))
+        assert plain.get_status() == 200 && set_named(plain, device).is_empty()
+        assert Devices.list(ana.token, "")?.is_empty()
+
+        let waiting = pair(set_named(knock(post("/auth/login", signin)), second))
+        let code = next_code(ana.secret.clone(), at)
+        let ticked = knock(with_cookie(post("/auth/second/device", "{\"code\":\"$code\",\"remember\":true}"), waiting)
+            .with_header("user-agent", "Firefox\u{202E} on \u{1}Linux"))
+        assert ticked.get_status() == 200
+        let cookie = set_named(ticked, device)
+        assert cookie.contains("; HttpOnly") && cookie.contains("; Secure") && cookie.contains("; Path=/") && cookie.contains("; SameSite=Lax")
+        assert cookie.contains("; Max-Age=2592000")
+        assert set_named(ticked, "__Host-artery_session").contains("as_")
+        assert Devices.list(ana.token, "")?[0].label == "Firefox on Linux"
+
+        // The next sign in: 202 still, then the device in place of the code.
+        let asked = knock(post("/auth/login", signin))
+        assert asked.get_status() == 202
+        let waiting = pair(set_named(asked, second))
+        let none = knock(with_cookie(post("/auth/second/remembered", "{}"), waiting))
+        assert none.body_text() == "{\"signed_in\":false,\"days\":30}" && set_named(none, "__Host-artery_session").is_empty()
+        let both = "$waiting; ${pair(cookie)}"
+        // Another site cannot ask for it.
+        assert knock(with_cookie(post("/auth/second/remembered", "{}"), both).with_header("sec-fetch-site", "cross-site")).get_status() == 403
+        assert knock(with_cookie(post("/auth/second/device", "{\"code\":\"1\",\"remember\":true}"), both).with_header("origin", "https://evil.example")).get_status() == 403
+        let through = knock(with_cookie(post("/auth/second/remembered", "{}"), both))
+        assert through.body_text() == "{\"signed_in\":true,\"days\":30}"
+        let session = pair(set_named(through, "__Host-artery_session"))
+        assert set_named(through, second).contains("Max-Age=0")
+        assert knock(with_cookie(get("/auth/me"), session)).get_status() == 200
+
+        // Listed, without the token, and forgotten.
+        let listed = knock(with_cookie(get("/auth/devices"), "$session; ${pair(cookie)}"))
+        assert listed.get_status() == 200 && listed.body_text().contains("\"current\":true")
+        assert !listed.body_text().contains(pair(cookie)[device.len() + 4..device.len() + 30])
+        assert knock(get("/auth/devices")).get_status() == 401
+        assert knock(post("/auth/devices/forget-all", "{}")).get_status() == 401
+        let forgot = knock(with_cookie(post("/auth/devices/forget-all", "{}"), session))
+        assert forgot.get_status() == 200
+        assert knock(with_cookie(get("/auth/devices"), session)).body_text() == "{\"devices\":[],\"days\":30}"
+    }
+}
+
+fn under_devices(which: str, logins: MemoryLogins, at: std.sync.Atomic<u64>)
+    needs { std.sys.Random, std.sys.Clock } fails { LoginError }
+{
+    provide { LoginStore.Memory(logins), SecurityStore.Memory(logins), DeviceStore.Memory(logins), artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent } {
+        if which == "plain" { under_plain(at, DeviceConfig {})? }
+        if which == "settings" { settings_change(at)? }
+        if which == "basics" || which == "ageing" || which == "ended" || which == "http" {
+            provide { Login.Full(cheap(), with_key(), std.sync.Semaphore.new(2)) } {
+                provide { Devices.Remember(DeviceConfig { limit: if which == "ageing" { 2 } else { 20 } }) } {
+                    if which == "basics" { basics(at)? }
+                    if which == "ageing" { ageing(at)? }
+                    if which == "ended" { ended_by(at)? }
+                    if which == "http" { devices_over_http(at)? }
+                }
+            }
+        }
+    }
+}
+
+fn run_devices(which: str) needs { std.sys.Random } {
+    let at = std.sync.Atomic.new(START_MS)
+    let logins = MemoryLogins.new()
+    timed_devices(which, logins, at)
+    logins.close()
+}
+
+fn timed_devices(which: str, logins: MemoryLogins, at: std.sync.Atomic<u64>) needs { std.sys.Random } {
+    provide { Timed(at) } {
+        let ended: Result<(), LoginError> = try under_devices(which, logins, at)
+        assert outcome_of(move ended) == "ok"
+    }
+}
+
+test "a remembered device stands for the code, never the password, for its own account" { provide { std.sys.Random.Live } { run_devices("basics") } }
+test "a remembered device lasts 30 days, and an account has no more than the limit" { provide { std.sys.Random.Live } { run_devices("ageing") } }
+test "password, e-mail, second factor, other sessions and deletion forget every device" { provide { std.sys.Random.Live } { run_devices("ended") } }
+test "a device is dead after a new password or factor made without the layer that forgets" { provide { std.sys.Random.Live } { run_devices("plain") } }
+test "a shorter setting reaches devices already remembered, and 0 turns it off" { provide { std.sys.Random.Live } { run_devices("settings") } }
+test "the box over HTTP: off unless ticked, an HttpOnly cookie, listed and forgotten" { provide { std.sys.Random.Live } { run_devices("http") } }
+
+/// Each condition alone: in the flows some are also caught by another.
+test "a row is believed only for its account, version, factor and time" {
+    let user = UserRow { id: 7, email: "ana@example.com", password_hash: "h", version: 3, confirmed: true }
+    let now: u64 = START_MS
+    let row = DeviceRow {
+        hash: "h", user_id: 7, version: 3, factor: "f", label: "", created_ms: now, used_ms: now
+        expires_ms: now + 30 * DAY_SEC * 1000
+    }
+    let config = DeviceConfig {}
+    assert trusted(config, user, "f", row, now)
+    let another = row.copy_row()
+    another.user_id = 8
+    assert !trusted(config, user, "f", another, now)
+    let older = row.copy_row()
+    older.version = 2
+    assert !trusted(config, user, "f", older, now)
+    assert !trusted(config, user, "g", row, now)
+    let short = row.copy_row()
+    short.expires_ms = now
+    assert !trusted(config, user, "f", short, now)
+    assert !trusted(DeviceConfig { days: 1 }, user, "f", row, now + DAY_SEC * 1000)
+    // Made in the future: the clock went back.
+    assert !trusted(config, user, "f", row, now - SKEW_MS - 1)
+    assert trusted(config, user, "f", row, now - SKEW_MS)
+}

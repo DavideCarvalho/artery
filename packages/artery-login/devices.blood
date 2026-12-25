@@ -1,0 +1,435 @@
+namespace artery.login
+
+// "Remember this device": after a code of the second factor, a browser may keep a token that
+// takes the place of the code the next time. It never takes the place of the password: it is only
+// looked at for a sign in that the password, a link or a provider has already let through.
+//
+// A remembered device is good only while the account is as it was: the row holds the account's
+// version, which goes up with a new password or e-mail address, and the fingerprint of the second
+// factor's secret, which is another one once the factor is turned off and on. So those end it in
+// every code path, also in one that knows nothing of devices.
+
+/// How `Devices.Remember` behaves.
+@derive(Copy)
+pub struct DeviceConfig {
+    /// How long a device is remembered. 0 turns it off: none is made, and none is believed.
+    pub days: u64 = 30
+    /// The most devices of one account. The one used longest ago makes room for another.
+    pub limit: u64 = 20
+}
+
+/// A remembered device as a store keeps it. The token is not kept, only its SHA-256.
+@derive(Eq)
+pub struct DeviceRow {
+    pub hash: str
+    pub user_id: u64
+    /// The account's version when it was remembered.
+    pub version: u64
+    /// The SHA-256 of the second factor's encrypted secret.
+    pub factor: str
+    /// What the browser called itself.
+    pub label: str
+    pub created_ms: u64
+    pub used_ms: u64
+    pub expires_ms: u64
+}
+
+/// Where remembered devices are kept, beside `LoginStore` and in the same database.
+pub service DeviceStore {
+    fn add(row: DeviceRow) -> () fails { StoreError }
+    fn get(hash: str) -> Option<DeviceRow> fails { StoreError }
+    fn of_user(user_id: u64) -> Vec<DeviceRow> fails { StoreError }
+    fn touch(hash: str, used_ms: u64) -> () fails { StoreError }
+    fn delete(user_id: u64, hash: str) -> () fails { StoreError }
+    fn delete_all(user_id: u64) -> () fails { StoreError }
+    /// Drop what expired before `now_ms`.
+    fn sweep(now_ms: u64) -> () fails { StoreError }
+}
+
+/// A device as it is listed: everything but the secret.
+@derive(Eq, Show, std.Json)
+pub struct DeviceInfo {
+    pub id: str
+    pub label: str
+    pub created_ms: u64
+    pub used_ms: u64
+    pub expires_ms: u64
+    /// The one that asked.
+    pub current: bool
+}
+
+/// A sign in that had a code. `device` is the token for the browser's cookie, or `None` when the
+/// device was not remembered.
+pub struct Trusted {
+    pub session: Session
+    pub device: Option<str>
+}
+
+/// Remembered devices. `Devices.Remember` also provides `Login` and `Security`, so that what ends
+/// every session also forgets every device.
+pub service Devices {
+    fn device_settings() -> DeviceConfig
+    /// `Security.second_step`, then remember this browser. `previous` is the device token the
+    /// browser came with, `""` without one, and `label` what it calls itself.
+    fn second_step_remembering(pending: str, code: str, old: str, previous: str, label: str) -> Trusted fails { LoginError }
+    /// Finish a sign in that failed `SecondStep` with a remembered device in place of the code.
+    /// `None`, and nothing used up, when `device` is not one of that account.
+    fn skip_second(pending: str, device: str, old: str) -> Option<Session> fails { LoginError }
+    /// The devices of who is signed in, newest first. `device` is the asker's token, or `""`.
+    fn list(token: str, device: str) -> Vec<DeviceInfo> fails { LoginError }
+    fn forget(token: str, id: str) -> () fails { LoginError }
+    /// For an operator or your own code: forget every device of an account.
+    fn forget_all(user_id: u64) -> () fails { LoginError }
+}
+
+const DAY_MS: u64 = 86_400_000
+const MAX_LABEL_CHARS: u64 = 200
+
+/// The fingerprint of the account's second factor, or `None` without a confirmed one.
+fn factor_of(user_id: u64) -> Option<str> needs { SecurityStore } fails { StoreError } {
+    match SecurityStore.totp(user_id)? {
+        .Some(row) if row.confirmed => .Some(artery.authkit.hash_opaque_token(row.secret))
+        _ => .None
+    }
+}
+
+/// Whether a row still stands for the account as it is now.
+fn trusted(config: DeviceConfig, user: UserRow, factor: str, row: DeviceRow, now: u64) -> bool {
+    row.user_id == user.id && row.version == user.version && row.factor == factor
+        // The setting as it is now, too: lowering it reaches the devices remembered before.
+        && now < row.expires_ms && now < row.created_ms + config.days * DAY_MS
+        && row.created_ms <= now + SKEW_MS
+}
+
+fn well_formed_device(token: str) -> bool { !token.is_empty() && token.len() <= 128 && token.starts_with("ad_") }
+
+/// A browser's name as it is shown: without what shows as nothing or turns the text round.
+fn device_label(raw: str) -> str {
+    let out = std.text.with_capacity(0)
+    let count: u64 = 0
+    for c: u32 in raw.chars() {
+        if count >= MAX_LABEL_CHARS { break }
+        if c < 32 || (c >= 127 && c <= 160) || (c >= 8203 && c <= 8207) || (c >= 8232 && c <= 8238) || (c >= 8288 && c <= 8297) || c == 65279 || (c >= 55296 && c <= 57343) { continue }
+        std.text.push_char(mut out, std.text.Char(c))
+        count += 1
+    }
+    out
+}
+
+/// Keep the new device, make room for it, and drop what expired.
+fn keep_device(config: DeviceConfig, user: UserRow, factor: str, previous: str, label: str, now: u64) -> str
+    needs { DeviceStore, std.sys.Random, artery.diagnostics.Events } fails { LoginError, StoreError }
+{
+    DeviceStore.sweep(now)?
+    // This browser's token is replaced, not added to.
+    if well_formed_device(previous) { DeviceStore.delete(user.id, artery.authkit.hash_opaque_token(previous))? }
+    let live: Vec<DeviceRow> = []
+    for row in DeviceStore.of_user(user.id)? {
+        if trusted(config, user, factor, row, now) {
+            live.push(row.copy_row())
+        } else {
+            DeviceStore.delete(user.id, row.hash)?
+        }
+    }
+    live.sort_by { a, b => a.used_ms.cmp(b.used_ms) }
+    let over: u64 = if live.len() >= config.limit && config.limit > 0 { live.len() - config.limit + 1 } else { 0 }
+    for i in 0..over { DeviceStore.delete(user.id, live[i].hash)? }
+    let token = new_token("ad_")?
+    DeviceStore.add(DeviceRow {
+        hash: artery.authkit.hash_opaque_token(token), user_id: user.id, version: user.version, factor: factor.clone()
+        label: device_label(label), created_ms: now, used_ms: now, expires_ms: now + config.days * DAY_MS
+    })?
+    artery.diagnostics.emit("login", "device_remembered", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    token
+}
+
+fn DeviceRow.copy_row(r: DeviceRow) -> DeviceRow {
+    DeviceRow {
+        hash: r.hash.clone(), user_id: r.user_id, version: r.version, factor: r.factor.clone(), label: r.label.clone()
+        created_ms: r.created_ms, used_ms: r.used_ms, expires_ms: r.expires_ms
+    }
+}
+
+/// Forget every device after the account changed. The rows are dead by then (the version or the
+/// factor moved), so a store that cannot drop them now changes nothing.
+fn tidy_devices(user_id: u64) -> () needs { DeviceStore } {
+    let _ = (try DeviceStore.delete_all(user_id)).is_ok()
+}
+
+fn do_skip(config: Config, devices: DeviceConfig, pending: str, device: str, old: str) -> Option<Session>
+    needs { LoginStore, SecurityStore, DeviceStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { LoginError, StoreError }
+{
+    if devices.days == 0 || !well_formed_device(device) { return .None }
+    let now = now_ms()
+    // The sign in that waits for a code: the password, or what stood for it, is behind it.
+    let user = link_user(pending, "second", now)?
+    let .Some(factor) = factor_of(user.id)? else { return .None }
+    let hash = artery.authkit.hash_opaque_token(device)
+    let .Some(row) = DeviceStore.get(hash)? else { return .None }
+    if !trusted(devices, user, factor, row, now) { return .None }
+    use_link(pending)?
+    if !old.is_empty() && old.len() <= 128 { LoginStore.delete_session(artery.authkit.hash_opaque_token(old))? }
+    let session = start_session(config, user, user.version, now)?
+    let _ = (try DeviceStore.touch(hash, now)).is_ok()
+    artery.diagnostics.emit("login", "device_used", .Some(now)) { => [artery.diagnostics.uint("user_id", user.id)] }
+    .Some(session)
+}
+
+fn do_list_devices(config: Config, devices: DeviceConfig, token: str, device: str) -> Vec<DeviceInfo>
+    needs { LoginStore, SecurityStore, DeviceStore, std.sys.Clock } fails { LoginError, StoreError }
+{
+    let user = signed(config, token)?
+    let out: Vec<DeviceInfo> = []
+    if devices.days == 0 { return out }
+    let .Some(factor) = factor_of(user.id)? else { return out }
+    let now = now_ms()
+    let mine: str = if well_formed_device(device) { artery.authkit.hash_opaque_token(device) } else { "" }
+    for row in DeviceStore.of_user(user.id)? {
+        if !trusted(devices, user, factor, row, now) { continue }
+        out.push(DeviceInfo {
+            id: session_id(row.hash), label: row.label.clone(), created_ms: row.created_ms, used_ms: row.used_ms
+            expires_ms: std.num.min<u64>(row.expires_ms, row.created_ms + devices.days * DAY_MS), current: row.hash == mine
+        })
+    }
+    out.sort_by { a, b => b.created_ms.cmp(a.created_ms) }
+    out
+}
+
+fn do_forget(config: Config, token: str, id: str) -> ()
+    needs { LoginStore, DeviceStore, std.sys.Clock, artery.diagnostics.Events } fails { LoginError, StoreError }
+{
+    let user = signed(config, token)?
+    if id.len() != 32 { return }
+    // Only among this account's: an id of another's is not found.
+    for row in DeviceStore.of_user(user.id)? {
+        if session_id(row.hash) == id {
+            DeviceStore.delete(user.id, row.hash)?
+            artery.diagnostics.emit("login", "device_forgotten", .Some(now_ms())) { => [artery.diagnostics.uint("user_id", user.id)] }
+        }
+    }
+}
+
+/// Who a session token belongs to, or `NotSignedIn`.
+fn signed_user(token: str) -> User needs { Login } fails { LoginError } {
+    let found: Option<User> = Login.user(token)?
+    found ?? fail LoginError.NotSignedIn
+}
+
+/// `Devices`, and `Login` and `Security` as the layer outside it (`Login.Full`) gives them, with
+/// what forgets devices added. Provide it inside that layer, and provide what uses `Login` or
+/// `Security` inside this one.
+pub layer Devices.Remember(devices: DeviceConfig): Login, Security, Devices
+    needs { Login, Security, LoginStore, SecurityStore, DeviceStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+{
+    fn config() -> Config { Login.config() }
+    fn user(token: str) -> Option<User> fails { LoginError } { Login.user(token)? }
+    fn sign_up(email: str, password: str, address: str) -> () fails { LoginError } { Login.sign_up(email, password, address)? }
+    fn sign_in(email: str, password: str, old: str, address: str) -> Session fails { LoginError } {
+        Login.sign_in(email, password, old, address)?
+    }
+    fn sign_out(token: str) -> () fails { LoginError } { Login.sign_out(token)? }
+
+    fn sign_out_everywhere(user_id: u64) -> () fails { LoginError } {
+        try { DeviceStore.delete_all(user_id)? } catch { StoreError.Unavailable => fail LoginError.Unavailable }
+        Login.sign_out_everywhere(user_id)?
+    }
+
+    fn forgot(email: str, address: str) -> () fails { LoginError } { Login.forgot(email, address)? }
+
+    fn reset(token: str, password: str, address: str) -> Session fails { LoginError } {
+        // Who the link is of, seen before it is used up.
+        let owner: Result<UserRow, LoginError> = try {
+            try { link_user(token, "reset", now_ms())? } catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+        }
+        let ended: Result<Session, LoginError> = try Login.reset(token, password, address)
+        let changed: bool = match ended {
+            .Ok(_) => true
+            .Err(.SecondStep { .. }) => true
+            .Err(_) => false
+        }
+        if changed && owner is .Ok(user) { tidy_devices(user.id) }
+        match move ended {
+            .Ok(session) => session
+            .Err(error) => fail error
+        }
+    }
+
+    fn change_password(token: str, current: str, password: str, address: str) -> Session fails { LoginError } {
+        let session = Login.change_password(token, current, password, address)?
+        tidy_devices(session.user.id)
+        session
+    }
+
+    fn confirm(token: str, password: str, address: str) -> Session fails { LoginError } {
+        Login.confirm(token, password, address)?
+    }
+
+    fn settings() -> SecurityConfig { Security.settings() }
+    fn overview(token: str) -> Overview fails { LoginError } { Security.overview(token)? }
+    fn prove(token: str, password: str) -> User fails { LoginError } { Security.prove(token, password)? }
+    fn second_step(pending: str, code: str, old: str) -> Session fails { LoginError } { Security.second_step(pending, code, old)? }
+    fn setup_second(token: str, password: str) -> SecondSetup fails { LoginError } { Security.setup_second(token, password)? }
+
+    fn enable_second(token: str, code: str) -> RecoveryCodes fails { LoginError } {
+        let user = signed_user(token)?
+        let codes = Security.enable_second(token, code)?
+        tidy_devices(user.id)
+        codes
+    }
+
+    fn disable_second(token: str, password: str, code: str) -> () fails { LoginError } {
+        let user = signed_user(token)?
+        Security.disable_second(token, password, code)?
+        tidy_devices(user.id)
+    }
+
+    fn new_recovery_codes(token: str, password: str, code: str) -> RecoveryCodes fails { LoginError } {
+        Security.new_recovery_codes(token, password, code)?
+    }
+
+    fn remove_second(user_id: u64) -> () fails { LoginError } {
+        Security.remove_second(user_id)?
+        tidy_devices(user_id)
+    }
+
+    fn end_session(token: str, id: str) -> () fails { LoginError } { Security.end_session(token, id)? }
+
+    fn end_other_sessions(token: str) -> () fails { LoginError } {
+        // Nothing else says these are to go, so a failure here is told and the sessions stay
+        // until it is asked again.
+        let user = signed_user(token)?
+        try { DeviceStore.delete_all(user.id)? } catch { StoreError.Unavailable => fail LoginError.Unavailable }
+        Security.end_other_sessions(token)?
+    }
+
+    fn change_email(token: str, password: str, email: str, address: str) -> () fails { LoginError } {
+        Security.change_email(token, password, email, address)?
+    }
+
+    fn confirm_email(token: str, link: str) -> Session fails { LoginError } {
+        let session = Security.confirm_email(token, link)?
+        tidy_devices(session.user.id)
+        session
+    }
+
+    fn delete_account(token: str, password: str) -> () fails { LoginError } {
+        let user = signed_user(token)?
+        Security.delete_account(token, password)?
+        tidy_devices(user.id)
+    }
+
+    fn enter(identity: Identity, old: str) -> Session fails { LoginError } { Security.enter(identity, old)? }
+    fn link(token: str, identity: Identity) -> () fails { LoginError } { Security.link(token, identity)? }
+    fn unlink(token: str, password: str, provider: str) -> () fails { LoginError } { Security.unlink(token, password, provider)? }
+
+    fn device_settings() -> DeviceConfig { devices }
+
+    fn second_step_remembering(pending: str, code: str, old: str, previous: str, label: str) -> Trusted fails { LoginError } {
+        // The account and its factor as they are before the code is checked: whatever changes
+        // them from here on leaves what is remembered dead.
+        let before: Result<(UserRow, Option<str>), LoginError> = try {
+            try {
+                let owner = link_user(pending, "second", now_ms())?
+                let factor = factor_of(owner.id)?
+                (owner, factor)
+            } catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+        }
+        let session = Security.second_step(pending, code, old)?
+        if devices.days == 0 { return Trusted { session, device: .None } }
+        if before is .Ok(seen) && seen.1 is .Some(factor) {
+            // The code is spent: a device that cannot be kept does not undo the sign in.
+            let kept: Result<str, LoginError> = try {
+                try { keep_device(devices, seen.0, factor, previous, label, now_ms())? }
+                    catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+            }
+            if kept is .Ok(token) { return Trusted { session, device: .Some(token.clone()) } }
+            artery.diagnostics.emit("login", "device_not_kept", .Some(now_ms())) { => [artery.diagnostics.uint("user_id", session.user.id)] }
+        }
+        Trusted { session, device: .None }
+    }
+
+    fn skip_second(pending: str, device: str, old: str) -> Option<Session> fails { LoginError } {
+        try { do_skip(Login.config(), devices, pending, device, old)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn list(token: str, device: str) -> Vec<DeviceInfo> fails { LoginError } {
+        try { do_list_devices(Login.config(), devices, token, device)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn forget(token: str, id: str) -> () fails { LoginError } {
+        try { do_forget(Login.config(), token, id)? }
+            catch { StoreError.Unavailable => fail LoginError.Unavailable, _ => ? }
+    }
+
+    fn forget_all(user_id: u64) -> () fails { LoginError } {
+        try {
+            DeviceStore.delete_all(user_id)?
+            artery.diagnostics.emit("login", "devices_forgotten", .Some(now_ms())) { => [artery.diagnostics.uint("user_id", user_id)] }
+        } catch { StoreError.Unavailable => fail LoginError.Unavailable }
+    }
+}
+
+// ── In memory ────────────────────────────────────────────────────────────────
+
+fn Tables.devices_of(t: Tables, user_id: u64) -> Vec<DeviceRow> {
+    let out: Vec<DeviceRow> = []
+    for hash in t.devices.keys_view() {
+        if t.devices.get_view(hash) is .Some(row) && row.user_id == user_id { out.push(row.copy_row()) }
+    }
+    out
+}
+
+fn Tables.device(t: Tables, hash: str) -> Option<DeviceRow> {
+    match t.devices.get_view(hash) {
+        .Some(row) => .Some(row.copy_row())
+        .None => .None
+    }
+}
+
+fn Tables.touch_device(mut t: Tables, hash: str, used_ms: u64) {
+    let .Some(row) = t.device(hash) else { return }
+    row.used_ms = used_ms
+    t.devices.insert(hash.clone(), row)
+}
+
+fn Tables.drop_devices(mut t: Tables, user_id: u64, only: str) {
+    for row in t.devices_of(user_id) {
+        if only.is_empty() || row.hash == only { let _ = t.devices.remove(row.hash) }
+    }
+}
+
+fn Tables.sweep_devices(mut t: Tables, now_ms: u64) {
+    let gone: Vec<str> = []
+    for hash in t.devices.keys_view() {
+        if t.devices.get_view(hash) is .Some(row) && row.expires_ms <= now_ms { gone.push(hash.clone()) }
+    }
+    for hash in gone { let _ = t.devices.remove(hash) }
+}
+
+/// `DeviceStore` over the same `MemoryLogins` as `LoginStore.Memory`.
+pub layer DeviceStore.Memory(logins: MemoryLogins): DeviceStore {
+    fn add(row: DeviceRow) -> () fails { StoreError } { add_device_in(logins.state, row) }
+    fn get(hash: str) -> Option<DeviceRow> fails { StoreError } { device_in(logins.state, hash) }
+    fn of_user(user_id: u64) -> Vec<DeviceRow> fails { StoreError } { logins.state.with({ mut t => t.devices_of(user_id) }) }
+    fn touch(hash: str, used_ms: u64) -> () fails { StoreError } { touch_device_in(logins.state, hash, used_ms) }
+    fn delete(user_id: u64, hash: str) -> () fails { StoreError } { drop_device_in(logins.state, user_id, hash) }
+    fn delete_all(user_id: u64) -> () fails { StoreError } { logins.state.with({ mut t => t.drop_devices(user_id, "") }) }
+    fn sweep(now_ms: u64) -> () fails { StoreError } { logins.state.with({ mut t => t.sweep_devices(now_ms) }) }
+}
+
+fn add_device_in(state: std.sync.Mutex<Tables>, row: DeviceRow) {
+    state.with({ mut t => t.devices.insert(row.hash.clone(), row.copy_row()) })
+}
+fn device_in(state: std.sync.Mutex<Tables>, hash: str) -> Option<DeviceRow> {
+    state.with({ mut t => t.device(hash) })
+}
+fn touch_device_in(state: std.sync.Mutex<Tables>, hash: str, used_ms: u64) {
+    state.with({ mut t => t.touch_device(hash, used_ms) })
+}
+fn drop_device_in(state: std.sync.Mutex<Tables>, user_id: u64, hash: str) {
+    // `only` empty means all of them, which is not what was asked.
+    if !hash.is_empty() { state.with({ mut t => t.drop_devices(user_id, hash) }) }
+}
