@@ -1,6 +1,8 @@
-Calls other services. You declare the other side's API as a service, with the marks a controller
-has, and the calls are written for you: with a time limit, new tries, a stop when it is down, and
-the trace of the request that made them.
+Calls other services. Declare the other side's API as you declare a controller, and the calls are
+written for you.
+
+They come with a time limit, new tries, a stop when the other side is down, and the trace of the
+request that made them.
 
 ```blood
 Dep { name: "artery.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -277,7 +277,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <p>When one Artery app calls another, both write in the same trace. Set <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> in each and see it whole in Grafana, Datadog or any OpenTelemetry collector. This is Grafana: a shop asks for an order, and the query is the other app's.</p>
     </div>
     <img src="assets/img/trace.webp" alt="A trace in Grafana: the request of the shop, its call, the request of the orders app inside it, and the database query inside that" width="1952" height="982" loading="lazy">
-    <p>Without Grafana, Telescope does it too, in three ways. <strong>Standalone</strong>: each app shows itself. <strong>Control plane</strong>: the apps send what they record to a central one. <strong>Federated</strong>: each app keeps its own, and one dashboard reads them all.</p>
+    <div class="lead-in"><p>Without Grafana, Telescope does it too, in three ways. <strong>Standalone</strong>: each app shows itself. <strong>Control plane</strong>: the apps send what they record to a central one. <strong>Federated</strong>: each app keeps its own, and one dashboard reads them all.</p></div>
     <a class="more" href="docs/modules/telescope-fleet/">Telescope for several apps</a>
   </div>
 </section>
