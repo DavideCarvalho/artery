@@ -205,7 +205,7 @@ which includes every test that records events.
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
 | Telescope | `artery.telescope` | 58 | 46, 12 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
-| Telescope to OpenTelemetry | `artery.telescope.otlp` | 21 | 0 | 0 | gRPC, protobuf, compression, a job in the trace of its request |
+| Telescope to OpenTelemetry | `artery.telescope.otlp` | 21 | 12, 9 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
 | Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
@@ -213,7 +213,7 @@ which includes every test that records events.
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 55 | 45, 10 refused | 0 | Drive/Lucid/TUS/HLS, streaming, dashboard |
-| Media on a folder | `artery.media.folder` | 4 | 0, 4 refused | 0 | streaming |
+| Media on a folder | `artery.media.folder` | 8 | 0, 8 refused | 0 | streaming |
 | Media on S3 | `artery.media.s3` | 10 | 6, 4 refused | 0 | a run against AWS, R2 or MinIO, streaming, temporary AWS credentials |
 | Media records | `artery.media.sql` | 7 | 1, 6 refused | 0 | other databases |
 | Picture sizes | `artery.media.images` | 15 | 6, 9 refused | 0 | HEIC/AVIF, lossy WebP, video, sizes on demand |
@@ -256,11 +256,11 @@ which includes every test that records events.
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
 | Mail preview | `artery.mail.preview` | 3 | 0, 3 refused | 0 | production use |
 | SMTP | `artery.mail.smtp` | 16 | 9, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
-| Login | `artery.login` | 35 | 8, 27 refused | 0 | "remember me" choices |
-| Login in SQL | `artery.login.sql` | 11 | 0, 11 refused | 0 | other databases |
+| Login | `artery.login` | 49 | 12, 37 refused | 0 | "remember me" choices |
+| Login in SQL | `artery.login.sql` | 18 | 0, 18 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
-| **Total** | **76 modules** | **2,399** | **1,539, 860 refused** | **0** | |
+| **Total** | **78 modules** | **2,483** | **1,576, 907 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
