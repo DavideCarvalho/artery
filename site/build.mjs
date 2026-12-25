@@ -30,6 +30,8 @@ const modules = existsSync(moduleIndexPath) ? JSON.parse(readFileSync(moduleInde
 const tour = JSON.parse(readFileSync(join(CONTENT, 'tour.json'), 'utf8'))
 const FILM = join(ROOT, 'assets', 'video', 'artery-launch.mp4')
 const film = existsSync(FILM) ? JSON.parse(readFileSync(join(CONTENT, 'film.json'), 'utf8')) : null
+// The ones people choose. The others are parts of these: a database, a provider, a building block.
+const wholes = modules.filter((m) => !m.of)
 const moduleById = new Map(modules.map((m) => [m.id, m]))
 
 const pages = []
@@ -50,9 +52,9 @@ function addPage(section, p) {
 }
 {
   const items = [
-    { slug: 'framework', title: 'What is Artery?', seoTitle: 'What is Artery? The framework for Blood', description: `How Artery, the framework for the Blood programming language, is put together: ${modules.length} built-in modules, one configuration that links them and one version for all.`, blurb: 'The framework for Blood: what ships built in, and the three rules it follows.', file: 'content/framework/index.md' },
+    { slug: 'framework', title: 'What is Artery?', seoTitle: 'What is Artery? The framework for Blood', description: `How Artery, the framework for the Blood programming language, is put together: ${wholes.length} built-in modules, one configuration that links them and one version for all.`, blurb: 'The framework for Blood: what ships built in, and the three rules it follows.', file: 'content/framework/index.md' },
     { slug: 'events', title: 'Events', seoTitle: 'Event bus for Blood: channels, handlers and spans', description: 'The Artery event bus for Blood: event envelopes, typed handlers, subscriptions, spans, recording and replay, plus the channel catalog for every module.', blurb: 'Everything Artery does emits an event. Anyone who wants to can read them.', file: 'content/framework/events.md' },
-    { slug: 'modules', title: 'All built-in modules', seoTitle: `All ${modules.length} built-in modules for Blood`, description: `Reference index of the ${modules.length} modules built into Artery for Blood: ORM, server, cache, locks, rate limits, sessions, HTTP, auth, crypto, durable workflows, payments and more.`, blurb: 'Every module, its namespace, and what it does.', file: 'content/framework/modules.md' },
+    { slug: 'modules', title: 'All built-in modules', seoTitle: `All ${wholes.length} built-in modules for Blood`, description: `Reference index of the ${wholes.length} modules built into Artery for Blood: ORM, server, cache, locks, rate limits, sessions, HTTP, auth, crypto, durable workflows, payments and more.`, blurb: 'Every module, its namespace, and what it does.', file: 'content/framework/modules.md' },
   ]
   const modPages = modules.map((m) =>
     addPage('Framework', {
@@ -521,7 +523,7 @@ function renderMarkdown(md, page, options = {}) {
 // ---------------------------------------------------------------------------
 function moduleGroupsHtml(page) {
   const groups = new Map()
-  for (const m of modules) {
+  for (const m of wholes) {
     if (!groups.has(m.group)) groups.set(m.group, [])
     groups.get(m.group).push(m)
   }
@@ -539,7 +541,7 @@ function moduleGroupsHtml(page) {
 
 function moduleIndexHtml(page, toc) {
   const groups = new Map()
-  for (const m of modules) {
+  for (const m of wholes) {
     if (!groups.has(m.group)) groups.set(m.group, [])
     groups.get(m.group).push(m)
   }
@@ -548,8 +550,8 @@ function moduleIndexHtml(page, toc) {
     const id = `group-${slugify(group)}`
     toc.push({ level: 2, id, text: group })
     out += `<h2 id="${id}">${esc(group)}</h2><ul class="module-rows">`
-    for (const m of list) {
-      out += `<li><a href="${hrefBetween(page, `modules/${m.id}`)}"><span class="mr-title">${esc(m.title)}</span><span class="mr-blurb">${esc(m.blurb)}</span><span class="mr-ns">${esc(m.ns)}</span></a></li>`
+    for (const m of list.flatMap((whole) => [whole, ...modules.filter((part) => part.of === whole.id)])) {
+      out += `<li${m.of ? ' class="mr-part"' : ''}><a href="${hrefBetween(page, `modules/${m.id}`)}"><span class="mr-title">${esc(m.title)}</span><span class="mr-blurb">${esc(m.blurb)}</span><span class="mr-ns">${esc(m.ns)}</span></a></li>`
     }
     out += '</ul>'
   }
@@ -975,11 +977,11 @@ const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://w
 writeFileSync(join(OUT, 'sitemap.xml'), sitemap)
 writeFileSync(
   join(OUT, 'llms.txt'),
-  `# Artery\n\n> Artery is the framework for Blood (blood-lang.org): ${modules.length} modules built in — controllers, ORM, Inertia pages, login, mail, files, background jobs, API docs, GraphQL, a dashboard, cache, flags, authorization, durable workflows, payments, CMS, AI and more.\n\nModules publish what they do on \`artery:<module>:<event>\`, through the \`artery.diagnostics.Events\` service.\n\n## Pages\n\n${orderedPages
+  `# Artery\n\n> Artery is the framework for Blood (blood-lang.org): ${wholes.length} modules built in — controllers, ORM, Inertia pages, login, mail, files, background jobs, API docs, GraphQL, a dashboard, cache, flags, authorization, durable workflows, payments, CMS, AI and more.\n\nModules publish what they do on \`artery:<module>:<event>\`, through the \`artery.diagnostics.Events\` service.\n\n## Pages\n\n${orderedPages
     .filter((p) => existsSync(join(ROOT, p.file)))
     .map((p) => `- [${p.title}](${SITE.url}${p.urlFromRoot}): ${p.blurb || ''}`)
     .join('\n')}\n`
 )
 writeFileSync(join(OUT, '.nojekyll'), '')
 
-console.log(`built ${pages.filter((p) => existsSync(join(ROOT, p.file))).length} docs pages, ${modules.length} modules, ${catalog.modules.length} event namespaces -> site/dist/`)
+console.log(`built ${pages.filter((p) => existsSync(join(ROOT, p.file))).length} docs pages, ${wholes.length} modules, ${catalog.modules.length} event namespaces -> site/dist/`)

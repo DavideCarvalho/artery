@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
-cache, feature flags, durable workflows, media, a CMS, agents and more: 78 modules
+cache, feature flags, durable workflows, media, a CMS, agents and more: 46 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery works on Blood 0.0.22 and 0.0.23, and inherits its young
@@ -429,7 +429,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   78 modules in total
+  ...                   78 packages in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

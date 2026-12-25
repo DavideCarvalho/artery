@@ -64,8 +64,9 @@ const NEEDS = [
 ]
 
 export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
-  // Two pages can be about one package.
-  const count = new Set(modules.map((m) => m.folder)).size
+  // A database or a provider of a module is not one more module: those have a page, and are not counted.
+  const wholes = modules.filter((m) => !m.of)
+  const count = wholes.length
   const tabs = tour.stops
     .map((s, i) => `<button type="button" role="tab" id="tab-${s.id}" aria-controls="stop-${s.id}" aria-selected="${i === 0}"${i === 0 ? '' : ' tabindex="-1"'}>${esc(s.title)}</button>`)
     .join('')
@@ -80,7 +81,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     .join('\n')
 
   const groups = new Map()
-  for (const m of modules) {
+  for (const m of wholes) {
     if (!groups.has(m.group)) groups.set(m.group, [])
     groups.get(m.group).push(m)
   }
@@ -91,7 +92,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     .join('\n')
 
   const byId = new Map(modules.map((m) => [m.id, m]))
-  const needs = NEEDS.map(([need, ids]) => `<li><strong>${esc(need)}</strong><span>${ids.map((id) => `<a href="docs/modules/${id}/">${esc(byId.get(id).title)}</a>`).join('')}</span></li>`).join('')
+  const needs = NEEDS.map(([need, ids]) => `<li><strong>${esc(need)}</strong><span>${ids.filter((id) => !byId.get(id).of).map((id) => `<a href="docs/modules/${id}/">${esc(byId.get(id).title)}</a>`).join('')}</span></li>`).join('')
 
   const film = video
     ? `<section class="film" id="film" aria-labelledby="film-title">

@@ -18,7 +18,7 @@ mkdirSync(moduleDir, { recursive: true })
 // The order here is the order shown in the docs sidebar.
 const modules = [
   // Server & storage
-  { id: 'orm',       folder: 'artery-orm',             title: 'ORM',              group: 'Server & storage',      ns: 'artery.orm',             blurb: 'Models, relations, pagination and transactions on SQL.' },
+  { id: 'orm',       folder: 'artery-orm',             title: 'ORM',              group: 'Server & storage',      ns: 'artery.orm',             blurb: 'Models, relations and pagination, on SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'mysql', folder: 'artery-mysql', title: 'MySQL and MariaDB', group: 'Server & storage', ns: 'artery.mysql', blurb: 'The driver, with a pool, for the ORM and the modules that keep data.' },
   { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Server & storage',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
   { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in SQL',    group: 'Server & storage',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
@@ -38,7 +38,7 @@ const modules = [
   { id: 'authz',     folder: 'artery-authz',           title: 'Authorization',    group: 'Core',                  ns: 'artery.authz',           blurb: 'Roles, capabilities, policy evaluation and decision cache.' },
   { id: 'filter',    folder: 'artery-filter',          title: 'Filter',           group: 'Core',                  ns: 'artery.filter',          blurb: 'Typed queries and list filters with pagination.' },
   // Resilience & state
-  { id: 'cache',     folder: 'artery-cache',           title: 'Cache',            group: 'Resilience & state',    ns: 'artery.cache',           blurb: 'In-memory cache with tags, TTL and stampede-safe gets.' },
+  { id: 'cache',     folder: 'artery-cache',           title: 'Cache',            group: 'Resilience & state',    ns: 'artery.cache',           blurb: 'Tags, TTL and stampede-safe gets, in memory, your database or Redis.' },
   { id: 'lock',      folder: 'artery-lock',            title: 'Lock',             group: 'Resilience & state',    ns: 'artery.lock',            blurb: 'Named mutexes and leases with TTL and ownership tokens.' },
   { id: 'limiter',   folder: 'artery-limiter',         title: 'Rate limiter',     group: 'Resilience & state',    ns: 'artery.limiter',         blurb: 'Fixed-window limits, penalties and multi-limiters.' },
   { id: 'state', folder: 'artery-state', title: 'Shared state', group: 'Resilience & state', ns: 'artery.state', blurb: 'Cache, limits, locks and sessions that every server shares.' },
@@ -78,7 +78,7 @@ const modules = [
   { id: 'telescope-otlp', folder: 'artery-telescope-otlp', title: 'OpenTelemetry', group: 'Observability', ns: 'artery.telescope.otlp', blurb: 'Traces, metrics and logs in Grafana, Datadog or any collector.' },
   { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', group: 'Observability', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
   // Product
-  { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Money, customers, subscriptions, invoices and webhooks.' },
+  { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Customers, charges, subscriptions, invoices and webhooks, with Stripe.' },
   { id: 'payments-stripe', folder: 'artery-payments-stripe', title: 'Stripe',         group: 'Product',               ns: 'artery.payments.stripe', blurb: 'Stripe as the gateway: cards, refunds and webhooks.' },
   { id: 'mail', folder: 'artery-mail', title: 'Mail', group: 'Product', ns: 'artery.mail', blurb: 'E-mails made of parts, with attachments, that look right in dark mode too.' },
   { id: 'mail-terminal', folder: 'artery-mail-terminal', title: 'Mail in the terminal', group: 'Product', ns: 'artery.mail.terminal', blurb: 'Prints e-mails while you develop, with links you can open.' },
@@ -86,7 +86,7 @@ const modules = [
   { id: 'notify-sql', folder: 'artery-notify-sql', title: 'Notifications', group: 'Product', ns: 'artery.notify.sql', blurb: 'A bell in the app and an e-mail, from one struct, without reloading.' },
   { id: 'notify', folder: 'artery-notify', title: 'What a notification says', group: 'Product', ns: 'artery.notify', blurb: 'The words, the link, and what counts as the same burst.' },
   { id: 'mail-smtp', folder: 'artery-mail-smtp', title: 'Mail over SMTP', group: 'Product', ns: 'artery.mail.smtp', blurb: 'Sends through any provider that speaks SMTP, always encrypted.' },
-  { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Files people send: checked, kept, and removed with their owner.' },
+  { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Files people send: checked, and kept in a folder, S3 or Cloudflare R2.' },
   { id: 'media-folder', folder: 'artery-media-folder', title: 'Media in a folder', group: 'Product', ns: 'artery.media.folder', blurb: 'Files on your server, private ones behind links that expire.' },
   { id: 'media-s3', folder: 'artery-media-s3', title: 'Media in S3', group: 'Product', ns: 'artery.media.s3', blurb: 'Files in AWS S3, Cloudflare R2 or anything that speaks S3.' },
   { id: 'media-sql', folder: 'artery-media-sql', title: 'Media in SQL', group: 'Product', ns: 'artery.media.sql', blurb: 'Which file is whose, in SQLite, PostgreSQL, MySQL or MariaDB.' },
@@ -99,7 +99,7 @@ const modules = [
   { id: 'collaboration', folder: 'artery-collaboration', title: 'Collaboration',  group: 'Realtime',              ns: 'artery.collaboration',   blurb: 'Documents, access rules, versions, comments and presence.' },
   // Agent
   { id: 'mcp',       folder: 'artery-mcp',             title: 'MCP',              group: 'AI',                    ns: 'artery.mcp',             blurb: 'Tools for agents, and a server that speaks the Model Context Protocol.' },
-  { id: 'ai',        folder: 'artery-ai',              title: 'AI',               group: 'AI',                    ns: 'artery.ai',              blurb: 'Text, streams and values of your own type, from any model.' },
+  { id: 'ai',        folder: 'artery-ai',              title: 'AI',               group: 'AI',                    ns: 'artery.ai',              blurb: 'Text and values of your own type, from Claude, OpenAI or a local model.' },
   { id: 'ai-anthropic', folder: 'artery-ai-anthropic', title: 'Claude',           group: 'AI',                    ns: 'artery.ai.anthropic',    blurb: 'Claude models: tools, structured answers, streams and caching.' },
   { id: 'ai-openai', folder: 'artery-ai-openai',       title: 'OpenAI',           group: 'AI',                    ns: 'artery.ai.openai',       blurb: 'OpenAI models, and any server that speaks the same format.' },
   { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'AI',                    ns: 'artery.agent',           blurb: 'The agent loop, with budgets, approvals and guardrails.' },
@@ -108,6 +108,23 @@ const modules = [
   // Ops
   { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },
 ]
+
+// What is not a module of its own, and the module it is a part of: where that one keeps its data, a
+// provider it speaks to, or what it is made of. Each has its page, and none is counted.
+const PART_OF = {
+  mysql: 'orm', 'config-sql': 'config', 'durable-sql': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
+  'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', 'login-sql': 'login', authkit: 'login', 'teams-sql': 'teams',
+  'media-sql': 'media', 'media-folder': 'media', 'media-s3': 'media', 'chat-sql': 'chat', notify: 'notify-sql',
+  state: 'cache', 'state-redis': 'cache', redis: 'cache', 'broadcast-redis': 'broadcast', crypto: 'encryption',
+  'mail-smtp': 'mail', 'mail-terminal': 'mail', 'mail-preview': 'mail', 'ai-anthropic': 'ai', 'ai-openai': 'ai',
+  telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events', http: 'controller', api: 'controller',
+  app: 'cli', deploy: 'cli', sail: 'cli',
+}
+for (const [part, whole] of Object.entries(PART_OF)) {
+  const m = modules.find((m) => m.id === part)
+  if (!m || PART_OF[whole] || !modules.some((m) => m.id === whole)) throw new Error(`PART_OF: ${part} of ${whole}`)
+  m.of = whole
+}
 
 // ---------------------------------------------------------------------------
 // Docs presentation: every module page reads as a built-in Artery module.
@@ -218,7 +235,7 @@ for (const m of modules) {
   body = body.replace(/`\/home\/dudousxd\/personal\/oss\/adonis-blood\/([^`]+)`/g, '`$1`')
   const out = join(moduleDir, `${m.id}.md`)
   writeFileSync(out, body)
-  index.push({ id: m.id, title: m.title, group: m.group, ns: m.ns, folder: m.folder, blurb: m.blurb })
+  index.push({ id: m.id, title: m.title, group: m.group, ns: m.ns, folder: m.folder, blurb: m.blurb, ...(m.of ? { of: m.of } : {}) })
 }
 writeFileSync(join(moduleDir, 'index.json'), JSON.stringify(index, null, 2) + '\n')
 console.log(`synced ${index.length} built-in modules -> ${resolve(moduleDir)}`)
