@@ -7,7 +7,7 @@ Every sound (music, hits, knocks, clicks, heartbeat, risers, reverb) is synthesi
 - IBM Plex Mono, (c) IBM Corp.
 ## Images
 - The mascot: from this repository (`site/assets/img/mascot.svg`), unchanged.
-- The pages: photographs of apps made with `artery new --inertia react`, `vue` and `svelte`, and of the dashboard.
-- Code on screen: `examples/tour/tour.blood`.
+- The page: a photograph of an app made with `artery new --inertia react`.
+- Code on screen: `controllers/notes.blood` of that app.
 ## Software
 - HyperFrames 0.9.26 (render), three.js (MIT, drawing), FFmpeg/x264 (encode).
