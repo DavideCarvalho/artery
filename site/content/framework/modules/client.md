@@ -82,6 +82,21 @@ artery.client.Settings.new("github", "https://api.github.com").bearer(token).ret
 | `private()` | no | it is inside your network: a private address and plain `http` are allowed |
 | `max_response_bytes` | 10 MB | a larger body is `Unreadable` |
 
+The same limits can be written on the declaration, on the whole API or on one operation:
+
+```blood
+@derive(artery.client.Api)
+@artery.client.resilient(timeout: 5000, retry: 1, stop_after: 5, rest: 30000)
+pub service Billing {
+    @artery.get(path: "/invoices/:id")
+    @artery.client.resilient(timeout: 800, at_most: 4)
+    fn invoice(params: InvoiceId) -> Invoice fails { artery.client.CallError }
+}
+```
+
+The operation's win over the service's, and those over the settings. Times are in milliseconds. An
+operation with a `stop_after` or an `at_most` of its own is counted apart from the rest of the API.
+
 **What is tried again.** A call that got no answer, or 429, 502, 503 or 504, when doing it twice is
 the same as once: GET, PUT, DELETE, or one with an `Idempotency-Key` header. A POST or PATCH is
 repeated only when it never left, as when the connection was refused. It waits 200 ms, then 400,
@@ -182,4 +197,4 @@ blood test packages/artery-client
 
 ## Module layout
 
-Package `artery-client` (implementation in `call.blood`, `derive.blood`, `fake.blood`, `live.blood`, `settings.blood`; tests in `derive_tests.blood`, `live_tests.blood`).
+Package `artery-client` (implementation in `call.blood`, `derive.blood`, `fake.blood`, `live.blood`, `settings.blood`; tests in `derive_tests.blood`, `live_tests.blood`, `resilient_tests.blood`).

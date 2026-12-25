@@ -269,7 +269,7 @@ which includes every test that records events.
 | Login in SQL | `artery.login.sql` | 18 | 0, 18 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
-| Signed links | `artery.links` | 11 | 1, 10 refused | 0 | single use, withdrawing one link |
+| Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
 | **Total** | **79 packages** | **2,513** | **1,591, 922 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and

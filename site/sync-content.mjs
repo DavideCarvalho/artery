@@ -57,6 +57,7 @@ const modules = [
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          ns: 'artery.inertia',         blurb: 'Pages in React, Vue or Svelte, answered by a controller.' },
   { id: 'controller', folder: 'artery', title: 'Controller', ns: 'artery', blurb: 'Routes from a service, with inputs checked and docs written for you.' },
   { id: 'web', folder: 'artery-web', title: 'CORS and CSRF', ns: 'artery.web', blurb: 'Which other sites may read yours, and which may not touch it.' },
+  { id: 'links', folder: 'artery-links', title: 'Signed links', ns: 'artery.links', blurb: 'Links that expire and cannot be changed, for a download or an e-mail.' },
   { id: 'validate', folder: 'artery', title: 'Validation', ns: 'artery', blurb: 'Rules on your structs. Every problem at once, and where it is.', readme: 'INPUT.md' },
   { id: 'openapi',   folder: 'artery-openapi',         title: 'OpenAPI',          ns: 'artery.openapi',         blurb: 'An OpenAPI 3.1 document, with Scalar, Swagger, Redoc or Elements.' },
   { id: 'graphql',   folder: 'artery-graphql',         title: 'GraphQL',          ns: 'artery.graphql',         blurb: 'A GraphQL API from your structs and services, without N+1.' },
@@ -125,7 +126,7 @@ const LIBRARIES = {
   ai: 'Claude, OpenAI or a local model: agents, MCP tools and chat.',
 }
 const FRAMEWORK = {
-  Web: ['http', 'client', 'validate', 'inertia', 'session', 'openapi', 'graphql'],
+  Web: ['http', 'client', 'validate', 'links', 'inertia', 'session', 'openapi', 'graphql'],
   Data: ['orm', 'filter', 'cache', 'lock', 'limiter'],
   'Work in the background': ['queue', 'cron', 'resilience'],
   'Talking to people': ['mail', 'notify-sql', 'i18n', 'broadcast', 'websocket', 'sse'],

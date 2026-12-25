@@ -5,10 +5,10 @@ newsletter, without an account and without a table. The link carries its expiry 
 (HMAC-SHA256).
 
 ```blood
-Dep { name: "artery.links" }
+Dep { name: "artery.links", caps: [.Clock] }
 ```
 
-The layer reads the time from `std.sys.Clock`. It depends on `artery` and `artery.http`.
+`.Clock` is for the expiry. It depends on `artery` and `artery.http`.
 
 ## A whole program
 

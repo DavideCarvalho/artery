@@ -201,6 +201,90 @@ fn guarded() -> artery.http.Router fails { artery.http.RouterError } {
 prefix on the group changes what the endpoints say or what `handle` recognizes, so write the
 whole path in the action instead.
 
+## Commands
+
+Work of the app typed on a command line: close a month, import a file, fix some rows. A command
+is a function and a struct for what it takes:
+
+```blood
+@derive(artery.Input)
+pub struct CloseMonth {
+    /// Which one, as 2026-12
+    pub month: str
+    pub force: bool = false
+    pub notify: Option<str> = .None
+}
+
+/// Close a month.
+fn close_month(input: CloseMonth) needs { std.sys.Stdio } fails { artery.CommandFailed } {
+    if input.month.len() != 7 { fail artery.CommandFailed { message: "give the month as 2026-12" } }
+    std.sys.Stdio.eprintln("closing ${input.month}")
+}
+
+fn run_app_command(mut line: artery.Command) needs { std.sys.Stdio } {
+    line.on("close-month", "Close a month") { input => try close_month(input) }
+}
+
+/// `words` is what follows `run`.
+fn run(words: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let done = artery.run_commands(words) { mut line => run_app_command(mut line) }
+    for text in done.out { std.sys.Stdio.eprintln(text) }
+    for text in done.err { std.sys.Stdio.eprintln(text) }
+    done.status
+}
+```
+
+```sh
+artery run close-month 2026-12 --force --notify ana@example.com
+./shop run close-month 2026-12        # on a server, with the built program
+```
+
+An app made by `artery new` has this wired, in `commands.blood` and `db_commands.blood`, with a
+database open and `out` on standard output. `artery make:command close_month month:str force:bool`
+writes a command, a test and its line.
+
+| Field | On the command line |
+|---|---|
+| no default, not `bool`, not `Option` | a word, in the order of the fields |
+| `bool` | `--name`, or `--name=false` |
+| with a default, or `Option` | `--name value` or `--name=value` |
+| `Vec` | many times, or many words |
+
+`_` in a name is `-`: `dry_run` is `--dry-run`. After `--` everything is a word, which is how to
+give a word or a value that starts with `--` (a value can also follow `=`). The rules of
+`@artery.Input(..)` and `check:` apply.
+
+| What happens | Exit status |
+|---|---|
+| the command succeeds | 0 |
+| no name, or `--help`: the list; `<name> --help`: what it takes | 0 |
+| it fails: `close-month failed: <error>` | 1 |
+| two commands of one name, or an input that cannot be typed | 1, and nothing runs |
+| unknown command or option, a word missing or too many, a value that breaks a rule | 2, and nothing runs |
+
+`Command.on_plain(name, about)` is for a command that takes nothing. The closure of
+`run_commands` is called twice, first only to list the commands, so it should do nothing but
+name them. A function that `on` calls has a `fails` clause, or the `try` does not compile.
+
+Limits: one struct for each command, with text, numbers, booleans, enums without fields, and
+`Option` and `Vec` of those. One positional `Vec` at most. No short options (`-f`), no
+subcommands, no questions asked, and no completion in the shell. `--help` shows a default only
+when it is a literal.
+
+## Listing the routes
+
+`artery.route_lines(lists, text)` answers one line for each endpoint, in columns and sorted by
+path, keeping the lines that contain `text` (any case):
+
+```text
+GET     /notes      Notes.list_notes
+POST    /notes      Notes.create_note
+```
+
+`artery routes [text]` prints them in an app, and `./shop routes` on a server, without opening
+the database. It lists the actions of controllers: routes you add to a router by hand, such as
+`/docs`, are not there. `HEAD` is not listed beside `GET`.
+
 ## Documentation
 
 `Docs` writes the OpenAPI 3.1 document of your controllers and serves it with a page to read and
@@ -264,4 +348,4 @@ blood lint packages/artery
 
 ## Module layout
 
-Package `artery` (implementation in `controller.blood`, `derive.blood`, `describe.blood`, `docs.blood`, `input.blood`, `input_derive.blood`, `request.blood`, `schema.blood`; tests in `controller_tests.blood`, `input_tests.blood`, `shapes_tests.blood`, `uploads_tests.blood`).
+Package `artery` (implementation in `command.blood`, `controller.blood`, `derive.blood`, `describe.blood`, `docs.blood`, `input.blood`, `input_derive.blood`, `request.blood`, `route_list.blood`, `schema.blood`; tests in `command_tests.blood`, `controller_tests.blood`, `input_tests.blood`, `shapes_tests.blood`, `uploads_tests.blood`).
