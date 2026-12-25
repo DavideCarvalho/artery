@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-76 modules, written in Blood, released together and made to work together.
+78 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.19.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.20.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -205,6 +205,7 @@ which includes every test that records events.
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
 | Telescope | `artery.telescope` | 58 | 46, 12 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
+| Telescope to OpenTelemetry | `artery.telescope.otlp` | 21 | 0 | 0 | gRPC, protobuf, compression, a job in the trace of its request |
 | Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |

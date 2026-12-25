@@ -8,16 +8,16 @@ Package {
     deps: [
         Dep {
             name: "artery.authz"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-authz" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.20.0", path: "packages/artery-authz" }
         }
         Dep {
             name: "artery.authz.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-authz-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.20.0", path: "packages/artery-authz-sql" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.20.0", path: "packages/artery-diagnostics" }
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
@@ -132,8 +132,8 @@ Provide [`artery.mysql`](../artery-mysql) in place of `sql.sqlite.Open`, and mak
 with `artery.orm.migrate` (`sql.migrate` refuses MySQL). To the `package.blood` above, add:
 
 ```blood
-Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-orm" }, caps: [.Clock] }
+Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.20.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.20.0", path: "packages/artery-orm" }, caps: [.Clock] }
 ```
 
 and to its `grants`:
