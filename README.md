@@ -29,7 +29,7 @@ the landing page + documentation site live in `site/`.
 - Repository: **https://github.com/DavideCarvalho/artery**
 
 Blood is an early pre-alpha systems language (`https://blood-lang.org`,
-`github.com/anomalyco/blood`, toolchain `0.0.22`). Each module here is a
+`github.com/anomalyco/blood`, toolchain `0.0.22` or `0.0.23`). Each module here is a
 self-contained Blood package: synchronous core, explicit `now_ms: u64` clocks,
 caller-supplied randomness, in-memory stores behind traits, typed errors, and
 sibling tests that run under `blood test`. Nothing depends on Node, Adonis IoC,
@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.20.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.20.1 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
