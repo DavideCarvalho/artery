@@ -1,8 +1,9 @@
 # artery.login.passkeys
 
 Sign in with a fingerprint, a face or a device PIN, for the accounts of
-[`artery.login`](../artery-login/README.md). Web Authentication (WebAuthn Level 2 and 3), the
-server side: ES256 and RS256. Signing in asks for no e-mail.
+[`artery.login`](../artery-login/README.md). It asks for no e-mail and no password.
+
+It is the server side of Web Authentication (WebAuthn Level 2 and 3): ES256 and RS256.
 
 The signatures are checked by Blood's `tls`, which is **pre-alpha and unaudited**, and needs `.Fs`.
 That is why this is a package of its own.
