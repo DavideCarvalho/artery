@@ -17,7 +17,7 @@ always there. Nothing is on until it is set.
 | Federated | Only in each app's memory | On each app read, a read token. On the app that reads, its address and that token | The app says "not answering". Its part of a trace is missing and the page says so. The rest works |
 
 ```blood
-Dep { name: "artery.telescope.fleet", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "artery.telescope.fleet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
 It uses the network, so it is not part of `artery-all` and needs its own line.

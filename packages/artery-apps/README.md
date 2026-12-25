@@ -45,12 +45,12 @@ let ready = peer.checked()?
 `checked` wants a good key, a good token, and an address that is `https`, or `http` to this
 machine, or `http` with `private: true`. A user name, a query or a fragment is refused.
 
-## From the environment
+## From text
 
 | Function | Reads |
 | --- | --- |
-| `callers_from_env(variable, capabilities)` | `billing=TOKEN,shop=TOKEN\|OLDTOKEN` |
-| `peers_from_env(variable)` | `key\|Label\|https://address\|TOKEN`, several apart by `;` |
+| `parse_callers(text, capabilities)` | `billing=TOKEN,shop=TOKEN\|OLDTOKEN` |
+| `parse_peers(text)` | `key\|Label\|https://address\|TOKEN`, several apart by `;` |
 
 ## Rules
 
