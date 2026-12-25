@@ -1,0 +1,233 @@
+namespace artery.telescope.fleet
+
+fn recording(count: u64) -> artery.telescope.MemoryStore {
+    let store = artery.telescope.MemoryStore.new()
+    for i in 0..count {
+        let _ = store.record(artery.telescope.RecordInput { entry_type: "log", content: "{\"n\":$i}" }, 1_700_000_000_000 + i)
+    }
+    store
+}
+
+fn sending(config: Config) -> Config {
+    let out = config.clone()
+    out.central = "https://central.example.com"
+    out.token = token("billing")
+    out.app = "billing"
+    out
+}
+
+fn answering(status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        routes: [http.StubRoute.text(.Post, .Url("https://central.example.com/_telescope/v1/ingest"), status, body)]
+    }
+}
+
+/// `ask` over the client of the test.
+fn asked(f: Fleet, path: str) -> Option<str> needs { http.Client, std.sys.Clock } {
+    let .Some(call) = f.call(0, path, mono_ms()) else { return .None }
+    let heard = fetch(call.url, call.token, call.limit_ms)
+    f.heard(call.app, heard, mono_ms())
+}
+
+/// What the sender's thread does, over `store`.
+fn drive_to_end(f: Fleet, store: artery.telescope.MemoryStore) needs { http.Client, std.sys.Clock } {
+    let out = Outgoing { instance: "r" }
+    loop {
+        match f.step(mut out) {
+            .Read { from, most, rest } => {
+                let got = store.since(from, most)
+                if rest { f.abandon(mut out, got) } else { f.gather(mut out, got) }
+            }
+            .Sleep => pause()
+            .Again => {}
+            .Done => break
+        }
+    }
+}
+
+/// One read of `store` and one try to send it.
+fn once(f: Fleet, mut out: Outgoing, store: artery.telescope.MemoryStore) -> bool needs { http.Client, std.sys.Clock } {
+    f.gather(mut out, store.since(out.cursor, read_size(f.config)))
+    f.deliver(mut out, mono_ms(), 1000)
+}
+
+test "what is new is read in order, once, and what is gone is counted" {
+    let store = artery.telescope.MemoryStore.with_cap(3)
+    for i in 0..5 { let _ = store.record(artery.telescope.RecordInput { entry_type: "log" }, 100 + i) }
+    let first = store.since(0, 2)
+    assert first.entries.len() == 2 && first.entries[0].sequence == 2 && first.next == 4 && first.missed == 2
+    let second = store.since(first.next, 10)
+    assert second.entries.len() == 1 && second.next == 5 && second.missed == 0
+    assert store.since(5, 10).entries.is_empty()
+    assert store.since(5, 10).next == 5
+}
+
+test "an entry dated before the others is still sent once" {
+    let store = artery.telescope.MemoryStore.new()
+    let _ = store.record(artery.telescope.RecordInput { entry_type: "log" }, 500)
+    let first = store.since(0, 10)
+    let _ = store.record(artery.telescope.RecordInput { entry_type: "log", created_at: .Some(100) }, 600)
+    let second = store.since(first.next, 10)
+    assert second.entries.len() == 1 && second.entries[0].created_at == 100
+}
+
+test "a batch is sent and counted" {
+    let f = Fleet.new(sending(Config {}))
+    defer f.release()
+    let store = recording(3)
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(answering(202, "{\"accepted\":2,\"duplicates\":0,\"rejected\":1}")) } {
+            let out = Outgoing { instance: "r" }
+            assert once(f, mut out, store)
+            assert out.count == 0 && out.queue.is_empty()
+        }
+    }
+    let stats = f.stats()
+    assert stats.sent == 2 && stats.dropped == 1 && stats.waiting == 0
+}
+
+test "a central app that cannot take it now keeps the batch for later" {
+    for status in [401u64, 403, 404, 429, 500, 503] {
+        let f = Fleet.new(sending(Config {}))
+        defer f.release()
+        let store = recording(2)
+        provide { std.sys.Host } {
+            provide { http.Client.Stub(answering(status.to_u16(), "")) } {
+                let out = Outgoing { instance: "r" }
+                assert !once(f, mut out, store)
+                assert out.count == 2 && out.tries == 1 && out.not_before_ms > mono_ms()
+                // Not before its turn.
+                assert !f.deliver(mut out, mono_ms(), 1000)
+                assert out.tries == 1
+            }
+        }
+        let stats = f.stats()
+        assert stats.sent == 0 && stats.dropped == 0 && stats.waiting == 2
+        assert stats.last_error == "the central app answered $status"
+    }
+}
+
+test "a batch the central app will never take is dropped" {
+    for status in [400u64, 413, 422] {
+        let f = Fleet.new(sending(Config {}))
+        defer f.release()
+        let store = recording(2)
+        provide { std.sys.Host } {
+            provide { http.Client.Stub(answering(status.to_u16(), "")) } {
+                let out = Outgoing { instance: "r" }
+                assert !once(f, mut out, store)
+                assert out.count == 0
+            }
+        }
+        assert f.stats().dropped == 2
+    }
+}
+
+test "the oldest go first when too many wait, and are counted" {
+    let f = Fleet.new(sending(Config { max_queue: 5, max_batch: 2 }))
+    defer f.release()
+    let store = recording(20)
+    let out = Outgoing { instance: "r" }
+    f.gather(mut out, store.since(0, read_size(f.config)))
+    while out.more { f.gather(mut out, store.since(out.cursor, read_size(f.config))) }
+    assert out.queue.len() == 5
+    assert f.stats().dropped == 15
+    assert out.queue[4].contains("\"n\":19")
+    f.fill(mut out)
+    assert out.count == 2 && out.queue.len() == 3
+    assert out.body.contains("\"n\":15") && out.body.contains("\"n\":16") && !out.body.contains("\"n\":17")
+}
+
+test "a stop sends what waits, and counts what nobody took" {
+    let store = recording(5)
+    let f = Fleet.new(sending(Config { max_batch: 2, flush_ms: 500 }))
+    defer f.release()
+    let down = Fleet.new(sending(Config { max_batch: 2, flush_ms: 100, retry_ms: 60_000 }))
+    defer down.release()
+    f.stopping.store(true, .Release)
+    down.stopping.store(true, .Release)
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(answering(202, "{\"accepted\":2}")) } { drive_to_end(f, store) }
+        provide { http.Client.Stub(answering(503, "")) } { drive_to_end(down, store) }
+    }
+    assert f.stats().sent == 5 && f.stats().dropped == 0
+    assert down.stats().sent == 0 && down.stats().dropped == 5
+}
+
+test "the waits double and stop growing" {
+    let config = Config { retry_ms: 100, max_retry_ms: 500 }
+    assert backoff(config, 1) == 100 && backoff(config, 2) == 200 && backoff(config, 3) == 400
+    assert backoff(config, 4) == 500 && backoff(config, 4_000_000_000) == 500
+}
+
+test "what would spoil a batch is cut before it is sent" {
+    let large: str = "\""
+    while large.len() <= SENT_CONTENT { large.push("aaaaaaaaaaaaaaaa") }
+    large.push("\"")
+    let long_tag: str = "é"
+    while long_tag.len() < 600 { long_tag.push("é") }
+    let tags: Vec<str> = [long_tag.clone(), ""]
+    for i in 0..200 { tags.push("t$i") }
+    let f = Fleet.new(central())
+    defer f.release()
+    let body: str = "{\"entries\":["
+    let first = true
+    for content in [large.clone(), "not json", "{}"] {
+        if !first { body.push(",") }
+        first = false
+        let e = entry("x y", content, long_tag)
+        e.sequence = body.len()
+        e.tags = tags.clone()
+        e.entry_type = "a type"
+        e.created_at = std.u64.MAX
+        body.push(wire(e, "r"))
+    }
+    body.push("]}")
+    let (status, answered) = sent(f, "billing", body)
+    assert status == 202 && answered.contains("\"accepted\":3")
+    let got = kept(f, "billing")
+    let truncated: u64 = 0
+    for e in got {
+        if e.content == "{\"truncated\":true}" { truncated += 1 }
+        assert e.entry_type == "event" && e.trace_id.is_none()
+        assert e.tags.len() == 91
+    }
+    assert truncated == 2
+}
+
+test "a peer's answer is read, and one that fails is left alone for a while" {
+    let f = Fleet.new(Config {
+        peers: [artery.apps.Peer { app: "shop", url: "https://shop.example.com", token: token("secretpeer") }]
+    })
+    defer f.release()
+    let routes: Vec<http.StubRoute> = [
+        http.StubRoute.text(.Get, .Url("https://shop.example.com/telescope/api/summary"), 200, "{\"a\":1}")
+        http.StubRoute.text(.Get, .Url("https://shop.example.com/telescope/api/entry?id=gone"), 404, "{}")
+        http.StubRoute.text(.Get, .Url("https://shop.example.com/telescope/api/entries"), 401, "no")
+    ]
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(http.ClientStubConfig { routes }) } {
+            assert asked(f, "summary") == Option.Some("{\"a\":1}")
+            assert asked(f, "entry?id=gone") == Option.Some("{}")
+            assert asked(f, "entries").is_none()
+            // Not asked again for a while, however good the question.
+            assert asked(f, "summary").is_none()
+        }
+    }
+    assert f.stats().last_error == "app shop answered 401"
+    if f.apps() is .Apps { apps, .. } { assert apps[0].down } else { assert false }
+}
+
+test "nothing of a token is in an error or in what went wrong" {
+    let f = Fleet.new(sending(Config {}))
+    defer f.release()
+    let store = recording(1)
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            let out = Outgoing { instance: "r" }
+            assert !once(f, mut out, store)
+        }
+    }
+    let why = f.stats().last_error
+    assert why == "the central app did not answer"
+}

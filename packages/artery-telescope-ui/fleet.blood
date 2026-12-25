@@ -1,0 +1,380 @@
+namespace artery.telescope.ui
+
+// The dashboard of several apps. Nothing here uses the network: the app gives a closure that
+// answers for the others, as `artery.telescope.fleet` does.
+
+/// Where an app that sends its entries here posts them.
+pub const INGEST_PATH: str = "/_telescope/v1/ingest"
+
+/// What the dashboard asks about other apps.
+pub enum FleetQuestion {
+    /// Who else there is.
+    Apps
+    /// What is kept here of an app that sends its entries. `Nothing` when `app` is none.
+    Held { app: str, filter: artery.telescope.EntryFilter }
+    /// `GET /telescope/api/<path>` of an app that keeps its own. `Nothing` when `app` is none.
+    Ask { app: str, path: str }
+    /// One trace: what is kept of it here, and what each app that keeps its own says.
+    Trace { id: str, path: str }
+    /// A batch an app sent, with its `Authorization` header. `Nothing` when no app may send.
+    Ingest { authorization: str, body: str }
+    /// Whether the `Authorization` header is one another dashboard may read this app with.
+    /// `Nothing` when this app cannot be read.
+    Reader { authorization: str }
+}
+
+pub enum FleetAnswer {
+    Nothing
+    /// `here` is what this app is called.
+    Apps { here: str, apps: Vec<FleetApp> }
+    Held { entries: Vec<artery.telescope.Entry> }
+    /// The body of the answer, or `None` when the app did not answer.
+    Told { body: Option<str> }
+    Trace { held: Vec<FleetHeld>, told: Vec<FleetTold> }
+    Ingested { status: u16, body: str }
+    /// 200 to let it read, or the status that turns it away.
+    Reader { status: u16 }
+}
+
+/// One of the other apps.
+pub struct FleetApp {
+    pub key: str
+    pub label: str
+    /// It keeps its own entries, and is asked for them.
+    pub remote: bool = false
+    /// It did not answer the last time it was asked.
+    pub down: bool = false
+}
+
+/// Entries kept here of one app.
+pub struct FleetHeld {
+    pub app: str
+    pub entries: Vec<artery.telescope.Entry>
+}
+
+/// What one app answered, or `None`.
+pub struct FleetTold {
+    pub app: str
+    pub body: Option<str>
+}
+
+/// `watch`, for a dashboard that shows other apps too, and takes what they send. `fleet` is
+/// asked about them:
+///
+/// ```blood
+/// artery.telescope.ui.watch_fleet(request, trace, config, { question => fleet.answer(question) }) { => .. }
+/// ```
+pub fn watch_fleet(
+    request: artery.http.HttpRequest,
+    trace_id: str,
+    config: Config,
+    fleet: FleetQuestion -> FleetAnswer,
+    answer: () -> artery.http.HttpResponse,
+) -> artery.http.HttpResponse needs { artery.telescope.Recorder, std.sys.Clock } {
+    if owns(request) { return route(request, config, false, { _ => Option<artery.queue.Board>.None }, fleet) }
+    if sent_to_us(request) {
+        if fleet(batch_of(request)) is .Ingested { status, body } { return taken(status, body) }
+    }
+    record(request, trace_id, config, answer)
+}
+
+/// `watch_fleet` with the Jobs tab of `watch_jobs`. The jobs are this app's.
+pub fn watch_fleet_jobs(
+    request: artery.http.HttpRequest,
+    trace_id: str,
+    config: Config,
+    jobs: artery.queue.BoardAction -> Option<artery.queue.Board>,
+    fleet: FleetQuestion -> FleetAnswer,
+    answer: () -> artery.http.HttpResponse,
+) -> artery.http.HttpResponse needs { artery.telescope.Recorder, std.sys.Clock } {
+    if owns(request) { return route(request, config, true, jobs, fleet) }
+    if sent_to_us(request) {
+        if fleet(batch_of(request)) is .Ingested { status, body } { return taken(status, body) }
+    }
+    record(request, trace_id, config, answer)
+}
+
+priv fn sent_to_us(request: artery.http.HttpRequest) -> bool {
+    request.method() == "POST" && request.pathname() == INGEST_PATH && request.turn.is_none()
+}
+
+priv fn batch_of(request: artery.http.HttpRequest) -> FleetQuestion {
+    .Ingest { authorization: request.header("authorization") ?? "", body: request.raw() ?? "" }
+}
+
+priv fn taken(status: u16, body: str) -> artery.http.HttpResponse {
+    guarded(artery.http.HttpResponse.new().status(status).json_raw(body))
+}
+
+// ---- one other app ----
+
+@derive(std.Json)
+struct AppLine { pub key: str, pub label: str, pub remote: bool, pub down: bool }
+
+/// `here` is this app's own name.
+@derive(std.Json)
+struct AppList { pub here: str, pub apps: Vec<AppLine> }
+
+fn apps_of(answered: FleetAnswer) -> AppList {
+    let out = AppList { here: "", apps: [] }
+    if answered is .Apps { here, apps } {
+        out.here = here.clone()
+        for a in apps { out.apps.push(AppLine { key: a.key.clone(), label: a.label.clone(), remote: a.remote, down: a.down }) }
+    }
+    out
+}
+
+fn label_of(answered: FleetAnswer, key: str) -> str {
+    if answered is .Apps { apps, .. } {
+        for a in apps {
+            if a.key == key { return a.label.clone() }
+        }
+    }
+    key.clone()
+}
+
+/// The summary, a listing or one entry of another app.
+fn of_app(
+    app: str,
+    request: artery.http.HttpRequest,
+    config: Config,
+    fleet: FleetQuestion -> FleetAnswer,
+) -> artery.http.HttpResponse needs { std.sys.Clock } {
+    let path = request.pathname()
+    let id: str = request.qs().get_str("id") ?? ""
+    if path == "/telescope/api/summary" {
+        match fleet(.Held { app: app.clone(), filter: artery.telescope.EntryFilter {} }) {
+            .Held { entries } => {
+                let out = summary(entries, config)
+                out.clear = false
+                return answer(std.json.encode(out))
+            }
+            _ => {}
+        }
+        return match asked(app, "summary", fleet) {
+            .Told(body) => match read_summary(body) {
+                .Some(out) => answer(std.json.encode(out))
+                .None => silent(app, fleet)
+            }
+            .Silent => silent(app, fleet)
+            .Unknown => no_such_app()
+        }
+    }
+    if path == "/telescope/api/entries" {
+        let wanted = wanted_of(request)
+        match fleet(.Held { app: app.clone(), filter: filter_of(wanted) }) {
+            .Held { entries } => {
+                let out = listing(entries, wanted, config.slow_ms)
+                for row in mut out.rows { row.app = app.clone() }
+                return answer(std.json.encode(out))
+            }
+            _ => {}
+        }
+        let query = "entries?limit=${limit_of(wanted)}&type=${encoded(wanted.kind)}&tag=${encoded(wanted.tag)}&q=${encoded(wanted.search)}&trace=${encoded(wanted.trace)}&only=${encoded(wanted.only)}"
+        return match asked(app, query, fleet) {
+            .Told(body) => match read_listing(body, app) {
+                .Some(out) => answer(std.json.encode(out))
+                .None => silent(app, fleet)
+            }
+            .Silent => silent(app, fleet)
+            .Unknown => no_such_app()
+        }
+    }
+    if path == "/telescope/api/entry" {
+        match fleet(.Held { app: app.clone(), filter: artery.telescope.EntryFilter {} }) {
+            .Held { entries } => return detail(entries, id)
+            _ => {}
+        }
+        return match asked(app, "entry?id=${encoded(id)}", fleet) {
+            .Told(body) => match read_detail(body, app) {
+                .Some(out) => answer(std.json.encode(out))
+                .None => problem(404, "no such entry: it may have made room for newer ones")
+            }
+            .Silent => silent(app, fleet)
+            .Unknown => no_such_app()
+        }
+    }
+    problem(404, "not found")
+}
+
+priv enum Asked {
+    Told(str)
+    Silent
+    Unknown
+}
+
+priv fn asked(app: str, path: str, fleet: FleetQuestion -> FleetAnswer) -> Asked {
+    match fleet(.Ask { app: app.clone(), path: path.clone() }) {
+        .Told { body } => match body {
+            .Some(text) => .Told(text.clone())
+            .None => .Silent
+        }
+        _ => .Unknown
+    }
+}
+
+priv fn silent(app: str, fleet: FleetQuestion -> FleetAnswer) -> artery.http.HttpResponse {
+    problem(502, "${label_of(fleet(.Apps), app)} is not answering")
+}
+
+priv fn no_such_app() -> artery.http.HttpResponse { problem(404, "no such app") }
+
+fn encoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain {
+            out.push_byte(c)
+        } else {
+            let hex: str = "0123456789ABCDEF"
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// ---- what another app said ----
+// Read into the structs this dashboard writes, and cut to their sizes: its bytes are never
+// passed on.
+
+/// The most bytes of one entry's content taken from another app.
+priv const MAX_CONTENT: u64 = 262_144
+
+priv fn cleaned(row: Row, app: str) -> Row {
+    Row {
+        id: clip(row.id, 300), kind: clip(row.kind, 64), at: row.at, ms: row.ms, trace: clip(row.trace, 128)
+        title: clip(row.title, 300), sub: clip(row.sub, 300), method: clip(row.method, 16)
+        status: row.status, failed: row.failed, app: app.clone()
+    }
+}
+
+/// At most `most` rows.
+priv fn cleaned_all(rows: Vec<Row>, app: str, most: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for row in rows {
+        if out.len() == most { break }
+        out.push(cleaned(row, app))
+    }
+    out
+}
+
+priv fn read_summary(body: str) -> Option<Summary> needs { std.sys.Clock } {
+    let read: Option<Summary> = try { std.json.decode<Summary>(body)? }
+    let .Some(said) = read else { return .None }
+    let routes: Vec<RouteStat> = []
+    for r in said.routes {
+        if routes.len() == ROUTES { break }
+        routes.push(RouteStat { route: clip(r.route, 300), count: r.count, failed: r.failed, p50: r.p50, p95: r.p95, max: r.max, slowest: clip(r.slowest, 300) })
+    }
+    let kinds: Vec<Kind> = []
+    for k in said.kinds {
+        if kinds.len() == 32 { break }
+        kinds.push(Kind { kind: clip(k.kind, 64), count: k.count })
+    }
+    // Ages are counted from this clock, and nothing of another app can be changed.
+    .Some(Summary {
+        now: wall_ms(), total: said.total, requests: said.requests, ok: said.ok, redirect: said.redirect
+        client: said.client, server: said.server, slow: said.slow, p50: said.p50, p95: said.p95
+        errors: said.errors, routes, failures: cleaned_all(said.failures, "", FAILURES)
+        beats: cleaned_all(said.beats, "", BEATS), kinds, slow_ms: said.slow_ms, clear: false
+    })
+}
+
+priv fn read_listing(body: str, app: str) -> Option<Listing> {
+    let read: Option<Listing> = try { std.json.decode<Listing>(body)? }
+    let .Some(said) = read else { return .None }
+    .Some(Listing { rows: cleaned_all(said.rows, app, MAX_LIMIT), more: said.more })
+}
+
+priv fn read_detail(body: str, app: str) -> Option<Detail> {
+    let read: Option<Detail> = try { std.json.decode<Detail>(body)? }
+    let .Some(said) = read else { return .None }
+    let tags: Vec<str> = []
+    for tag in said.tags {
+        if tags.len() == 100 { break }
+        tags.push(clip(tag, 300))
+    }
+    .Some(Detail {
+        row: cleaned(said.row, app), origin: clip(said.origin, 32), family: clip(said.family, 512)
+        tags, content: clip(said.content, MAX_CONTENT)
+    })
+}
+
+// ---- one trace in several apps ----
+
+/// When an entry began: a request is dated by its start, anything else by its end.
+priv fn began(row: Row) -> u64 {
+    if row.kind == artery.telescope.TYPE_REQUEST { return row.at }
+    let took = row.ms ?? 0
+    if took > row.at { 0 } else { row.at - took }
+}
+
+/// A trace that other apps were asked about.
+@derive(std.Json)
+struct Joined {
+    pub rows: Vec<Row>
+    pub cut: bool
+    /// The apps that were asked for their part and did not answer.
+    pub silent: Vec<str>
+}
+
+/// This app's rows with those of every other app that saw the trace, in the order of their own
+/// times. In this app's own order when no other app did.
+fn across(move own: Timeline, apps: FleetAnswer, held: Vec<FleetHeld>, told: Vec<FleetTold>) -> Joined {
+    let others: Vec<Row> = []
+    let silent: Vec<str> = []
+    let cut = own.cut
+    for one in held {
+        let part = timeline(one.entries.clone(), "held")
+        if part.cut { cut = true }
+        let label = label_of(apps, one.app)
+        for row in mut part.rows {
+            row.app = one.app.clone()
+            row.from = label.clone()
+        }
+        for row in part.rows { others.push(row.clone()) }
+    }
+    for one in told {
+        let label = label_of(apps, one.app)
+        let part: Option<Timeline> = match one.body {
+            .Some(body) => try { std.json.decode<Timeline>(body)? }
+            .None => .None
+        }
+        let .Some(said) = part else {
+            silent.push(label)
+            continue
+        }
+        if said.cut { cut = true }
+        for row in cleaned_all(said.rows, one.app, MAX_TRACE) {
+            let named = row.clone()
+            named.from = label.clone()
+            others.push(named)
+        }
+    }
+    if others.is_empty() { return Joined { rows: own.rows.clone(), cut, silent } }
+    let here: str = match apps {
+        .Apps { here, .. } => here.clone()
+        _ => ""
+    }
+    let all: Vec<Row> = []
+    for row in own.rows {
+        let named = row.clone()
+        named.from = here.clone()
+        all.push(named)
+    }
+    for row in others { all.push(row.clone()) }
+    all.sort_by { a, b => began(a).cmp(began(b)) }
+    let rows: Vec<Row> = []
+    for row in all {
+        if rows.len() == MAX_TRACE {
+            cut = true
+            break
+        }
+        rows.push(row.clone())
+    }
+    Joined { rows, cut, silent }
+}

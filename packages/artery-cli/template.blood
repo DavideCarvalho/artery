@@ -46,6 +46,16 @@ server
 # OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer your-key"
 # OTEL_SERVICE_NAME=starter
 
+# One Telescope for several apps. Tokens have 32 bytes or more: head -c 32 /dev/urandom | base64
+# To send what this app records to a central one, which lists it in its TELESCOPE_APPS:
+# TELESCOPE_CENTRAL_URL=https://central.example.com
+# TELESCOPE_TOKEN=
+# To be the central one:
+# TELESCOPE_APPS="shop=TOKEN,billing=TOKEN"
+# To show apps that keep their own, each with a TELESCOPE_READ_TOKEN:
+# TELESCOPE_PEERS="billing|Billing|https://billing.example.com|TOKEN"
+# TELESCOPE_READ_TOKEN=
+
 # A second factor, and signing in with other providers: off without these.
 # AUTH_KEY is 32 bytes in base64: head -c 32 /dev/urandom | base64
 # It also signs links that expire. Without it they end when the app stops, and each process has its own.
@@ -1659,17 +1669,10 @@ pub fn main() -> u8 fails { std.os.Errno, sql.Error, artery.Failure, std.sys.IoE
         defer app.release()
         if !app.fits() { return 1 }
         // `starter work` runs the jobs and no server.
-        if std.sys.Env.arg(0) == .Some("work") { return artery.telescope.otlp.run(app.otel, { => work_only(app, config)? }) }
+        if std.sys.Env.arg(0) == .Some("work") { return work_beside_senders(app.fleet, app, config)? }
         if !prepare(config)? { return 1 }
         let failed = std.sync.Atomic.new(false)
-        // What OpenTelemetry is sent goes from a thread beside these.
-        artery.telescope.otlp.run(app.otel, { =>
-            if config.workers == 0 {
-                listen(app, hashing, config, failed)
-            } else {
-                listen_and_work(app, hashing, config, failed)?
-            }
-        })
+        serve_beside_senders(app.fleet, app, hashing, config, failed)?
         if failed.load(.Acquire) { 1 } else { 0 }
     }
 }
@@ -2134,6 +2137,7 @@ test "a script reads with its token and may not write without the ability" {
         Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.fleet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "artery.telescope.otlp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "artery.telescope.ui", caps: [.Clock] }
         Dep { name: "artery.web", caps: [.Random] }
@@ -2479,11 +2483,12 @@ fn routes(docs: artery.Docs) -> artery.http.RouteTable {
             text: r#"namespace starter
 
 /// What every thread of the running app shares: Telescope and the cache, how the services the app calls are doing,
-/// and what waits to be sent to OpenTelemetry.
+/// what waits to be sent to OpenTelemetry, and the other apps that Telescope shows.
 linear struct Running {
     state: artery.app.AppState
     apis: artery.client.Apis
     otel: artery.telescope.otlp.Exporter
+    fleet: artery.telescope.fleet.Fleet
 }
 
 fn Running.new(config: Settings) -> Running needs { std.sys.Clock, std.sys.Env, std.sys.Random } {
@@ -2491,11 +2496,13 @@ fn Running.new(config: Settings) -> Running needs { std.sys.Clock, std.sys.Env, 
         state: artery.app.AppState.new(artery.app.AppConfig {})
         apis: artery.client.Apis.new(apis(config))
         otel: artery.telescope.otlp.Exporter.new(tracing())
+        fleet: artery.telescope.fleet.Fleet.new(several_apps())
     }
 }
 
 fn Running.release(move app: Running) {
-    let Running { state, apis, otel } = move app
+    let Running { state, apis, otel, fleet } = move app
+    fleet.release()
     otel.release()
     apis.release()
     state.release()
@@ -2508,12 +2515,53 @@ fn Running.fits(app: Running) -> bool needs { std.sys.Stdio } {
     problems.is_empty()
 }
 
+/// One Telescope for several apps: this one may send what it records to a central app
+/// (TELESCOPE_CENTRAL_URL), be one (TELESCOPE_APPS), or show apps that keep their own
+/// (TELESCOPE_PEERS). Without these it shows itself. See the README of artery.telescope.fleet.
+fn several_apps() -> artery.telescope.fleet.Config needs { std.sys.Env } {
+    let config = artery.telescope.fleet.Config.from_env()
+    if config.name.is_empty() { config.name = "starter" }
+    config
+}
+
 /// Requests, queries, calls and jobs, sent to an OpenTelemetry collector: Grafana, Datadog and
 /// the like. OTEL_EXPORTER_OTLP_ENDPOINT turns it on. Until then nothing is kept for it.
 fn tracing() -> artery.telescope.otlp.Config needs { std.sys.Env } {
     let config = artery.telescope.otlp.Config.from_env()
     if config.service_name == "unknown_service" { config.service_name = "starter" }
     config
+}
+
+// What is sent elsewhere goes from threads of its own, beside the server and the jobs: to another
+// app's Telescope, and to OpenTelemetry. With nothing to send there are none.
+
+/// `fleet` is the app's own, taken apart because threads use it.
+fn serve_beside_senders(fleet: artery.telescope.fleet.Fleet, app: Running, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.telescope.fleet.run(fleet, app.state.recording(), { => serve_traced(app, hashing, config, failed)? })
+}
+
+fn work_beside_senders(fleet: artery.telescope.fleet.Fleet, app: Running, config: Settings) -> u8
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.telescope.fleet.run(fleet, app.state.recording(), { => work_traced(app, config)? })
+}
+
+/// The server, and the jobs unless WORKERS=0, with what goes to OpenTelemetry sent beside them.
+fn serve_traced(app: Running, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.telescope.otlp.run(app.otel, { =>
+        if config.workers == 0 {
+            listen(app, hashing, config, failed)
+        } else {
+            listen_and_work(app, hashing, config, failed)?
+        }
+    })
+}
+
+/// The jobs alone, in the same way.
+fn work_traced(app: Running, config: Settings) -> u8
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.telescope.otlp.run(app.otel, { => work_only(app, config)? })
 }
 "#
         },
@@ -2566,7 +2614,7 @@ fn serve(seat: artery.server.Seat, app: Running, hashing: std.sync.Semaphore, co
                 provide { artery.login.Login.Full(accounts(config), security_config(config), hashing), artery.login.Tokens.With(token_settings()), http.DnsLookup, http.ClientFetch(app.apis.transport()), artery.telescope.otlp.Calls(artery.telescope.otlp.Current.here()) } {
                     // An e-mail to the account for each API token made. The services of apis.blood.
                     provide { artery.login.Tokens.Announced(artery.login.TokenNotice {}), artery.client.Calls.Live(app.apis.share()), artery.links.Links.With(links(config)) } {
-                        serve_site(seat, config)
+                        serve_site(seat, app, config)
                     }
                 }
             }
@@ -2575,17 +2623,17 @@ fn serve(seat: artery.server.Seat, app: Running, hashing: std.sync.Semaphore, co
 }
 
 /// The site itself. Signing in with a provider has its own way out, which may reach less.
-fn serve_site(seat: artery.server.Seat, config: Settings)
+fn serve_site(seat: artery.server.Seat, app: Running, config: Settings)
     needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.login.LoginStore, artery.login.PasskeyStore, artery.mail.Mailer, artery.mail.Outbox, artery.client.Calls, artery.links.Links, artery.telescope.Recorder, artery.telescope.otlp.Current, artery.http.Outlet, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     provide { http.DnsLookup, http.ClientFetch(fetching(config)), artery.telescope.otlp.Calls(artery.telescope.otlp.Current.here()) } {
-        provide { Site(telescope(config), account_on(config), config.oauth.again(), policy().dev(config.dev), config.words, config.dev.is_some()) } {
+        provide { Site(app.fleet, telescope(config), account_on(config), config.oauth.again(), policy().dev(config.dev), config.words, config.dev.is_some()) } {
             // Around the site: a request that comes from another service goes on with its trace.
             provide { artery.telescope.otlp.Requests } { seat.attend_live() }
         }
     }
 }
 
-layer Site(dashboard: artery.telescope.ui.Config, more: bool, providers: artery.login.oauth.OAuth, web: artery.web.Web, words: artery.i18n.Catalog, developing: bool): artery.server.Site
+layer Site(fleet: artery.telescope.fleet.Fleet, dashboard: artery.telescope.ui.Config, more: bool, providers: artery.login.oauth.OAuth, web: artery.web.Web, words: artery.i18n.Catalog, developing: bool): artery.server.Site
     needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.login.LoginStore, artery.login.PasskeyStore, artery.mail.Mailer, http.Client, artery.client.Calls, artery.links.Links, std.sys.Random, artery.mail.Outbox, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let docs: artery.Docs = documentation()
     let table: artery.http.RouteTable = routes(documentation())
@@ -2598,7 +2646,7 @@ layer Site(dashboard: artery.telescope.ui.Config, more: bool, providers: artery.
         // The last e-mails, as they look: in development only.
         if artery.mail.preview.answer(request, mail_folder(dashboard), dashboard) is .Some(page) { return page }
         let context = artery.server.context_of(request, std.sys.Clock.now())
-        artery.telescope.ui.watch_jobs(request, context.trace_id, dashboard, { action => artery.queue.sql.board(action) }) { =>
+        artery.telescope.ui.watch_fleet_jobs(request, context.trace_id, dashboard, { action => artery.queue.sql.board(action) }, { question => fleet.answer(question) }) { =>
             if web.before(request) is .Some(refused) { return refused }
             let page: Option<artery.http.HttpResponse> = if more { account.answer(request) } else { .None }
             let file: Option<artery.http.HttpResponse> = match move page {
@@ -3159,6 +3207,7 @@ fn migrate_scratch(migrations: [artery.orm.Migration]) -> Vec<str> needs { sql.D
         Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.fleet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "artery.telescope.otlp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "artery.telescope.ui", caps: [.Clock] }
         Dep { name: "artery.web", caps: [.Random] }
@@ -3207,6 +3256,16 @@ fn mysql_template() -> Vec<TemplateFile> {
 # OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
 # OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer your-key"
 # OTEL_SERVICE_NAME=starter
+
+# One Telescope for several apps. Tokens have 32 bytes or more: head -c 32 /dev/urandom | base64
+# To send what this app records to a central one, which lists it in its TELESCOPE_APPS:
+# TELESCOPE_CENTRAL_URL=https://central.example.com
+# TELESCOPE_TOKEN=
+# To be the central one:
+# TELESCOPE_APPS="shop=TOKEN,billing=TOKEN"
+# To show apps that keep their own, each with a TELESCOPE_READ_TOKEN:
+# TELESCOPE_PEERS="billing|Billing|https://billing.example.com|TOKEN"
+# TELESCOPE_READ_TOKEN=
 
 # A second factor, and signing in with other providers: off without these.
 # AUTH_KEY is 32 bytes in base64: head -c 32 /dev/urandom | base64
@@ -3480,6 +3539,7 @@ GRANT ALL PRIVILEGES ON `artery\_scratch\_%`.* TO 'app'@'%';
         Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.fleet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "artery.telescope.otlp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "artery.telescope.ui", caps: [.Clock] }
         Dep { name: "artery.web", caps: [.Random] }

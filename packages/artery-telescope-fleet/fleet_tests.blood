@@ -1,0 +1,273 @@
+namespace artery.telescope.fleet
+
+fn token(mark: str) -> str {
+    let out: str = mark.clone()
+    while out.len() < artery.apps.MIN_TOKEN_BYTES { out.push("x") }
+    out
+}
+
+fn may_send(app: str) -> artery.apps.Caller { artery.apps.Caller { app: app.clone(), token: token(app) } }
+
+fn central() -> Config {
+    Config { apps: [may_send("billing"), may_send("shop")], read_token: token("reader"), max_entries_per_app: 5 }
+}
+
+fn entry(id: str, content: str, trace: str) -> artery.telescope.Entry {
+    artery.telescope.Entry {
+        id: id.clone(), entry_type: "request", family_hash: .None, content: content.clone(), tags: ["status:200"]
+        sequence: 0, duration_ms: .Some(7), origin: "http", trace_id: .Some(trace.clone()), created_at: 1_700_000_000_123
+    }
+}
+
+fn batch(ids: [str], content: str, trace: str) -> str {
+    let out: str = "{\"version\":1,\"entries\":["
+    let first = true
+    for id in ids {
+        if !first { out.push(",") }
+        first = false
+        out.push(wire(entry(id, content, trace), "run1"))
+    }
+    out.push("]}")
+    out
+}
+
+fn sent(f: Fleet, key: str, body: str) -> (u16, str) {
+    match f.take("Bearer ${token(key)}", body, 1_700_000_001_000) {
+        .Ingested { status, body: said } => (status, said.clone())
+        _ => (0, "")
+    }
+}
+
+fn kept(f: Fleet, app: str) -> Vec<artery.telescope.Entry> {
+    match f.held(app, artery.telescope.EntryFilter {}) {
+        .Held { entries } => entries.clone()
+        _ => []
+    }
+}
+
+fn has_problem(f: Fleet, part: str) -> bool {
+    for p in f.problems() {
+        if p.contains(part) { return true }
+    }
+    false
+}
+
+test "nothing set means nothing is taken, read or listed" {
+    let f = Fleet.new(Config {})
+    defer f.release()
+    assert f.problems().is_empty()
+    assert f.take("Bearer ${token("a")}", "{}", 0) is .Nothing
+    assert f.reader("Bearer ${token("a")}") is .Nothing
+    assert f.held("billing", artery.telescope.EntryFilter {}) is .Nothing
+}
+
+test "settings that cannot be used are named, without their tokens or addresses" {
+    let f = Fleet.new(Config {
+        central: "http://central.internal", token: token("secretsend")
+        apps: [artery.apps.Caller { app: "billing", token: "tooshort-secret" }, artery.apps.Caller { app: "", token: token("secretlone") }]
+        read_token: "short-secret"
+        peers: [
+            artery.apps.Peer { app: "shop", url: "http://user:hunter2@shop", token: token("secretpeer") }
+            artery.apps.Peer { app: "a b", url: "https://x", token: token("secretpeer") }
+        ]
+    })
+    defer f.release()
+    assert f.problems().len() == 6
+    for p in f.problems() {
+        assert !p.contains("secret") && !p.contains("hunter2") && !p.contains("central.internal")
+    }
+    assert has_problem(f, "nothing is sent")
+    assert has_problem(f, "app billing: ")
+    assert has_problem(f, "this app cannot be read")
+    assert has_problem(f, "app shop is not read")
+    assert f.config.central.is_empty() && f.config.peers.is_empty()
+}
+
+test "private allows plain http, and a peer may not take a sender's key" {
+    let f = Fleet.new(Config {
+        central: "http://central.internal/", token: token("s"), private: true
+        apps: [may_send("billing")]
+        peers: [
+            artery.apps.Peer { app: "billing", url: "https://x", token: token("p") }
+            artery.apps.Peer { app: "shop", url: "http://shop.internal", token: token("p") }
+        ]
+    })
+    defer f.release()
+    assert f.config.central == "http://central.internal"
+    assert f.config.peers.len() == 1 && f.config.peers[0].app == "shop"
+    assert has_problem(f, "already taken")
+}
+
+test "a batch is kept under the app of the token, whatever it says of itself" {
+    let f = Fleet.new(central())
+    defer f.release()
+    let body = "{\"version\":1,\"app\":\"shop\",\"entries\":[{\"id\":\"a\",\"type\":\"request\",\"app\":\"shop\",\"tags\":[\"app:shop\",\"env:prod\",\"kind:api\"],\"content\":{}}]}"
+    let (status, answered) = sent(f, "billing", body)
+    assert status == 202 && answered.contains("\"accepted\":1")
+    assert kept(f, "shop").is_empty()
+    let entries = kept(f, "billing")
+    assert entries.len() == 1
+    assert entries[0].id == "billing:a"
+    assert entries[0].tags.contains("app:billing") && !entries[0].tags.contains("app:shop") && !entries[0].tags.contains("env:prod")
+}
+
+test "what a sender writes arrives as it was recorded" {
+    let f = Fleet.new(central())
+    defer f.release()
+    let (status, _) = sent(f, "billing", batch(["tel-1-0"], "{\"url\":\"/a\\\"b\"}", "trace-1"))
+    assert status == 202
+    let got = kept(f, "billing")
+    assert got.len() == 1
+    assert got[0].id == "billing:run1-tel-1-0"
+    assert got[0].entry_type == "request"
+    assert got[0].created_at == 1_700_000_000_123
+    assert got[0].duration_ms == Option.Some(7)
+    assert got[0].trace_id == Option.Some("trace-1")
+    assert got[0].origin == "http"
+    assert got[0].content == "{\"url\":\"/a\\\"b\"}"
+}
+
+test "who may not send is turned away" {
+    let f = Fleet.new(central())
+    defer f.release()
+    let body = batch(["a"], "{}", "t")
+    let (unknown, said) = sent(f, "stranger", body)
+    assert unknown == 401 && !said.contains("stranger")
+    // The token another dashboard reads with does not send.
+    let (reader, _) = sent(f, "reader", body)
+    assert reader == 403
+    if f.take("", body, 0) is .Ingested { status, .. } { assert status == 401 } else { assert false }
+    assert kept(f, "billing").is_empty()
+}
+
+test "the token of a sender does not read, and the read token does" {
+    let f = Fleet.new(central())
+    defer f.release()
+    if f.reader("Bearer ${token("reader")}") is .Reader { status } { assert status == 200 } else { assert false }
+    if f.reader("Bearer ${token("billing")}") is .Reader { status } { assert status == 403 } else { assert false }
+    if f.reader("Bearer ${token("nobody")}") is .Reader { status } { assert status == 401 } else { assert false }
+}
+
+test "the token before this one still sends" {
+    let f = Fleet.new(Config { apps: [artery.apps.Caller { app: "billing", token: token("new"), previous: token("old") }] })
+    defer f.release()
+    let (now, _) = sent(f, "new", batch(["a"], "{}", "t"))
+    let (before, _) = sent(f, "old", batch(["b"], "{}", "t"))
+    assert now == 202 && before == 202
+    assert kept(f, "billing").len() == 2
+}
+
+test "a batch sent twice is kept once" {
+    let f = Fleet.new(central())
+    defer f.release()
+    let _ = sent(f, "billing", batch(["a", "b"], "{}", "t"))
+    let (status, answered) = sent(f, "billing", batch(["a", "b"], "{}", "t"))
+    assert status == 202 && answered.contains("\"duplicates\":2")
+    assert kept(f, "billing").len() == 2
+}
+
+test "a noisy app pushes out only its own entries" {
+    let f = Fleet.new(central())
+    defer f.release()
+    let _ = sent(f, "shop", batch(["quiet"], "{}", "t"))
+    for i in 0..30 { let _ = sent(f, "billing", batch(["n$i"], "{}", "t")) }
+    assert kept(f, "billing").len() == 5
+    assert kept(f, "shop").len() == 1
+}
+
+test "a bad batch is refused and the next one is taken" {
+    let f = Fleet.new(central())
+    defer f.release()
+    let deep: str = "{\"version\":1,\"entries\":[{\"id\":\"d\",\"type\":\"request\",\"content\":"
+    for _ in 0..5000 { deep.push("[") }
+    for _ in 0..5000 { deep.push("]") }
+    deep.push("}]}")
+    let (nested, _) = sent(f, "billing", deep)
+    assert nested == 400
+    let endless: str = "["
+    while endless.len() < 500_000 { endless.push("[[[[[[[[[[") }
+    let (open, _) = sent(f, "billing", endless)
+    assert open == 400
+    for bad in ["", "not json", "[1,2]", "{\"version\":9,\"entries\":[]}", "{\"entries\":{}}", "{\"entries\":[", "\u{0}"] {
+        let (status, _) = sent(f, "billing", bad)
+        assert status == 400
+    }
+    let huge: str = "x"
+    while huge.len() <= MAX_BODY {
+        let again = huge.clone()
+        huge.push(again)
+    }
+    let (large, _) = sent(f, "billing", huge)
+    assert large == 413
+    // Entries that are not right cost themselves, not the batch.
+    let (status, answered) = sent(f, "billing", "{\"entries\":[1,{},{\"id\":\"a b\",\"type\":\"request\"},{\"id\":\"c\",\"type\":\"<script>\"},{\"id\":\"e\",\"type\":\"request\",\"durationMs\":-1},{\"id\":\"ok\",\"type\":\"request\",\"durationMs\":18446744073709551615,\"createdAt\":\"9999-12-31T23:59:59Z\"}]}")
+    assert status == 202 && answered.contains("\"accepted\":1") && answered.contains("\"rejected\":5")
+    assert kept(f, "billing").len() == 1
+    assert kept(f, "billing")[0].created_at == 1_700_000_001_000
+    let stats = f.stats()
+    assert stats.received == 1 && stats.refused == 5
+}
+
+test "brackets inside a string are not depth" {
+    let text: str = "{\"a\":\"\\\"[[[["
+    for _ in 0..100 { text.push("[{") }
+    text.push("\"}")
+    assert !too_deep(text)
+    let real: str = ""
+    for _ in 0..65 { real.push("[") }
+    assert too_deep(real)
+}
+
+test "a trace is found in every app that sent part of it" {
+    let f = Fleet.new(central())
+    defer f.release()
+    let _ = sent(f, "billing", batch(["a"], "{}", "shared"))
+    let _ = sent(f, "shop", batch(["b"], "{}", "shared"))
+    let _ = sent(f, "shop", batch(["c"], "{}", "other"))
+    let found = f.held_of_trace("shared")
+    assert found.len() == 2
+    assert found[0].entries.len() == 1 && found[1].entries.len() == 1
+    assert f.held_of_trace("nobody").is_empty()
+}
+
+test "the apps are listed with their names" {
+    let f = Fleet.new(Config {
+        name: "Front", apps: [artery.apps.Caller { app: "billing", token: token("b"), label: "Billing" }]
+        peers: [artery.apps.Peer { app: "shop", url: "https://shop", token: token("p") }]
+    })
+    defer f.release()
+    if f.apps() is .Apps { here, apps } {
+        assert here == "Front" && apps.len() == 2
+        assert apps[0].label == "Billing" && !apps[0].remote
+        assert apps[1].label == "shop" && apps[1].remote && !apps[1].down
+    } else { assert false }
+}
+
+fn a_call(app: str) -> Call { Call { app: app.clone(), url: "https://x", token: token("p"), limit_ms: 100 } }
+
+test "with no thread to make calls, an app that keeps its own does not answer, at once" {
+    let f = Fleet.new(Config { peers: [artery.apps.Peer { app: "shop", url: "https://shop", token: token("p") }] })
+    defer f.release()
+    provide { std.sys.Clock.Fixed } {
+        assert f.ask(0, "summary").is_none()
+        let told = f.ask_all("trace?id=a")
+        assert told.len() == 1 && told[0].body.is_none()
+    }
+}
+
+test "a call on the desk is answered once, and one nobody waits for is dropped" {
+    let f = Fleet.new(Config {})
+    defer f.release()
+    assert f.post([a_call("a")]).is_none()
+    f.expect_asker()
+    let .Some(tickets) = f.post([a_call("a"), a_call("b")]) else { assert false; return }
+    let jobs = f.take_jobs()
+    assert jobs.len() == 2 && f.take_jobs().is_empty()
+    f.settle_job(jobs[1].ticket, .Said("b"))
+    assert f.collect(tickets[0]).is_none()
+    if f.collect(tickets[1]) is .Some(.Said(body)) { assert body == "b" } else { assert false }
+    assert f.collect(tickets[1]).is_none()
+    f.forget(tickets)
+    f.settle_job(jobs[0].ticket, .Said("late"))
+    assert f.collect(tickets[0]).is_none()
+}
