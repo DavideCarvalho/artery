@@ -1,0 +1,552 @@
+namespace artery.login.passkeys
+
+// The routes, over the memory stores, with a clock the test moves, mail it can read and the
+// software authenticator of support_tests.blood.
+
+const START_MS: u64 = 1_800_000_000_000
+const PASSWORD: str = "correct horse battery"
+
+layer Timed(at: std.sync.Atomic<u64>): std.sys.Clock {
+    fn now() -> u64 { at.load(.Relaxed) * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (at.load(.Relaxed) * 1_000_000).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+fn cheap() -> artery.login.Config {
+    let config = artery.login.Config.new(ORIGIN)
+    config.memory_kib = 64
+    config
+}
+
+fn pass(at: std.sync.Atomic<u64>, seconds: u64) { let _ = at.fetch_add(seconds * 1000, .Relaxed) }
+
+fn under(which: str, config: artery.login.Config, logins: artery.login.MemoryLogins, at: std.sync.Atomic<u64>)
+    needs { std.sys.Random, std.sys.Clock }
+{
+    provide { artery.login.LoginStore.Memory(logins), artery.login.SecurityStore.Memory(logins), artery.login.PasskeyStore.Memory(logins), artery.mail.Mailer.Memory } {
+        provide { artery.diagnostics.Events.Recorded(), artery.login.Login.Full(config, artery.login.SecurityConfig {}, std.sync.Semaphore.new(2)) } {
+            provide { artery.login.Accounts.Live, Passkeys.Live } {
+                if which == "life" { try { life(at)? } catch { _ => assert false } }
+                if which == "challenge" { try { challenges(at)? } catch { _ => assert false } }
+                if which == "guard" { try { guards()? } catch { _ => assert false } }
+                if which == "refusals" { try { refusals()? } catch { _ => assert false } }
+                if which == "factors" { try { factors()? } catch { _ => assert false } }
+                if which == "last" { try { last_way_in(at)? } catch { _ => assert false } }
+                if which == "leaving" { try { leaving()? } catch { _ => assert false } }
+                if which == "limit" { try { limits()? } catch { _ => assert false } }
+                if which == "throttle" { throttled() }
+            }
+        }
+    }
+}
+
+fn run(which: str) needs { std.sys.Random } { run_with(which, cheap()) }
+
+fn run_with(which: str, config: artery.login.Config) needs { std.sys.Random } {
+    let at = std.sync.Atomic.new(START_MS)
+    let logins = artery.login.MemoryLogins.new()
+    timed(which, config, logins, at)
+    logins.close()
+}
+
+fn timed(which: str, config: artery.login.Config, logins: artery.login.MemoryLogins, at: std.sync.Atomic<u64>) needs { std.sys.Random } {
+    provide { Timed(at) } { under(which, config, logins, at) }
+}
+
+test "add, list, sign in without an e-mail, rename and remove" { provide { std.sys.Random.Live } { run("life") } }
+test "a challenge is taken once, within five minutes, by the browser that asked, for what it asked" { provide { std.sys.Random.Live } { run("challenge") } }
+test "adding and removing ask for a session and the password; a form of another site asks nothing" { provide { std.sys.Random.Live } { run("guard") } }
+test "one answer for every sign in that fails, and a credential belongs to one account" { provide { std.sys.Random.Live } { run("refusals") } }
+test "a passkey is both factors, and an account that is not confirmed gets no session" { provide { std.sys.Random.Live } { run("factors") } }
+test "the only way in stays" { provide { std.sys.Random.Live } { run("last") } }
+test "deleting an account removes its passkeys; a new password keeps them" { provide { std.sys.Random.Live } { run("leaving") } }
+test "an account has at most twenty, and a name is one short line" { provide { std.sys.Random.Live } { run("limit") } }
+test "requests are counted against the address" {
+    provide { std.sys.Random.Live } {
+        let config = cheap()
+        config.proxies = 1
+        config.address_attempts = 3
+        run_with("throttle", config)
+    }
+}
+
+test "the RP ID is the host of the origin" {
+    assert rp_id_of("https://app.example") == "app.example"
+    assert rp_id_of("https://app.example:8443") == "app.example"
+    assert rp_id_of("http://localhost:3333") == "localhost"
+    assert rp_id_of("http://[::1]:3333") == "[::1]"
+}
+
+// ── The browser ──────────────────────────────────────────────────────────────
+
+fn routes() -> artery.http.Router {
+    let made: Option<artery.http.Router> = try artery.router([artery.login.Accounts.endpoints(), Passkeys.endpoints()])
+    assert made.is_some()
+    made ?? artery.http.Router.new()
+}
+
+fn ask(request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { artery.login.Accounts, Passkeys, artery.diagnostics.Events }
+{
+    routes().dispatch_with(request) { ctx => artery.login.Accounts.handle(ctx) ?? Passkeys.handle(ctx) ?? artery.not_found() }.response.clone()
+}
+
+fn unmade() -> artery.http.HttpRequest {
+    assert false
+    unmade()
+}
+
+fn post(path: str, body: str, cookie: str) -> artery.http.HttpRequest {
+    let made: Option<artery.http.HttpRequest> = try artery.http.HttpRequest.post(path)
+    let request: artery.http.HttpRequest = match move made {
+        .Some(r) => r
+        .None => unmade()
+    }
+    request.with_header("content-type", "application/json").with_header("origin", ORIGIN).with_header("cookie", cookie).with_raw_body(body)
+}
+
+fn get(path: str, cookie: str) -> artery.http.HttpRequest {
+    let made: Option<artery.http.HttpRequest> = try artery.http.HttpRequest.get(path)
+    let request: artery.http.HttpRequest = match move made {
+        .Some(r) => r
+        .None => unmade()
+    }
+    request.with_header("cookie", cookie)
+}
+
+fn said(response: artery.http.HttpResponse) -> str {
+    "${response.get_status()} ${response.body_text()}"
+}
+
+/// `name=value` of the cookie called `name` that an answer set.
+fn cookie(response: artery.http.HttpResponse, name: str) -> str {
+    for line in response.get_headers().get_all("set-cookie") {
+        let pair: str = line.split(";")[0].clone()
+        if pair.starts_with("$name=") { return pair }
+    }
+    ""
+}
+
+fn read_member(text: str, name: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(std.bytes.of_str(text).view_of()).field(name)?.as_str()?
+}
+
+fn member_of(response: artery.http.HttpResponse, name: str) -> str {
+    let text: str = response.body_text()
+    let read: Result<str, std.json.Bad> = try read_member(text, name)
+    match move read {
+        .Ok(found) => found
+        .Err(_) => ""
+    }
+}
+
+/// An account that signed up and confirmed; answers its session cookie.
+fn member(email: str) -> str needs { artery.login.Accounts, Passkeys, artery.mail.Outbox, artery.diagnostics.Events } {
+    let body = "{\"email\":\"$email\",\"password\":\"$PASSWORD\"}"
+    assert ask(post("/auth/signup", body, "")).get_status() == 202
+    let sent = artery.mail.Outbox.sent()
+    let text: str = sent[sent.len() - 1].text.clone()
+    let at: u64 = text.find("#token=") ?? 0
+    let end = at + 7
+    while end < text.len() && text.byte(end) != 10 { end += 1 }
+    let token: str = text[at + 7..end].clone()
+    let done = ask(post("/auth/confirm", "{\"token\":\"$token\",\"password\":\"$PASSWORD\"}", ""))
+    assert done.get_status() == 200
+    cookie(done, "__Host-artery_session")
+}
+
+/// The options of an add, and the cookie that goes with them.
+struct Asked {
+    challenge: str
+    cookie: str
+    handle: str
+}
+
+fn ask_to_add(session: str) -> Asked needs { artery.login.Accounts, Passkeys, artery.diagnostics.Events } {
+    let out = ask(post("/auth/passkeys/options/add", "{\"password\":\"$PASSWORD\"}", session))
+    assert out.get_status() == 200
+    Asked { challenge: member_of(out, "challenge"), cookie: cookie(out, "__Host-artery_session_passkey_add"), handle: member_of(out, "user_id") }
+}
+
+fn new_body(device: Device, challenge: str, name: str) -> str {
+    let (client, attestation) = made_by(device, challenge)
+    "{\"name\":\"$name\",\"id\":\"${b64(bytes_of(device.credential).view_of())}\",\"client_data\":\"${b64(client.view_of())}\",\"attestation\":\"${b64(attestation.view_of())}\"}"
+}
+
+fn add(session: str, move device: Device, name: str) -> artery.http.HttpResponse
+    needs { artery.login.Accounts, Passkeys, artery.diagnostics.Events }
+{
+    let asked = ask_to_add(session)
+    ask(post("/auth/passkeys", new_body(device, asked.challenge, name), "$session; ${asked.cookie}"))
+}
+
+fn ask_to_sign_in() -> Asked needs { artery.login.Accounts, Passkeys, artery.diagnostics.Events } {
+    let out = ask(post("/auth/passkeys/options/login", "{}", ""))
+    assert out.get_status() == 200
+    Asked { challenge: member_of(out, "challenge"), cookie: cookie(out, "__Host-artery_session_passkey_in"), handle: "" }
+}
+
+fn signed_body(device: Device, challenge: str, handle: str) -> str {
+    let (client, auth, signature) = signed_by_device(device, challenge)
+    "{\"id\":\"${b64(bytes_of(device.credential).view_of())}\",\"client_data\":\"${b64(client.view_of())}\",\"authenticator_data\":\"${b64(auth.view_of())}\",\"signature\":\"${b64(signature.view_of())}\",\"user_handle\":\"$handle\"}"
+}
+
+/// The handle an account's passkeys were given: the authenticator keeps it, and so does the test.
+fn handle_of(user_id: u64) -> str needs { artery.login.PasskeyStore } fails { artery.login.StoreError } {
+    let rows = artery.login.PasskeyStore.passkeys(user_id)?
+    if rows.is_empty() { "" } else { rows[0].handle.clone() }
+}
+
+fn sign_in(move device: Device, handle: str) -> artery.http.HttpResponse
+    needs { artery.login.Accounts, Passkeys, artery.diagnostics.Events }
+{
+    let asked = ask_to_sign_in()
+    ask(post("/auth/passkeys/login", signed_body(device, asked.challenge, handle), asked.cookie))
+}
+
+fn me(session: str) -> u16 needs { artery.login.Accounts, Passkeys, artery.diagnostics.Events } {
+    ask(get("/auth/me", session)).get_status()
+}
+
+fn subjects() -> Vec<str> needs { artery.mail.Outbox } {
+    let out: Vec<str> = []
+    for message in artery.mail.Outbox.sent() { out.push(message.kind.clone()) }
+    out
+}
+
+fn events() -> Vec<str> needs { artery.diagnostics.EventLog } {
+    let out: Vec<str> = []
+    for event in artery.diagnostics.EventLog.drain() {
+        if event.lib == "login" { out.push(event.event.clone()) }
+    }
+    out
+}
+
+const NO: str = "401 {\"errors\":[{\"message\":\"that passkey did not work\"}]}"
+
+// ── The flows ────────────────────────────────────────────────────────────────
+
+fn life(at: std.sync.Atomic<u64>)
+    needs { artery.diagnostics.EventLog, artery.login.Accounts, Passkeys, artery.login.PasskeyStore, artery.mail.Outbox, artery.diagnostics.Events }
+    fails { artery.login.StoreError }
+{
+    let ana = member("ana@example.com")
+    assert said(ask(get("/auth/passkeys", ana))) == "200 {\"passkeys\":[]}"
+
+    let options = ask(post("/auth/passkeys/options/add", "{\"password\":\"$PASSWORD\"}", ana))
+    assert options.body_text().contains("\"rp_id\":\"app.example\"") && options.body_text().contains("\"user_name\":\"ana@example.com\"")
+    assert options.body_text().contains("\"exclude\":[]")
+    let line: str = options.get_headers().get_all("set-cookie")[0].clone()
+    assert line.ends_with("; Path=/; Max-Age=300; HttpOnly; SameSite=Strict; Secure")
+    assert (options.get_header("cache-control") ?? "") == "no-store"
+
+    let kept = add(ana, Device {}, "Laptop")
+    assert kept.get_status() == 201 && member_of(kept, "name") == "Laptop"
+    assert cookie(kept, "__Host-artery_session_passkey_add") == "__Host-artery_session_passkey_add="
+    let id = member_of(kept, "id")
+    // Told by e-mail, and as an event.
+    assert subjects().contains("login.passkey_added")
+    assert events().contains("passkey_added")
+
+    // The second one has the handle of the first, and the first is not to be made again.
+    let again = ask(post("/auth/passkeys/options/add", "{\"password\":\"$PASSWORD\"}", ana))
+    assert member_of(again, "user_id") == handle_of(1)?
+    assert again.body_text().contains("\"exclude\":[\"${b64(bytes_of("credential-one").view_of())}\"]")
+
+    pass(at, 100)
+    let done = sign_in(Device {}, handle_of(1)?)
+    assert done.get_status() == 200 && done.body_text() == "{\"id\":1,\"email\":\"ana@example.com\"}"
+    let cookies = done.get_headers().get_all("set-cookie")
+    assert cookies.len() == 3 && cookies[0].contains("HttpOnly; SameSite=Lax; Secure")
+    assert cookie(done, "__Host-artery_session_passkey_in") == "__Host-artery_session_passkey_in="
+    assert cookie(done, "__Host-artery_session_second") == "__Host-artery_session_second="
+    let session = cookie(done, "__Host-artery_session")
+    assert me(session) == 200 && events().contains("signed_in")
+    let listed: str = ask(get("/auth/passkeys", session)).body_text()
+    assert listed.contains("\"name\":\"Laptop\"") && listed.contains("\"created_ms\":1800000000000") && listed.contains("\"used_ms\":1800000100000")
+
+    // The session the browser came with ends.
+    let asked = ask_to_sign_in()
+    let next = ask(post("/auth/passkeys/login", signed_body(Device {}, asked.challenge, handle_of(1)?), "$session; ${asked.cookie}"))
+    assert next.get_status() == 200 && me(session) == 401
+    let now = cookie(next, "__Host-artery_session")
+
+    assert said(ask(post("/auth/passkeys/rename", "{\"id\":\"$id\",\"name\":\"  Phone \"}", now))) == "200 {\"message\":\"renamed\"}"
+    assert ask(get("/auth/passkeys", now)).body_text().contains("\"name\":\"Phone\"")
+    // Another account's passkey is not there to be renamed or removed.
+    let bo = member("bo@example.com")
+    assert ask(post("/auth/passkeys/rename", "{\"id\":\"$id\",\"name\":\"mine\"}", bo)).get_status() == 404
+    assert ask(post("/auth/passkeys/remove", "{\"id\":\"$id\",\"password\":\"$PASSWORD\"}", bo)).get_status() == 404
+    assert said(ask(get("/auth/passkeys", bo))) == "200 {\"passkeys\":[]}"
+    assert ask(get("/auth/passkeys", now)).body_text().contains("\"name\":\"Phone\"")
+
+    assert said(ask(post("/auth/passkeys/remove", "{\"id\":\"$id\",\"password\":\"$PASSWORD\"}", now))) == "200 {\"message\":\"removed\"}"
+    assert subjects().contains("login.passkey_removed") && events().contains("passkey_removed")
+    assert said(sign_in(Device {}, b64(bytes_of("x").view_of()))) == NO
+    assert said(ask(get("/auth/passkeys", now))) == "200 {\"passkeys\":[]}"
+}
+
+fn challenges(at: std.sync.Atomic<u64>)
+    needs { artery.login.LoginStore, artery.login.Accounts, Passkeys, artery.login.PasskeyStore, artery.mail.Outbox, artery.diagnostics.Events }
+    fails { artery.login.StoreError }
+{
+    let ana = member("ana@example.com")
+    assert add(ana, Device {}, "").get_status() == 201
+    assert ask(get("/auth/passkeys", ana)).body_text().contains("\"name\":\"Passkey\"")
+    let handle = handle_of(1)?
+
+    // Once: the same answer sent again is refused.
+    let asked = ask_to_sign_in()
+    let body = signed_body(Device {}, asked.challenge, handle)
+    assert ask(post("/auth/passkeys/login", body, asked.cookie)).get_status() == 200
+    assert said(ask(post("/auth/passkeys/login", body, asked.cookie))) == NO
+
+    // Without the cookie, or with another browser's.
+    let first = ask_to_sign_in()
+    let other = ask_to_sign_in()
+    assert first.challenge != other.challenge && first.challenge.len() == 43
+    let signed = signed_body(Device {}, first.challenge, handle)
+    assert said(ask(post("/auth/passkeys/login", signed, ""))) == NO
+    assert said(ask(post("/auth/passkeys/login", signed, other.cookie))) == NO
+    // A cookie nobody was given, though the signature is over its value.
+    let made_up = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let forged = signed_body(Device {}, made_up, handle)
+    assert said(ask(post("/auth/passkeys/login", forged, "__Host-artery_session_passkey_in=$made_up"))) == NO
+    // A failed try uses the challenge up.
+    let spoiled = ask_to_sign_in()
+    assert said(ask(post("/auth/passkeys/login", signed_body(Device { seed: 9 }, spoiled.challenge, handle), spoiled.cookie))) == NO
+    assert said(ask(post("/auth/passkeys/login", signed_body(Device {}, spoiled.challenge, handle), spoiled.cookie))) == NO
+
+    // Five minutes.
+    let late = ask_to_sign_in()
+    pass(at, 300)
+    assert said(ask(post("/auth/passkeys/login", signed_body(Device {}, late.challenge, handle), late.cookie))) == NO
+    let just = ask_to_sign_in()
+    pass(at, 299)
+    assert ask(post("/auth/passkeys/login", signed_body(Device {}, just.challenge, handle), just.cookie)).get_status() == 200
+
+    // One of an add signs nobody in, and one of a sign in adds nothing.
+    let adding = ask_to_add(ana)
+    let value: str = adding.cookie.split("=")[1].clone()
+    assert said(ask(post("/auth/passkeys/login", signed_body(Device {}, adding.challenge, handle), "__Host-artery_session_passkey_in=$value"))) == NO
+    let entering = ask_to_sign_in()
+    let token: str = entering.cookie.split("=")[1].clone()
+    let second = Device { credential: "two" }
+    assert ask(post("/auth/passkeys", new_body(second, entering.challenge, "x"), "$ana; __Host-artery_session_passkey_add=$token")).get_status() == 422
+
+    // An add is for who asked, once, within five minutes.
+    let bo = member("bo@example.com")
+    let mine = ask_to_add(ana)
+    let theirs = new_body(Device { credential: "two" }, mine.challenge, "x")
+    assert ask(post("/auth/passkeys", theirs, "$bo; ${mine.cookie}")).get_status() == 422
+    assert said(ask(get("/auth/passkeys", bo))) == "200 {\"passkeys\":[]}"
+    let old = ask_to_add(ana)
+    pass(at, 300)
+    assert ask(post("/auth/passkeys", new_body(Device { credential: "two" }, old.challenge, "x"), "$ana; ${old.cookie}")).get_status() == 422
+    let fresh = ask_to_add(ana)
+    let once = new_body(Device { credential: "two" }, fresh.challenge, "x")
+    assert ask(post("/auth/passkeys", once, "$ana; ${fresh.cookie}")).get_status() == 201
+    let repeat = new_body(Device { credential: "three" }, fresh.challenge, "x")
+    assert ask(post("/auth/passkeys", repeat, "$ana; ${fresh.cookie}")).get_status() == 422
+
+    // A challenge written for another version of the account, however it outlived the change.
+    let stale = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    artery.login.LoginStore.add_token(artery.login.TokenRow {
+        hash: artery.authkit.hash_opaque_token(stale), user_id: 1, kind: "passkey:add:aGFuZGxl", version: 0
+        created_ms: START_MS, expires_ms: START_MS + 100_000_000
+    })?
+    assert ask(post("/auth/passkeys", new_body(Device { credential: "stale" }, stale, "x"), "$ana; __Host-artery_session_passkey_add=$stale")).get_status() == 422
+
+    // And for the password it was asked with.
+    let before = ask_to_add(ana)
+    let changed = ask(post("/auth/password", "{\"current_password\":\"$PASSWORD\",\"password\":\"another long one\"}", ana))
+    assert changed.get_status() == 200
+    let after = cookie(changed, "__Host-artery_session")
+    assert ask(post("/auth/passkeys", new_body(Device { credential: "four" }, before.challenge, "x"), "$after; ${before.cookie}")).get_status() == 422
+}
+
+fn guards()
+    needs { artery.login.Accounts, Passkeys, artery.login.PasskeyStore, artery.mail.Outbox, artery.diagnostics.Events }
+    fails { artery.login.StoreError }
+{
+    let ana = member("ana@example.com")
+    assert add(ana, Device {}, "one").get_status() == 201
+    let rows = artery.login.PasskeyStore.passkeys(1)?
+    let id: str = rows[0].id.clone()
+
+    // No session: nothing but signing in.
+    assert ask(get("/auth/passkeys", "")).get_status() == 401
+    assert ask(post("/auth/passkeys/options/add", "{\"password\":\"$PASSWORD\"}", "")).get_status() == 401
+    assert ask(post("/auth/passkeys", new_body(Device { credential: "two" }, "x", "x"), "")).get_status() == 401
+    assert ask(post("/auth/passkeys/rename", "{\"id\":\"$id\",\"name\":\"x\"}", "")).get_status() == 401
+    assert ask(post("/auth/passkeys/remove", "{\"id\":\"$id\",\"password\":\"$PASSWORD\"}", "")).get_status() == 401
+
+    // A session alone adds and removes nothing.
+    let wrong = ask(post("/auth/passkeys/options/add", "{\"password\":\"not it at all\"}", ana))
+    assert wrong.get_status() == 422 && cookie(wrong, "__Host-artery_session_passkey_add") == ""
+    assert ask(post("/auth/passkeys/options/add", "{}", ana)).get_status() == 422
+    assert ask(post("/auth/passkeys/remove", "{\"id\":\"$id\",\"password\":\"not it at all\"}", ana)).get_status() == 422
+    assert artery.login.PasskeyStore.passkeys(1)?.len() == 1
+
+    // What another site's page or form sends is refused before anything is looked at.
+    let paths = ["/auth/passkeys", "/auth/passkeys/options/add", "/auth/passkeys/rename", "/auth/passkeys/remove", "/auth/passkeys/options/login", "/auth/passkeys/login"]
+    let body = "{\"id\":\"$id\",\"name\":\"x\",\"password\":\"$PASSWORD\",\"client_data\":\"x\",\"attestation\":\"x\",\"authenticator_data\":\"x\",\"signature\":\"x\",\"user_handle\":\"x\"}"
+    for path in paths {
+        assert ask(post(path, body, ana).with_header("sec-fetch-site", "cross-site")).get_status() == 403
+        assert ask(post(path, body, ana).with_header("origin", "https://evil.example")).get_status() == 403
+        assert ask(post(path, body, ana).with_header("content-type", "text/plain")).get_status() >= 400
+    }
+    assert artery.login.PasskeyStore.passkeys(1)?.len() == 1
+}
+
+fn refusals()
+    needs { artery.diagnostics.EventLog, artery.login.Accounts, Passkeys, artery.login.PasskeyStore, artery.mail.Outbox, artery.diagnostics.Events }
+    fails { artery.login.StoreError }
+{
+    let ana = member("ana@example.com")
+    assert add(ana, Device { count: 5 }, "one").get_status() == 201
+    let handle = handle_of(1)?
+    let _ = artery.diagnostics.EventLog.drain()
+
+    // An unknown credential, a wrong signature, another handle, no handle and nonsense: the same.
+    assert said(sign_in(Device { credential: "nobody has this", count: 6 }, handle)) == NO
+    assert said(sign_in(Device { seed: 9, count: 6 }, handle)) == NO
+    assert said(sign_in(Device { count: 6 }, b64(bytes_of("other").view_of()))) == NO
+    assert said(sign_in(Device { count: 6 }, "")) == NO
+    let asked = ask_to_sign_in()
+    assert said(ask(post("/auth/passkeys/login", "{\"id\":\"!!\",\"client_data\":\"!!\",\"authenticator_data\":\"!!\",\"signature\":\"!!\",\"user_handle\":\"!!\"}", asked.cookie))) == NO
+    let seen = events()
+    assert seen.len() == 5 && seen.contains("passkey_failed") && !seen.contains("signed_in")
+
+    // The counter: up is taken and kept, the same again or less is not.
+    assert sign_in(Device { count: 6 }, handle).get_status() == 200
+    assert said(sign_in(Device { count: 6 }, handle)) == NO
+    assert said(sign_in(Device { count: 2 }, handle)) == NO
+    assert sign_in(Device { count: 7 }, handle).get_status() == 200
+
+    // The same credential for another account, and twice for one.
+    let bo = member("bo@example.com")
+    assert add(bo, Device {}, "stolen").get_status() == 422
+    assert add(ana, Device {}, "again").get_status() == 422
+    assert artery.login.PasskeyStore.passkeys(2)?.is_empty() && artery.login.PasskeyStore.passkeys(1)?.len() == 1
+    // What the browser made for another site is not kept.
+    assert add(bo, Device { credential: "two", origin: "https://evil.example" }, "x").get_status() == 422
+    assert add(bo, Device { credential: "two", flags: 1 }, "x").get_status() == 422
+    assert artery.login.PasskeyStore.passkeys(2)?.is_empty()
+}
+
+fn factors()
+    needs { artery.login.Accounts, Passkeys, artery.login.SecurityStore, artery.login.PasskeyStore, artery.mail.Outbox, artery.diagnostics.Events }
+    fails { artery.login.StoreError }
+{
+    let ana = member("ana@example.com")
+    assert add(ana, Device {}, "one").get_status() == 201
+    assert artery.login.SecurityStore.start_totp(1, "sealed")?
+    assert artery.login.SecurityStore.confirm_totp(1, "sealed", 1, "")?
+    // The password now wants a code; the passkey does not.
+    let first = ask(post("/auth/login", "{\"email\":\"ana@example.com\",\"password\":\"$PASSWORD\"}", ""))
+    assert first.get_status() == 202
+    let done = sign_in(Device {}, handle_of(1)?)
+    assert done.get_status() == 200 && me(cookie(done, "__Host-artery_session")) == 200
+
+    // Signed up and not confirmed: a row for it, however it came to be there, signs nobody in.
+    assert ask(post("/auth/signup", "{\"email\":\"new@example.com\",\"password\":\"$PASSWORD\"}", "")).get_status() == 202
+    let rows = artery.login.PasskeyStore.passkeys(1)?
+    let other = Device { credential: "unconfirmed" }
+    let credential = b64(bytes_of(other.credential).view_of())
+    assert artery.login.PasskeyStore.add_passkey(artery.login.PasskeyRow {
+        id: artery.authkit.hash_opaque_token(credential), user_id: 2, credential, handle: rows[0].handle.clone()
+        public_key: rows[0].public_key.clone(), sign_count: 0, backup_eligible: false, backed_up: false, name: "x", created_ms: 1, used_ms: 0
+    })?
+    let refused = sign_in(move other, rows[0].handle)
+    assert said(refused) == NO && cookie(refused, "__Host-artery_session") == ""
+}
+
+fn last_way_in(at: std.sync.Atomic<u64>)
+    needs { artery.login.SecurityStore, artery.login.Accounts, Passkeys, artery.login.Security, artery.login.PasskeyStore, artery.diagnostics.Events }
+    fails { artery.login.LoginError, artery.login.StoreError }
+{
+    // An account made with a provider has no password.
+    let session = artery.login.Security.enter(artery.login.Identity { provider: "one", subject: "s1", email: "zed@example.com", email_verified: true }, "")?
+    let zed = "__Host-artery_session=${session.token}"
+    let asked = ask(post("/auth/passkeys/options/add", "{}", zed))
+    assert asked.get_status() == 200
+    assert ask(post("/auth/passkeys", new_body(Device {}, member_of(asked, "challenge"), "one"), "$zed; ${cookie(asked, "__Host-artery_session_passkey_add")}")).get_status() == 201
+    let rows = artery.login.PasskeyStore.passkeys(1)?
+    let id: str = rows[0].id.clone()
+    // The provider is still there, so the passkey may go.
+    assert ask(post("/auth/passkeys/remove", "{\"id\":\"$id\"}", zed)).get_status() == 200
+    let more = ask(post("/auth/passkeys/options/add", "{}", zed))
+    assert ask(post("/auth/passkeys", new_body(Device {}, member_of(more, "challenge"), "one"), "$zed; ${cookie(more, "__Host-artery_session_passkey_add")}")).get_status() == 201
+    // Now without the provider.
+    artery.login.SecurityStore.delete_identity(1, "one")?
+    let refused = ask(post("/auth/passkeys/remove", "{\"id\":\"$id\"}", zed))
+    assert refused.get_status() == 422 && refused.body_text().contains("only way in")
+    assert artery.login.PasskeyStore.passkeys(1)?.len() == 1
+    // Without a password, the proof is a session of the last ten minutes.
+    pass(at, 601)
+    assert ask(post("/auth/passkeys/options/add", "{}", zed)).get_status() == 403
+    assert ask(post("/auth/passkeys/remove", "{\"id\":\"$id\"}", zed)).get_status() == 403
+}
+
+fn leaving()
+    needs { artery.login.Accounts, Passkeys, artery.login.Security, artery.login.PasskeyStore, artery.mail.Outbox, artery.diagnostics.Events }
+    fails { artery.login.LoginError, artery.login.StoreError }
+{
+    let ana = member("ana@example.com")
+    assert add(ana, Device {}, "one").get_status() == 201
+    let bo = member("bo@example.com")
+    assert add(bo, Device { credential: "bo" }, "two").get_status() == 201
+    let handle = handle_of(1)?
+
+    // A new password, by the link: the passkeys stay, as the second factor does.
+    assert ask(post("/auth/password/forgot", "{\"email\":\"ana@example.com\"}", "")).get_status() == 202
+    let sent = artery.mail.Outbox.sent()
+    let text: str = sent[sent.len() - 1].text.clone()
+    let at: u64 = text.find("#token=") ?? 0
+    let end = at + 7
+    while end < text.len() && text.byte(end) != 10 { end += 1 }
+    let token: str = text[at + 7..end].clone()
+    assert ask(post("/auth/password/reset", "{\"token\":\"$token\",\"password\":\"another long one\"}", "")).get_status() == 200
+    let done = sign_in(Device {}, handle)
+    assert done.get_status() == 200
+
+    let session = cookie(done, "__Host-artery_session").replace("__Host-artery_session=", "")
+    artery.login.Security.delete_account(session, "another long one")?
+    assert artery.login.PasskeyStore.passkeys(1)?.is_empty() && artery.login.PasskeyStore.passkeys(2)?.len() == 1
+    assert said(sign_in(Device {}, handle)) == NO
+}
+
+fn limits()
+    needs { artery.login.Accounts, Passkeys, artery.login.PasskeyStore, artery.mail.Outbox, artery.diagnostics.Events }
+    fails { artery.login.StoreError }
+{
+    let ana = member("ana@example.com")
+    let long = std.text.with_capacity(101)
+    for _ in 0..101 { long.push("é") }
+    assert add(ana, Device {}, long).get_status() == 422
+    assert add(ana, Device {}, "two\\nlines").get_status() == 422
+    for i in 0..20 { assert add(ana, Device { credential: "key $i" }, "k").get_status() == 201 }
+    assert ask(post("/auth/passkeys/options/add", "{\"password\":\"$PASSWORD\"}", ana)).get_status() == 422
+    assert artery.login.PasskeyStore.passkeys(1)?.len() == 20
+    let rows = artery.login.PasskeyStore.passkeys(1)?
+    for name in ["", "   ", "a\\u0007b", "a\\u202eb"] {
+        assert ask(post("/auth/passkeys/rename", "{\"id\":\"${rows[0].id}\",\"name\":\"$name\"}", ana)).get_status() == 422
+    }
+}
+
+fn throttled() needs { artery.login.Accounts, Passkeys, artery.diagnostics.Events } {
+    let from = "203.0.113.9"
+    // Pages that open have a count of their own, ten times as high.
+    for i in 0..31 {
+        let out = ask(post("/auth/passkeys/options/login", "{}", "").with_header("x-forwarded-for", from))
+        assert out.get_status() == (if i < 30 { 200 } else { 429 })
+    }
+    // They took nothing from the tries to get in, which are counted together.
+    assert ask(post("/auth/login", "{\"email\":\"no@app.example\",\"password\":\"wrong password\"}", "").with_header("x-forwarded-for", from)).get_status() == 401
+    for i in 0..3 {
+        let out = ask(post("/auth/passkeys/login", signed_body(Device {}, "x", "x"), "").with_header("x-forwarded-for", from))
+        assert out.get_status() == (if i < 2 { 401 } else { 429 })
+    }
+}

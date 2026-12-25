@@ -45,6 +45,18 @@ rest; a stop in between leaves rows that sign nobody in. If tables of yours refe
 
 The [program of artery.login](../artery-login/README.md#a-complete-program) is a complete one.
 
+## Passkeys
+
+[`artery.login.passkeys`](../artery-login-passkeys/README.md) keeps them with `SqlPasskeys`, in
+the table `artery_passkeys`, a migration of its own with the next number your app has not used:
+
+```blood
+for step in artery.login.sql.passkey_migrations(7, dialect) { all.push(step.clone()) }
+```
+
+Deleting a row of `artery_users` deletes the account's passkeys: a foreign key, and on SQLite a
+trigger.
+
 ## API tokens
 
 `artery.login.Tokens` also needs `SqlTokens` and its table, a migration of its own, again with

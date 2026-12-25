@@ -71,6 +71,7 @@ packages/
   artery-login/              artery.login               accounts: sign up, sign in, password reset
   artery-login-sql/          artery.login.sql           accounts in SQLite, PostgreSQL or MySQL
   artery-login-oauth/        artery.login.oauth         sign in with Google, GitHub or OpenID Connect
+  artery-login-passkeys/     artery.login.passkeys      sign in with a fingerprint, face or device PIN
   artery-session/            artery.session             session store, flash, cookies
   artery-server/             artery.server              serves the router over HTTP, and static files
   artery-web/                artery.web                 CORS, CSRF and security headers
@@ -254,9 +255,10 @@ which includes every test that records events.
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
 | Mail preview | `artery.mail.preview` | 3 | 0, 3 refused | 0 | production use |
 | SMTP | `artery.mail.smtp` | 16 | 9, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
-| Login | `artery.login` | 35 | 8, 27 refused | 0 | passkeys, "remember me" choices |
+| Login | `artery.login` | 35 | 8, 27 refused | 0 | "remember me" choices |
 | Login in SQL | `artery.login.sql` | 11 | 0, 11 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
+| Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | **Total** | **76 modules** | **2,399** | **1,539, 860 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and

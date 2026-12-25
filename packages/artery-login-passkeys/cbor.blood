@@ -1,0 +1,154 @@
+namespace artery.login.passkeys
+
+// The part of CBOR (RFC 8949) that WebAuthn uses, read strictly, as CTAP2 writes it: whole numbers,
+// byte and text strings, arrays, maps and the values false, true and null. Refused: indefinite
+// lengths, tags, floating point, numbers written longer than needed, a key twice in a map, a key
+// that is not a number or text, text that is not UTF-8, a length past the end of the input, more
+// than `MAX_DEPTH` levels and more than `MAX_ITEMS` entries in one array or map.
+
+priv const MAX_DEPTH: u64 = 6
+priv const MAX_ITEMS: u64 = 64
+
+/// It is not the CBOR that is read here.
+@derive(Copy, Eq, Show)
+priv struct Bad {}
+
+/// The first byte of an item and the number after it.
+@derive(Copy)
+priv struct Head {
+    major: u8
+    number: u64
+    /// Where what follows the number starts.
+    after: u64
+}
+
+priv fn head_at(data: [u8], at: u64) -> Head fails { Bad } {
+    if at >= data.len { fail Bad {} }
+    let first = data[at]
+    let major: u8 = first >> 5
+    let short: u8 = first & 31
+    if short < 24 { return Head { major, number: short.to_u64(), after: at + 1 } }
+    // 28 to 30 are not used, and 31 is an indefinite length.
+    if short > 27 { fail Bad {} }
+    let width: u64 = if short == 24 { 1 } else if short == 25 { 2 } else if short == 26 { 4 } else { 8 }
+    if data.len - at - 1 < width { fail Bad {} }
+    let number: u64 = 0
+    for i in 0..width { number = number * 256 + data[at + 1 + i].to_u64() }
+    let least: u64 = if width == 1 { 24 } else if width == 2 { 256 } else if width == 4 { 65_536 } else { 4_294_967_296 }
+    if number < least { fail Bad {} }
+    Head { major, number, after: at + 1 + width }
+}
+
+priv fn same_bytes(data: [u8], a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
+    if a_end - a != b_end - b { return false }
+    for i in 0..a_end - a {
+        if data[a + i] != data[b + i] { return false }
+    }
+    true
+}
+
+/// Where the item at `at` ends, having read the whole of it.
+priv fn end_of(data: [u8], at: u64, depth: u64) -> u64 fails { Bad } {
+    let head = head_at(data, at)?
+    if head.major == 0 || head.major == 1 { return head.after }
+    if head.major == 2 || head.major == 3 {
+        // Compared with what is left, never added first: the number may be anything.
+        if head.number > data.len - head.after { fail Bad {} }
+        let end = head.after + head.number
+        if head.major == 3 && !std.bytes.is_valid_utf8(data[head.after..end]) { fail Bad {} }
+        return end
+    }
+    if head.major == 4 || head.major == 5 {
+        if depth >= MAX_DEPTH || head.number > MAX_ITEMS { fail Bad {} }
+        let next = head.after
+        let keys: Vec<u64> = []
+        for _ in 0..head.number {
+            if head.major == 5 {
+                let key = head_at(data, next)?
+                if key.major != 0 && key.major != 1 && key.major != 3 { fail Bad {} }
+                let end = end_of(data, next, depth + 1)?
+                // Each number has one way of being written here, so the same key is the same bytes.
+                for i in 0..keys.len() / 2 {
+                    if same_bytes(data, keys[i * 2], keys[i * 2 + 1], next, end) { fail Bad {} }
+                }
+                keys.push(next)
+                keys.push(end)
+                next = end
+            }
+            next = end_of(data, next, depth + 1)?
+        }
+        return next
+    }
+    // false, true and null. Tags (6), floating point and other simple values are refused.
+    if head.major == 7 && head.number >= 20 && head.number <= 22 && head.after == at + 1 { return head.after }
+    fail Bad {}
+}
+
+/// The values of a map by their keys, as where each starts and ends.
+priv struct Entries {
+    numbers: Vec<i64>
+    names: Vec<str>
+    starts: Vec<u64>
+    ends: Vec<u64>
+}
+
+priv fn number_at(data: [u8], at: u64) -> i64 fails { Bad } {
+    let head = head_at(data, at)?
+    if (head.major != 0 && head.major != 1) || head.number > 9_223_372_036_854_775_807 { fail Bad {} }
+    let value = head.number.to_i64()
+    if head.major == 0 { value } else { -1 - value }
+}
+
+priv fn bytes_at(data: [u8], at: u64) -> Vec<u8> fails { Bad } {
+    let head = head_at(data, at)?
+    if head.major != 2 || head.number > data.len - head.after { fail Bad {} }
+    let out: Vec<u8> = []
+    for i in head.after..head.after + head.number { out.push(data[i]) }
+    out
+}
+
+priv fn is_text(data: [u8], at: u64) -> bool fails { Bad } { head_at(data, at)?.major == 3 }
+
+priv fn is_map(data: [u8], at: u64) -> bool fails { Bad } { head_at(data, at)?.major == 5 }
+
+/// A key that is a number is named `""`, and one that is text has the number 0.
+priv fn map_at(data: [u8], at: u64) -> Entries fails { Bad } {
+    let _ = end_of(data, at, 0)?
+    let head = head_at(data, at)?
+    if head.major != 5 { fail Bad {} }
+    let out = Entries { numbers: [], names: [], starts: [], ends: [] }
+    let next = head.after
+    for _ in 0..head.number {
+        let key = head_at(data, next)?
+        let end = end_of(data, next, 1)?
+        if key.major == 3 {
+            out.numbers.push(0)
+            let name = std.text.with_capacity(key.number)
+            let pushed: Option<()> = try std.text.push_utf8(mut name, data[key.after..end])
+            if pushed.is_none() { fail Bad {} }
+            out.names.push(name)
+        } else {
+            out.numbers.push(number_at(data, next)?)
+            out.names.push("")
+        }
+        let value_end = end_of(data, end, 1)?
+        out.starts.push(end)
+        out.ends.push(value_end)
+        next = value_end
+    }
+    out
+}
+
+priv fn entry_number(e: Entries, key: i64) -> u64 fails { Bad } {
+    for i in 0..e.numbers.len() {
+        if e.names[i].is_empty() && e.numbers[i] == key { return e.starts[i] }
+    }
+    fail Bad {}
+}
+
+priv fn entry_name(e: Entries, key: str) -> u64 fails { Bad } {
+    for i in 0..e.names.len() {
+        if e.names[i] == key { return e.starts[i] }
+    }
+    fail Bad {}
+}

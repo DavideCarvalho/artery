@@ -552,7 +552,10 @@ not 0. The starter does this in `account-pages/remember.js`.
 
 ## Not there
 
-Passkeys, names for sessions, a list of common passwords, other languages for the e-mails.
+Names for sessions, a list of common passwords, other languages for the e-mails.
+
+Passkeys are in [`artery.login.passkeys`](../artery-login-passkeys/README.md). Their store,
+`PasskeyStore`, is here, so that the SQL one needs nothing new.
 
 ## Upgrading to 0.13
 

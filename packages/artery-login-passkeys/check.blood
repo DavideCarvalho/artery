@@ -1,0 +1,339 @@
+namespace artery.login.passkeys
+
+// What W3C Web Authentication asks a server to check, at registration (§7.1) and at sign in
+// (§7.2). Nothing here reads a store or a clock: the caller says what it expects.
+
+/// Why a passkey was refused. It goes in the events, never in an answer.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    /// Not the JSON, base64url or CBOR it must be.
+    Unreadable
+    Type
+    Challenge
+    Origin
+    CrossOrigin
+    RpId
+    UserPresent
+    UserVerified
+    /// The backup flags contradict each other, or what was said at registration.
+    Backup
+    Algorithm
+    Key
+    CredentialId
+    Signature
+    UserHandle
+    /// The signature counter did not go forward: the authenticator may have been copied.
+    Counter
+}
+
+/// The reason as the events say it.
+priv fn why(flaw: Flaw) -> str {
+    match flaw {
+        .Unreadable => "Unreadable"
+        .Type => "Type"
+        .Challenge => "Challenge"
+        .Origin => "Origin"
+        .CrossOrigin => "CrossOrigin"
+        .RpId => "RpId"
+        .UserPresent => "UserPresent"
+        .UserVerified => "UserVerified"
+        .Backup => "Backup"
+        .Algorithm => "Algorithm"
+        .Key => "Key"
+        .CredentialId => "CredentialId"
+        .Signature => "Signature"
+        .UserHandle => "UserHandle"
+        .Counter => "Counter"
+    }
+}
+
+priv const ES256: i64 = -7
+priv const RS256: i64 = -257
+
+priv const MAX_CLIENT_DATA: u64 = 8_192
+priv const MAX_ATTESTATION: u64 = 65_536
+priv const MAX_AUTH_DATA: u64 = 4_096
+/// The longest credential id the specification allows.
+priv const MAX_CREDENTIAL: u64 = 1_023
+
+/// The bits of the flags of authenticator data.
+priv const UP: u8 = 1
+priv const UV: u8 = 4
+priv const BE: u8 = 8
+priv const BS: u8 = 16
+priv const AT: u8 = 64
+priv const ED: u8 = 128
+
+/// What the browser's answer must match.
+priv struct Expected {
+    origin: str
+    rp_id: str
+    /// In base64url, as it was sent to the browser.
+    challenge: str
+    /// Always true in the routes. The vectors of the specification were made without it.
+    require_uv: bool = true
+}
+
+/// A new passkey, once checked.
+priv struct Made {
+    credential: Vec<u8>
+    /// As `PasskeyRow.public_key` keeps it.
+    public_key: str
+    sign_count: u64
+    backup_eligible: bool
+    backed_up: bool
+}
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn unb64(text: str) -> Vec<u8> fails { Flaw } {
+    let found: Option<Vec<u8>> = try std.enc.base64_decode_vec(text, .UrlNoPad)
+    let .Some(bytes) = found else { fail Flaw.Unreadable }
+    bytes
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let differ: u8 = 0
+    for i in 0..a.len { differ = differ | (a[i] ^ b[i]) }
+    differ == 0
+}
+
+// ── Client data ──────────────────────────────────────────────────────────────
+
+/// The members of `clientDataJSON` that are checked.
+priv struct Client {
+    kind: str
+    challenge: str
+    origin: str
+    cross_origin: bool
+    top_origin: bool
+}
+
+priv fn read_client(data: [u8]) -> Option<Client> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(data)
+    let client = Client { kind: "", challenge: "", origin: "", cross_origin: false, top_origin: false }
+    let seen: Vec<str> = []
+    while doc.next_field()? is .Some(member) {
+        let key = std.text.with_capacity(member.key_raw.len)
+        let pushed: Option<()> = try std.text.push_utf8(mut key, member.key_raw)
+        if pushed.is_none() || seen.len() >= 32 || seen.contains(key) { return .None }
+        if key == "type" { client.kind = member.value.as_str()? }
+        if key == "challenge" { client.challenge = member.value.as_str()? }
+        if key == "origin" { client.origin = member.value.as_str()? }
+        if key == "crossOrigin" { client.cross_origin = member.value.as_bool()? }
+        if key == "topOrigin" { client.top_origin = true }
+        seen.push(key)
+    }
+    // Nothing may follow the object.
+    if !doc.at_end() { return .None }
+    .Some(client)
+}
+
+/// §7.1 steps 5 to 11 and §7.2 steps 10 to 14.
+priv fn check_client(want: Expected, data: [u8], kind: str) -> () fails { Flaw } {
+    if data.len > MAX_CLIENT_DATA || data.len < 2 || data[0] != '{' || !std.bytes.is_valid_utf8(data) { fail Flaw.Unreadable }
+    let read: Result<Option<Client>, std.json.Bad> = try read_client(data)
+    let client: Client = match move read {
+        .Ok(found) => match move found {
+            .Some(c) => c
+            .None => fail Flaw.Unreadable
+        }
+        .Err(_) => fail Flaw.Unreadable
+    }
+    if client.kind != kind { fail Flaw.Type }
+    if want.challenge.is_empty() || client.challenge != want.challenge { fail Flaw.Challenge }
+    // Exactly: no other port, no subdomain, no final `/`.
+    if client.origin != want.origin { fail Flaw.Origin }
+    // In a frame of another site. The app's pages ask from their own.
+    if client.cross_origin || client.top_origin { fail Flaw.CrossOrigin }
+}
+
+// ── Authenticator data ───────────────────────────────────────────────────────
+
+priv struct AuthData {
+    flags: u8
+    sign_count: u64
+    /// With `AT`: the credential's id, and where its key starts and ends.
+    credential: Vec<u8>
+    key_from: u64
+    key_to: u64
+}
+
+/// §6.1, and the checks both ceremonies make of it: §7.1 steps 13 to 17, §7.2 steps 15 to 19.
+priv fn read_auth_data(want: Expected, data: [u8]) -> AuthData fails { Flaw } {
+    if data.len < 37 || data.len > MAX_AUTH_DATA { fail Flaw.Unreadable }
+    let rp = std.crypto.sha256(std.bytes.of_str(want.rp_id).view_of())
+    if !same(data[0..32], rp) { fail Flaw.RpId }
+    let flags = data[32]
+    if flags & UP == 0 { fail Flaw.UserPresent }
+    if want.require_uv && flags & UV == 0 { fail Flaw.UserVerified }
+    if flags & BS != 0 && flags & BE == 0 { fail Flaw.Backup }
+    let count: u64 = 0
+    for i in 33..37 { count = count * 256 + data[i].to_u64() }
+    let out = AuthData { flags, sign_count: count, credential: [], key_from: 0, key_to: 0 }
+    let next: u64 = 37
+    if flags & AT != 0 {
+        // 16 bytes of the authenticator's model, which only attestation would vouch for.
+        if data.len < 55 { fail Flaw.Unreadable }
+        let length = data[53].to_u64() * 256 + data[54].to_u64()
+        if length == 0 || length > MAX_CREDENTIAL { fail Flaw.CredentialId }
+        if data.len < 55 + length { fail Flaw.Unreadable }
+        for i in 55..55 + length { out.credential.push(data[i]) }
+        out.key_from = 55 + length
+        let end: Result<u64, Bad> = try end_of(data, out.key_from, 0)
+        out.key_to = match end {
+            .Ok(to) => to
+            .Err(_) => fail Flaw.Unreadable
+        }
+        next = out.key_to
+    }
+    if flags & ED != 0 {
+        // Extensions were not asked for, and what an authenticator adds by itself is not used.
+        let end: Result<u64, Bad> = try extensions_end(data, next)
+        next = match end {
+            .Ok(to) => to
+            .Err(_) => fail Flaw.Unreadable
+        }
+    }
+    if next != data.len { fail Flaw.Unreadable }
+    out
+}
+
+priv fn extensions_end(data: [u8], at: u64) -> u64 fails { Bad } {
+    if !is_map(data, at)? { fail Bad {} }
+    end_of(data, at, 0)?
+}
+
+// ── Keys and signatures ──────────────────────────────────────────────────────
+
+/// A key, or why the map that was read is not one that is taken.
+priv enum Read {
+    Key { text: str }
+    Refused { flaw: Flaw }
+}
+
+priv fn cose_key(data: [u8], at: u64) -> Read fails { Bad } {
+    let map = map_at(data, at)?
+    let kind = number_at(data, entry_number(map, 1)?)?
+    let alg = number_at(data, entry_number(map, 3)?)?
+    if alg == ES256 {
+        // kty, alg, crv, x and y, and nothing else.
+        if kind != 2 || map.starts.len() != 5 || number_at(data, entry_number(map, -1)?)? != 1 { return Read.Refused { flaw: Flaw.Key } }
+        let x = bytes_at(data, entry_number(map, -2)?)?
+        let y = bytes_at(data, entry_number(map, -3)?)?
+        if x.len() != 32 || y.len() != 32 { return Read.Refused { flaw: Flaw.Key } }
+        let point: Vec<u8> = [4]
+        for i in 0..32 { point.push(x[i]) }
+        for i in 0..32 { point.push(y[i]) }
+        if !tls.ec_point_valid(.P256, point.view_of()) { return Read.Refused { flaw: Flaw.Key } }
+        return Read.Key { text: "ES256:${b64(point.view_of())}" }
+    }
+    if alg == RS256 {
+        if kind != 3 || map.starts.len() != 4 { return Read.Refused { flaw: Flaw.Key } }
+        let n = bytes_at(data, entry_number(map, -1)?)?
+        let e = bytes_at(data, entry_number(map, -2)?)?
+        // 2048 to 8192 bits, odd, and an exponent of at least 65537.
+        if !tls.rsa_key_ok(n.view_of(), e.view_of()) { return Read.Refused { flaw: Flaw.Key } }
+        return Read.Key { text: "RS256:${b64(n.view_of())}.${b64(e.view_of())}" }
+    }
+    Read.Refused { flaw: Flaw.Algorithm }
+}
+
+/// The key of a COSE map, as a store keeps it.
+priv fn public_key_of(data: [u8], at: u64) -> str fails { Flaw } {
+    let read: Result<Read, Bad> = try cose_key(data, at)
+    match move read {
+        .Ok(found) => match move found {
+            .Key { text } => text
+            .Refused { flaw } => fail flaw
+        }
+        .Err(_) => fail Flaw.Key
+    }
+}
+
+/// Whether `signature` is one of `public_key` over the SHA-256 `digest`. An ECDSA one is DER,
+/// which `tls` reads strictly.
+priv fn signed_by(public_key: str, digest: [u8], signature: [u8]) -> bool fails { Flaw } {
+    if public_key.starts_with("ES256:") {
+        let point = unb64(public_key[6..public_key.len()])?
+        let good: Option<()> = try tls.ecdsa_verify(.P256, point.view_of(), digest, signature)
+        return good.is_some()
+    }
+    if !public_key.starts_with("RS256:") { fail Flaw.Algorithm }
+    let rest: str = public_key[6..public_key.len()].clone()
+    let parts = rest.split(".")
+    if parts.len() != 2 { fail Flaw.Key }
+    let n = unb64(parts[0])?
+    let e = unb64(parts[1])?
+    if !tls.rsa_key_ok(n.view_of(), e.view_of()) || signature.len != n.len() { return false }
+    let good: Option<()> = try tls.rsa_pkcs1_verify(n.view_of(), e.view_of(), .Sha256, digest, signature)
+    good.is_some()
+}
+
+// ── The two ceremonies ───────────────────────────────────────────────────────
+
+priv fn attested_data(attestation: [u8]) -> Vec<u8> fails { Bad } {
+    if end_of(attestation, 0, 0)? != attestation.len { fail Bad {} }
+    let map = map_at(attestation, 0)?
+    if map.starts.len() != 3 || !is_text(attestation, entry_name(map, "fmt")?)? || !is_map(attestation, entry_name(map, "attStmt")?)? {
+        fail Bad {}
+    }
+    // The statement is read and dropped: attestation `none` is asked for, and nothing it says about
+    // the authenticator is believed.
+    bytes_at(attestation, entry_name(map, "authData")?)?
+}
+
+/// A new passkey (§7.1). `credential` is the id the browser names it by.
+priv fn check_registration(want: Expected, credential: [u8], client_data: [u8], attestation: [u8]) -> Made fails { Flaw } {
+    check_client(want, client_data, "webauthn.create")?
+    if attestation.len > MAX_ATTESTATION { fail Flaw.Unreadable }
+    let read: Result<Vec<u8>, Bad> = try attested_data(attestation)
+    let auth: Vec<u8> = match move read {
+        .Ok(data) => data
+        .Err(_) => fail Flaw.Unreadable
+    }
+    let data = read_auth_data(want, auth.view_of())?
+    if data.flags & AT == 0 { fail Flaw.Unreadable }
+    if !same(data.credential.view_of(), credential) { fail Flaw.CredentialId }
+    let public_key = public_key_of(auth.view_of(), data.key_from)?
+    Made {
+        credential: data.credential.clone(), public_key, sign_count: data.sign_count
+        backup_eligible: data.flags & BE != 0, backed_up: data.flags & BS != 0
+    }
+}
+
+/// What a sign in came with, decoded.
+priv struct Assertion {
+    client_data: Vec<u8>
+    auth_data: Vec<u8>
+    signature: Vec<u8>
+    handle: Vec<u8>
+}
+
+/// What a good assertion says of its passkey now.
+@derive(Copy)
+priv struct Seen {
+    sign_count: u64
+    backed_up: bool
+}
+
+/// A sign in with the passkey `key` (§7.2). The signature is checked before what depends on the
+/// stored row, so those reasons are only said of who holds the private key.
+priv fn check_assertion(want: Expected, key: artery.login.PasskeyRow, given: Assertion) -> Seen fails { Flaw } {
+    check_client(want, given.client_data.view_of(), "webauthn.get")?
+    let data = read_auth_data(want, given.auth_data.view_of())?
+    // A new credential has no place in a sign in.
+    if data.flags & AT != 0 { fail Flaw.Unreadable }
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(given.auth_data.view_of())
+    signed.push_bytes(std.crypto.sha256(given.client_data.view_of()))
+    if !signed_by(key.public_key, std.crypto.sha256(signed.view_of()), given.signature.view_of())? { fail Flaw.Signature }
+    // Nobody typed an e-mail: the authenticator must say which account, and it must be the one.
+    let handle = unb64(key.handle)?
+    if handle.is_empty() || !same(handle.view_of(), given.handle.view_of()) { fail Flaw.UserHandle }
+    if (data.flags & BE != 0) != key.backup_eligible { fail Flaw.Backup }
+    // Synced passkeys always say 0. One that ever counted must go on counting up.
+    if (data.sign_count != 0 || key.sign_count != 0) && data.sign_count <= key.sign_count { fail Flaw.Counter }
+    Seen { sign_count: data.sign_count, backed_up: data.flags & BS != 0 }
+}

@@ -1,0 +1,134 @@
+namespace artery.login.sql
+
+// `artery.login.PasskeyStore` over the same database as `SqlLogins`.
+
+/// How many versions `passkey_migrations` takes.
+pub const PASSKEY_MIGRATION_COUNT: i64 = 1
+
+/// The table of passkeys, numbered `first`: the next number your app has not used. `migrations`
+/// must have run before it. Deleting a row of `artery_users`, by any path, deletes the account's
+/// passkeys: a foreign key sees to it, and on SQLite, which has them off, a trigger.
+pub fn passkey_migrations(first: i64, dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let up: str = match dialect {
+        .Sqlite => passkey_schema("TEXT", "", "; CREATE TRIGGER artery_passkeys_gone AFTER DELETE ON artery_users BEGIN DELETE FROM artery_passkeys WHERE user_id = OLD.id; END")
+        .Postgres => passkey_schema("TEXT COLLATE \"C\"", " REFERENCES artery_users (id) ON DELETE CASCADE", "")
+        .Mysql => PASSKEY_MYSQL
+        .Duckdb => "artery.login has SQL for SQLite, PostgreSQL and MySQL only"
+    }
+    [sql.Migration { version: first, name: "artery_login_passkeys", up }]
+}
+
+priv const PASSKEY_MYSQL: str = "CREATE TABLE IF NOT EXISTS artery_passkeys (id VARCHAR(64) PRIMARY KEY, user_id BIGINT NOT NULL, credential TEXT NOT NULL, handle TEXT NOT NULL, public_key TEXT NOT NULL, sign_count BIGINT NOT NULL, backup_eligible BIGINT NOT NULL, backed_up BIGINT NOT NULL, name TEXT NOT NULL, created_ms BIGINT NOT NULL, used_ms BIGINT NOT NULL, uses BIGINT NOT NULL, INDEX artery_passkeys_user (user_id), FOREIGN KEY (user_id) REFERENCES artery_users (id) ON DELETE CASCADE) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
+
+fn passkey_schema(text: str, reference: str, after: str) -> str {
+    "CREATE TABLE artery_passkeys (id $text PRIMARY KEY, user_id BIGINT NOT NULL$reference, credential TEXT NOT NULL, handle TEXT NOT NULL, public_key TEXT NOT NULL, sign_count BIGINT NOT NULL, backup_eligible BIGINT NOT NULL, backed_up BIGINT NOT NULL, name TEXT NOT NULL, created_ms BIGINT NOT NULL, used_ms BIGINT NOT NULL, uses BIGINT NOT NULL); CREATE INDEX artery_passkeys_user ON artery_passkeys (user_id)$after"
+}
+
+@derive(sql.Row)
+priv struct PasskeyFields {
+    id: str
+    user_id: i64
+    credential: str
+    handle: str
+    public_key: str
+    sign_count: i64
+    backup_eligible: i64
+    backed_up: i64
+    name: str
+    created_ms: i64
+    used_ms: i64
+}
+
+priv fn passkey_row(f: PasskeyFields) -> artery.login.PasskeyRow {
+    artery.login.PasskeyRow {
+        id: f.id.clone(), user_id: f.user_id.to_u64(), credential: f.credential.clone(), handle: f.handle.clone()
+        public_key: f.public_key.clone(), sign_count: f.sign_count.to_u64(), backup_eligible: f.backup_eligible != 0
+        backed_up: f.backed_up != 0, name: f.name.clone(), created_ms: f.created_ms.to_u64(), used_ms: f.used_ms.to_u64()
+    }
+}
+
+priv fn find_passkey(id: str) -> Option<artery.login.PasskeyRow> needs { sql.Db } fails { artery.login.StoreError } {
+    let found = done(try sql"SELECT id, user_id, credential, handle, public_key, sign_count, backup_eligible, backed_up, name, created_ms, used_ms FROM artery_passkeys WHERE id = $id".query_opt<PasskeyFields>())?
+    match found {
+        .Some(f) => .Some(passkey_row(f))
+        .None => .None
+    }
+}
+
+priv fn all_passkeys(user_id: u64) -> Vec<artery.login.PasskeyRow> needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let rows = done(try sql"SELECT id, user_id, credential, handle, public_key, sign_count, backup_eligible, backed_up, name, created_ms, used_ms FROM artery_passkeys WHERE user_id = $user ORDER BY created_ms, id".query_as<PasskeyFields>())?
+    let out: Vec<artery.login.PasskeyRow> = []
+    for i in 0..rows.len() { out.push(passkey_row(rows[i])) }
+    out
+}
+
+priv fn insert_passkey(p: artery.login.PasskeyRow) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let user = p.user_id.to_i64()
+    let count = p.sign_count.to_i64()
+    let eligible: i64 = if p.backup_eligible { 1 } else { 0 }
+    let copied: i64 = if p.backed_up { 1 } else { 0 }
+    let created = p.created_ms.to_i64()
+    let used = p.used_ms.to_i64()
+    done(inserted(sql"INSERT INTO artery_passkeys (id, user_id, credential, handle, public_key, sign_count, backup_eligible, backed_up, name, created_ms, used_ms, uses) VALUES (${p.id}, $user, ${p.credential}, ${p.handle}, ${p.public_key}, $count, $eligible, $copied, ${p.name}, $created, $used, 0)"))?
+}
+
+priv fn spend_passkey(id: str, sign_count: u64, backed_up: bool, used_ms: u64) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let count = sign_count.to_i64()
+    let copied: i64 = if backed_up { 1 } else { 0 }
+    let used = used_ms.to_i64()
+    // One statement: of two requests with one counter, one changes the row. `uses` makes a row
+    // that is matched a row that is changed, which is what MySQL counts.
+    let changed = if count == 0 {
+        done(try sql"UPDATE artery_passkeys SET backed_up = $copied, used_ms = $used, uses = uses + 1 WHERE id = $id AND sign_count = 0".exec())?
+    } else {
+        done(try sql"UPDATE artery_passkeys SET sign_count = $count, backed_up = $copied, used_ms = $used, uses = uses + 1 WHERE id = $id AND sign_count < $count".exec())?
+    }
+    changed == 1
+}
+
+priv fn name_passkey(user_id: u64, id: str, name: str) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    let changed = done(try sql"UPDATE artery_passkeys SET name = $name, uses = uses + 1 WHERE id = $id AND user_id = $user".exec())?
+    changed == 1
+}
+
+priv fn delete_one_once(user: i64, id: str, keep_last: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> bool {
+        // The account's row first: two removals of its last two passkeys wait for each other.
+        let _ = t.exec(sql"UPDATE artery_users SET version = version WHERE id = $user")?
+        if keep_last && t.scalar<i64>(sql"SELECT COUNT(*) FROM artery_passkeys WHERE user_id = $user")? <= 1 {
+            false
+        } else {
+            t.exec(sql"DELETE FROM artery_passkeys WHERE id = $id AND user_id = $user")? == 1
+        }
+    })?
+}
+
+priv fn delete_one(user_id: u64, id: str, keep_last: bool) -> bool needs { sql.Db } fails { artery.login.StoreError } {
+    let user = user_id.to_i64()
+    // A deadlock rolled the whole transaction back: nothing of it is left to repeat.
+    for _ in 0..4 {
+        let ended: Result<bool, sql.Error> = try delete_one_once(user, id, keep_last)
+        match ended {
+            .Ok(gone) => return gone
+            .Err(problem) => if problem != .Busy { fail artery.login.StoreError.Unavailable }
+        }
+    }
+    done(try delete_one_once(user, id, keep_last))?
+}
+
+/// `artery.login.PasskeyStore`, on the database `SqlLogins` is on. Like it, not inside a
+/// transaction of your own.
+pub layer SqlPasskeys: artery.login.PasskeyStore needs { sql.Db } {
+    fn passkey(id: str) -> Option<artery.login.PasskeyRow> fails { artery.login.StoreError } { find_passkey(id)? }
+    fn passkeys(user_id: u64) -> Vec<artery.login.PasskeyRow> fails { artery.login.StoreError } { all_passkeys(user_id)? }
+    fn add_passkey(row: artery.login.PasskeyRow) -> bool fails { artery.login.StoreError } { insert_passkey(row)? }
+    fn use_passkey(id: str, sign_count: u64, backed_up: bool, used_ms: u64) -> bool fails { artery.login.StoreError } {
+        spend_passkey(id, sign_count, backed_up, used_ms)?
+    }
+    fn rename_passkey(user_id: u64, id: str, name: str) -> bool fails { artery.login.StoreError } { name_passkey(user_id, id, name)? }
+    fn delete_passkey(user_id: u64, id: str, keep_last: bool) -> bool fails { artery.login.StoreError } {
+        delete_one(user_id, id, keep_last)?
+    }
+}
