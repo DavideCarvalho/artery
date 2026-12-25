@@ -52,6 +52,9 @@ artery.server.serve_many(3333, artery.server.Options {}, artery.server.Crew {}, 
 
 The layer borrows the state from a parameter of the function that provides it.
 
+`state.recording()` is a hold on what Telescope records, for a thread that copies it elsewhere:
+[`artery.telescope.fleet.run`](../artery-telescope-fleet) takes it.
+
 ## Configuration
 
 | Field | Default | What it does |

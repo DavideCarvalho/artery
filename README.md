@@ -117,6 +117,8 @@ packages/
   artery-telescope-server/   artery.telescope.server    ingest, dedupe, retention, traces
   artery-telescope-ui/       artery.telescope.ui        the dashboard at /telescope
   artery-telescope-otlp/     artery.telescope.otlp      traces, metrics and logs to OpenTelemetry
+  artery-telescope-fleet/    artery.telescope.fleet     one dashboard for several apps
+  artery-apps/               artery.apps                apps that call each other: keys, tokens, capabilities
   artery-durable/            artery.durable             replayable workflows, signals, timers
   artery-crypto/             artery.crypto              versioned keys, envelopes, audit
   artery-authkit/            artery.authkit             PATs, PKCE, passwords, lockout
@@ -188,7 +190,7 @@ which includes every test that records events.
 
 | Module | Package | Tests (native) | VM | Lint | Deliberately left out (see README) |
 | --- | --- | --- | --- | --- | --- |
-| App | `artery.app` | 15 | 0, 15 refused | 0 | tenant and control-plane layers (need a network) |
+| App | `artery.app` | 16 | 0, 16 refused | 0 | tenant and control-plane layers (need a network) |
 | Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
@@ -209,10 +211,12 @@ which includes every test that records events.
 | Filter | `artery.filter` | 64 | 59, 5 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
 | Events & diagnostics | `artery.diagnostics` | 36 | 32, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
-| Telescope | `artery.telescope` | 58 | 46, 12 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
+| Telescope | `artery.telescope` | 59 | 46, 13 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
 | Telescope to OpenTelemetry | `artery.telescope.otlp` | 21 | 12, 9 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
-| Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
+| Telescope dashboard | `artery.telescope.ui` | 30 | 3, 27 refused | 0 | the caller's address, charts over time |
+| Telescope for several apps | `artery.telescope.fleet` | 27 | 4, 23 refused | 0 | storage, jobs of another app, one list of all apps |
+| Apps that call each other | `artery.apps` | 11 | 11 | 0 | signed requests, expiry |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
 | Background jobs | `artery.queue` | 13 | 13 | 0 | batches, chains, rate limits |
@@ -266,7 +270,7 @@ which includes every test that records events.
 | Login in SQL | `artery.login.sql` | 18 | 0, 18 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
-| **Total** | **78 packages** | **2,483** | **1,576, 907 refused** | **0** | |
+| **Total** | **80 packages** | **2,534** | **1,592, 942 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

@@ -1,0 +1,379 @@
+namespace artery.telescope.fleet
+
+// The one thread that sends. Requests only record in their own Telescope, as before: this reads
+// what is new there, so a central app that is slow, down or wrong is felt here and nowhere else.
+
+/// The most bytes of one batch, under what the central app takes.
+const BATCH_BYTES: u64 = 524_288
+/// The most entries taken at one read.
+const READ_MOST: u64 = 1000
+/// The pause before reading again, when a read came back full.
+const AGAIN_MS: u64 = 100
+/// Content larger than this is not sent.
+const SENT_CONTENT: u64 = 32_768
+
+/// What waits, and the batch on its way.
+struct Outgoing {
+    /// Tells this run's ids from those of another run or another copy of the app.
+    instance: str
+    /// Where to read the recording from.
+    cursor: u64 = 0
+    /// Entries as they are written in a batch, oldest first.
+    queue: Vec<str> = []
+    body: str = ""
+    count: u64 = 0
+    tries: u32 = 0
+    not_before_ms: u64 = 0
+    read_ms: u64 = 0
+    /// The last read was full: there is more.
+    more: bool = false
+    /// When the last sending ends, after a stop. 0 while the program runs.
+    deadline_ms: u64 = 0
+    ended: bool = false
+}
+
+/// What the sender's thread does next.
+@derive(Copy)
+enum Step {
+    /// Read, and give it to `gather`; or to `abandon` when it is the rest, at the end.
+    Read { from: u64, most: u64, rest: bool = false }
+    Sleep
+    /// Ask again at once.
+    Again
+    Done
+}
+
+/// Text cut to `most` bytes, between characters.
+fn short(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = most
+    while end > 0 && (text.byte(end) & 192) == 128 { end -= 1 }
+    let out: str = text[0..end].clone()
+    out
+}
+
+/// One entry as the central app reads it. It was masked when it was recorded.
+fn wire(e: artery.telescope.Entry, instance: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let id: str = "$instance-${e.id}"
+    out.push_str("{\"id\":")
+    artery.telescope.push_json_string(mut out, if artery.telescope.server.is_valid_wire_id(id) { id } else { "$instance-s${e.sequence}" })
+    out.push_str(",\"type\":")
+    artery.telescope.push_json_string(mut out, if artery.telescope.server.is_valid_wire_type(e.entry_type) { e.entry_type.clone() } else { "event" })
+    if e.family_hash is .Some(family) && family.len() <= 512 {
+        out.push_str(",\"familyHash\":")
+        artery.telescope.push_json_string(mut out, family)
+    }
+    if e.trace_id is .Some(trace) && trace.len() <= 128 {
+        out.push_str(",\"traceId\":")
+        artery.telescope.push_json_string(mut out, trace)
+    }
+    if e.duration_ms is .Some(ms) {
+        out.push_str(",\"durationMs\":")
+        out.push_u64(ms)
+    }
+    // A time past the year 2255 does not fit in the nanoseconds of a timestamp.
+    let at = std.num.min<u64>(e.created_at, 9_000_000_000_000).to_i64() * 1_000_000
+    out.push_str(",\"createdAt\":")
+    artery.telescope.push_json_string(mut out, std.time.format_rfc3339(std.time.Timestamp { ns: at }))
+    out.push_str(",\"origin\":")
+    artery.telescope.push_json_string(mut out, e.origin)
+    out.push_str(",\"tags\":[")
+    let tags: u64 = 0
+    for tag in e.tags {
+        if tag.is_empty() { continue }
+        // The central app takes 100, and adds two of its own.
+        if tags == 90 { break }
+        if tags > 0 { out.push_byte(',') }
+        artery.telescope.push_json_string(mut out, short(tag, 256))
+        tags += 1
+    }
+    out.push_str("],\"content\":")
+    // Text that is not JSON would spoil the whole batch.
+    let read: Option<std.json.Value> = if e.content.len() > SENT_CONTENT || too_deep(e.content) { .None } else { try std.json.Value.parse(e.content) }
+    match read {
+        .Some(_) => out.push_str(e.content)
+        .None => out.push_str("{\"truncated\":true}")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// What a try to send ended in.
+@derive(Copy, Eq, Show)
+enum Verdict {
+    Delivered
+    /// Try again later: nobody answered, or the central app cannot take it now.
+    Again
+    /// This batch will never be taken.
+    Refused
+}
+
+/// 400, 413, 415 and 422 say the batch itself is wrong. Anything else that is not success, a
+/// wrong token too, is tried again: it can be put right without losing what waits.
+fn verdict_of(status: u16) -> Verdict {
+    if status >= 200 && status < 300 { return .Delivered }
+    if status == 400 || status == 413 || status == 415 || status == 422 { return .Refused }
+    .Again
+}
+
+fn backoff(config: Config, tries: u32) -> u64 {
+    let wait = std.num.max<u64>(config.retry_ms, 1)
+    for _ in 1..std.num.min<u64>(tries.to_u64(), 20) {
+        if wait >= config.max_retry_ms { break }
+        wait *= 2
+    }
+    std.num.min<u64>(wait, std.num.max<u64>(config.max_retry_ms, 1))
+}
+
+@derive(Copy, std.Json)
+struct Counted { pub accepted: u64 = 0, pub duplicates: u64 = 0, pub rejected: u64 = 0 }
+
+/// One `POST`. The reason given never holds what was sent, the address or the token.
+fn post(config: Config, body: str, limit_ms: u64) -> (Verdict, u64, str) needs { http.Client } {
+    let request = http.ClientRequest.new(http.Method.Post, "${config.central}${artery.telescope.ui.INGEST_PATH}")
+        .with_timeout(http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+        .with_max_response_bytes(65_536)
+        .with_json_body(body)
+    let named: Option<http.ClientRequest> = try request.with_header("authorization", "Bearer ${config.token}")
+    let .Some(one) = move named else { return (.Refused, 0, "the token cannot be sent") }
+    let made: Option<http.ClientRequest> = if config.app.is_empty() { .Some(move one) } else { try one.with_header(artery.telescope.server.APP_HEADER, config.app) }
+    let .Some(ready) = move made else { return (.Refused, 0, "the app's key cannot be sent") }
+    let ended: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(ready)
+    match ended {
+        .Ok(response) => {
+            let verdict = verdict_of(response.status)
+            if verdict != .Delivered { return (verdict, 0, "the central app answered ${response.status}") }
+            let text: Option<str> = try { response.text()? }
+            let counted: Option<Counted> = try { std.json.decode<Counted>(text ?? "")? }
+            let rejected: u64 = match counted {
+                .Some(c) => c.rejected
+                .None => 0
+            }
+            (.Delivered, rejected, if rejected > 0 { "the central app rejected $rejected" } else { "" })
+        }
+        .Err(_) => (.Again, 0, "the central app did not answer")
+    }
+}
+
+fn batch_size(config: Config) -> u64 {
+    std.num.max<u64>(std.num.min<u64>(config.max_batch, MAX_BATCH_ENTRIES), 1)
+}
+
+/// Everything new is taken at once and sent in batches. A read makes the recording turn what
+/// it holds into entries, which costs the app's threads a wait: better seldom and large.
+fn read_size(config: Config) -> u64 {
+    std.num.max<u64>(std.num.min<u64>(config.max_queue, READ_MOST), 1)
+}
+
+/// Take what was read into the queue.
+fn Fleet.gather(f: Fleet, mut out: Outgoing, got: artery.telescope.Recorded) {
+    out.cursor = got.next
+    for e in got.entries { out.queue.push(wire(e, out.instance)) }
+    let lost = got.missed
+    if out.queue.len() > f.config.max_queue {
+        let extra = out.queue.len() - f.config.max_queue
+        out.queue.drop_front(extra)
+        lost += extra
+    }
+    let waiting = out.queue.len() + out.count
+    f.tally.with { mut t =>
+        t.dropped += lost
+        t.waiting = waiting
+    }
+    out.more = got.entries.len() == read_size(f.config)
+}
+
+/// The next batch, out of the front of the queue.
+fn Fleet.fill(f: Fleet, mut out: Outgoing) {
+    if out.count > 0 || out.queue.is_empty() { return }
+    let most = batch_size(f.config)
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"version\":1,\"entries\":[")
+    let count: u64 = 0
+    while count < out.queue.len() && count < most {
+        if count > 0 && body.len() + out.queue[count].len() > BATCH_BYTES { break }
+        if count > 0 { body.push_byte(',') }
+        body.push_str(out.queue[count])
+        count += 1
+    }
+    body.push_str("]}")
+    out.queue.drop_front(count)
+    out.body = body.to_str() ?? ""
+    out.count = count
+    out.tries = 0
+}
+
+/// Send the batch in hand if it is time. True when it was delivered.
+fn Fleet.deliver(f: Fleet, mut out: Outgoing, now_ms: u64, limit_ms: u64) -> bool needs { http.Client, std.sys.Clock } {
+    f.fill(mut out)
+    if out.count == 0 || now_ms < out.not_before_ms || limit_ms == 0 { return false }
+    let (verdict, rejected, why) = post(f.config, out.body, limit_ms)
+    let count = out.count
+    let lost: u64 = match verdict {
+        .Delivered => std.num.min<u64>(rejected, count)
+        .Refused => count
+        .Again => {
+            out.tries += 1
+            out.not_before_ms = mono_ms() + backoff(f.config, out.tries)
+            0
+        }
+    }
+    let kept = verdict == .Again
+    if !kept {
+        out.body = ""
+        out.count = 0
+        out.not_before_ms = 0
+    }
+    let sent: u64 = if kept { 0 } else { count - lost }
+    let waiting = out.queue.len() + out.count
+    f.tally.with { mut t =>
+        t.sent += sent
+        t.dropped += lost
+        t.waiting = waiting
+        if !why.is_empty() { t.last_error = why.clone() }
+    }
+    verdict == .Delivered
+}
+
+/// Send what is in hand if it is time, and say what the thread does then. After `stop`, what
+/// waits and what is left to read is sent for at most `flush_ms`.
+fn Fleet.step(f: Fleet, mut out: Outgoing) -> Step needs { http.Client, std.sys.Clock } {
+    if out.ended { return .Done }
+    let now = mono_ms()
+    if out.deadline_ms == 0 && f.stopping.load(.Acquire) {
+        out.deadline_ms = now + f.config.flush_ms
+        // Whatever was being waited for, one more try is made now.
+        out.not_before_ms = 0
+        out.more = true
+    }
+    let flushing = out.deadline_ms != 0
+    if flushing && now >= out.deadline_ms { return .Read { from: out.cursor, most: std.u64.MAX, rest: true } }
+    let limit = if flushing { std.num.min<u64>(f.config.timeout_ms, out.deadline_ms - now) } else { f.config.timeout_ms }
+    let sent = f.deliver(mut out, now, limit)
+    let gap = if out.more { std.num.min<u64>(AGAIN_MS, f.config.interval_ms) } else { f.config.interval_ms }
+    if (flushing && out.more) || (!flushing && (out.read_ms == 0 || now >= out.read_ms + gap)) {
+        out.read_ms = now
+        return .Read { from: out.cursor, most: read_size(f.config) }
+    }
+    let empty = out.count == 0 && out.queue.is_empty()
+    // Nobody answers: another try has to wait its turn, and may not get one.
+    if flushing && (empty || (!sent && out.not_before_ms >= out.deadline_ms)) { return .Read { from: out.cursor, most: std.u64.MAX, rest: true } }
+    if sent && !out.queue.is_empty() { .Again } else { .Sleep }
+}
+
+/// What is left when the time to send is over is counted as dropped.
+fn Fleet.abandon(f: Fleet, mut out: Outgoing, rest: artery.telescope.Recorded) {
+    let lost = out.count + out.queue.len() + rest.entries.len() + rest.missed
+    f.tally.with { mut t =>
+        t.dropped += lost
+        t.waiting = 0
+    }
+    out.queue.clear()
+    out.count = 0
+    out.ended = true
+}
+
+/// `step` with a client of its own.
+fn Fleet.step_out(f: Fleet, mut out: Outgoing) -> Step
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    // The address was checked when the settings were read.
+    let fetching = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(fetching) } { f.step(mut out) }
+}
+
+fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(20)) }
+
+/// Ctrl+C and SIGTERM, held while the sender runs: its thread, and every thread started after
+/// it, leaves them to whoever watches them in the program.
+fn hold_signals(needed: bool) -> Option<std.sys.SignalWatcher> needs { std.sys.Signals, std.sys.Stdio } {
+    if !needed { return .None }
+    let watching: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
+    match move watching {
+        .Ok(signals) => .Some(signals)
+        .Err(_) => {
+            std.sys.Stdio.eprintln("telescope: signals cannot be watched; nothing is sent and no other app is read")
+            .None
+        }
+    }
+}
+
+fn let_go(move signals: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move signals is .Some(held) { std.sys.Signals.close(move held) ?? () }
+}
+
+fn instance_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(6)
+    match drawn {
+        .Some(bytes) => std.enc.hex_str(bytes.view_of())
+        .None => "${wall_ms()}"
+    }
+}
+
+fn Fleet.report(f: Fleet) needs { std.sys.Stdio } {
+    let stats = f.stats()
+    if stats.dropped > 0 {
+        let why: str = if stats.last_error.is_empty() { "too many were waiting" } else { stats.last_error.clone() }
+        std.sys.Stdio.eprintln("telescope: ${stats.dropped} entries did not reach the central app ($why)")
+    }
+}
+
+/// Run the program with the sender, and the threads that read other apps, beside it.
+/// `recording` is what this app records, and `run` releases it. With `artery.app`:
+///
+/// ```blood
+/// artery.telescope.fleet.run(fleet, app.recording()) { => serve() }
+/// ```
+///
+/// When `body` returns, what waits is sent, for at most `flush_ms`. With nothing to send and
+/// no app to read it only runs `body`. Settings that are not used are printed once.
+///
+/// Call it before the server or the workers start their threads, around a `body` that ends on
+/// Ctrl+C or SIGTERM, as `serve_many` and `artery.queue.sql.run` do.
+@inline
+pub fn run<T>(fleet: Fleet, move recording: artery.telescope.RecordingReader, body: () -> T fails E) -> T
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { E } {
+    for problem in fleet.problems() { std.sys.Stdio.eprintln("telescope: $problem") }
+    // Reading other apps takes threads too.
+    let reads = !fleet.config.peers.is_empty()
+    let signals = hold_signals(reads || !fleet.config.central.is_empty())
+    let sending = signals.is_some() && !fleet.config.central.is_empty()
+    let asking = signals.is_some() && reads
+    defer let_go(move signals)
+    defer artery.telescope.RecordingReader.release(move recording)
+    fleet.stopping.store(false, .Release)
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if asking {
+            for _ in 0..ASKERS {
+                fleet.expect_asker()
+                threads.push_linear(fork { fleet.attend_desk() })
+            }
+        }
+        if sending { threads.push_linear(fork { fleet.send(recording) }) }
+        defer {
+            fleet.stopping.store(true, .Release)
+            join_all(move threads)
+            if sending { fleet.report() }
+        }
+        body()?
+    }
+}
+
+/// The thread of the sender.
+fn Fleet.send(f: Fleet, recording: artery.telescope.RecordingReader)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    let out = Outgoing { instance: instance_id() }
+    loop {
+        match f.step_out(mut out) {
+            .Read { from, most, rest } => {
+                let got = recording.since(from, most)
+                if rest { f.abandon(mut out, got) } else { f.gather(mut out, got) }
+            }
+            .Sleep => pause()
+            .Again => {}
+            .Done => break
+        }
+    }
+}

@@ -1,0 +1,554 @@
+namespace artery.telescope.fleet
+
+// What the program's threads share, and the answers to the dashboard's questions.
+
+/// The largest batch taken. It is also what `artery.server` takes unless told otherwise.
+const MAX_BODY: u64 = 1_048_576
+/// The most entries in one batch.
+const MAX_BATCH_ENTRIES: u64 = 500
+/// The largest content of one entry taken.
+const MAX_ENTRY: u64 = 65_536
+/// JSON nested deeper than this is not read: the readers go down one call for each level.
+const MAX_DEPTH: u64 = 64
+/// The largest answer of another app that is read.
+const MAX_ANSWER: u64 = 4_194_304
+/// An app that did not answer is not asked again for this long.
+const DOWN_MS: u64 = 5000
+
+/// What is kept of one app that sends here, apart from the others.
+struct Shelf {
+    key: str
+    label: str
+    server: artery.telescope.server.TelescopeServer
+}
+
+struct Central {
+    shelves: Vec<Shelf>
+    received: u64 = 0
+    refused: u64 = 0
+}
+
+struct Tally {
+    sent: u64 = 0
+    dropped: u64 = 0
+    waiting: u64 = 0
+    last_error: str = ""
+    /// Until when each app that did not answer is left alone, on the steady clock.
+    down: Map<str, u64> = Map.new()
+}
+
+/// Make one before the server's threads start, lend it to all of them, and release it when they
+/// are done:
+///
+/// ```blood
+/// let fleet = artery.telescope.fleet.Fleet.new(artery.telescope.fleet.Config.from_env())
+/// defer fleet.release()
+/// ```
+pub struct Fleet {
+    config: Config
+    /// Who may call, and what each may do.
+    callers: artery.apps.Registry
+    problems: Vec<str>
+    central: std.sync.Mutex<Central>
+    tally: std.sync.Mutex<Tally>
+    desk: std.sync.Mutex<Desk>
+    stopping: std.sync.Atomic<bool>
+}
+
+/// How things went so far.
+@derive(Eq, Show)
+pub struct Stats {
+    /// Entries the central app took.
+    pub sent: u64
+    /// Entries of this app that never reached it: too many waiting, or refused.
+    pub dropped: u64
+    pub waiting: u64
+    /// Why the last call to the central app or to a peer failed. `""` when none did.
+    pub last_error: str
+    /// Entries taken from apps that send here, and refused of them.
+    pub received: u64
+    pub refused: u64
+}
+
+pub fn Fleet.new(move config: Config) -> Fleet {
+    let (usable, callers, problems) = checked(config)
+    let shelves: Vec<Shelf> = []
+    let cap = std.num.max<u64>(usable.max_entries_per_app, 1)
+    for one in usable.apps {
+        if !one.capabilities.contains(INGEST) { continue }
+        let registry = artery.telescope.server.TokenRegistry.new()
+        let previous: Option<str> = if one.previous.is_empty() { .None } else { .Some(one.previous.clone()) }
+        let _ = registry.add_record(artery.telescope.server.SecretRecord { partition: one.app.clone(), secret: one.token.clone(), previous_secret: previous })
+        let limits = artery.telescope.server.IngestLimits {
+            max_entries: MAX_BATCH_ENTRIES, max_body_bytes: MAX_BODY, max_entry_bytes: MAX_ENTRY
+            // Enough to know a batch sent twice.
+            dedupe_window: std.num.max<u64>(cap, MAX_BATCH_ENTRIES) * 2
+        }
+        let store = artery.telescope.server.MemoryStore.with_cap(cap)
+        shelves.push(Shelf {
+            key: one.app.clone()
+            label: artery.apps.name_of(one.app, one.label)
+            server: artery.telescope.server.TelescopeServer.with_store(registry, limits, store)
+        })
+    }
+    Fleet {
+        config: usable
+        callers
+        problems
+        central: std.sync.Mutex.new(Central { shelves })
+        tally: std.sync.Mutex.new(Tally {})
+        desk: std.sync.Mutex.new(Desk {})
+        stopping: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn Fleet.release(move f: Fleet) {
+    let Fleet { config: _, callers: _, problems: _, central, tally, desk, stopping: _ } = move f
+    let _ = desk.into_inner()
+    let _ = central.into_inner()
+    let _ = tally.into_inner()
+}
+
+/// The settings that are not used, and why.
+pub fn Fleet.problems(f: Fleet) -> Vec<str> { f.problems.clone() }
+
+pub fn Fleet.stats(f: Fleet) -> Stats {
+    let (received, refused) = f.central.with { mut c => (c.received, c.refused) }
+    f.tally.with { mut t =>
+        Stats { sent: t.sent, dropped: t.dropped, waiting: t.waiting, last_error: t.last_error.clone(), received, refused }
+    }
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Answer what the dashboard asks: give it to `artery.telescope.ui.watch_fleet`.
+///
+/// The request's thread uses no network: a question about an app that keeps its own entries is
+/// put on a desk for the threads `run` starts, and waited for. Without `run`, those apps do not
+/// answer.
+pub fn Fleet.answer(f: Fleet, question: artery.telescope.ui.FleetQuestion) -> artery.telescope.ui.FleetAnswer
+    needs { std.sys.Clock } {
+    match question {
+        .Apps => f.apps()
+        .Held { app, filter } => f.held(app, filter)
+        .Ask { app, path } => {
+            for i in 0..f.config.peers.len() {
+                if f.config.peers[i].app == app { return .Told { body: f.ask(i, path) } }
+            }
+            .Nothing
+        }
+        .Trace { id, path } => {
+            if !f.callers.grants(INGEST) && f.config.peers.is_empty() { return .Nothing }
+            .Trace { held: f.held_of_trace(id), told: f.ask_all(path) }
+        }
+        .Ingest { authorization, body } => f.take(authorization, body, wall_ms())
+        .Reader { authorization } => f.reader(authorization)
+    }
+}
+
+fn Fleet.reader(f: Fleet, authorization: str) -> artery.telescope.ui.FleetAnswer {
+    if !f.callers.grants(READ) { return .Nothing }
+    let asked: Result<str, artery.apps.Refused> = try f.callers.admit(authorization, READ)
+    let status: u16 = match asked {
+        .Ok(_) => 200
+        .Err(refused) => refused.status()
+    }
+    .Reader { status }
+}
+
+fn Fleet.apps(f: Fleet) -> artery.telescope.ui.FleetAnswer {
+    if !f.callers.grants(INGEST) && f.config.peers.is_empty() { return .Nothing }
+    let apps: Vec<artery.telescope.ui.FleetApp> = []
+    f.central.with { mut c =>
+        for shelf in c.shelves { apps.push(artery.telescope.ui.FleetApp { key: shelf.key.clone(), label: shelf.label.clone() }) }
+    }
+    for peer in f.config.peers {
+        let key: str = peer.app.clone()
+        let down: bool = f.tally.with { mut t => t.down.contains(key) }
+        apps.push(artery.telescope.ui.FleetApp { key: peer.app.clone(), label: artery.apps.name_of(peer.app, peer.label), remote: true, down })
+    }
+    .Apps { here: if f.config.name.is_empty() { "This app" } else { f.config.name.clone() }, apps }
+}
+
+fn entry_of(e: artery.telescope.server.Entry) -> artery.telescope.Entry {
+    artery.telescope.Entry {
+        id: e.id.clone(), entry_type: e.entry_type.clone(), family_hash: e.family_hash.clone(), content: e.content.clone()
+        tags: e.tags.clone(), sequence: e.sequence, duration_ms: e.duration_ms, origin: e.origin.clone()
+        trace_id: e.trace_id.clone(), created_at: e.created_at
+    }
+}
+
+fn Shelf.entries(shelf: Shelf, filter: artery.telescope.EntryFilter) -> Vec<artery.telescope.Entry> {
+    let asked = artery.telescope.server.EntryFilter {
+        entry_type: filter.entry_type.clone(), tag: filter.tag.clone(), any_tags: filter.any_tags.clone()
+        family_hash: filter.family_hash.clone(), trace_id: filter.trace_id.clone(), trace_ids: filter.trace_ids.clone()
+        before: filter.before, after: filter.after, search: filter.search.clone(), page: filter.page, size: filter.size
+    }
+    let out: Vec<artery.telescope.Entry> = []
+    for e in shelf.server.store.list(asked) { out.push(entry_of(e)) }
+    out
+}
+
+fn Fleet.held(f: Fleet, app: str, filter: artery.telescope.EntryFilter) -> artery.telescope.ui.FleetAnswer {
+    f.central.with { mut c =>
+        let found: Option<Vec<artery.telescope.Entry>> = .None
+        for shelf in c.shelves {
+            if shelf.key == app { found = .Some(shelf.entries(filter)) }
+        }
+        match move found {
+            .Some(entries) => .Held { entries }
+            .None => .Nothing
+        }
+    }
+}
+
+fn Fleet.held_of_trace(f: Fleet, id: str) -> Vec<artery.telescope.ui.FleetHeld> {
+    f.central.with { mut c =>
+        let out: Vec<artery.telescope.ui.FleetHeld> = []
+        for shelf in c.shelves {
+            let entries = shelf.entries(artery.telescope.EntryFilter { trace_id: .Some(id.clone()) })
+            if !entries.is_empty() { out.push(artery.telescope.ui.FleetHeld { app: shelf.key.clone(), entries }) }
+        }
+        out
+    }
+}
+
+/// Whether the braces and brackets of a text go deeper than `MAX_DEPTH`.
+fn too_deep(text: str) -> bool {
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if quoted {
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+        } else if c == '{' || c == '[' {
+            depth += 1
+            if depth > MAX_DEPTH { return true }
+        } else if (c == '}' || c == ']') && depth > 0 {
+            depth -= 1
+        }
+    }
+    false
+}
+
+fn refusal(status: u16, error: str) -> artery.telescope.ui.FleetAnswer {
+    .Ingested { status, body: "{\"error\":\"$error\"}" }
+}
+
+/// Take a batch: the token says which app it is, and nothing in the request can say otherwise.
+fn Fleet.take(f: Fleet, authorization: str, body: str, now_ms: u64) -> artery.telescope.ui.FleetAnswer {
+    if !f.callers.grants(INGEST) { return .Nothing }
+    if body.len() > MAX_BODY { return refusal(413, "the body is too large") }
+    let asked: Result<str, artery.apps.Refused> = try f.callers.admit(authorization, INGEST)
+    let app: str = match asked {
+        .Ok(key) => key.clone()
+        .Err(refused) => return refusal(refused.status(), if refused == .Unknown { "unauthenticated" } else { "forbidden" })
+    }
+    // Only now, for who may send, is the body read at all.
+    if too_deep(body) { return refusal(400, "nested too deeply") }
+    let token = artery.apps.bearer(authorization)
+    // The server core tells what it did as events. A batch every second would fill this app's
+    // own Telescope with them.
+    provide { artery.diagnostics.Events.Silent } {
+        f.central.with { mut c =>
+            let at: u64 = c.shelves.len()
+            for i in 0..c.shelves.len() {
+                if c.shelves[i].key == app { at = i }
+            }
+            if at == c.shelves.len() { return refusal(401, "unauthenticated") }
+            let request = artery.telescope.server.IngestRequest { token: .Some(token.clone()), app: .Some(app.clone()), content_length: .Some(body.len()), body: body.clone() }
+            let response = c.shelves[at].server.ingest(request, now_ms)
+            c.received += response.accepted
+            c.refused += response.rejected
+            .Ingested { status: if response.status >= 100 && response.status < 600 { response.status.to_u16() } else { 500 }, body: response.body_json() }
+        }
+    }
+}
+
+// ---- asking another app ----
+
+/// What a try to read another app ended in.
+enum Heard {
+    Said(str)
+    /// The app answered with a status that says nothing is to be had.
+    Wrong(u16)
+    Nobody
+}
+
+/// One `GET` of a peer's `/telescope/api/`.
+fn fetch(url: str, token: str, limit_ms: u64) -> Heard needs { http.Client } {
+    let request = http.ClientRequest.new(http.Method.Get, url)
+        .with_timeout(http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+        .with_max_response_bytes(MAX_ANSWER)
+    let ready: Option<http.ClientRequest> = try request.with_header("authorization", "Bearer $token")
+    let .Some(made) = move ready else { return .Nobody }
+    let ended: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(made)
+    match ended {
+        .Ok(response) => {
+            // 404 is an answer too: the entry asked for is gone.
+            if response.status != 200 && response.status != 404 { return .Wrong(response.status) }
+            let text: Option<str> = try { response.text()? }
+            match text {
+                .Some(body) => if too_deep(body) { .Wrong(response.status) } else { .Said(body.clone()) }
+                .None => .Wrong(response.status)
+            }
+        }
+        .Err(_) => .Nobody
+    }
+}
+
+/// What it takes to ask one app, copied out of the settings: a task holds nothing shared.
+struct Call {
+    app: str
+    url: str
+    token: str
+    limit_ms: u64
+}
+
+/// The call for peer `i`, or `None` while it is left alone for not answering.
+fn Fleet.call(f: Fleet, i: u64, path: str, now_ms: u64) -> Option<Call> {
+    let key: str = f.config.peers[i].app.clone()
+    let until: u64 = f.tally.with { mut t => t.down.lookup(key) ?? 0 }
+    if now_ms < until { return .None }
+    .Some(Call { app: key, url: "${f.config.peers[i].url}/telescope/api/$path", token: f.config.peers[i].token.clone(), limit_ms: f.config.read_timeout_ms })
+}
+
+/// Note how a call ended, and give what there is to show of it.
+fn Fleet.heard(f: Fleet, app: str, heard: Heard, now_ms: u64) -> Option<str> {
+    let (body, why): (Option<str>, str) = match heard {
+        .Said(text) => (.Some(text.clone()), "")
+        .Wrong(status) => (.None, "app $app answered $status")
+        .Nobody => (.None, "app $app did not answer")
+    }
+    let again = now_ms + DOWN_MS
+    f.tally.with { mut t =>
+        if why.is_empty() {
+            let _ = t.down.remove(app)
+        } else {
+            t.down.insert(app.clone(), again)
+            t.last_error = why.clone()
+        }
+    }
+    body
+}
+
+/// `fetch` with a client of its own.
+fn fetch_out(call: Call) -> Heard
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    // The addresses were checked when the settings were read.
+    let fetching = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(fetching) } { fetch(call.url, call.token, call.limit_ms) }
+}
+
+// ---- the desk ----
+// A request's thread may not start tasks, so the calls to other apps are made by threads that
+// `run` starts.
+
+/// How many threads make calls, so that a slow app does not hold up the next question.
+const ASKERS: u64 = 2
+
+/// One call somebody waits for.
+struct Job {
+    ticket: u64
+    call: Call
+}
+
+struct Desk {
+    next: u64 = 0
+    /// Threads that are taking jobs.
+    askers: u64 = 0
+    waiting: Vec<Job> = []
+    /// The tickets somebody still waits for.
+    wanted: Set<u64> = Set.new()
+    done: Vec<(u64, Heard)> = []
+}
+
+fn heard_copy(heard: Heard) -> Heard {
+    match heard {
+        .Said(text) => .Said(text.clone())
+        .Wrong(status) => .Wrong(status)
+        .Nobody => .Nobody
+    }
+}
+
+/// Leave the calls on the desk. `None` when no thread is there to make them.
+fn Fleet.post(f: Fleet, calls: Vec<Call>) -> Option<Vec<u64>> {
+    f.desk.with { mut d =>
+        if d.askers == 0 { return .None }
+        let tickets: Vec<u64> = []
+        for call in calls {
+            d.next += 1
+            let ticket = d.next
+            let _ = d.wanted.insert(ticket)
+            d.waiting.push(Job { ticket, call: Call { app: call.app.clone(), url: call.url.clone(), token: call.token.clone(), limit_ms: call.limit_ms } })
+            tickets.push(ticket)
+        }
+        .Some(tickets)
+    }
+}
+
+/// The calls that wait, for one thread to make.
+fn Fleet.take_jobs(f: Fleet) -> Vec<Job> {
+    f.desk.with { mut d => std.mem.take(mut d.waiting) }
+}
+
+/// Keep what a call ended in, if somebody still waits for it.
+fn Fleet.settle_job(f: Fleet, ticket: u64, heard: Heard) {
+    let held: Option<Heard> = .Some(heard_copy(heard))
+    f.desk.with { mut d =>
+        if d.wanted.contains(ticket) {
+            if std.mem.replace(mut held, .None) is .Some(one) { d.done.push((ticket, one)) }
+        }
+    }
+}
+
+/// The answer of one ticket, taken off the desk.
+fn Fleet.collect(f: Fleet, ticket: u64) -> Option<Heard> {
+    f.desk.with { mut d =>
+        let found: Option<Heard> = .None
+        let rest: Vec<(u64, Heard)> = []
+        for one in d.done {
+            if one.0 == ticket { found = .Some(heard_copy(one.1)) } else { rest.push((one.0, heard_copy(one.1))) }
+        }
+        d.done = rest
+        if found.is_some() { let _ = d.wanted.remove(ticket) }
+        found
+    }
+}
+
+/// Stop waiting for these.
+fn Fleet.forget(f: Fleet, tickets: Vec<u64>) {
+    f.desk.with { mut d =>
+        for ticket in tickets { let _ = d.wanted.remove(ticket) }
+        let rest: Vec<(u64, Heard)> = []
+        for one in d.done {
+            if d.wanted.contains(one.0) { rest.push((one.0, heard_copy(one.1))) }
+        }
+        d.done = rest
+        let still: Vec<Job> = []
+        for job in std.mem.take(mut d.waiting) {
+            if d.wanted.contains(job.ticket) {
+                still.push(Job { ticket: job.ticket, call: Call { app: job.call.app.clone(), url: job.call.url.clone(), token: job.call.token.clone(), limit_ms: job.call.limit_ms } })
+            }
+        }
+        d.waiting = still
+    }
+}
+
+/// Have the calls made, and wait for them. One that no thread ends in time is `Nobody`.
+fn Fleet.wait_for(f: Fleet, calls: Vec<Call>) -> Vec<Heard> needs { std.sys.Clock } {
+    let heard: Vec<Heard> = []
+    let .Some(tickets) = f.post(calls) else {
+        for _ in 0..calls.len() { heard.push(.Nobody) }
+        return heard
+    }
+    // Longer than a call may take, for one that was made behind a slow one.
+    let deadline = mono_ms() + f.config.read_timeout_ms * 2 + 500
+    let got: Map<u64, str> = Map.new()
+    let codes: Map<u64, u64> = Map.new()
+    loop {
+        for ticket in tickets {
+            if codes.contains(ticket) { continue }
+            if f.collect(ticket) is .Some(one) {
+                match one {
+                    .Said(text) => {
+                        got.insert(ticket, text.clone())
+                        codes.insert(ticket, 1)
+                    }
+                    // A status is two digits and more, so it is never 0 or 1.
+                    .Wrong(status) => codes.insert(ticket, status.to_u64())
+                    .Nobody => codes.insert(ticket, 0)
+                }
+            }
+        }
+        if codes.len() == tickets.len() || mono_ms() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    f.forget(tickets)
+    for ticket in tickets {
+        let code: u64 = codes.lookup(ticket) ?? 0
+        heard.push(if code == 1 { .Said(got.lookup(ticket) ?? "") } else if code == 0 { .Nobody } else { .Wrong(code.to_u16()) })
+    }
+    heard
+}
+
+/// Ask peer `i`. `None` when it gave nothing to show.
+fn Fleet.ask(f: Fleet, i: u64, path: str) -> Option<str> needs { std.sys.Clock } {
+    let .Some(call) = f.call(i, path, mono_ms()) else { return .None }
+    let app: str = call.app.clone()
+    let calls: Vec<Call> = [call]
+    let answers = f.wait_for(calls)
+    f.heard(app, heard_copy(answers[0]), mono_ms())
+}
+
+/// What every peer says to one question, in the order of the settings.
+fn Fleet.ask_all(f: Fleet, path: str) -> Vec<artery.telescope.ui.FleetTold> needs { std.sys.Clock } {
+    let calls: Vec<Call> = []
+    let apps: Vec<str> = []
+    let started = mono_ms()
+    for i in 0..f.config.peers.len() {
+        if f.call(i, path, started) is .Some(call) {
+            apps.push(call.app.clone())
+            calls.push(call)
+        }
+    }
+    let answers = f.wait_for(calls)
+    let ended = mono_ms()
+    let bodies: Map<str, str> = Map.new()
+    for i in 0..answers.len() {
+        if f.heard(apps[i], heard_copy(answers[i]), ended) is .Some(body) { bodies.insert(apps[i].clone(), body.clone()) }
+    }
+    let out: Vec<artery.telescope.ui.FleetTold> = []
+    for peer in f.config.peers { out.push(artery.telescope.ui.FleetTold { app: peer.app.clone(), body: bodies.lookup(peer.app.clone()) }) }
+    out
+}
+
+fn call_one(f: Fleet, jobs: Vec<Job>, i: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    f.settle_job(jobs[i].ticket, fetch_out(jobs[i].call))
+}
+
+/// Make every call that waits at once: a slow app costs its own time, not the sum of them.
+fn Fleet.make_calls(f: Fleet, jobs: Vec<Job>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..jobs.len() {
+            tasks.push_linear(fork { call_one(f, jobs, i) })
+        }
+        join_all(move tasks)
+    }
+}
+
+/// A thread that makes the calls, until `run` stops.
+fn Fleet.attend_desk(f: Fleet)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    while !f.stopping.load(.Acquire) {
+        let jobs = f.take_jobs()
+        if jobs.is_empty() {
+            std.sys.Clock.sleep(std.time.millis(10))
+        } else {
+            f.make_calls(jobs)
+        }
+    }
+    f.desk.with { mut d => if d.askers > 0 { d.askers -= 1 } }
+}
+
+/// Say that a thread is about to attend, before the server takes its first request.
+fn Fleet.expect_asker(f: Fleet) {
+    f.desk.with { mut d => d.askers += 1 }
+}
+
+fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    tasks.drain_with({ move task => std.tasks.Task.join_ok(move task) })
+}
