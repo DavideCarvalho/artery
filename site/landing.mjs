@@ -30,6 +30,7 @@ artery make:graphql Post
 # /graphql, which tells open pages what changed
 
 artery new shop --postgres      # or --mysql
+artery new shop --redis         # for more than one server
 artery new shop --inertia react`
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
@@ -146,6 +147,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <dl>
         <div><dt>Save, and see it</dt><dd><code>artery dev</code> builds and starts again on each change. If the code does not compile, the app from before keeps running.</dd></div>
         <div><dt>One command for a whole resource</dt><dd><code>make:crud</code> writes the model, its table, a list with search and pages, the forms and a test. <code>make:migration</code> changes a table later, and can undo it.</dd></div>
+        <div><dt>At eight, on weekdays</dt><dd><code>cron("0 8 * * mon-fri", "America/Sao_Paulo", SendDigest {})</code> puts a job in the queue at those times, one each time, even with several servers.</dd></div>
         <div><dt>Ready for a server</dt><dd>A <code>Dockerfile</code>, <code>/health</code>, and SQLite, PostgreSQL, MySQL or MariaDB.</dd></div>
       </dl>
       <a class="more" href="docs/start/">Getting started</a>
@@ -184,6 +186,22 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   </div>
 </section>
 
+<section class="reader" id="login" aria-labelledby="login-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="login-title">People sign in <em>with a finger.</em></h2>
+      <p>Or a face, or the PIN of their device. A new app has it on its sign in page, beside the password, and an account page where people look after the rest.</p>
+      <dl>
+        <div><dt>A second factor</dt><dd>Set up with a QR code that your app draws itself. "Remember this device" skips the code for 30 days, never the password.</dd></div>
+        <div><dt>API tokens</dt><dd>For a phone app or a script. Each says what it may do, and one line in the controller asks for it.</dd></div>
+        <div><dt>Other ways in</dt><dd>Google, GitHub, or the OpenID Connect provider of a company. Teams, with invitations by e-mail.</dd></div>
+      </dl>
+      <a class="more" href="docs/modules/login/">Login reference</a>
+    </div>
+    ${codeTabs('login-code', tour.login, codeBlock, esc)}
+  </div>
+</section>
+
 <section class="docs-shot" id="api-docs" aria-labelledby="api-docs-title">
   <div class="wrap">
     <div class="lead-in">
@@ -199,7 +217,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   <div class="wrap">
     <div class="lead-in">
       <h2 id="dashboard-title">See what <em>each request did.</em></h2>
-      <p>Open <code>/telescope</code> and pick a request: the queries it ran, the events it published, and what failed. Passwords and the values of your queries are not kept.</p>
+      <p>Open <code>/telescope</code> and pick a request: the queries it ran, the events it published, and what failed. Passwords and the values of your queries are not kept. The same goes to Grafana, Datadog or Honeycomb, with <a href="docs/modules/telescope-otlp/">OpenTelemetry</a>.</p>
     </div>
     <img src="assets/img/dashboard.webp" alt="The Telescope dashboard: a list of requests, and one of them open with its two database queries on a timeline" width="1440" height="820" loading="lazy">
     <a class="more" href="docs/modules/telescope-ui/">Dashboard reference</a>
@@ -214,7 +232,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <dl>
         <div><dt>Relations without N+1</dt><dd>Ask with <code>preload</code>, at as many levels as you need. The posts of 20 users, or 500, are one query.</dd></div>
         <div><dt>All or nothing</dt><dd>Put <code>provide { Atomic() }</code> around the work. A failure undoes the rows, and their events are never sent.</dd></div>
-        <div><dt>The rest of the job</dt><dd>Migrations, soft deletes, hooks, pagination, factories and seeders.</dd></div>
+        <div><dt>The rest of the job</dt><dd>Migrations, full-text search, soft deletes, hooks, pagination, factories and seeders.</dd></div>
       </dl>
       <a class="more" href="docs/modules/orm/">ORM reference</a>
     </div>
@@ -232,6 +250,7 @@ ${film}
       <dl>
         <div><dt>Agents and permissions</dt><dd>An agent sees and calls only the tools its user is allowed to use.</dd></div>
         <div><dt>Payments and resilience</dt><dd>When the gateway does not answer, the charge is repeated with the same idempotency key.</dd></div>
+        <div><dt>Files and permissions</dt><dd>An upload that stopped half way goes on from there. Your app says who may have a file, and Caddy or nginx sends it.</dd></div>
         <div><dt>Everything and Telescope</dt><dd>What a request does, in any module, is recorded under one trace.</dd></div>
       </dl>
       <a class="more" href="docs/modules/app/">App reference</a>
