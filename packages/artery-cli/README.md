@@ -52,6 +52,7 @@ sees them.
 | `artery make:graphql <Model>` | `graphql/<names>.blood` and its test, for a model that exists; the first one wires `/graphql` into the app (below) |
 | `artery make:email <Name> field:type ...` | `emails/<name>.blood`, a function that makes the e-mail, and its test. Types: `str`, `i64`, `bool`, `f64` |
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
+| `artery make:client <Name> [address]` | `clients/<name>.blood`, another service's API to call with [artery.client](../artery-client/README.md), its test, its settings in `apis.blood` and its layer in the routes |
 | `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |
 | `artery make:seeder <name>` | `seeders/<name>.blood` and its call in `seeders.blood` |
 | `artery db:status`, `db:migrate`, `db:rollback [n]`, `db:fresh`, `db:seed` | Builds the app and runs the command in it |

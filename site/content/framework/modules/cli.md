@@ -47,6 +47,7 @@ sees them.
 | `artery make:graphql <Model>` | `graphql/<names>.blood` and its test, for a model that exists; the first one wires `/graphql` into the app (below) |
 | `artery make:email <Name> field:type ...` | `emails/<name>.blood`, a function that makes the e-mail, and its test. Types: `str`, `i64`, `bool`, `f64` |
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
+| `artery make:client <Name> [address]` | `clients/<name>.blood`, another service's API to call with [artery.client](../artery-client/README.md), its test, its settings in `apis.blood` and its layer in the routes |
 | `artery make:migration <name> field:type ...` | One more entry in the migrations (below) |
 | `artery make:seeder <name>` | `seeders/<name>.blood` and its call in `seeders.blood` |
 | `artery db:status`, `db:migrate`, `db:rollback [n]`, `db:fresh`, `db:seed` | Builds the app and runs the command in it |
@@ -321,4 +322,4 @@ Their text is in `generate.blood`: change them together.
 
 ## Module layout
 
-Package `artery-cli` (implementation in `app.blood`, `build.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `graphql.blood`, `graphql_template.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `pages_dev.blood`, `postgres.blood`, `redis_app.blood`, `redis_template.blood`, `refusal.blood`, `teams.blood`, `teams_template.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).
+Package `artery-cli` (implementation in `app.blood`, `build.blood`, `client.blood`, `crud_pages.blood`, `database.blood`, `dev.blood`, `dotenv.blood`, `email.blood`, `generate.blood`, `graphql.blood`, `graphql_template.blood`, `inertia_template.blood`, `job.blood`, `main.blood`, `make.blood`, `make_page.blood`, `migration.blood`, `model.blood`, `names.blood`, `new.blood`, `notification.blood`, `notify.blood`, `notify_template.blood`, `older.blood`, `pages_dev.blood`, `postgres.blood`, `redis_app.blood`, `redis_template.blood`, `refusal.blood`, `teams.blood`, `teams_template.blood`, `template.blood`, `types.blood`, `watch.blood`; tests in `cli_tests.blood`, `dev_tests.blood`, `pages_tests.blood`).

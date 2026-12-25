@@ -52,6 +52,19 @@ Its dependencies are `artery.diagnostics`, `artery.http`, `artery.server` and th
 
 ## In an app made by `artery new`
 
+It is wired since 0.21: set `OTEL_EXPORTER_OTLP_ENDPOINT`. Without it, nothing is kept or sent, and
+no thread is started.
+
+```sh
+docker run --rm -p 127.0.0.1:3000:3000 -p 127.0.0.1:4318:4318 grafana/otel-lgtm
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 artery dev
+```
+
+The name is the app's, or `OTEL_SERVICE_NAME`. The other settings are in `tracing()` of
+`running.blood`.
+
+## In an app made before 0.21
+
 Four places. Each thread function also takes `otel: artery.telescope.otlp.Exporter`.
 
 1. `main`: make the exporter, and run the server and the workers inside `run`:
@@ -121,7 +134,9 @@ is sent with the chance `sample` (all by default), decided by its id. Metrics co
 request. So whoever can reach the app can have its requests sent, or not: let the proxy in front
 drop the header when that matters. `Requests` puts the `traceparent` of its span on the request it hands on, so
 `artery.server.context_of` and Telescope have the same trace id, and
-`context.to_traceparent_header` continues it. `Calls` adds the header to a call that has none.
+`context.to_traceparent_header` continues it. `Calls` puts the header on each call, unless the call
+has one of another trace. So two apps that both have this, one calling the other with
+`artery.client`, show as one tree.
 
 A job starts a trace of its own: the queue does not carry the one that pushed it.
 
@@ -129,7 +144,7 @@ A job starts a trace of its own: the queue does not carry the one that pushed it
 
 - Telescope's mask applies first, then `redact`.
 - Of the text in an event, only these fields are sent: `method`, `table`, `queue`, `algorithm`,
-  `why`, `kind`, `operation`, `driver`, `provider`, and `name` for jobs and flags. Cache and
+  `why`, `kind`, `operation`, `driver`, `provider`, `name` for jobs and flags, and `api`, `action` and `route` for calls. Cache and
   lock keys, topics and owners stay. Add your own with `fields`. Numbers and yes/no are sent,
   but no `user_id`: `fields: ["user_id"]` sends it.
 - Statements go with every value as `?`, comments removed. Of a query's error only the name.

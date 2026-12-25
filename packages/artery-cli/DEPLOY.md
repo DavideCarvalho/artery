@@ -268,6 +268,14 @@ live messages wait; what was published meanwhile is not sent later. Monitor Redi
 and says nothing else. It needs no session and is not recorded in the dashboard. Point your
 monitoring at `https://shop.example/health`.
 
+## Traces, metrics and logs
+
+`OTEL_EXPORTER_OTLP_ENDPOINT` sends them to an OpenTelemetry collector, and
+`OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer .."` the key it asks for. Grafana Cloud, Datadog and
+Honeycomb give you both. With several servers give each app one `OTEL_SERVICE_NAME`, the same on all
+of its servers. A collector that is down slows nothing: what cannot be sent for a minute is dropped
+and counted.
+
 ## Backups
 
 ### SQLite

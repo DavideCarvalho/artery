@@ -53,6 +53,7 @@ const modules = [
   { id: 'durable',   folder: 'artery-durable',         title: 'Durable',ns: 'artery.durable',         blurb: 'Replayable steps, signals, timers and scheduled runs.' },
   // Web
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             ns: 'artery.http',            blurb: 'Controllers, routes, requests and responses, and the server that answers.' },
+  { id: 'client', folder: 'artery-client', title: 'HTTP client', ns: 'artery.client', blurb: 'Another service\'s API, declared like a controller and called like a service.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          ns: 'artery.inertia',         blurb: 'Pages in React, Vue or Svelte, answered by a controller.' },
   { id: 'controller', folder: 'artery', title: 'Controller', ns: 'artery', blurb: 'Routes from a service, with inputs checked and docs written for you.' },
   { id: 'web', folder: 'artery-web', title: 'CORS and CSRF', ns: 'artery.web', blurb: 'Which other sites may read yours, and which may not touch it.' },
@@ -124,7 +125,7 @@ const LIBRARIES = {
   ai: 'Claude, OpenAI or a local model: agents, MCP tools and chat.',
 }
 const FRAMEWORK = {
-  Web: ['http', 'validate', 'inertia', 'session', 'openapi', 'graphql'],
+  Web: ['http', 'client', 'validate', 'inertia', 'session', 'openapi', 'graphql'],
   Data: ['orm', 'filter', 'cache', 'lock', 'limiter'],
   'Work in the background': ['queue', 'cron', 'resilience'],
   'Talking to people': ['mail', 'notify-sql', 'i18n', 'broadcast', 'websocket', 'sse'],
