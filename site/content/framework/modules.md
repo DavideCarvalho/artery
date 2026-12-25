@@ -1,8 +1,9 @@
-# Artery modules
+# Everything in Artery
 
-This is what "batteries included" means here. Everything below is part of Artery: one
-version, tested together, no glue packages to look for. Under a module are its parts: the
-databases it can keep its data in, the providers it speaks to, and what it is made of. All publish events on the shared [bus](/docs/events/).
+First what the framework does, then the [libraries](#group-libraries) that come with it. It is one
+version, tested together, with no glue packages to look for. Under each are its parts: the databases
+it can keep its data in, the providers it speaks to, and what it is made of. All publish events on
+the shared [bus](/docs/events/).
 
 Open a module page for its public API, behavior notes, test counts and the
 exact list of what was intentionally left out.

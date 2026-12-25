@@ -1,9 +1,9 @@
 # Getting started
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
-batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
-cache, feature flags, durable workflows, media, a CMS, agents and more: 40 modules
-written in Blood, released together and made to work together.
+batteries included. Controllers, an ORM, pages, jobs, cache, mail and API docs, and
+[ten libraries](/docs/modules/#group-libraries) that come with it, such as AuthKit for accounts and
+Telescope for telemetry. All written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery works on Blood 0.0.22 and 0.0.23, and inherits its young
 > cryptography: `artery.hash`, `artery.encryption` and `artery.crypto` sit on

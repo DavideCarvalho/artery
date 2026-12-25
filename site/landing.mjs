@@ -46,27 +46,23 @@ function codeTabs(id, code, codeBlock, esc) {
 }
 
 const NEEDS = [
-  ['A database', ['orm']],
-  ['Controllers', ['http', 'validate']],
+  ['Routes and controllers', ['http', 'validate']],
+  ['Pages in React, Vue or Svelte', ['inertia', 'session']],
   ['An API with docs', ['openapi', 'graphql', 'filter']],
-  ['Pages', ['inertia', 'session', 'i18n']],
-  ['Login', ['login', 'teams', 'hash']],
-  ['E-mail and notifications', ['mail', 'notify-sql']],
-  ['Permissions', ['authz']],
-  ['Payments', ['payments']],
+  ['A database', ['orm']],
+  ['Work in the background', ['queue', 'cron', 'resilience']],
   ['Speed', ['cache', 'limiter', 'lock']],
-  ['Work in the background', ['queue', 'cron', 'durable', 'resilience']],
-  ['Real time', ['websocket', 'sse', 'broadcast', 'collaboration']],
-  ['Files and content', ['media', 'cms']],
-  ['Safe releases', ['flags', 'config']],
-  ['AI', ['ai', 'agent', 'mcp', 'chat']],
-  ['Answers at 3 a.m.', ['telescope-ui', 'events']],
+  ['E-mail and notifications', ['mail', 'notify-sql']],
+  ['Real time', ['broadcast', 'websocket', 'sse']],
+  ['Your reader\'s language', ['i18n']],
+  ['Passwords and secrets', ['hash', 'encryption', 'config']],
+  ['Tools', ['cli', 'testing', 'events']],
 ]
 
 export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
-  // A database or a provider of a module is not one more module: those have a page, and are not counted.
-  const wholes = modules.filter((m) => !m.of)
-  const count = wholes.length
+  // The framework is told by what it does, and the libraries by their names.
+  const libraries = modules.filter((m) => m.library)
+  const does = modules.filter((m) => !m.of && !m.library)
   const tabs = tour.stops
     .map((s, i) => `<button type="button" role="tab" id="tab-${s.id}" aria-controls="stop-${s.id}" aria-selected="${i === 0}"${i === 0 ? '' : ' tabindex="-1"'}>${esc(s.title)}</button>`)
     .join('')
@@ -81,7 +77,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     .join('\n')
 
   const groups = new Map()
-  for (const m of wholes) {
+  for (const m of does) {
     if (!groups.has(m.group)) groups.set(m.group, [])
     groups.get(m.group).push(m)
   }
@@ -110,10 +106,10 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="hero-copy">
       <h1 class="hero-h1" id="hero-title"><span class="hero-title"><span class="hero-title-text" data-text="ARTERY">Artery</span></span>
       <span class="hero-tagline">the <em>framework</em> for Blood. <span class="uline">Batteries included</span>.</span></h1>
-      <p class="hero-lead">Controllers, an ORM, pages in React, Vue or Svelte, login, e-mail, files, background jobs, API docs, a dashboard, payments, AI and the rest of ${count} modules. Written together, tested together, and they already know how to work with each other.</p>
+      <p class="hero-lead">Controllers, an ORM, pages in React, Vue or Svelte, jobs, e-mail, cache and API docs. And ten libraries that come with it, for login, telemetry, files, payments, AI and more. Written together, tested together, and they already know each other.</p>
       <div class="hero-cta">
         <a class="btn btn-red" href="docs/start/">Get started</a>
-        <a class="btn btn-ghost" href="#modules">See the modules</a>
+        <a class="btn btn-ghost" href="#libraries">See the libraries</a>
         ${video ? '<a class="btn btn-play" href="#film" data-play-film><svg viewBox="0 0 12 14" width="11" height="13" aria-hidden="true"><path d="M0 0l12 7-12 7z" fill="currentColor"/></svg>Watch the film</a>' : ''}
       </div>
       <p class="hero-status">Early pre-alpha, for Blood 0.0.22 and 0.0.23. <a href="docs/start/#install-blood">Install Blood first</a></p>
@@ -134,9 +130,19 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="lead-in">
       <h2 id="needs-title">What does your app need? <em>It's in there.</em></h2>
       <p>No afternoon spent comparing packages, and no glue between them. One framework, one version number, one place to look things up.</p>
-      <a class="more" href="#modules">All ${count} modules</a>
+      <a class="more" href="#modules">Piece by piece</a>
     </div>
     <ul class="needs-list">${needs}</ul>
+  </div>
+</section>
+
+<section class="libs" id="libraries" aria-labelledby="libraries-title">
+  <div class="wrap">
+    <div class="lead-in">
+      <h2 id="libraries-title">And its <em>libraries.</em></h2>
+      <p>The larger things, each with a name. They come with the framework, and each also works alone in a project you have.</p>
+    </div>
+    <ul class="libs-grid">${libraries.map((m) => `<li><a href="docs/modules/${m.id}/"><strong>${esc(m.title)}</strong><span>${esc(m.blurb)}</span></a></li>`).join('')}</ul>
   </div>
 </section>
 
@@ -322,8 +328,8 @@ ${film}
 <section class="shelves" id="modules" aria-labelledby="modules-title">
   <div class="wrap">
     <div class="lead-in">
-      <h2 id="modules-title">${count} modules, <em>built in.</em></h2>
-      <p>One repository, one version, tested together. Use all of them or only one. What a module does not do yet is written on its page.</p>
+      <h2 id="modules-title">The framework, <em>piece by piece.</em></h2>
+      <p>One repository, one version, tested together. Use all of it or one piece. What a piece does not do yet is written on its page.</p>
     </div>
     <div class="shelf-grid">${catalog}</div>
   </div>
