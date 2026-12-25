@@ -1,0 +1,284 @@
+namespace artery.client
+
+/// Why a call did not give what was asked for. No variant holds what was sent, and printing one
+/// does not print what the other side answered.
+@derive(Eq)
+pub enum CallError {
+    /// No API of that name in `Apis`.
+    NotConfigured { api: str }
+    /// It could not be sent as it is: a bad setting, an empty part of the path. Trying again will
+    /// not help.
+    Invalid { api: str, why: str }
+    /// No answer. It may have been done, unless it was never sent.
+    Unreachable { api: str, why: str }
+    /// No answer in time. It may have been done.
+    TimedOut { api: str }
+    /// Not sent: it failed too many times in a row, and is left alone for a while.
+    Resting { api: str }
+    /// Not sent: too many calls to it at once.
+    Busy { api: str }
+    /// It answered with another status than 2xx. `body` is its first 64 KB.
+    Refused { api: str, status: u16, body: str }
+    /// It answered, but not with what was expected.
+    Unreadable { api: str, why: str }
+}
+
+/// In words, for a log. Without the body of a refusal: it can hold anything.
+pub fn CallError.message(e: CallError) -> str {
+    match e {
+        .NotConfigured { api } => "there is no API called `$api`"
+        .Invalid { api, why } => "$api was not called: $why"
+        .Unreachable { api, why } => "$api did not answer: $why"
+        .TimedOut { api } => "$api did not answer in time"
+        .Resting { api } => "$api was not called: it failed too many times in a row"
+        .Busy { api } => "$api was not called: too many calls at once"
+        .Refused { api, status, .. } => "$api answered $status"
+        .Unreadable { api, why } => "$api answered something else: $why"
+    }
+}
+
+impl std.Show for CallError {
+    fn show(e: CallError, mut s: str) { s.push(e.message()) }
+}
+
+fn CallError.kind(e: CallError) -> str {
+    match e {
+        .NotConfigured { .. } => "not_configured"
+        .Invalid { .. } => "invalid"
+        .Unreachable { .. } => "unreachable"
+        .TimedOut { .. } => "timeout"
+        .Resting { .. } => "resting"
+        .Busy { .. } => "busy"
+        .Refused { .. } => "refused"
+        .Unreadable { .. } => "unreadable"
+    }
+}
+
+/// The same for a controller: 503 when it may work in a moment, and 500 otherwise. The caller
+/// hears neither the API's name nor what it said.
+pub fn CallError.as_failure(e: CallError) -> artery.Failure {
+    match e {
+        .Unreachable { .. } | .TimedOut { .. } | .Resting { .. } | .Busy { .. } =>
+            artery.Failure.Unavailable { message: "a service this needs is not answering, try again in a moment" }
+        _ => artery.Failure.Broken
+    }
+}
+
+/// One call, before it is sent. `get` and its sisters make one; a declared API makes its own.
+pub struct Call {
+    pub api: str
+    pub method: http.Method
+    /// The path as it was written, `/repos/:owner/:name`: what is recorded.
+    pub route: str
+    /// A value for each `:name` of the route.
+    priv params: std.json.Value = std.json.Value.Null
+    priv query: std.json.Value = std.json.Value.Null
+    priv headers: Vec<Header> = []
+    priv body: Option<str> = .None
+    priv content_type: str = ""
+    /// Why it cannot be sent, found while it was made.
+    priv wrong: str = ""
+    /// The operation of the declared API, or nothing.
+    pub action: str = ""
+}
+
+pub fn Call.new(method: http.Method, api: str, route: str) -> Call { Call { api: api.clone(), method, route: route.clone() } }
+
+pub fn get(api: str, route: str) -> Call { Call.new(http.Method.Get, api, route) }
+pub fn post(api: str, route: str) -> Call { Call.new(http.Method.Post, api, route) }
+pub fn put(api: str, route: str) -> Call { Call.new(http.Method.Put, api, route) }
+pub fn patch(api: str, route: str) -> Call { Call.new(http.Method.Patch, api, route) }
+pub fn delete(api: str, route: str) -> Call { Call.new(http.Method.Delete, api, route) }
+
+fn tree<T: std.Json>(value: T) -> std.json.Value {
+    let read: Option<std.json.Value> = try std.json.decode<std.json.Value>(std.json.encode(value))
+    read ?? std.json.Value.Null
+}
+
+/// A struct with a field for each `:name` of the route.
+pub fn Call.params<T: std.Json>(move c: Call, value: T) -> Call {
+    c.params = tree(value)
+    c
+}
+
+/// A struct whose fields are the query string. `None` is left out, and a list is repeated.
+pub fn Call.query<T: std.Json>(move c: Call, value: T) -> Call {
+    c.query = tree(value)
+    c
+}
+
+/// The body, as JSON.
+pub fn Call.json<T: std.Json>(move c: Call, value: T) -> Call {
+    c.body = .Some(std.json.encode(value))
+    c.content_type = "application/json"
+    c
+}
+
+/// The body, as a form of a page sends it.
+pub fn Call.form<T: std.Json>(move c: Call, value: T) -> Call {
+    match pairs(tree(value)) {
+        .Some(text) => { c.body = .Some(text); c.content_type = "application/x-www-form-urlencoded" }
+        .None => c.wrong = "a field of the form is a struct"
+    }
+    c
+}
+
+/// The body as it is.
+pub fn Call.text(move c: Call, body: str, content_type: str) -> Call {
+    c.body = .Some(body.clone())
+    c.content_type = content_type.clone()
+    c
+}
+
+pub fn Call.header(move c: Call, name: str, value: str) -> Call {
+    c.headers.push(Header { name: name.clone(), value: value.clone() })
+    c
+}
+
+/// A struct whose fields are headers: `x_request_id` is `x-request-id`.
+pub fn Call.headers<T: std.Json>(move c: Call, value: T) -> Call {
+    if tree(value) is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i] is .Null { continue }
+            match plain(values[i]) {
+                .Some(text) => c.headers.push(Header { name: dashed(keys[i]), value: text })
+                .None => c.wrong = "the header `${keys[i]}` is a struct or a list"
+            }
+        }
+    }
+    c
+}
+
+fn Call.has_header(c: Call, name: str) -> bool {
+    for h in c.headers { if h.name.eq_ignore_ascii_case(name) { return true } }
+    false
+}
+
+/// Send it. Any answer is a `Response`, whatever its status.
+pub fn Call.send(move c: Call) -> Response needs { Calls } fails { CallError } { Calls.send(c)? }
+
+/// What came back.
+pub struct Response {
+    pub api: str
+    pub status: u16
+    pub body: Vec<u8>
+    priv headers: http.ClientHeaders
+}
+
+pub fn Response.ok(r: Response) -> bool { r.status >= 200 && r.status < 300 }
+
+/// The first header of that name.
+pub fn Response.header(r: Response, name: str) -> Option<str> { r.headers.get(name) }
+
+/// The body as text, or `Unreadable` when it is not UTF-8.
+pub fn Response.text(r: Response) -> str fails { CallError } {
+    let read: Option<str> = try std.text.from_utf8_slice(r.body.view_of())
+    match move read {
+        .Some(text) => text
+        .None => fail CallError.Unreadable { api: r.api.clone(), why: "the body is not text" }
+    }
+}
+
+/// `Refused` unless the status is 2xx.
+pub fn Response.expect(r: Response) -> () fails { CallError } {
+    if r.ok() { return }
+    let end = std.num.min<u64>(r.body.len(), 65_536)
+    fail CallError.Refused { api: r.api.clone(), status: r.status, body: std.text.from_utf8_lossy(r.body.view_of()[0..end]) }
+}
+
+/// The body of a 2xx, read as JSON.
+pub fn Response.json<T: std.Json>(r: Response) -> T fails { CallError } {
+    r.expect()?
+    let read: Result<T, std.json.Bad> = try std.json.decode<T>(r.text()?)
+    match move read {
+        .Ok(value) => value
+        .Err(_) => fail CallError.Unreadable { api: r.api.clone(), why: "the JSON is not of the expected shape" }
+    }
+}
+
+// ---- what the wire carries ----
+
+/// A plain value as text; `.None` for a struct or a list.
+fn plain(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: text } => .Some(text.clone())
+        .Bool { value: yes } => .Some(if yes { "true" } else { "false" })
+        .Number { .. } => .Some("$value")
+        .Null => .Some("")
+        _ => .None
+    }
+}
+
+fn dashed(name: str) -> str { name.replace("_", "-") }
+
+/// Everything but letters, digits and `-._~` as `%XX`: safe in a path and in a query.
+pub fn encoded(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let kept = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+        if kept {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `a=1&b=2`, or `.None` when a value is a struct.
+fn pairs(value: std.json.Value) -> Option<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = encoded(keys[i])
+            match values[i] {
+                .Null => {}
+                .List { items } => for n in 0..items.len() {
+                    let .Some(text) = plain(items[n]) else { return .None }
+                    out.push("$key=${encoded(text)}")
+                }
+                one => {
+                    let .Some(text) = plain(one) else { return .None }
+                    out.push("$key=${encoded(text)}")
+                }
+            }
+        }
+    }
+    .Some(std.text.join(out, "&"))
+}
+
+fn param_of(params: std.json.Value, name: str) -> Option<str> {
+    if params is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == name && !(values[i] is .Null) { return plain(values[i]) } }
+    }
+    .None
+}
+
+/// The path and query of the call, `/repos/ana/shop?page=2`, or why it cannot be made.
+fn Call.target(c: Call) -> Result<str, str> {
+    if !c.wrong.is_empty() { return .Err(c.wrong.clone()) }
+    if !c.route.is_empty() && !c.route.starts_with("/") { return .Err("the path does not start with `/`") }
+    let parts: Vec<str> = []
+    let at: u64 = c.route.find("?") ?? c.route.len()
+    let written_path: str = c.route[0..at].clone()
+    for part in written_path.split("/") {
+        if !part.starts_with(":") { parts.push(part.clone()); continue }
+        let name: str = part[1..part.len()].clone()
+        let .Some(value) = param_of(c.params, name) else { return .Err("`:$name` of the path has no value") }
+        // An empty part, `.` or `..` would be another address.
+        if value.is_empty() || value == "." || value == ".." { return .Err("`:$name` of the path is empty, `.` or `..`") }
+        parts.push(encoded(value))
+    }
+    let path = std.text.join(parts, "/")
+    for i in 0..path.len() {
+        if path.byte(i) <= 32 || path.byte(i) >= 127 || path.byte(i) == '#' || path.byte(i) == '\\' { return .Err("the path has a character that an address may not have: put it in `params`") }
+    }
+    let .Some(query) = pairs(c.query) else { return .Err("a field of the query is a struct") }
+    let written: str = if at < c.route.len() { c.route[at + 1..c.route.len()].clone() } else { "" }
+    let joined: str = if written.is_empty() { query } else if query.is_empty() { written } else { "$written&$query" }
+    .Ok(if joined.is_empty() { path } else { "$path?$joined" })
+}

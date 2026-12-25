@@ -1,0 +1,240 @@
+namespace artery.client
+
+/// Sends calls. `Calls.Live` does it over the network, and `Calls.Fake` answers what a test said.
+pub service Calls {
+    fn send(call: Call) -> Response fails { CallError }
+}
+
+/// Calls the APIs of `apis`, over an `http.Client`:
+///
+/// ```blood
+/// provide { http.DnsLookup, http.ClientFetch(apis.transport()) } {
+///     provide { artery.client.Calls.Live(apis.share()) } { .. }
+/// }
+/// ```
+pub layer Calls.Live(move apis: Apis): Calls needs { http.Client, std.sys.Clock, artery.diagnostics.Events } {
+    defer Apis.release(move apis)
+
+    fn send(call: Call) -> Response fails { CallError } { run(apis, call)? }
+}
+
+/// Continues the trace of the request in hand in the service that is called, so that both show
+/// one trace. Provide it inside `artery.context.Scope.With`, around the code that calls.
+pub layer Calls.Traced: Calls needs { Calls, artery.context.Scope, std.sys.Clock } {
+    fn send(call: Call) -> Response fails { CallError } {
+        if call.has_header("traceparent") { return Calls.send(call)? }
+        let header = artery.context.Scope.to_traceparent(std.sys.Clock.now())
+        match header {
+            .Some(value) => Calls.send(call.clone().header("traceparent", value))?
+            .None => Calls.send(call)?
+        }
+    }
+}
+
+/// What one try came to.
+enum Tried {
+    Answered { response: http.ClientResponse }
+    /// `sent`: the other side may have done it.
+    Lost { sent: bool, timeout: bool, why: str }
+    /// It would be the same again.
+    Broken { error: CallError }
+}
+
+fn run(apis: Apis, call: Call) -> Response needs { http.Client, std.sys.Clock, artery.diagnostics.Events } fails { CallError } {
+    let started = std.sys.Clock.now()
+    let tries: u64 = 0
+    let ended: Result<Response, CallError> = try attempt_all(apis, call, started, mut tries)
+    record(call, ended, tries, started)
+    match move ended {
+        .Ok(response) => response
+        .Err(error) => fail error
+    }
+}
+
+/// The route as it was written, never the path that was sent: that can hold a secret, and so can
+/// the address of the API. A hidden route is one written with its query.
+fn record(call: Call, ended: Result<Response, CallError>, tries: u64, started: u64) needs { std.sys.Clock, artery.diagnostics.Events } {
+    if !artery.diagnostics.Events.listening("client") { return }
+    let took_us = (std.sys.Clock.now() - started) / 1000
+    let at: u64 = call.route.find("?") ?? call.route.len()
+    let fields: Vec<artery.diagnostics.Field> = [
+        artery.diagnostics.text("api", call.api)
+        artery.diagnostics.text("method", http.method_name(call.method))
+        artery.diagnostics.text("route", call.route[0..at].clone())
+        artery.diagnostics.uint("tries", tries)
+        artery.diagnostics.uint("us", took_us)
+    ]
+    if !call.action.is_empty() { fields.push(artery.diagnostics.text("action", call.action)) }
+    match ended {
+        .Ok(response) => fields.push(artery.diagnostics.uint("status", response.status.to_u64()))
+        .Err(error) => fields.push(artery.diagnostics.text("why", error.kind()))
+    }
+    let wall = std.time.wall_ns()
+    let now_ms: u64 = if wall < 0 { 0 } else { (wall / 1_000_000).to_u64() }
+    let event = artery.diagnostics.point_event("client", "call", .Some(now_ms), fields)
+    event.duration_ms = .Some(took_us / 1000)
+    artery.diagnostics.Events.publish(event)
+}
+
+fn attempt_all(apis: Apis, call: Call, started: u64, mut tries: u64) -> Response
+    needs { http.Client, std.sys.Clock, artery.diagnostics.Events } fails { CallError } {
+    let api = call.api.clone()
+    let .Some(settings) = apis.find(api) else { fail CallError.NotConfigured { api } }
+    let problem = settings.problem()
+    if !problem.is_empty() { fail CallError.Invalid { api, why: problem } }
+    let target: str = match call.target() {
+        .Ok(found) => found
+        .Err(why) => fail CallError.Invalid { api, why }
+    }
+    let deadline = std.u64.saturating_add(started, std.u64.saturating_mul(settings.timeout_ms, 1_000_000))
+    loop {
+        let left = left_ms(deadline)
+        if left == 0 { fail CallError.TimedOut { api } }
+        let probe = admit(apis, settings)?
+        if !enter(apis, settings) {
+            // Not sent, so it says nothing about the other side.
+            settle(apis, settings, probe, .None)
+            fail CallError.Busy { api }
+        }
+        tries += 1
+        let tried = attempt(settings, call, target, left)
+        leave(apis, settings)
+        settle(apis, settings, probe, .Some(failed(tried)))
+        let waits: Option<u64> = again(call, tried)
+        let wait: u64 = std.num.max<u64>(waits ?? 0, settings.backoff.delay(tries - 1))
+        if waits.is_some() && tries <= settings.retries && wait < left_ms(deadline) {
+            std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+            continue
+        }
+        match move tried {
+            .Answered { response } => return Response { api, status: response.status, body: response.body, headers: response.headers }
+            .Lost { timeout, why, .. } => if timeout { fail CallError.TimedOut { api } } else { fail CallError.Unreachable { api, why } }
+            .Broken { error } => fail error
+        }
+    }
+}
+
+fn left_ms(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { 0 } else { std.num.max<u64>((deadline - now) / 1_000_000, 1) }
+}
+
+/// Whether the other side is in trouble. Saying no, 4xx, is being well.
+fn failed(tried: Tried) -> bool {
+    match tried {
+        .Answered { response } => response.status >= 500
+        .Lost { .. } => true
+        .Broken { .. } => false
+    }
+}
+
+/// How long the other side asks to wait before the same call is sent again, or `.None` when it
+/// must not be.
+fn again(call: Call, tried: Tried) -> Option<u64> {
+    let same_twice = match call.method {
+        http.Method.Get | http.Method.Head | http.Method.Put | http.Method.Delete | http.Method.Options => true
+        _ => call.has_header("idempotency-key")
+    }
+    match tried {
+        .Answered { response } => {
+            let status = response.status
+            if !same_twice || !(status == 429 || status == 502 || status == 503 || status == 504) { return .None }
+            .Some(retry_after_ms(response.header("retry-after") ?? ""))
+        }
+        .Lost { sent, .. } => if sent && !same_twice { .None } else { .Some(0) }
+        .Broken { .. } => .None
+    }
+}
+
+/// `Retry-After` in seconds. A date, or a number too large to be waited for, is as if it said
+/// a day: no try is worth that wait.
+fn retry_after_ms(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let seconds: u64 = if text.len() > 5 { 86_400 } else { std.num.parse_u64(text) ?? 86_400 }
+    seconds * 1000
+}
+
+fn attempt(settings: Settings, call: Call, target: str, left: u64) -> Tried needs { http.Client } {
+    let api = settings.name.clone()
+    let made: Result<http.ClientRequest, http.InvalidHeader> = try request_of(settings, call, target, left)
+    let request = match move made {
+        .Ok(request) => request
+        // The error would quote the value.
+        .Err(_) => return Tried.Broken { error: CallError.Invalid { api, why: "a header has a character that it may not have" } }
+    }
+    let ended: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
+    match move ended {
+        .Ok(response) => Tried.Answered { response }
+        // It holds the address and the headers, so it goes no further than here.
+        .Err(error) => match error {
+            http.ClientError.Request { kind, .. } => match kind {
+                http.RequestError.Connect { .. } => Tried.Lost { sent: false, timeout: false, why: "cannot connect" }
+                http.RequestError.Dns { .. } => Tried.Lost { sent: false, timeout: false, why: "its name has no address" }
+                http.RequestError.Tls { .. } => Tried.Lost { sent: false, timeout: false, why: "TLS failed" }
+                http.RequestError.Timeout { phase } => Tried.Lost { sent: phase != http.TimeoutPhase.Connect, timeout: true, why: "" }
+                http.RequestError.Transport { .. } | http.RequestError.BodyRead { .. } => Tried.Lost { sent: true, timeout: false, why: "the connection was cut" }
+                http.RequestError.Cancelled => Tried.Lost { sent: true, timeout: false, why: "cancelled" }
+                _ => Tried.Broken { error: CallError.Invalid { api, why: "its address cannot be used" } }
+            }
+            http.ClientError.Response { kind, .. } => match kind {
+                http.ResponseError.BodyTooLarge { .. } => Tried.Broken { error: CallError.Unreadable { api, why: "the body is over ${settings.max_response_bytes} bytes" } }
+                _ => Tried.Broken { error: CallError.Unreadable { api, why: "it is not HTTP" } }
+            }
+        }
+    }
+}
+
+fn request_of(settings: Settings, call: Call, target: str, left: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request = http.ClientRequest.new(call.method, "${settings.base}$target")
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min<u64>(settings.connect_ms, left), headers_ms: left, total_ms: left, idle_ms: left })
+        .with_max_response_bytes(settings.max_response_bytes)
+        .with_header("accept", "application/json")?
+        .with_header("user-agent", "artery-client")?
+    if call.body is .Some(body) {
+        request = request.with_text_body(body).with_header("content-type", call.content_type)?
+    }
+    for h in settings.headers { request = request.with_header(h.name, h.value)? }
+    // A call's own header wins over the API's.
+    for h in call.headers { request = request.with_header(h.name, h.value)? }
+    request
+}
+
+// ---- how each API is doing ----
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn say_breaker(event: str, api: str) needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("resilience", event, .None) { => [artery.diagnostics.text("key", api)] }
+}
+
+/// Whether this call is the one that sees if a resting API is back.
+fn admit(apis: Apis, settings: Settings) -> bool needs { std.sys.Clock, artery.diagnostics.Events } fails { CallError } {
+    if settings.breaker.threshold == 0 { return false }
+    let now = now_ms()
+    let admission = apis.health(|mut h: Health| -> artery.resilience.Admission { h.circuits.admit(settings.name, settings.breaker, now) })
+    if !admission.allow { fail CallError.Resting { api: settings.name.clone() } }
+    if admission.probe { say_breaker("breaker_half_open", settings.name) }
+    admission.probe
+}
+
+/// `bad` is `.None` when the call was not sent.
+fn settle(apis: Apis, settings: Settings, probe: bool, bad: Option<bool>) needs { std.sys.Clock, artery.diagnostics.Events } {
+    if settings.breaker.threshold == 0 || (bad.is_none() && !probe) { return }
+    let now = now_ms()
+    let trouble = bad ?? true
+    let outcome: artery.resilience.CircuitOutcome = if probe {
+        if trouble { .ProbeFailure } else { .ProbeSuccess }
+    } else if trouble { .Failure } else { .Success }
+    let status = apis.health(|mut h: Health| -> artery.resilience.CircuitStatus { h.circuits.record(settings.name, settings.breaker, outcome, now) })
+    if trouble && status == .Open { say_breaker("breaker_opened", settings.name) }
+    if probe && status == .Closed { say_breaker("breaker_closed", settings.name) }
+}
+
+fn enter(apis: Apis, settings: Settings) -> bool {
+    if settings.max_concurrent == 0 { return true }
+    apis.health(|mut h: Health| -> bool { h.running.try_acquire(settings.name, settings.max_concurrent) })
+}
+
+fn leave(apis: Apis, settings: Settings) {
+    if settings.max_concurrent > 0 { apis.health(|mut h: Health| { h.running.release(settings.name) }) }
+}
