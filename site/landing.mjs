@@ -30,6 +30,7 @@ artery make:graphql Post
 # /graphql, which tells open pages what changed
 
 artery new shop --postgres      # or --mysql
+artery new shop --redis         # for more than one server
 artery new shop --inertia react`
 const INSTALL = 'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh'
 
@@ -45,26 +46,23 @@ function codeTabs(id, code, codeBlock, esc) {
 }
 
 const NEEDS = [
-  ['A database', ['orm', 'mysql', 'config-sql']],
-  ['Controllers', ['controller', 'validate', 'http', 'server', 'web']],
-  ['An API with docs', ['openapi', 'graphql', 'api', 'filter']],
-  ['Pages', ['inertia', 'web', 'session', 'i18n']],
-  ['Login', ['login', 'login-passkeys', 'login-oauth', 'login-sql', 'teams', 'authkit', 'hash']],
-  ['E-mail and notifications', ['mail', 'mail-smtp', 'mail-preview', 'notify-sql']],
-  ['Permissions', ['authz', 'authz-sql']],
-  ['Payments', ['payments', 'payments-sql', 'payments-stripe']],
-  ['Speed', ['state', 'state-redis', 'cache', 'limiter', 'lock']],
-  ['Work in the background', ['queue', 'queue-sql', 'cron', 'durable', 'durable-sql', 'resilience']],
-  ['Real time', ['websocket', 'sse', 'broadcast', 'broadcast-redis', 'collaboration']],
-  ['Files and content', ['media', 'media-folder', 'media-s3', 'media-sql', 'media-images', 'cms']],
-  ['Safe releases', ['flags', 'flags-sql', 'config']],
-  ['AI', ['ai', 'ai-anthropic', 'ai-openai', 'agent', 'mcp', 'chat', 'chat-sql']],
-  ['Answers at 3 a.m.', ['telescope-ui', 'telescope', 'telescope-otlp', 'events']],
+  ['Routes and controllers', ['http', 'validate']],
+  ['Pages in React, Vue or Svelte', ['inertia', 'session']],
+  ['An API with docs', ['openapi', 'graphql', 'filter']],
+  ['A database', ['orm']],
+  ['Work in the background', ['queue', 'cron', 'resilience']],
+  ['Speed', ['cache', 'limiter', 'lock']],
+  ['E-mail and notifications', ['mail', 'notify-sql']],
+  ['Real time', ['broadcast', 'websocket', 'sse']],
+  ['Your reader\'s language', ['i18n']],
+  ['Passwords and secrets', ['hash', 'encryption', 'config']],
+  ['Tools', ['cli', 'testing', 'events']],
 ]
 
 export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
-  // Two pages can be about one package.
-  const count = new Set(modules.map((m) => m.folder)).size
+  // The framework is told by what it does, and the libraries by their names.
+  const libraries = modules.filter((m) => m.library)
+  const does = modules.filter((m) => !m.of && !m.library)
   const tabs = tour.stops
     .map((s, i) => `<button type="button" role="tab" id="tab-${s.id}" aria-controls="stop-${s.id}" aria-selected="${i === 0}"${i === 0 ? '' : ' tabindex="-1"'}>${esc(s.title)}</button>`)
     .join('')
@@ -79,7 +77,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     .join('\n')
 
   const groups = new Map()
-  for (const m of modules) {
+  for (const m of does) {
     if (!groups.has(m.group)) groups.set(m.group, [])
     groups.get(m.group).push(m)
   }
@@ -108,10 +106,10 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="hero-copy">
       <h1 class="hero-h1" id="hero-title"><span class="hero-title"><span class="hero-title-text" data-text="ARTERY">Artery</span></span>
       <span class="hero-tagline">the <em>framework</em> for Blood. <span class="uline">Batteries included</span>.</span></h1>
-      <p class="hero-lead">Controllers, an ORM, pages in React, Vue or Svelte, login, e-mail, files, background jobs, API docs, a dashboard, payments, AI and the rest of ${count} modules. Written together, tested together, and they already know how to work with each other.</p>
+      <p class="hero-lead">Controllers, an ORM, pages in React, Vue or Svelte, jobs, e-mail, cache and API docs. And ten libraries that come with it, for login, telemetry, files, payments, AI and more. Written together, tested together, and they already know each other.</p>
       <div class="hero-cta">
         <a class="btn btn-red" href="docs/start/">Get started</a>
-        <a class="btn btn-ghost" href="#modules">See the modules</a>
+        <a class="btn btn-ghost" href="#libraries">See the libraries</a>
         ${video ? '<a class="btn btn-play" href="#film" data-play-film><svg viewBox="0 0 12 14" width="11" height="13" aria-hidden="true"><path d="M0 0l12 7-12 7z" fill="currentColor"/></svg>Watch the film</a>' : ''}
       </div>
       <p class="hero-status">Early pre-alpha, for Blood 0.0.22 and 0.0.23. <a href="docs/start/#install-blood">Install Blood first</a></p>
@@ -132,9 +130,19 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <div class="lead-in">
       <h2 id="needs-title">What does your app need? <em>It's in there.</em></h2>
       <p>No afternoon spent comparing packages, and no glue between them. One framework, one version number, one place to look things up.</p>
-      <a class="more" href="#modules">All ${count} modules</a>
+      <a class="more" href="#modules">Piece by piece</a>
     </div>
     <ul class="needs-list">${needs}</ul>
+  </div>
+</section>
+
+<section class="libs" id="libraries" aria-labelledby="libraries-title">
+  <div class="wrap">
+    <div class="lead-in">
+      <h2 id="libraries-title">And its <em>libraries.</em></h2>
+      <p>The larger things, each with a name. They come with the framework, and each also works alone in a project you have.</p>
+    </div>
+    <ul class="libs-grid">${libraries.map((m) => `<li><a href="docs/modules/${m.id}/"><strong>${esc(m.title)}</strong><span>${esc(m.blurb)}</span></a></li>`).join('')}</ul>
   </div>
 </section>
 
@@ -146,6 +154,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <dl>
         <div><dt>Save, and see it</dt><dd><code>artery dev</code> builds and starts again on each change. If the code does not compile, the app from before keeps running.</dd></div>
         <div><dt>One command for a whole resource</dt><dd><code>make:crud</code> writes the model, its table, a list with search and pages, the forms and a test. <code>make:migration</code> changes a table later, and can undo it.</dd></div>
+        <div><dt>At eight, on weekdays</dt><dd><code>cron("0 8 * * mon-fri", "America/Sao_Paulo", SendDigest {})</code> puts a job in the queue at those times, one each time, even with several servers.</dd></div>
         <div><dt>Ready for a server</dt><dd>A <code>Dockerfile</code>, <code>/health</code>, and SQLite, PostgreSQL, MySQL or MariaDB.</dd></div>
       </dl>
       <a class="more" href="docs/start/">Getting started</a>
@@ -184,6 +193,22 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   </div>
 </section>
 
+<section class="reader" id="login" aria-labelledby="login-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="login-title">People sign in <em>with a finger.</em></h2>
+      <p>Or a face, or the PIN of their device. A new app has it on its sign in page, beside the password, and an account page where people look after the rest.</p>
+      <dl>
+        <div><dt>A second factor</dt><dd>Set up with a QR code that your app draws itself. "Remember this device" skips the code for 30 days, never the password.</dd></div>
+        <div><dt>API tokens</dt><dd>For a phone app or a script. Each says what it may do, and one line in the controller asks for it.</dd></div>
+        <div><dt>Other ways in</dt><dd>Google, GitHub, or the OpenID Connect provider of a company. Teams, with invitations by e-mail.</dd></div>
+      </dl>
+      <a class="more" href="docs/modules/login/">AuthKit reference</a>
+    </div>
+    ${codeTabs('login-code', tour.login, codeBlock, esc)}
+  </div>
+</section>
+
 <section class="docs-shot" id="api-docs" aria-labelledby="api-docs-title">
   <div class="wrap">
     <div class="lead-in">
@@ -199,10 +224,10 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   <div class="wrap">
     <div class="lead-in">
       <h2 id="dashboard-title">See what <em>each request did.</em></h2>
-      <p>Open <code>/telescope</code> and pick a request: the queries it ran, the events it published, and what failed. Passwords and the values of your queries are not kept.</p>
+      <p>Open <code>/telescope</code> and pick a request: the queries it ran, the events it published, and what failed. Passwords and the values of your queries are not kept. The same goes to Grafana, Datadog or Honeycomb, with <a href="docs/modules/telescope-otlp/">OpenTelemetry</a>.</p>
     </div>
     <img src="assets/img/dashboard.webp" alt="The Telescope dashboard: a list of requests, and one of them open with its two database queries on a timeline" width="1440" height="820" loading="lazy">
-    <a class="more" href="docs/modules/telescope-ui/">Dashboard reference</a>
+    <a class="more" href="docs/modules/telescope-ui/">Telescope reference</a>
   </div>
 </section>
 
@@ -214,7 +239,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <dl>
         <div><dt>Relations without N+1</dt><dd>Ask with <code>preload</code>, at as many levels as you need. The posts of 20 users, or 500, are one query.</dd></div>
         <div><dt>All or nothing</dt><dd>Put <code>provide { Atomic() }</code> around the work. A failure undoes the rows, and their events are never sent.</dd></div>
-        <div><dt>The rest of the job</dt><dd>Migrations, soft deletes, hooks, pagination, factories and seeders.</dd></div>
+        <div><dt>The rest of the job</dt><dd>Migrations, full-text search, soft deletes, hooks, pagination, factories and seeders.</dd></div>
       </dl>
       <a class="more" href="docs/modules/orm/">ORM reference</a>
     </div>
@@ -232,6 +257,7 @@ ${film}
       <dl>
         <div><dt>Agents and permissions</dt><dd>An agent sees and calls only the tools its user is allowed to use.</dd></div>
         <div><dt>Payments and resilience</dt><dd>When the gateway does not answer, the charge is repeated with the same idempotency key.</dd></div>
+        <div><dt>Files and permissions</dt><dd>An upload that stopped half way goes on from there. Your app says who may have a file, and Caddy or nginx sends it.</dd></div>
         <div><dt>Everything and Telescope</dt><dd>What a request does, in any module, is recorded under one trace.</dd></div>
       </dl>
       <a class="more" href="docs/modules/app/">App reference</a>
@@ -302,8 +328,8 @@ ${film}
 <section class="shelves" id="modules" aria-labelledby="modules-title">
   <div class="wrap">
     <div class="lead-in">
-      <h2 id="modules-title">${count} modules, <em>built in.</em></h2>
-      <p>One repository, one version, tested together. Use all of them or only one. What a module does not do yet is written on its page.</p>
+      <h2 id="modules-title">The framework, <em>piece by piece.</em></h2>
+      <p>One repository, one version, tested together. Use all of it or one piece. What a piece does not do yet is written on its page.</p>
     </div>
     <div class="shelf-grid">${catalog}</div>
   </div>

@@ -1,9 +1,9 @@
 # Getting started
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
-batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
-cache, feature flags, durable workflows, media, a CMS, agents and more: 78 modules
-written in Blood, released together and made to work together.
+batteries included. Controllers, an ORM, pages, jobs, cache, mail and API docs, and
+[ten libraries](/docs/modules/#group-libraries) that come with it, such as AuthKit for accounts and
+Telescope for telemetry. All written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery works on Blood 0.0.22 and 0.0.23, and inherits its young
 > cryptography: `artery.hash`, `artery.encryption` and `artery.crypto` sit on
@@ -190,9 +190,9 @@ services, `artery.Docs` serves [OpenAPI](/docs/modules/openapi/) documentation a
 
 ## Let people sign in
 
-[Login](/docs/modules/login/) has sign up, e-mail confirmation, sign in and forgotten passwords,
+[AuthKit](/docs/modules/login/) has sign up, e-mail confirmation, sign in and forgotten passwords,
 as routes under `/auth`. In a controller, `artery.login.require(ctx)?` is who is signed in, or 401.
-[Login in SQL](/docs/modules/login-sql/) keeps the accounts, and
+[Login in the database](/docs/modules/login-sql/) keeps the accounts, and
 [Mail over SMTP](/docs/modules/mail-smtp/) sends the e-mails.
 
 A new app also signs people in with a [passkey](/docs/modules/login-passkeys/): a fingerprint, a face
@@ -248,7 +248,7 @@ artery.queue.cron("0 8 * * mon-fri", "America/Sao_Paulo", SendDigest {})
 ```
 
 [Durable workflows](/docs/modules/durable-sql/#schedules) take [cron](/docs/modules/cron/) too, for work
-of several steps. [Jobs in SQL](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
+of several steps. [Jobs in the database](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
 the dashboard shows what failed, with a button to try again.
 
 ## Tell somebody
@@ -317,7 +317,7 @@ these for you.
 ## Run a server
 
 [Server](/docs/modules/server/) serves the router over HTTP, and
-[Config in SQL](/docs/modules/config-sql/) keeps configuration in a database. They are
+[Config in the database](/docs/modules/config-sql/) keeps configuration in a database. They are
 separate packages, so that a project without a network or a database does not have to
 allow either. `examples/config-server` in the repository puts both together.
 
@@ -342,7 +342,7 @@ To see requests, queries and jobs in Grafana or Datadog, send them
 ## Take payments
 
 [Payments](/docs/modules/payments/) has charges, refunds and subscriptions,
-[Payments in SQL](/docs/modules/payments-sql/) keeps them through a crash, and
+[Payments in the database](/docs/modules/payments-sql/) keeps them through a crash, and
 [Stripe](/docs/modules/payments-stripe/) is a gateway for them. It takes cards, and refuses a live
 key until you allow it.
 
@@ -377,25 +377,25 @@ to add its tables to yours, and several processes may share the database:
 
 | Module | What stays |
 | --- | --- |
-| [Durable in SQL](/docs/modules/durable-sql/) | Workflows. Kill the process and another continues where it stopped |
-| [Payments in SQL](/docs/modules/payments-sql/) | Charges, refunds and subscriptions. A crash neither charges twice nor forgets |
-| [Permissions in SQL](/docs/modules/authz-sql/) | Roles and permissions, checked with one query |
-| [Flags in SQL](/docs/modules/flags-sql/) | Every version of your feature flags, and who changed what |
-| [Config in SQL](/docs/modules/config-sql/) | Every version of your configuration, secrets encrypted |
-| [Login in SQL](/docs/modules/login-sql/) | Accounts and sessions |
-| [Teams in SQL](/docs/modules/teams-sql/) | Who is in which team, and who was invited |
+| [Durable in the database](/docs/modules/durable-sql/) | Workflows. Kill the process and another continues where it stopped |
+| [Payments in the database](/docs/modules/payments-sql/) | Charges, refunds and subscriptions. A crash neither charges twice nor forgets |
+| [Permissions in the database](/docs/modules/authz-sql/) | Roles and permissions, checked with one query |
+| [Flags in the database](/docs/modules/flags-sql/) | Every version of your feature flags, and who changed what |
+| [Config in the database](/docs/modules/config-sql/) | Every version of your configuration, secrets encrypted |
+| [Login in the database](/docs/modules/login-sql/) | Accounts and sessions |
+| [Teams in the database](/docs/modules/teams-sql/) | Who is in which team, and who was invited |
 | [Shared state](/docs/modules/state/) | Cache, limits, locks and sessions |
-| [Media in SQL](/docs/modules/media-sql/) | Which file is whose |
+| [Media in the database](/docs/modules/media-sql/) | Which file is whose |
 | [Notifications](/docs/modules/notify-sql/) | What people were told, and what they want by e-mail |
-| [Jobs in SQL](/docs/modules/queue-sql/) | Work to do, and what failed |
-| [Chat in SQL](/docs/modules/chat-sql/) | Conversations with a model, and the actions they wait for |
+| [Jobs in the database](/docs/modules/queue-sql/) | Work to do, and what failed |
+| [Chat in the database](/docs/modules/chat-sql/) | Conversations with a model, and the actions they wait for |
 
 `examples/orders` puts three of them in one file, and its script kills a worker in the middle
 of an order.
 
 ## Run the API and the workers apart
 
-With [Durable in SQL](/docs/modules/durable-sql/), one program can be the API, a worker or both,
+With [Durable in the database](/docs/modules/durable-sql/), one program can be the API, a worker or both,
 as an environment variable says. The API only starts, signals and reads workflows; workers
 execute them. Start as many as you like, say which workflows each takes, and stop them with
 SIGTERM: another goes on at once. `examples/orders` does this.
@@ -409,7 +409,7 @@ like a controller, with permissions and approvals.
 
 [Chat](/docs/modules/chat/) puts it in a page: it is the server of `useChat`, from the Vercel AI
 SDK. The answer arrives as it is written, tools that change something ask the person first, and
-[Chat in SQL](/docs/modules/chat-sql/) keeps the conversations. `examples/chat` runs without a key.
+[Chat in the database](/docs/modules/chat-sql/) keeps the conversations. `examples/chat` runs without a key.
 
 ## Work on Artery itself
 
@@ -429,7 +429,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   78 modules in total
+  ...                   78 packages in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

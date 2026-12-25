@@ -1,9 +1,13 @@
 # Artery
 
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
-Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
-feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-78 modules, written in Blood, released together and made to work together.
+Controllers with validation and docs, an ORM, pages in React, Vue or Svelte, jobs, cron, cache, rate
+limits, sessions, e-mail, notifications, real time, translations and tests.
+
+It comes with ten libraries, which also work alone in a project you have: **AuthKit** (accounts),
+**Telescope** (telemetry), **Durable** (work that goes on after a crash), **Media**, **Payments**,
+**Authz**, **Flags**, **CMS**, **Collaboration** and **AI**. All of it is written in Blood, released
+together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -262,7 +266,7 @@ which includes every test that records events.
 | Login in SQL | `artery.login.sql` | 18 | 0, 18 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
-| **Total** | **78 modules** | **2,483** | **1,576, 907 refused** | **0** | |
+| **Total** | **78 packages** | **2,483** | **1,576, 907 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
@@ -271,7 +275,7 @@ the exact omitted surface.
 
 `site/` is a zero-dependency static site (plain Node >= 20, hand-written CSS/JS,
 self-hosted OFL fonts). It documents Artery only: getting started, what Artery
-is, the event bus, and a reference page for each of the 50 built-in modules.
+is, the event bus, and a reference page for each package.
 
 ```sh
 node site/sync-content.mjs   # regenerate content/framework/modules/*.md from packages/*/README.md
@@ -310,7 +314,7 @@ site works from any sub-path.
 ### Adding a framework module
 
 1. Add an entry to `modules` in `site/sync-content.mjs` (folder, id, title,
-   group, namespace, blurb).
+   namespace, blurb), and its id to `FRAMEWORK`, `LIBRARIES` or, for a part of another, `PART_OF`.
 2. Add its events to `site/content/events-catalog.json` and payload/snippet
    entries to `PAYLOADS` / `SNIPPETS` in `site/assets/site.js`.
 3. Write `packages/artery-<id>/README.md` and run

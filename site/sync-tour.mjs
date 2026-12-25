@@ -61,5 +61,11 @@ const pages = [
   { tab: 'Controller', code: [cut('@derive(std.Json)\nstruct NotesPage', '}'), '\n\n', cut('layer NotesController', '{\n').replace(' needs {', '\n    needs {'), cut('    fn list_notes() -> artery.http.HttpResponse fails { artery.Failure } {', '\n    }\n'), '\n', cut('    fn create_note(body: NewNote) -> artery.http.HttpResponse fails { artery.Failure } {', '\n    }\n'), '    ...\n}'].join('') },
   { tab: 'pages/Notes/Index.tsx', lang: 'tsx', code: starter('react/pages/Notes/Index.tsx').trim() },
 ]
-writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, pages, controller: blocks.get('controller'), ai: blocks.get('ai'), chat: blocks.get('chat'), refusal, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
+const api = starter('common/controllers/notes_api.blood')
+const at = api.indexOf('layer NotesApiController'); if (at < 0) throw new Error('no NotesApiController')
+const login = [
+  { tab: 'Controller', code: api.slice(at).trim().replace(' needs {', '\n    needs {').replace('Events, artery', 'Events,\n        artery').replaceAll(' fails {', '\n        fails {') },
+  { tab: 'Routes', code: api.slice(api.indexOf('@derive(artery.Controller)'), at).trim() },
+]
+writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, pages, login, controller: blocks.get('controller'), ai: blocks.get('ai'), chat: blocks.get('chat'), refusal, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
 console.log(`tour: ${stops.map((s) => `${s.title} (${s.events.length})`).join(', ')}`)

@@ -10,6 +10,11 @@ version number.
 
 ## What ships built in
 
+Two things. **The framework** is what an app needs every day: routes, a database, jobs, cache,
+e-mail. **The libraries** are larger, have a name of their own, and also work alone in a project
+that uses nothing else of Artery: AuthKit, Telescope, Durable, Media, Payments, Authz, Flags, CMS,
+Collaboration and AI.
+
 {{MODULE_GROUPS}}
 
 Each module page is the reference: the public API, how it behaves, how it is tested, and
@@ -25,7 +30,7 @@ an honest list of what is left out.
 - Feature flags and config are cached, and secrets never enter the cache.
 - Whatever a request does, in any module, is recorded under one trace.
 
-You can also use a single module by itself, without the rest.
+You can also use a single module or library by itself, without the rest.
 
 ## Three rules
 
@@ -43,7 +48,7 @@ You can also use a single module by itself, without the rest.
 
 {{FRAMEWORK_DIAGRAM}}
 
-The **modules** are Artery's features, grouped here only to find them. The **bus**
+The **modules** are the framework and its libraries, grouped here only to find them. The **bus**
 carries what they publish.
 **Readers** subscribe to the bus: the built-in diagnostics and Telescope
 collect, sample, redact and alert, and so can your own code, with a `Handler` or
