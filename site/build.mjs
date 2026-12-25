@@ -26,12 +26,14 @@ const SITE = {
 // ---------------------------------------------------------------------------
 const catalog = JSON.parse(readFileSync(join(CONTENT, 'events-catalog.json'), 'utf8'))
 const moduleIndexPath = join(CONTENT, 'framework', 'modules', 'index.json')
-const modules = existsSync(moduleIndexPath) ? JSON.parse(readFileSync(moduleIndexPath, 'utf8')) : []
+const listed = existsSync(moduleIndexPath) ? JSON.parse(readFileSync(moduleIndexPath, 'utf8')) : []
+// The ones people choose. The others are parts of these: a database, a provider, a building block.
+const wholes = listed.filter((m) => !m.of)
+// Each one with its parts after it, in its group.
+const modules = wholes.flatMap((m) => [m, ...listed.filter((part) => part.of === m.id).map((part) => ({ ...part, group: m.group }))])
 const tour = JSON.parse(readFileSync(join(CONTENT, 'tour.json'), 'utf8'))
 const FILM = join(ROOT, 'assets', 'video', 'artery-launch.mp4')
 const film = existsSync(FILM) ? JSON.parse(readFileSync(join(CONTENT, 'film.json'), 'utf8')) : null
-// The ones people choose. The others are parts of these: a database, a provider, a building block.
-const wholes = modules.filter((m) => !m.of)
 const moduleById = new Map(modules.map((m) => [m.id, m]))
 
 const pages = []
@@ -550,7 +552,7 @@ function moduleIndexHtml(page, toc) {
     const id = `group-${slugify(group)}`
     toc.push({ level: 2, id, text: group })
     out += `<h2 id="${id}">${esc(group)}</h2><ul class="module-rows">`
-    for (const m of list.flatMap((whole) => [whole, ...modules.filter((part) => part.of === whole.id)])) {
+    for (const m of modules.filter((m) => m.group === group)) {
       out += `<li${m.of ? ' class="mr-part"' : ''}><a href="${hrefBetween(page, `modules/${m.id}`)}"><span class="mr-title">${esc(m.title)}</span><span class="mr-blurb">${esc(m.blurb)}</span><span class="mr-ns">${esc(m.ns)}</span></a></li>`
     }
     out += '</ul>'
@@ -715,7 +717,7 @@ function sidebar(prefix, currentSlug) {
         html += `<li class="nav-sub-title">${esc(group)}</li>`
         for (const m of list) {
           const active = m.slug === currentSlug
-          html += `<li><a class="${active ? 'is-active' : ''}" href="${prefix}${m.urlFromRoot}"${active ? ' aria-current="page"' : ''}>${esc(m.title)}</a></li>`
+          html += `<li${m.module.of ? ' class="nav-part"' : ''}><a class="${active ? 'is-active' : ''}" href="${prefix}${m.urlFromRoot}"${active ? ' aria-current="page"' : ''}>${esc(m.title)}</a></li>`
         }
       }
     }
