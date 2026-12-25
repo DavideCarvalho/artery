@@ -69,6 +69,7 @@ packages/
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits
+  artery-links/              artery.links               signed links that expire
   artery-state/              artery.state               cache, limits, locks and sessions in SQLite, PostgreSQL or MySQL
   artery-redis/              artery.redis               a connection to Redis that comes back
   artery-state-redis/        artery.state.redis         the same four stores in Redis
@@ -248,7 +249,7 @@ which includes every test that records events.
 | Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
 | Durable in SQL | `artery.durable.sql` | 46 | 2, 44 refused | 0 | renewing a lease during a step |
-| Controllers and inputs | `artery` | 50 | 48, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
+| Controllers and inputs | `artery` | 64 | 62, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 10 | 10 | 0 | per-path CORS, tokens tied to a session |
 | Jobs in SQL | `artery.queue.sql` | 7 | 0, 7 refused | 0 | a history of done jobs |
@@ -258,7 +259,7 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 5, 22 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 4 | 0, 4 refused | 0 | pruning |
-| Command line | `artery.cli` | 53 | 20, 33 refused | 0 | other databases, removing what it wrote |
+| Command line | `artery.cli` | 58 | 20, 38 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
 | Mail | `artery.mail` | 11 | 9, 2 refused | 0 | — |
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
@@ -268,7 +269,8 @@ which includes every test that records events.
 | Login in SQL | `artery.login.sql` | 18 | 0, 18 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
-| **Total** | **78 packages** | **2,483** | **1,576, 907 refused** | **0** | |
+| Signed links | `artery.links` | 11 | 1, 10 refused | 0 | single use, withdrawing one link |
+| **Total** | **79 packages** | **2,513** | **1,591, 922 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
