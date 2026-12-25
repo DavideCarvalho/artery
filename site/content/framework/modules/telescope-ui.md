@@ -68,6 +68,20 @@ That needs `artery.queue.sql` and its `sql.Db` where the request is answered. Th
   send and a script of another site may not. A request a browser marks as coming from another
   site, or another host of the same site, is refused (`Sec-Fetch-Site`, else `Origin`).
 
+## Other apps
+
+One dashboard can show several apps. `watch_fleet` (and `watch_fleet_jobs`, with the Jobs tab)
+takes one more closure, which answers for the others. This package still uses no network:
+[`artery.telescope.fleet`](../artery-telescope-fleet) is what answers.
+
+```blood
+artery.telescope.ui.watch_fleet(request, trace, config, { question => fleet.answer(question) }) { => .. }
+```
+
+With more than one app the header has a picker, the choice is in the address (`?app=`), and a
+trace shows the rows of every app that saw it, each with its app. Another app can only be read.
+Whoever `access` lets in sees every app.
+
 ## Who may see it
 
 `Config.access` has no default, and is decided for each request.
@@ -149,9 +163,10 @@ All under `/telescope/api`, with the same access as the page.
 | `GET summary` | The counts, routes, failures and last requests |
 | `GET entries?type=&tag=&q=&trace=&only=&limit=` | `{rows, more}`, newest first. `only` is `failed`, `slow`, `4xx` or `5xx`. At most 1,000 rows |
 | `GET entry?id=` | One entry with its payload, 404 once it made room for newer ones |
-| `GET trace?id=` | `{rows, cut}`: the request first, at most 500 rows |
+| `GET trace?id=` | `{rows, cut}`: the request first, at most 500 rows. When other apps were asked it has `silent` too, and rows are in the order of their times if another app saw the trace |
 | `POST clear` | Needs `clear: true`, and as the two below the header `x-telescope: 1` and a `Sec-Fetch-Site`, or else an `Origin`, of this host |
 | `GET jobs` | With `watch_jobs`: the counts and the jobs, 503 when the queue does not answer |
+| `GET apps` | `{here, apps}`: the other apps, empty without `watch_fleet` |
 | `POST jobs/retry?id=`, `POST jobs/delete?id=` | With `watch_jobs`. 404 unless that job is in the failed list |
 
 ## Public API
@@ -171,6 +186,17 @@ pub fn serve(request: artery.http.HttpRequest, config: Config) -> artery.http.Ht
 `watch_jobs` and `serve_jobs` are the same with one more parameter before the last, `jobs:
 artery.queue.BoardAction -> Option<artery.queue.Board>`.
 
+`summary`, `entries` and `entry` take `app=` for another app: 404 for an unknown one, 502 when it
+does not answer.
+
+```blood
+pub const INGEST_PATH: str = "/_telescope/v1/ingest"
+pub fn watch_fleet(request, trace_id, config, fleet: FleetQuestion -> FleetAnswer, answer) -> artery.http.HttpResponse
+pub fn watch_fleet_jobs(request, trace_id, config, jobs, fleet: FleetQuestion -> FleetAnswer, answer) -> artery.http.HttpResponse
+pub enum FleetQuestion { Apps, Held, Ask, Trace, Ingest, Reader }
+pub enum FleetAnswer { Nothing, Apps, Held, Told, Trace, Ingested, Reader }
+```
+
 `serve` answers the dashboard without recording anything, for an app that records requests its
 own way. It is not a controller: the dashboard has to answer before the router
 so that its own requests publish no events and are not recorded.
@@ -188,4 +214,4 @@ blood test packages/artery-telescope-ui
 
 ## Module layout
 
-Package `artery-telescope-ui` (implementation in `api.blood`, `fonts.blood`, `page.blood`, `ui.blood`; tests in `ui_tests.blood`).
+Package `artery-telescope-ui` (implementation in `api.blood`, `fleet.blood`, `fonts.blood`, `page.blood`, `ui.blood`; tests in `fleet_tests.blood`, `ui_tests.blood`).

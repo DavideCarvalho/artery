@@ -39,6 +39,7 @@ pub fn MemoryStore.list_page(store: MemoryStore, filter: EntryFilter) -> EntryPa
 pub fn MemoryStore.by_trace(store: MemoryStore, trace_id: str) -> Vec<Entry>
 pub fn MemoryStore.top_families(store: MemoryStore, limit: u64, type_filter: Option<str>, since_ms: Option<u64>) -> Vec<CountBucket>
 pub fn MemoryStore.top_tags(store: MemoryStore, limit: u64, prefix: Option<str>, since_ms: Option<u64>) -> Vec<CountBucket>
+pub fn MemoryStore.since(store: MemoryStore, from: u64, most: u64) -> Recorded   // what is new, oldest first
 pub fn MemoryStore.count(store: MemoryStore) -> u64
 pub fn MemoryStore.prune(mut store: MemoryStore, older_than: u64, keep_last: Option<u64>) -> u64
 pub fn MemoryStore.clear(mut store: MemoryStore)
@@ -341,6 +342,10 @@ artery.server.serve_many(3333, artery.server.Options {}, artery.server.Crew {}, 
 The layer borrows the state from a parameter of the function that provides it.
 `RecorderState` also has `take`, `list`, `list_page`, `by_trace`, `stats`, `record` and
 `prune` and `tick`, for reading outside a layer.
+
+A thread that copies the recording elsewhere takes a `RecordingReader` with `state.reader()`, reads
+what is new with `since(from, most)` (the entries, where to read from next and how many were gone
+before they were read), and releases it. `artery.telescope.fleet.run` does this.
 
 ## Tests
 

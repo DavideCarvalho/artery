@@ -87,7 +87,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.20.1", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -120,7 +120,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.20.1 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.21.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -141,7 +141,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.20.1 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> **What 0.21.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite, PostgreSQL, MySQL or MariaDB. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
@@ -251,6 +251,19 @@ artery.queue.cron("0 8 * * mon-fri", "America/Sao_Paulo", SendDigest {})
 of several steps. [Jobs in the database](/docs/modules/queue-sql/) has the workers. A new app runs them beside the server, and
 the dashboard shows what failed, with a button to try again.
 
+## Call another service
+
+`artery make:client Billing https://billing.example.com` declares another service's API as a
+controller is declared. A controller that `needs { Billing }` calls it, with a time limit, new tries
+and a stop when it is down. See [HTTP client](/docs/modules/client/).
+
+## Run something by hand
+
+`artery make:command close_month month:str` writes a command of your app, and
+`artery run close-month 2026-12` runs it; on a server, `./shop run close-month 2026-12`.
+`artery routes` lists every address the app answers. For a link that expires, in an e-mail or for
+a download, see [Signed links](/docs/modules/links/).
+
 ## Tell somebody
 
 ```sh
@@ -336,8 +349,9 @@ See [Server](/docs/modules/server/#many-requests-at-once).
 [Broadcast](/docs/modules/broadcast/) and it reaches both. `serve_live_many` does it while many
 threads answer the requests. `examples/live` is a small chat.
 
-To see requests, queries and jobs in Grafana or Datadog, send them
-[to OpenTelemetry](/docs/modules/telescope-otlp/).
+To see requests, queries and jobs in Grafana or Datadog, set `OTEL_EXPORTER_OTLP_ENDPOINT`: a new app
+sends them [to OpenTelemetry](/docs/modules/telescope-otlp/), and apps that call each other show in
+one trace. Telescope can also show [several apps](/docs/modules/telescope-fleet/) in one dashboard.
 
 ## Take payments
 

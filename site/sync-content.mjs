@@ -77,6 +77,8 @@ const modules = [
   { id: 'events',    folder: 'artery-diagnostics',     title: 'Events & diagnostics', ns: 'artery.diagnostics',     blurb: 'The built-in event bus every module publishes to.' },
   { id: 'telescope', folder: 'artery-telescope',       title: 'Recording and alerts', ns: 'artery.telescope',       blurb: 'Entry store, sampling, redaction, fingerprints and alerts.' },
   { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Telescope', ns: 'artery.telescope.ui', blurb: 'Telemetry: every request, its queries and what failed.' },
+  { id: 'telescope-fleet', folder: 'artery-telescope-fleet', title: 'Telescope for several apps', ns: 'artery.telescope.fleet', blurb: 'One dashboard for all your apps: they send what they record, or are read.' },
+  { id: 'apps', folder: 'artery-apps', title: 'Apps that call each other', ns: 'artery.apps', blurb: 'Who may call whom: keys, tokens and what each may do.' },
   { id: 'telescope-otlp', folder: 'artery-telescope-otlp', title: 'OpenTelemetry', ns: 'artery.telescope.otlp', blurb: 'Traces, metrics and logs in Grafana, Datadog or any collector.' },
   { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
   // Product
@@ -140,7 +142,7 @@ const PART_OF = {
   'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', notify: 'notify-sql',
   controller: 'http', server: 'http', web: 'http', api: 'http',
   'login-passkeys': 'login', 'login-oauth': 'login', teams: 'login', 'teams-sql': 'login', 'login-sql': 'login', authkit: 'login',
-  'telescope-otlp': 'telescope-ui', telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events',
+  'telescope-fleet': 'telescope-ui', apps: 'telescope-ui', 'telescope-otlp': 'telescope-ui', telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events',
   'media-images': 'media', 'media-folder': 'media', 'media-s3': 'media', 'media-sql': 'media',
   state: 'cache', 'state-redis': 'cache', redis: 'cache', 'broadcast-redis': 'broadcast', crypto: 'encryption',
   'mail-smtp': 'mail', 'mail-terminal': 'mail', 'mail-preview': 'mail',

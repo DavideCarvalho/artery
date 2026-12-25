@@ -10,6 +10,10 @@ Dep { name: "artery.links", caps: [.Clock] }
 
 `.Clock` is for the expiry. It depends on `artery` and `artery.http`.
 
+It is for the routes of your app, opened by somebody who is not signed in. Private files of
+`artery.media` have links of their own, `temporary_url(id, seconds)`, and the pictures and scripts
+of your pages are public and need none.
+
 ## A whole program
 
 ```blood

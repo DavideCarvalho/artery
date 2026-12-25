@@ -11,7 +11,7 @@ RNG state or caller-supplied).
 
 ## Files
 
-- `package.blood` — package manifest (`artery.telescope`, `0.20.1`).
+- `package.blood` — package manifest (`artery.telescope`, `0.21.0`).
 - `json.blood` — small owned JSON DOM, strict parser, lossy parser, encoder and
   builders used for entry `content`.
 - `store.blood` — `Entry`, `RecordInput`, `EntryFilter`, `MemoryStore`,
