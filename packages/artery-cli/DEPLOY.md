@@ -131,6 +131,121 @@ shop.example {
 answering 502 at once. To have browsers refuse plain HTTP from then on, which cannot be taken
 back, add `.hsts(31536000)` to `policy()` in `settings.blood`.
 
+## Downloads: the proxy sends the files
+
+For an app that keeps files with [artery.media.folder](../artery-media-folder/README.md). Without
+this the app reads each download whole into memory. With it, the app only says who may have a
+file, and Caddy or nginx reads it from the folder and sends it, with ranges and resume.
+
+**Do the three steps in this order.** An app with the setting on and a proxy not set up for it
+answers empty files, which a browser may keep for a year.
+
+### 1. Let the proxy read the folder
+
+Give the folder a fixed place, here `/var/lib/shop/storage` (`Config.root`), and a group that the
+proxy is in. Private files stay closed to everybody else.
+
+```sh
+sudo groupadd shopfiles
+sudo usermod -aG shopfiles caddy       # `www-data` or `nginx` for nginx
+sudo install -d -o shop -g shopfiles -m 2750 /var/lib/shop/storage
+sudo systemctl restart caddy
+```
+
+The `2` in `2750` makes every file and folder the app creates belong to `shopfiles`. The app must
+not run with a `UMask` that takes the group's rights away (systemd's `0022` is fine).
+
+A folder that already has files, once:
+
+```sh
+sudo chgrp -R shopfiles /var/lib/shop/storage
+sudo chmod -R g+rX /var/lib/shop/storage
+sudo find /var/lib/shop/storage -type d -exec chmod g+s {} +
+```
+
+With Docker and the proxy on the host, use the same folder and group, owned by the user of the
+image, and mount it at the same path: `install -d -o 10001 -g shopfiles -m 2750 ...` and
+`-v /var/lib/shop/storage:/var/lib/shop/storage`. A proxy in a container mounts it read only at
+that path, and its workers need the folder's group id (the official Caddy image runs as root and
+needs nothing; nginx's does not).
+
+### 2. The proxy
+
+Caddy, in place of the block under "HTTPS with Caddy":
+
+```
+shop.example {
+    reverse_proxy 127.0.0.1:3333 {
+        lb_try_duration 10s
+
+        @file header X-Accel-Redirect /_files/*
+        handle_response @file {
+            root * /var/lib/shop/storage
+            rewrite * {rp.header.X-Accel-Redirect}
+            uri strip_prefix /_files
+            # The app's headers, but for those that describe its empty body.
+            copy_response_headers {
+                exclude X-Accel-Redirect Content-Length Content-Range Accept-Ranges Etag Last-Modified Date
+            }
+            file_server {
+                hide .uploads
+            }
+        }
+    }
+}
+```
+
+nginx instead:
+
+```
+server {
+    # your `listen`, `server_name` and certificate lines
+    sendfile on;
+    tcp_nopush on;
+
+    location / {
+        proxy_pass http://127.0.0.1:3333;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        client_max_body_size 32m;
+    }
+    location ^~ /_files/ {
+        internal;
+        alias /var/lib/shop/storage/;
+        # nginx keeps Content-Type, Content-Disposition, Cache-Control and Set-Cookie of the
+        # app's answer, and no other. A line whose header the app did not send adds nothing.
+        add_header X-Content-Type-Options $upstream_http_x_content_type_options always;
+        add_header Content-Security-Policy $upstream_http_content_security_policy always;
+        add_header Strict-Transport-Security $upstream_http_strict_transport_security always;
+        add_header Referrer-Policy $upstream_http_referrer_policy always;
+        add_header X-Frame-Options $upstream_http_x_frame_options always;
+        add_header Cross-Origin-Opener-Policy $upstream_http_cross_origin_opener_policy always;
+        add_header Access-Control-Allow-Origin $upstream_http_access_control_allow_origin always;
+        add_header Access-Control-Allow-Credentials $upstream_http_access_control_allow_credentials always;
+        add_header Access-Control-Expose-Headers $upstream_http_access_control_expose_headers always;
+        add_header Vary $upstream_http_vary always;
+    }
+    # Uploads that are not finished.
+    location ^~ /_files/. { internal; return 404; }
+}
+```
+
+nginx passes on few of the app's headers with a file, hence the `add_header` lines: add one for
+any other header your app puts on downloads. `internal` keeps `/_files/` closed to visitors;
+keep the `^~`, or a rule for `*.png` of yours could answer in its place. With Caddy there is no
+address for the folder at all.
+
+### 3. The app
+
+```blood
+artery.media.folder.Config { root: "/var/lib/shop/storage", secret: secret,
+    sent_by: .Proxy { prefix: "/_files", group_reads: true } }
+```
+
+`group_reads` writes private files `0640` in place of `0600`. Then ask for a public file:
+`curl -sI https://shop.example/files/public/...` must say its real `Content-Length`, not 0.
+
 ## With Redis
 
 An app made with `--redis` needs one Redis that every server and worker reaches. Keep it on a

@@ -203,3 +203,119 @@ test "a folder that is served as it is, or a short secret, is refused at start" 
         assert checking(Config { root: "$at/storage", secret: "short" }) == "short"
     }
 }
+
+fn behind(root: str) -> Config { Config { sent_by: .Proxy { prefix: "/_files" }, ..config(root) } }
+
+fn redirected(c: Config, request: artery.http.HttpRequest) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(r) = answer(c, request) else { return "none" }
+    let to: str = r.get_header("x-accel-redirect") ?? "-"
+    "${r.get_status()} $to ${r.body_len()}"
+}
+
+fn proxied(root: str) needs { artery.media.Disk, std.sys.Fs, std.sys.Clock } fails { artery.media.DiskError, artery.http.HttpError, std.sys.IoError } {
+    let c = behind(root)
+    let secret = "private/users/1/papers/ab.txt"
+    let open = "public/users/1/avatar/cd.png"
+    artery.media.Disk.put(secret, bytes("0123456789"), "text/plain")?
+    artery.media.Disk.put(open, bytes("png"), "image/png")?
+    assert redirected(c, get("/files/$open")?) == "200 /_files/$open 0"
+    assert redirected(c, artery.http.HttpRequest.create("HEAD", "/files/$open")?) == "200 /_files/$open 0"
+    // Ranges are the proxy's: nothing here says anything of them.
+    let ranged = get("/files/$open")?.with_header("range", "bytes=9-").with_header("if-range", "\"x\"")
+    let .Some(r) = answer(c, ranged) else { assert false; return }
+    assert r.get_status() == 200 && !r.has_header("content-range") && !r.has_header("accept-ranges")
+    assert !r.has_header("content-length")
+    assert r.get_header("content-type") == .Some("image/png")
+    assert r.get_header("content-disposition") == .Some("inline")
+    assert r.get_header("x-content-type-options") == .Some("nosniff")
+    assert r.get_header("content-security-policy") == .Some("default-src 'none'; sandbox")
+    assert r.get_header("cache-control") == .Some("public, max-age=31536000, immutable")
+    // Every check as without a proxy.
+    let signed = artery.media.Disk.temporary_url(secret, 60)?
+    assert redirected(c, get(signed)?) == "200 /_files/$secret 0"
+    for path in [
+        "/files/$secret", "/files/public/users/1/avatar/no.png", "/files/.uploads/abc", "/files/public/.hidden",
+        "/files/public/%2e%2e/$secret",
+    ] {
+        assert redirected(c, get(path)?) == "404 - 9"
+    }
+    assert redirected(c, get(signed.replace("?e=", "?e=1"))?) == "404 - 9"
+    assert redirected(c, get(artery.media.Disk.temporary_url(secret, 0)?)?) == "404 - 9"
+    std.sys.Fs.symlink("$root/$secret", "$root/public/users/1/avatar/ln.png")?
+    assert redirected(c, get("/files/public/users/1/avatar/ln.png")?) == "404 - 9"
+    // A request cannot name a file itself.
+    let forged = get("/files/public/users/1/avatar/no.png")?.with_header("x-accel-redirect", "/_files/$secret")
+    assert redirected(c, forged) == "404 - 9"
+    // A prefix that `check` would refuse sends nothing.
+    let bad = Config { sent_by: .Proxy { prefix: "/_files/.." }, ..config(root) }
+    assert redirected(bad, get("/files/$open")?) == "500 - 31"
+}
+
+test "behind a proxy the answer names the file and holds none of it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-media-folder")?
+        defer { dir.close() ?? () }
+        let root = "${dir.path()}"
+        provide { FolderDisk(behind(root)) } { proxied(root)? }
+    }
+}
+
+fn headed(c: Config) needs { artery.media.Disk, std.sys.Fs, std.sys.Clock } fails { artery.media.DiskError, artery.http.HttpError } {
+    let open = "public/users/1/avatar/cd.png"
+    artery.media.Disk.put(open, bytes("0123456789"), "image/png")?
+    let .Some(all) = answer(c, artery.http.HttpRequest.create("HEAD", "/files/$open")?) else { assert false; return }
+    let .Some(got) = answer(c, get("/files/$open")?) else { assert false; return }
+    // The length of the file, and none of its bytes.
+    assert all.body_len() == 10 && got.body_len() == 10
+    assert all.body_bytes() == std.Vec.zeroed_u8(10)
+    assert all.get_headers() == got.get_headers() && all.get_status() == 200
+    let ranged = artery.http.HttpRequest.create("HEAD", "/files/$open")?.with_header("range", "bytes=2-4")
+    let .Some(part) = answer(c, ranged) else { assert false; return }
+    assert part.get_status() == 206 && part.body_len() == 3
+    assert part.get_header("content-range") == .Some("bytes 2-4/10")
+}
+
+test "a HEAD says the length without reading the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-media-folder")?
+        defer { dir.close() ?? () }
+        let root = "${dir.path()}"
+        provide { FolderDisk(config(root)) } { headed(config(root))? }
+    }
+}
+
+fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 511u16 }
+
+fn grouped(root: str) needs { artery.media.Disk, std.sys.Fs } fails { artery.media.DiskError, std.sys.IoError } {
+    artery.media.Disk.put("private/users/1/papers/ab.txt", bytes("x"), "text/plain")?
+    artery.media.Disk.copy("private/users/1/papers/ab.txt", "private/users/2/papers/cd.txt")?
+    assert mode_of("$root/private")? == 488u16
+    assert mode_of("$root/private/users/1/papers/ab.txt")? == 416u16
+    assert mode_of("$root/private/users/2/papers/cd.txt")? == 416u16
+}
+
+test "a proxy of the group can be given private files to read, and nobody else" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-media-folder")?
+        defer { dir.close() ?? () }
+        let root = "${dir.path()}"
+        let c = Config { sent_by: .Proxy { prefix: "/_files", group_reads: true }, ..config(root) }
+        provide { FolderDisk(c) } { grouped(root)? }
+    }
+}
+
+test "a prefix that is not one of its own is refused at start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-media-folder")?
+        defer { dir.close() ?? () }
+        let at = "${dir.path()}"
+        for good in ["/_files", "/internal/files-2"] {
+            assert checking(Config { sent_by: .Proxy { prefix: good.clone() }, ..config(at) }) == "ok"
+        }
+        for bad in ["", "/", "_files", "/_files/", "//_files", "/a/../b", "/%5f", "/a b", "/a\r\nx: y", "/files", "/files/in"] {
+            assert checking(Config { sent_by: .Proxy { prefix: bad.clone() }, ..config(at) }) == "unusable"
+        }
+        assert checking(Config { url: "/a/files", sent_by: .Proxy { prefix: "/a" }, ..config(at) }) == "unusable"
+        assert checking(Config { url: "https://app.example", sent_by: .Proxy { prefix: "/_files" }, ..config(at) }) == "ok"
+    }
+}

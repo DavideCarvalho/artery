@@ -20,6 +20,24 @@ else. It answers one `Range`, and sends `nosniff`, `Content-Disposition` and a `
 
 In the dependency list: `Dep { name: "artery.media.folder", caps: [.Clock, .Fs] }`.
 
+## Behind a proxy, the proxy sends the files
+
+```blood
+artery.media.folder.Config { root: "storage", secret: secret, sent_by: .Proxy { prefix: "/_files" } }
+```
+
+`answer` makes every check as before (key, signature, expiry, no links, the file is there), reads
+nothing, and answers an empty body with `X-Accel-Redirect: /_files/<key>` and the same
+`Content-Type`, `Content-Disposition`, `nosniff`, policy and `Cache-Control`. Ranges, `If-Range`,
+`HEAD`, `Content-Length` and 304 are then the proxy's, with its own `ETag` and `Last-Modified`.
+
+**Only behind a proxy set up for it.** Anywhere else the visitor gets an empty file, and may keep
+a public one for a year. Settings for Caddy and nginx, and how the proxy reads private files
+(`group_reads`): [DEPLOY.md](../artery-cli/DEPLOY.md#downloads-the-proxy-sends-the-files).
+
+`prefix` is a name for the proxy alone: letters, digits, `_`, `-`, apart from `url`. `check`
+refuses others.
+
 ## Uploads that resume
 
 `artery.media.folder.FolderParts(folder)` beside `FolderDisk` takes a file in pieces
@@ -42,13 +60,20 @@ network disk.
   write replaces the link, not what it points to. Someone who can change the folders while the
   app runs is not defended against.
 - A file is written beside its place, flushed and renamed, so nobody reads half of one.
-- Private files are `0600` under `private/`, public ones `0644` under `public/`.
+- Private files are `0600` under `private/` (`0640` with `group_reads`), public ones `0644` under
+  `public/`.
 - `check` refuses a folder inside `public/` (`served` says which folders are served as they are).
 
 ## Limits
 
-Machines do not share a folder unless you mount one. A file is read whole into memory for each
-request that downloads it, however large (a `Range` reads only the range, and a `<video>` or `<audio>` gets 8 MiB at a time). Uploads straight from the browser do not exist here. `sweep` walks the
-whole tree each time.
+Machines do not share a folder unless you mount one.
+
+**Without a proxy that sends the files, a download is read whole into memory**, by each request,
+however large. Blood's `http` cannot send a file of known length in pieces: it sends an answer
+whole, or in pieces with no `Content-Length` on a connection that then closes. A `Range` reads
+only the range, and a `<video>` or `<audio>` gets 8 MiB at a time. `HEAD` reads nothing. With
+the proxy there is none of this.
+
+Uploads straight from the browser do not exist here. `sweep` walks the whole tree each time.
 
 **Back the folder up together with the database.**
