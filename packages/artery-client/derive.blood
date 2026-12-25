@@ -17,12 +17,33 @@ namespace artery.client
     derive_api,
     outputs: ["layer {T}.Remote"],
     uses: [
-        artery.get, artery.post, artery.put, artery.patch, artery.delete, CallError, Call, Calls, Response, std.Option,
+        artery.get, artery.post, artery.put, artery.patch, artery.delete, CallError, Call, Calls, Response, std.Option, resilient, derived_limits,
         derived_call, derived_params, derived_query, derived_body, derived_form, derived_headers,
         derived_response, derived_nothing, derived_maybe, derived_value,
     ],
 )
 pub trait Api {}
+
+/// How calls are kept from hanging, over what the settings say. On the service it is for every
+/// operation, and on an operation for that one, which wins.
+///
+/// - `timeout`: milliseconds, all tries together. `retry`: tries after the first.
+/// - `stop_after`: failures in a row, after which it is left alone for `rest` milliseconds. 0 never.
+/// - `at_most`: calls at once.
+///
+/// An operation with its own `stop_after` or `at_most` is counted apart from the others.
+pub trait resilient {}
+
+/// -1 for what was not said.
+pub fn derived_limits(move call: Call, timeout: i64, retry: i64, stop_after: i64, rest: i64, at_most: i64, own_breaker: bool, own_room: bool) -> Call {
+    call.limits = Limits {
+        timeout_ms: said(timeout), retries: said(retry), stop_after: said(stop_after), rest_ms: said(rest), at_most: said(at_most)
+        own_breaker, own_room
+    }
+    call
+}
+
+priv fn said(n: i64) -> Option<u64> { if n < 0 { .None } else { .Some(n.to_u64()) } }
 
 pub fn derived_call(api: str, action: str, method: str, route: str) -> Call {
     let verb = match method.clone() {
@@ -113,6 +134,36 @@ priv fn check_params(s: std.meta.Schema, op: std.meta.OpSig, path: str) fails { 
     for one in given { if !wanted.contains(one) { fail refuse(name, "`params` has a field `$one` and the path $path has no :$one") } }
 }
 
+priv const LIMITS: [str; 5] = ["timeout", "retry", "stop_after", "rest", "at_most"]
+
+/// The five numbers of a mark, -1 for the ones it does not say.
+priv fn limits_of(s: std.meta.Schema, attrs: Vec<std.meta.Attr>, at: str) -> Vec<i64> fails { std.meta.Refused } {
+    let mark = mine(s, "resilient")?
+    let out: Vec<i64> = [-1, -1, -1, -1, -1]
+    let seen = false
+    for a in attrs {
+        if a.by.id != mark.id { continue }
+        if seen { fail refuse(at, "artery.client.resilient is there twice") }
+        seen = true
+        for one in a.args {
+            let known = false
+            for i in 0..5 {
+                if one.key != LIMITS[i] { continue }
+                known = true
+                out[i] = std.meta.attr_int(a.args, one.key, -1)?
+                if out[i] < 0 { fail refuse(at, "`${one.key}` is not negative") }
+            }
+            if !known { fail refuse(at, "`${one.key}` is not a key of artery.client.resilient: they are timeout, retry, stop_after, rest and at_most") }
+        }
+        if out[0] == 0 { fail refuse(at, "`timeout` is in milliseconds, and 0 leaves no time") }
+        if out[3] >= 0 && out[2] < 0 { fail refuse(at, "`rest` goes with `stop_after`") }
+    }
+    out
+}
+
+/// A number of a mark as code: a literal has no sign.
+priv fn limit_lit(mut b: std.meta.Builder, n: i64) -> std.meta.Expr { std.meta.push_expr(mut b, .LitI64 { value: n }) }
+
 priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let std.meta.DefShape.Service { ops, attrs, .. } = info.shape else { fail refuse("", "derive artery.client.Api on a service") }
@@ -121,6 +172,8 @@ priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused
     for a in given { if a.key != "name" { fail refuse("", "`${a.key}` is not a key of artery.client.Api: it takes `name`") } }
     let api = std.meta.attr_str(given, "name", snake(info.name))?
     let error = mine(s, "CallError")?
+    let everywhere = limits_of(s, attrs, "")?
+    let limit = mine(s, "derived_limits")?
     let response_def = mine(s, "Response")?
     let option_def = std.meta.declared_use(s, "std.Option")?
     let start = mine(s, "derived_call")?
@@ -142,6 +195,20 @@ priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused
 
         let verb = mark.verb
         let value = quote { $(start)($api, $name, $verb, $path) }
+        let own = limits_of(s, op.attrs, name)?
+        let said_somewhere = false
+        let chosen: Vec<std.meta.Expr> = []
+        for n in 0..5 {
+            let number: i64 = if own[n] >= 0 { own[n] } else { everywhere[n] }
+            if number >= 0 { said_somewhere = true }
+            chosen.push(limit_lit(mut b, number))
+        }
+        if said_somewhere {
+            let own_breaker = own[2] >= 0
+            let own_room = own[4] >= 0
+            let (timeout, retry, stop_after, rest, at_most) = (chosen[0], chosen[1], chosen[2], chosen[3], chosen[4])
+            value = quote { $(limit)($value, $timeout, $retry, $stop_after, $rest, $at_most, $own_breaker, $own_room) }
+        }
         let sends_body = false
         for i in 0..op.sig.params.len() {
             let p = op.sig.params[i]

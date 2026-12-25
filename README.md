@@ -211,7 +211,7 @@ which includes every test that records events.
 | Filter | `artery.filter` | 64 | 59, 5 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
 | Events & diagnostics | `artery.diagnostics` | 36 | 32, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
-| HTTP client | `artery.client` | 15 | VMCOUNT | 0 | streaming, multipart, cookies, kept connections |
+| HTTP client | `artery.client` | 16 | 0, 16 refused | 0 | streaming, multipart, cookies, kept connections |
 | Telescope | `artery.telescope` | 58 | 46, 12 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
 | Telescope to OpenTelemetry | `artery.telescope.otlp` | 23 | 14, 9 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
