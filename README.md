@@ -29,7 +29,7 @@ the landing page + documentation site live in `site/`.
 - Repository: **https://github.com/DavideCarvalho/artery**
 
 Blood is an early pre-alpha systems language (`https://blood-lang.org`,
-`github.com/anomalyco/blood`, toolchain `0.0.22`). Each module here is a
+`github.com/anomalyco/blood`, toolchain `0.0.22` or `0.0.23`). Each module here is a
 self-contained Blood package: synchronous core, explicit `now_ms: u64` clocks,
 caller-supplied randomness, in-memory stores behind traits, typed errors, and
 sibling tests that run under `blood test`. Nothing depends on Node, Adonis IoC,
@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.20.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.20.1 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -169,6 +169,8 @@ blood lint packages examples  # linter across every module
 blood test packages/artery-lock                # one module
 blood test --engine vm packages/artery-lock    # one module (no clang needed)
 ```
+
+`package.lock` is made with Blood 0.0.22. With another version, run `blood pkg lock` first.
 
 If `/tmp` is under pressure, point the native linker's temp files elsewhere:
 `TMPDIR=$PWD/.tmp blood test`.

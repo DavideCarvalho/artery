@@ -11,7 +11,7 @@ Blood port of the Agora crypto server/client core from
 
 ## Files
 
-- `package.blood` — package `artery.crypto` (`0.20.0`).
+- `package.blood` — package `artery.crypto` (`0.20.1`).
 - `crypto.blood` — implementation, namespace `artery.crypto`.
 - `crypto_tests.blood` — sibling tests (55 tests).
 - `README.md` — this document.

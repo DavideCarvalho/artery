@@ -804,7 +804,7 @@ ${topbar(prefix, page.slug === 'framework' ? 'framework' : page.slug === 'events
   <div class="sidebar-backdrop" data-menu-close></div>
   <aside class="sidebar" id="sidebar" aria-label="Docs navigation">
     ${sidebar(prefix, page.slug)}
-    <div class="sidebar-foot">Pre-alpha, toolchain 0.0.22</div>
+    <div class="sidebar-foot">Pre-alpha, toolchain 0.0.22 and 0.0.23</div>
   </aside>
   <main class="doc" id="content">
     <nav class="doc-crumbs" aria-label="Breadcrumb"><ol>${crumbs.map((t) => `<li><a href="${hrefBetween(page, t.slug)}">${t.name}</a></li>`).join('')}<li aria-current="page">${esc(page.title)}</li></ol></nav>
