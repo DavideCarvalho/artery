@@ -5,8 +5,12 @@ and the others: OTLP over HTTP with JSON, to `/v1/traces`, `/v1/metrics` and `/v
 It uses the network, so it is not part of `artery-all` and needs its own line:
 
 ```blood
-Dep { name: "artery.telescope.otlp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "artery.telescope.otlp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
+
+`.Env` is for `Config.from_env`, and `.Stdio` for one line on standard error when something was not
+delivered. An app that has `artery.server` needs no other grant; `blood pkg lock` prints any that
+is missing.
 
 ## A whole program
 
