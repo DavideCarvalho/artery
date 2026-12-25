@@ -170,6 +170,8 @@ blood test packages/artery-lock                # one module
 blood test --engine vm packages/artery-lock    # one module (no clang needed)
 ```
 
+`package.lock` is made with Blood 0.0.22. With another version, run `blood pkg lock` first.
+
 If `/tmp` is under pressure, point the native linker's temp files elsewhere:
 `TMPDIR=$PWD/.tmp blood test`.
 

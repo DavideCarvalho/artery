@@ -455,6 +455,8 @@ blood test packages/artery-lock         # one module
 blood test --engine vm packages/...     # VM engine (no clang needed)
 ```
 
+`package.lock` is made with Blood 0.0.22. With another version, run `blood pkg lock` first.
+
 Test suites that touch host cryptography or shared state are refused by the VM
 engine (`host effects require native execution`) and run natively. The module
 pages list the counts for both engines.
