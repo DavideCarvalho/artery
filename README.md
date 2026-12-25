@@ -213,7 +213,7 @@ which includes every test that records events.
 | HTTP client | `artery.client` | 15 | VMCOUNT | 0 | streaming, multipart, cookies, kept connections |
 | Telescope | `artery.telescope` | 58 | 46, 12 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
-| Telescope to OpenTelemetry | `artery.telescope.otlp` | 21 | 12, 9 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
+| Telescope to OpenTelemetry | `artery.telescope.otlp` | 23 | 14, 9 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
 | Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
