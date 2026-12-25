@@ -541,6 +541,16 @@ function moduleGroupsHtml(page) {
   return out
 }
 
+/** What a module is made of, at the top of its page. A part says whose it is. */
+function partsHtml(page) {
+  const m = page.module
+  const link = (x) => `<a href="${hrefBetween(page, `modules/${x.id}`)}">`
+  if (m.of) return `<p>A part of ${link(moduleById.get(m.of))}${esc(moduleById.get(m.of).title)}</a>.</p>`
+  const parts = modules.filter((x) => x.of === m.id)
+  if (!parts.length) return ''
+  return `<div class="prose"><ul class="module-rows module-parts" aria-label="Parts of ${esc(m.title)}">${parts.map((x) => `<li>${link(x)}<span class="mr-title">${esc(x.title)}</span><span class="mr-blurb">${esc(x.blurb)}</span><span class="mr-ns">${esc(x.ns)}</span></a></li>`).join('')}</ul></div>`
+}
+
 function moduleIndexHtml(page, toc) {
   const groups = new Map()
   for (const m of wholes) {
@@ -766,7 +776,7 @@ function docsTemplate(page, rendered) {
         <div><dt>Namespace</dt><dd><code>${esc(m.ns)}</code></dd></div>
         <div><dt>Source</dt><dd><a href="${SITE.repo}/tree/main/packages/${m.folder}" target="_blank" rel="noopener">packages/${m.folder}</a></dd></div>
         ${eventMod ? `<div><dt>Event channels</dt><dd><a href="#event-channels">${eventMod.events.length} published</a></dd></div>` : ''}
-      </dl>`
+      </dl>${partsHtml(page)}`
     : ''
   const tocList = `<ul>${rendered.toc.map((t) => `<li class="toc-l${t.level}"><a href="#${t.id}">${esc(t.text)}</a></li>`).join('')}</ul>`
   const tocHtml = rendered.toc.length

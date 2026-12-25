@@ -21,7 +21,7 @@ and you decide what happens to the events by providing a layer:
 | `Events.Recorded()` | Keeps events in memory. Read them with `EventLog.all` or `EventLog.drain`. |
 | `Events.Traced(trace_id)` | Stamps a trace id on every event, then passes it on. |
 | `artery.context.Scope.With(context)` | Stamps the trace, request, tenant and user of the [context](/docs/modules/context/), then passes it on. |
-| `artery.telescope.Recorder.Memory(..)` | Records every event in [Telescope](/docs/modules/telescope/), then passes it on. |
+| `artery.telescope.Recorder.Memory(..)` | Records every event in [Telescope](/docs/modules/telescope-ui/), then passes it on. |
 | Your own | Any layer that implements `listening` and `publish`. |
 
 ```blood

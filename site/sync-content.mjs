@@ -18,14 +18,14 @@ mkdirSync(moduleDir, { recursive: true })
 // The order here is the order shown in the docs sidebar.
 const modules = [
   // Server & storage
-  { id: 'orm',       folder: 'artery-orm',             title: 'ORM',              group: 'Server & storage',      ns: 'artery.orm',             blurb: 'Models, relations and pagination, on SQLite, PostgreSQL, MySQL or MariaDB.' },
-  { id: 'mysql', folder: 'artery-mysql', title: 'MySQL and MariaDB', group: 'Server & storage', ns: 'artery.mysql', blurb: 'The driver, with a pool, for the ORM and the modules that keep data.' },
-  { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Server & storage',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
-  { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in SQL',    group: 'Server & storage',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
-  { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in SQL',   group: 'Server & storage',      ns: 'artery.durable.sql',     blurb: 'Workflows that survive a crash, with API and workers apart.' },
-  { id: 'payments-sql', folder: 'artery-payments-sql', title: 'Payments in SQL',  group: 'Server & storage',      ns: 'artery.payments.sql',    blurb: 'Charges and refunds that a crash neither repeats nor forgets.' },
-  { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Permissions in SQL', group: 'Server & storage',    ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
-  { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in SQL',     group: 'Server & storage',      ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
+  { id: 'orm',       folder: 'artery-orm',             title: 'ORM',              group: 'Data',      ns: 'artery.orm',             blurb: 'Models, relations and pagination, on SQLite, PostgreSQL, MySQL or MariaDB.' },
+  { id: 'mysql', folder: 'artery-mysql', title: 'MySQL and MariaDB', group: 'Data', ns: 'artery.mysql', blurb: 'The driver, with a pool, for the ORM and the modules that keep data.' },
+  { id: 'server',    folder: 'artery-server',          title: 'Server',           group: 'Data',      ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
+  { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in the database',    group: 'Data',      ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
+  { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in the database',   group: 'Data',      ns: 'artery.durable.sql',     blurb: 'Workflows that survive a crash, with API and workers apart.' },
+  { id: 'payments-sql', folder: 'artery-payments-sql', title: 'Payments in the database',  group: 'Data',      ns: 'artery.payments.sql',    blurb: 'Charges and refunds that a crash neither repeats nor forgets.' },
+  { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Permissions in the database', group: 'Data',    ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
+  { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in the database',     group: 'Data',      ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
   // Core
   { id: 'cli',       folder: 'artery-cli',             title: 'Command line',     group: 'Core',                  ns: 'artery.cli',             blurb: 'Starts an app, runs it while you write, and changes its database.' },
   { id: 'testing', folder: 'artery-testing', title: 'Testing', group: 'Core', ns: 'artery.testing', blurb: 'Ask a route and check the answer, in one line.' },
@@ -48,11 +48,11 @@ const modules = [
   { id: 'session',   folder: 'artery-session',         title: 'Session',          group: 'Resilience & state',    ns: 'artery.session',         blurb: 'Session store, rotation, flash data and cookie binding.' },
   { id: 'resilience',folder: 'artery-resilience',      title: 'Resilience',       group: 'Resilience & state',    ns: 'artery.resilience',      blurb: 'Retry with backoff, circuit breakers, timeouts and bulkheads.' },
   { id: 'queue', folder: 'artery-queue', title: 'Jobs', group: 'Resilience & state', ns: 'artery.queue', blurb: 'Work done after the answer: jobs, retries and periodic work.' },
-  { id: 'queue-sql', folder: 'artery-queue-sql', title: 'Jobs in SQL', group: 'Resilience & state', ns: 'artery.queue.sql', blurb: 'Jobs that wait in your database, and the workers that take them.' },
+  { id: 'queue-sql', folder: 'artery-queue-sql', title: 'Jobs in the database', group: 'Resilience & state', ns: 'artery.queue.sql', blurb: 'Jobs that wait in your database, and the workers that take them.' },
   { id: 'cron', folder: 'artery-cron', title: 'Cron', group: 'Resilience & state', ns: 'artery.cron', blurb: 'When "0 8 * * mon-fri" comes next, in the time zone you say.' },
   { id: 'durable',   folder: 'artery-durable',         title: 'Durable workflows',group: 'Resilience & state',    ns: 'artery.durable',         blurb: 'Replayable steps, signals, timers and scheduled runs.' },
   // Web
-  { id: 'http',      folder: 'artery-http',            title: 'HTTP',             group: 'Web',                   ns: 'artery.http',            blurb: 'Router, request, response and cookies.' },
+  { id: 'http',      folder: 'artery-http',            title: 'HTTP',             group: 'Web',                   ns: 'artery.http',            blurb: 'Controllers, routes, requests and responses, and the server that answers.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          group: 'Web',                   ns: 'artery.inertia',         blurb: 'Pages in React, Vue or Svelte, answered by a controller.' },
   { id: 'controller', folder: 'artery', title: 'Controller', group: 'Web', ns: 'artery', blurb: 'Routes from a service, with inputs checked and docs written for you.' },
   { id: 'web', folder: 'artery-web', title: 'CORS and CSRF', group: 'Web', ns: 'artery.web', blurb: 'Which other sites may read yours, and which may not touch it.' },
@@ -61,22 +61,22 @@ const modules = [
   { id: 'graphql',   folder: 'artery-graphql',         title: 'GraphQL',          group: 'Web',                   ns: 'artery.graphql',         blurb: 'A GraphQL API from your structs and services, without N+1.' },
   { id: 'api',       folder: 'artery-api',             title: 'Library API',      group: 'Web',                   ns: 'artery.api',             blurb: 'The libraries in your REST and GraphQL API, from one declaration.' },
   // Security
-  { id: 'login', folder: 'artery-login', title: 'Login', group: 'Security', ns: 'artery.login', blurb: 'Sign up, sign in, sessions and forgotten passwords, ready to use.' },
-  { id: 'login-sql', folder: 'artery-login-sql', title: 'Login in SQL', group: 'Security', ns: 'artery.login.sql', blurb: 'Accounts and sessions in SQLite, PostgreSQL, MySQL or MariaDB.' },
+  { id: 'login', folder: 'artery-login', title: 'AuthKit', group: 'Security', ns: 'artery.login', blurb: 'Sign up, sign in, a second factor and API tokens, ready to use.' },
+  { id: 'login-sql', folder: 'artery-login-sql', title: 'Login in the database', group: 'Security', ns: 'artery.login.sql', blurb: 'Accounts and sessions in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'login-oauth', folder: 'artery-login-oauth', title: 'Google and GitHub', group: 'Security', ns: 'artery.login.oauth', blurb: 'Sign in with Google, GitHub or any OpenID Connect provider.' },
   { id: 'login-passkeys', folder: 'artery-login-passkeys', title: 'Passkeys', group: 'Security', ns: 'artery.login.passkeys', blurb: 'Sign in with a fingerprint, a face or a device PIN.' },
   { id: 'teams', folder: 'artery-teams', title: 'Teams', group: 'Security', ns: 'artery.teams', blurb: 'Roles, and invitations by e-mail that only the invited person can use.' },
-  { id: 'teams-sql', folder: 'artery-teams-sql', title: 'Teams in SQL', group: 'Security', ns: 'artery.teams.sql', blurb: 'Who is in which team, in SQLite, PostgreSQL, MySQL or MariaDB.' },
+  { id: 'teams-sql', folder: 'artery-teams-sql', title: 'Teams in the database', group: 'Security', ns: 'artery.teams.sql', blurb: 'Who is in which team, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'hash',      folder: 'artery-hash',            title: 'Hash',             group: 'Security',              ns: 'artery.hash',            blurb: 'Password hashing, verification and rehash checks.' },
   { id: 'encryption',folder: 'artery-encryption',      title: 'Encryption',       group: 'Security',              ns: 'artery.encryption',      blurb: 'Authenticated encryption with key rotation.' },
   { id: 'crypto',    folder: 'artery-crypto',          title: 'Crypto',           group: 'Security',              ns: 'artery.crypto',          blurb: 'Versioned keys, encrypt/sign/HMAC and sealed envelopes.' },
-  { id: 'authkit',   folder: 'artery-authkit',         title: 'AuthKit',          group: 'Security',              ns: 'artery.authkit',         blurb: 'Personal access tokens, PKCE, password policy and lockout.' },
+  { id: 'authkit',   folder: 'artery-authkit',         title: 'Tokens and PKCE',  group: 'Security',              ns: 'artery.authkit',         blurb: 'Personal access tokens, PKCE, password policy and lockout.' },
   // Observability
-  { id: 'events',    folder: 'artery-diagnostics',     title: 'Events & diagnostics', group: 'Observability',     ns: 'artery.diagnostics',     blurb: 'The built-in event bus every module publishes to.' },
-  { id: 'telescope', folder: 'artery-telescope',       title: 'Telescope',        group: 'Observability',         ns: 'artery.telescope',       blurb: 'Entry store, sampling, redaction, fingerprints and alerts.' },
-  { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Dashboard', group: 'Observability', ns: 'artery.telescope.ui', blurb: 'Every request on a page, with its queries and what failed.' },
-  { id: 'telescope-otlp', folder: 'artery-telescope-otlp', title: 'OpenTelemetry', group: 'Observability', ns: 'artery.telescope.otlp', blurb: 'Traces, metrics and logs in Grafana, Datadog or any collector.' },
-  { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', group: 'Observability', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
+  { id: 'events',    folder: 'artery-diagnostics',     title: 'Events & diagnostics', group: 'Telemetry',     ns: 'artery.diagnostics',     blurb: 'The built-in event bus every module publishes to.' },
+  { id: 'telescope', folder: 'artery-telescope',       title: 'Recording and alerts', group: 'Telemetry',         ns: 'artery.telescope',       blurb: 'Entry store, sampling, redaction, fingerprints and alerts.' },
+  { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Telescope', group: 'Telemetry', ns: 'artery.telescope.ui', blurb: 'Telemetry: every request, its queries and what failed.' },
+  { id: 'telescope-otlp', folder: 'artery-telescope-otlp', title: 'OpenTelemetry', group: 'Telemetry', ns: 'artery.telescope.otlp', blurb: 'Traces, metrics and logs in Grafana, Datadog or any collector.' },
+  { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', group: 'Telemetry', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
   // Product
   { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Customers, charges, subscriptions, invoices and webhooks, with Stripe.' },
   { id: 'payments-stripe', folder: 'artery-payments-stripe', title: 'Stripe',         group: 'Product',               ns: 'artery.payments.stripe', blurb: 'Stripe as the gateway: cards, refunds and webhooks.' },
@@ -89,7 +89,7 @@ const modules = [
   { id: 'media',     folder: 'artery-media',           title: 'Media',            group: 'Product',               ns: 'artery.media',           blurb: 'Files people send: checked, and kept in a folder, S3 or Cloudflare R2.' },
   { id: 'media-folder', folder: 'artery-media-folder', title: 'Media in a folder', group: 'Product', ns: 'artery.media.folder', blurb: 'Files on your server, private ones behind links that expire.' },
   { id: 'media-s3', folder: 'artery-media-s3', title: 'Media in S3', group: 'Product', ns: 'artery.media.s3', blurb: 'Files in AWS S3, Cloudflare R2 or anything that speaks S3.' },
-  { id: 'media-sql', folder: 'artery-media-sql', title: 'Media in SQL', group: 'Product', ns: 'artery.media.sql', blurb: 'Which file is whose, in SQLite, PostgreSQL, MySQL or MariaDB.' },
+  { id: 'media-sql', folder: 'artery-media-sql', title: 'Media in the database', group: 'Product', ns: 'artery.media.sql', blurb: 'Which file is whose, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'media-images', folder: 'artery-media-images', title: 'Thumbnails', group: 'Product', ns: 'artery.media.images', blurb: 'The sizes of a picture, made in the background.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              group: 'Product',               ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
   // Realtime
@@ -104,7 +104,7 @@ const modules = [
   { id: 'ai-openai', folder: 'artery-ai-openai',       title: 'OpenAI',           group: 'AI',                    ns: 'artery.ai.openai',       blurb: 'OpenAI models, and any server that speaks the same format.' },
   { id: 'agent',     folder: 'artery-agent',           title: 'Agent',            group: 'AI',                    ns: 'artery.agent',           blurb: 'The agent loop, with budgets, approvals and guardrails.' },
   { id: 'chat',      folder: 'artery-chat',            title: 'Chat',             group: 'AI',                    ns: 'artery.chat',            blurb: 'The server of useChat: streamed answers, and actions that ask first.' },
-  { id: 'chat-sql',  folder: 'artery-chat-sql',        title: 'Chat in SQL',      group: 'AI',                    ns: 'artery.chat.sql',        blurb: 'Chats that outlive the app, in SQLite, PostgreSQL, MySQL or MariaDB.' },
+  { id: 'chat-sql',  folder: 'artery-chat-sql',        title: 'Chat in the database',      group: 'AI',                    ns: 'artery.chat.sql',        blurb: 'Chats that outlive the app, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   // Ops
   { id: 'sail',      folder: 'artery-sail',            title: 'Sail',             group: 'Ops',                   ns: 'artery.sail',            blurb: 'Local environment config, ports and compose generation.' },
 ]
@@ -113,11 +113,13 @@ const modules = [
 // provider it speaks to, or what it is made of. Each has its page, and none is counted.
 const PART_OF = {
   mysql: 'orm', 'config-sql': 'config', 'durable-sql': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
-  'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', 'login-sql': 'login', authkit: 'login', 'teams-sql': 'teams',
-  'media-sql': 'media', 'media-folder': 'media', 'media-s3': 'media', 'chat-sql': 'chat', notify: 'notify-sql',
+  'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', 'teams-sql': 'teams', 'chat-sql': 'chat', notify: 'notify-sql',
+  controller: 'http', server: 'http', web: 'http', api: 'http',
+  'login-passkeys': 'login', 'login-oauth': 'login', 'login-sql': 'login', authkit: 'login',
+  'telescope-otlp': 'telescope-ui', telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events',
+  'media-images': 'media', 'media-folder': 'media', 'media-s3': 'media', 'media-sql': 'media',
   state: 'cache', 'state-redis': 'cache', redis: 'cache', 'broadcast-redis': 'broadcast', crypto: 'encryption',
   'mail-smtp': 'mail', 'mail-terminal': 'mail', 'mail-preview': 'mail', 'ai-anthropic': 'ai', 'ai-openai': 'ai',
-  telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events', http: 'controller', api: 'controller',
   app: 'cli', deploy: 'cli', sail: 'cli',
 }
 for (const [part, whole] of Object.entries(PART_OF)) {

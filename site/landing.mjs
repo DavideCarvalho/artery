@@ -46,21 +46,21 @@ function codeTabs(id, code, codeBlock, esc) {
 }
 
 const NEEDS = [
-  ['A database', ['orm', 'mysql', 'config-sql']],
-  ['Controllers', ['controller', 'validate', 'http', 'server', 'web']],
-  ['An API with docs', ['openapi', 'graphql', 'api', 'filter']],
-  ['Pages', ['inertia', 'web', 'session', 'i18n']],
-  ['Login', ['login', 'login-passkeys', 'login-oauth', 'login-sql', 'teams', 'authkit', 'hash']],
-  ['E-mail and notifications', ['mail', 'mail-smtp', 'mail-preview', 'notify-sql']],
-  ['Permissions', ['authz', 'authz-sql']],
-  ['Payments', ['payments', 'payments-sql', 'payments-stripe']],
-  ['Speed', ['state', 'state-redis', 'cache', 'limiter', 'lock']],
-  ['Work in the background', ['queue', 'queue-sql', 'cron', 'durable', 'durable-sql', 'resilience']],
-  ['Real time', ['websocket', 'sse', 'broadcast', 'broadcast-redis', 'collaboration']],
-  ['Files and content', ['media', 'media-folder', 'media-s3', 'media-sql', 'media-images', 'cms']],
-  ['Safe releases', ['flags', 'flags-sql', 'config']],
-  ['AI', ['ai', 'ai-anthropic', 'ai-openai', 'agent', 'mcp', 'chat', 'chat-sql']],
-  ['Answers at 3 a.m.', ['telescope-ui', 'telescope', 'telescope-otlp', 'events']],
+  ['A database', ['orm']],
+  ['Controllers', ['http', 'validate']],
+  ['An API with docs', ['openapi', 'graphql', 'filter']],
+  ['Pages', ['inertia', 'session', 'i18n']],
+  ['Login', ['login', 'teams', 'hash']],
+  ['E-mail and notifications', ['mail', 'notify-sql']],
+  ['Permissions', ['authz']],
+  ['Payments', ['payments']],
+  ['Speed', ['cache', 'limiter', 'lock']],
+  ['Work in the background', ['queue', 'cron', 'durable', 'resilience']],
+  ['Real time', ['websocket', 'sse', 'broadcast', 'collaboration']],
+  ['Files and content', ['media', 'cms']],
+  ['Safe releases', ['flags', 'config']],
+  ['AI', ['ai', 'agent', 'mcp', 'chat']],
+  ['Answers at 3 a.m.', ['telescope-ui', 'events']],
 ]
 
 export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
@@ -92,7 +92,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     .join('\n')
 
   const byId = new Map(modules.map((m) => [m.id, m]))
-  const needs = NEEDS.map(([need, ids]) => `<li><strong>${esc(need)}</strong><span>${ids.filter((id) => !byId.get(id).of).map((id) => `<a href="docs/modules/${id}/">${esc(byId.get(id).title)}</a>`).join('')}</span></li>`).join('')
+  const needs = NEEDS.map(([need, ids]) => `<li><strong>${esc(need)}</strong><span>${ids.map((id) => `<a href="docs/modules/${id}/">${esc(byId.get(id).title)}</a>`).join('')}</span></li>`).join('')
 
   const film = video
     ? `<section class="film" id="film" aria-labelledby="film-title">
@@ -197,7 +197,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
         <div><dt>API tokens</dt><dd>For a phone app or a script. Each says what it may do, and one line in the controller asks for it.</dd></div>
         <div><dt>Other ways in</dt><dd>Google, GitHub, or the OpenID Connect provider of a company. Teams, with invitations by e-mail.</dd></div>
       </dl>
-      <a class="more" href="docs/modules/login/">Login reference</a>
+      <a class="more" href="docs/modules/login/">AuthKit reference</a>
     </div>
     ${codeTabs('login-code', tour.login, codeBlock, esc)}
   </div>
@@ -221,7 +221,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <p>Open <code>/telescope</code> and pick a request: the queries it ran, the events it published, and what failed. Passwords and the values of your queries are not kept. The same goes to Grafana, Datadog or Honeycomb, with <a href="docs/modules/telescope-otlp/">OpenTelemetry</a>.</p>
     </div>
     <img src="assets/img/dashboard.webp" alt="The Telescope dashboard: a list of requests, and one of them open with its two database queries on a timeline" width="1440" height="820" loading="lazy">
-    <a class="more" href="docs/modules/telescope-ui/">Dashboard reference</a>
+    <a class="more" href="docs/modules/telescope-ui/">Telescope reference</a>
   </div>
 </section>
 
