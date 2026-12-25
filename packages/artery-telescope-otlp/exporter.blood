@@ -1,0 +1,193 @@
+namespace artery.telescope.otlp
+
+// What waits to be sent: shared by every thread, and never waited for longer than it takes to
+// move a value in or out.
+
+struct Outbox {
+    spans: Vec<Span> = []
+    logs: Vec<LogRecord> = []
+    series: Vec<Series> = []
+    series_at: Map<str, u64> = Map.new()
+    dropped_spans: u64 = 0
+    dropped_logs: u64 = 0
+    sent_spans: u64 = 0
+    sent_logs: u64 = 0
+    /// Requests counted since the histogram was last sent.
+    counted: bool = false
+    last_error: str = ""
+}
+
+struct Hub {
+    config: Config
+    mask: artery.telescope.RedactSpec
+    outbox: std.sync.Mutex<Outbox>
+    seed: u64
+    made: std.sync.Atomic<u64>
+    stopping: std.sync.Atomic<bool>
+    since_ns: u64
+}
+
+/// Everything that waits to be sent. Make one before the threads start, give it to `run` and a
+/// `share` of it to each thread's `Collect`, and release it when they are done.
+pub struct Exporter {
+    hub: std.sync.Shared<Hub>
+}
+
+/// How things went so far.
+@derive(Eq, Show)
+pub struct Stats {
+    pub sent_spans: u64
+    pub sent_logs: u64
+    /// Never delivered: too many waiting, refused by the collector, or still waiting at a stop.
+    pub dropped_spans: u64
+    pub dropped_logs: u64
+    pub waiting_spans: u64
+    pub waiting_logs: u64
+    /// Why the last call failed, such as "status 503". `""` when none did.
+    pub last_error: str
+}
+
+fn wall_ns() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() }
+}
+
+pub fn Exporter.new(move config: Config) -> Exporter needs { std.sys.Clock, std.sys.Random } {
+    let seed = wall_ns()
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(8)
+    if drawn is .Some(bytes) {
+        for b in bytes { seed = (seed & 0x00FF_FFFF_FFFF_FFFF) << 8 | b.to_u64() }
+    }
+    Exporter {
+        hub: std.sync.Shared.new(Hub {
+            mask: mask_of(config)
+            config: move config
+            outbox: std.sync.Mutex.new(Outbox {})
+            seed
+            made: std.sync.Atomic.new(1)
+            stopping: std.sync.Atomic.new(false)
+            since_ns: wall_ns()
+        })
+    }
+}
+
+/// The same exporter, for another thread.
+pub fn Exporter.share(e: Exporter) -> Exporter { Exporter { hub: e.hub.share() } }
+
+pub fn Exporter.release(move e: Exporter) {
+    let Exporter { hub } = move e
+    std.sync.Shared.release_with<Hub>(move hub, |move h: Hub| {
+        let Hub { config: _, mask: _, outbox, seed: _, made: _, stopping: _, since_ns: _ } = move h
+        let _ = outbox.into_inner()
+    })
+}
+
+pub fn Exporter.enabled(e: Exporter) -> bool {
+    std.sync.Shared.with<Hub, bool>(e.hub, |h: Hub| -> bool { h.config.enabled() })
+}
+
+pub fn Exporter.stats(e: Exporter) -> Stats {
+    std.sync.Shared.with<Hub, Stats>(e.hub, |h: Hub| -> Stats { h.stats() })
+}
+
+/// A number no other call was given, for an id.
+@overflow(wrap)
+fn Hub.draw(e: Hub) -> u64 {
+    e.seed + e.made.fetch_add(1, .Relaxed) * 0x9e3779b97f4a7c15
+}
+
+fn Hub.span_id(e: Hub) -> str { artery.context.random_span_id(e.draw()) }
+
+fn Hub.trace_id(e: Hub) -> str { artery.context.random_trace_id(e.draw()) }
+
+/// Add, and drop the oldest when there are too many: a few more are let in first, so that
+/// they are not moved for each one that goes.
+fn keep<T>(mut list: Vec<T>, move one: T, most: u64, mut dropped: u64) {
+    list.push(one)
+    if list.len() > most + most / 8 { trim(mut list, most, mut dropped) }
+}
+
+fn trim<T>(mut list: Vec<T>, most: u64, mut dropped: u64) {
+    if list.len() <= most { return }
+    let extra = list.len() - most
+    list.drop_front(extra)
+    dropped += extra
+}
+
+fn Hub.add_spans(e: Hub, move spans: Vec<Span>) {
+    let most = e.config.max_queue
+    let waiting = spans
+    e.outbox.with { mut o =>
+        let taken = std.mem.take(mut waiting)
+        for span in move taken { keep(mut o.spans, move span, most, mut o.dropped_spans) }
+    }
+}
+
+fn Hub.add_log(e: Hub, move record: LogRecord) {
+    let most = e.config.max_queue
+    let held: Vec<LogRecord> = [record]
+    e.outbox.with { mut o =>
+        let taken = std.mem.take(mut held)
+        for one in move taken { keep(mut o.logs, move one, most, mut o.dropped_logs) }
+    }
+}
+
+/// Count one request in the histogram.
+fn Hub.observe(e: Hub, method: str, route: str, status: u64, scheme: str, us: u64) {
+    if !e.config.metrics { return }
+    let most = e.config.max_series
+    let key = "$method $status $scheme $route"
+    e.outbox.with { mut o =>
+        let at: u64 = 0
+        match o.series_at.lookup(key) {
+            .Some(found) => at = found
+            .None => {
+                if o.series.len() < most {
+                    at = o.series.len()
+                    o.series.push(Series { method: method.clone(), route: route.clone(), status, scheme: scheme.clone() })
+                    o.series_at.insert(key.clone(), at)
+                } else {
+                    // One more series, past the limit, for all the others.
+                    let over: str = "overflow"
+                    match o.series_at.lookup(over) {
+                        .Some(found) => at = found
+                        .None => {
+                            at = o.series.len()
+                            o.series.push(Series { method: "", overflow: true })
+                            o.series_at.insert(over, at)
+                        }
+                    }
+                }
+            }
+        }
+        o.series[at].observe(us)
+        o.counted = true
+    }
+}
+
+fn Hub.stats(e: Hub) -> Stats {
+    let most = e.config.max_queue
+    e.outbox.with { mut o =>
+        trim(mut o.spans, most, mut o.dropped_spans)
+        trim(mut o.logs, most, mut o.dropped_logs)
+        Stats {
+            sent_spans: o.sent_spans, sent_logs: o.sent_logs
+            dropped_spans: o.dropped_spans, dropped_logs: o.dropped_logs
+            waiting_spans: o.spans.len(), waiting_logs: o.logs.len()
+            last_error: o.last_error.clone()
+        }
+    }
+}
+
+/// What every message says about who sends it.
+fn Hub.resource(e: Hub) -> Vec<Attr> {
+    let attrs: Vec<Attr> = [
+        text_attr("service.name", e.config.service_name)
+        text_attr("service.instance.id", artery.context.random_span_id(e.seed))
+        text_attr("telemetry.sdk.name", "artery.telescope.otlp")
+        text_attr("telemetry.sdk.language", "blood")
+        text_attr("telemetry.sdk.version", "0.20.0")
+    ]
+    if !e.config.service_version.is_empty() { attrs.push(text_attr("service.version", e.config.service_version)) }
+    attrs
+}

@@ -60,6 +60,32 @@ async function loadTokens() {
   }
 }
 
+// "Firefox · Linux" from what the browser called itself, or all of it when that says neither.
+function browserName(label) {
+  const first = (names) => names.find(([, mark]) => mark.test(label))?.[0];
+  const browser = first([["Edge", /Edg/], ["Opera", /OPR/], ["Firefox", /Firefox|FxiOS/], ["Chrome", /Chrome|CriOS/], ["Safari", /Safari/]]);
+  const system = first([["iPhone", /iPhone/], ["iPad", /iPad/], ["Android", /Android/], ["Windows", /Windows/], ["macOS", /Mac OS/], ["Linux", /Linux/]]);
+  return [browser, system].filter(Boolean).join(" · ") || label || t("js.unknown_device");
+}
+
+async function loadDevices() {
+  const answer = await fetch("/auth/devices");
+  const said = answer.ok ? await answer.json() : { devices: [] };
+  $("#devices").hidden = !said.devices.length;
+  $("#remembered").replaceChildren();
+  for (const device of said.devices) {
+    const text = [
+      browserName(device.label),
+      t("js.token_made", { day: day(device.created_ms) }),
+      t("js.token_used", { day: day(device.used_ms) }),
+      t("js.token_expires", { day: day(device.expires_ms) }),
+    ].join(" · ");
+    item($("#remembered"), device.current ? `${text} ${t("js.this_device")}` : text, t("js.forget"), async () => {
+      if (await send("/auth/devices/forget", { id: device.id })) loadDevices();
+    });
+  }
+}
+
 function showCodes(said) {
   $("#codes").hidden = false;
   $("#codes pre").textContent = said.codes.join("\n");
@@ -111,6 +137,7 @@ async function load() {
       if (await send("/auth/sessions/end", { id: s.id })) load();
     });
   }
+  await loadDevices();
   await loadTokens();
 }
 
@@ -120,11 +147,15 @@ on("#setup", async (form) => {
   $("#secret").hidden = false;
   $("#secret code").textContent = said.secret;
   $("#secret a").href = said.uri;
+  // Drawn by the app itself, and shown as an image: the secret goes nowhere else.
+  $("#secret .qr").alt = t("js.qr");
+  $("#secret .qr").src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(said.secret_qr)}`;
 });
 on("#enable", async (form) => {
   const said = await send("/auth/second/enable", fields(form));
   if (!said) return;
   $("#secret").hidden = true;
+  $("#secret .qr").removeAttribute("src");
   showCodes(said);
   load();
 });
@@ -154,6 +185,9 @@ on("#email", (form) => send("/auth/email", fields(form)));
 on("#delete", async (form) => {
   const { password } = fields(form);
   if (await send("/auth/account/delete", { password })) location.assign("/login");
+});
+$("#forget-all").addEventListener("click", async () => {
+  if (await send("/auth/devices/forget-all", {})) loadDevices();
 });
 $("#others").addEventListener("click", async () => {
   if (await send("/auth/sessions/end-others", {})) load();

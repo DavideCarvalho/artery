@@ -2,7 +2,7 @@
 
 [Artery](/docs/framework/) is the framework for [Blood](https://blood-lang.org):
 batteries included. Controllers, an ORM, login, mail, background jobs, API docs, a dashboard, payments,
-cache, feature flags, durable workflows, media, a CMS, agents and more: 76 modules
+cache, feature flags, durable workflows, media, a CMS, agents and more: 78 modules
 written in Blood, released together and made to work together.
 
 > **Early pre-alpha.** Artery targets Blood 0.0.22 and inherits its young
@@ -87,7 +87,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.20.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -120,7 +120,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.19.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.20.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -141,7 +141,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.19.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> **What 0.20.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite, PostgreSQL, MySQL or MariaDB. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
@@ -195,9 +195,10 @@ as routes under `/auth`. In a controller, `artery.login.require(ctx)?` is who is
 [Login in SQL](/docs/modules/login-sql/) keeps the accounts, and
 [Mail over SMTP](/docs/modules/mail-smtp/) sends the e-mails.
 
-A new app has buttons for [Google and GitHub](/docs/modules/login-oauth/), a second factor, a list
-of sessions, and pages to change the e-mail or delete the account. They are off until you put
-their keys in `.env`.
+A new app also signs people in with a [passkey](/docs/modules/login-passkeys/): a fingerprint, a face
+or a device PIN, and no password. Its account page lists sessions, changes the e-mail and deletes the
+account. Put `AUTH_KEY` in `.env` for a second factor, with a QR code and "remember this device", and
+the keys of [Google or GitHub](/docs/modules/login-oauth/) for their buttons.
 
 ### Let a phone app or a script in
 
@@ -230,7 +231,9 @@ A `files` parameter takes uploads, checked for size before your code runs.
 where a photo was taken is removed from it.
 
 Large files go in pieces and [go on where they stopped](/docs/modules/media/#uploads-that-resume)
-after a lost connection, with `tus-js-client` in the page. `artery.server.Folder` serves a folder. [CORS and CSRF](/docs/modules/web/) says which other sites may read your
+after a lost connection, with `tus-js-client` in the page. Behind Caddy or nginx,
+[the proxy sends the files](/docs/modules/deploy/#downloads-the-proxy-sends-the-files), so a large
+download takes no memory of the app. `artery.server.Folder` serves a folder. [CORS and CSRF](/docs/modules/web/) says which other sites may read your
 answers, and stops them from acting as your visitors.
 
 ## Work after the answer
@@ -333,6 +336,9 @@ See [Server](/docs/modules/server/#many-requests-at-once).
 [Broadcast](/docs/modules/broadcast/) and it reaches both. `serve_live_many` does it while many
 threads answer the requests. `examples/live` is a small chat.
 
+To see requests, queries and jobs in Grafana or Datadog, send them
+[to OpenTelemetry](/docs/modules/telescope-otlp/).
+
 ## Take payments
 
 [Payments](/docs/modules/payments/) has charges, refunds and subscriptions,
@@ -423,7 +429,7 @@ packages/             one Blood package per module
   artery-cache/         artery.cache
   artery-http/          artery.http
   artery-diagnostics/   artery.diagnostics  (the event bus)
-  ...                   76 modules in total
+  ...                   78 modules in total
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies

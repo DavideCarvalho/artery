@@ -1,0 +1,536 @@
+namespace artery.telescope.otlp
+
+const PARENT: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+const TRACE: str = "0af7651916cd43dd8448eb211c80319c"
+
+fn ev(lib: str, event: str, move fields: Vec<artery.diagnostics.Field>) -> artery.diagnostics.DiagnosticEvent {
+    artery.diagnostics.point_event(lib, event, .None, fields)
+}
+
+fn attr_text(attrs: [Attr], key: str) -> str {
+    for a in attrs {
+        if a.key == key {
+            return match a.value {
+                .Text(t) => t.clone()
+                .Int(n) => "$n"
+                .Flag(b) => "$b"
+            }
+        }
+    }
+    "<none>"
+}
+
+fn encoded(h: Hub, mut o: Outbox) -> str {
+    let resource = h.resource()
+    let traces = encode_traces(resource.view_of(), o.spans.view_of())
+    let logs = encode_logs(resource.view_of(), o.logs.view_of())
+    let metrics = encode_metrics(resource.view_of(), o.series.view_of(), 0, 0, 1, 2)
+    "$traces$logs$metrics"
+}
+
+fn everything(h: Hub) -> str {
+    h.outbox.with { mut o => encoded(h, mut o) }
+}
+
+/// Everything waiting, as it would be sent.
+fn waiting(otel: Exporter) -> str {
+    std.sync.Shared.with<Hub, str>(otel.hub, |h: Hub| -> str { everything(h) })
+}
+
+fn spans_of(otel: Exporter) -> Vec<Span> {
+    std.sync.Shared.with<Hub, Vec<Span>>(otel.hub, |h: Hub| -> Vec<Span> { h.outbox.with { mut o => std.mem.take(mut o.spans) } })
+}
+
+fn logs_of(otel: Exporter) -> u64 {
+    std.sync.Shared.with<Hub, u64>(otel.hub, |h: Hub| -> u64 { h.outbox.with { mut o => o.logs.len() } })
+}
+
+// ---- encoding ----
+
+test "traces are written as the protobuf JSON mapping" {
+    let span = Span {
+        trace_id: TRACE, span_id: "00f067aa0ba902b7", parent_id: "b7ad6b7169203331", name: "GET /a", kind: SERVER
+        start_ns: 1700000000000000000, end_ns: 1700000000000000005
+        attrs: [text_attr("k", "a\"b\n"), int_attr("n", 7), Attr { key: "f", value: .Flag(true) }]
+        events: [Moment { name: "e", at_ns: 1700000000000000001 }], dropped_events: 2, failed: true
+    }
+    let got = encode_traces([text_attr("service.name", "s")], [span])
+    assert got == "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"s\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"artery.telescope.otlp\"},\"spans\":[{\"traceId\":\"0af7651916cd43dd8448eb211c80319c\",\"spanId\":\"00f067aa0ba902b7\",\"parentSpanId\":\"b7ad6b7169203331\",\"name\":\"GET /a\",\"kind\":2,\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000000000000005\",\"attributes\":[{\"key\":\"k\",\"value\":{\"stringValue\":\"a\\\"b\\n\"}},{\"key\":\"n\",\"value\":{\"intValue\":\"7\"}},{\"key\":\"f\",\"value\":{\"boolValue\":true}}],\"events\":[{\"timeUnixNano\":\"1700000000000000001\",\"name\":\"e\",\"attributes\":[]}],\"droppedEventsCount\":2,\"status\":{\"code\":2}}]}]}]}"
+}
+
+test "the histogram counts each request in its bucket" {
+    let s = Series { method: "GET", route: "/a", status: 503 }
+    // On a bound is inside it.
+    for us in [0u64, 5000, 5001, 10_000_000, 10_000_001] { s.observe(us) }
+    assert s.buckets[0] == 2
+    assert s.buckets[1] == 1
+    assert s.buckets[13] == 1
+    assert s.buckets[14] == 1
+    assert s.count == 5
+    let got = encode_metrics([], [s], 3, 4, 1, 2)
+    assert got.contains("\"aggregationTemporality\":2")
+    assert got.contains("\"count\":\"5\"")
+    assert got.contains("\"explicitBounds\":[0.005,0.01,0.025,0.05,0.075,0.1,0.25,0.5,0.75,1,2.5,5,7.5,10]")
+    assert got.contains("\"bucketCounts\":[\"2\",\"1\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"1\",\"1\"]")
+    assert got.contains("\"error.type\"")
+    assert got.contains("\"asInt\":\"3\"")
+}
+
+// ---- SQL without its values ----
+
+test "no value stays in a statement" {
+    for (statement, kept) in [
+        ("SELECT * FROM notes WHERE title = 'planted' AND id = 42", "SELECT * FROM notes WHERE title = ? AND id = ?")
+        ("SELECT 'it''s planted', 1.5e+3, 0xFF, -7", "SELECT ?, ?, ?, -?")
+        ("SELECT a1 FROM t2 WHERE b = $$1 AND c = ?2 AND d = :id3", "SELECT a1 FROM t2 WHERE b = $$1 AND c = ?2 AND d = :id3")
+        ("SELECT 1 -- planted\nFROM x /* planted 'q' */ WHERE y", "SELECT ? \nFROM x   WHERE y")
+        ("SELECT 'planted without end", "SELECT ?")
+        ("SELECT /* planted without end", "SELECT  ")
+        ("SELECT $$$$planted$$$$, $$tag$$pla$$$$nted$$tag$$, $$$$planted", "SELECT ?, ?, ?")
+        ("SELECT E'a\\'planted', x", "SELECT E?, x")
+        ("SELECT \"notes\".\"id\", `b` FROM \"notes\"", "SELECT \"notes\".\"id\", `b` FROM \"notes\"")
+        ("SELECT \"planted value!\"", "SELECT ?")
+    ] {
+        assert without_values(statement, "sqlite") == kept
+    }
+    assert without_values("SELECT \"planted\" FROM t WHERE a = 'x\\' planted' #planted", "mysql") == "SELECT ? FROM t WHERE a = ? "
+    assert without_values("SELECT \"Any Name\"", "postgresql") == "SELECT \"Any Name\""
+}
+
+test "a statement is summed up as its operation and table" {
+    assert summary("SELECT a, b FROM \"notes\" WHERE x") == "SELECT notes"
+    assert summary("insert into public.users(a) values (?)") == "INSERT public.users"
+    assert summary("UPDATE notes SET a = ?") == "UPDATE notes"
+    assert summary("DELETE FROM notes") == "DELETE notes"
+    assert summary("BEGIN") == "BEGIN"
+    assert summary("SELECT ?") == "SELECT"
+    assert summary("") == ""
+}
+
+// ---- settings ----
+
+test "the standard variables are read" {
+    provide { std.sys.Env.Test } {
+        assert !Config.from_env().enabled()
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_ENDPOINT", " http://c:4318 ")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_HEADERS", "x-key=a%20b%3D, other = 2 ,broken,bad=a%0Ab")
+        std.sys.Env.Test.set("OTEL_SERVICE_NAME", "shop")
+        let c = Config.from_env()
+        assert c.enabled()
+        assert c.endpoint == "http://c:4318"
+        assert c.service_name == "shop"
+        assert c.headers.len() == 2
+        assert c.headers[0].name == "x-key"
+        assert c.headers[0].value == "a b="
+        assert c.headers[1].name == "other"
+        assert c.headers[1].value == "2"
+    }
+    assert !Config { endpoint: "c:4318" }.enabled()
+}
+
+// ---- what an event becomes ----
+
+test "only safe fields leave, and Telescope's mask applies first" {
+    let c = Config { redact: ["team_id"], fields: ["name", "token"] }
+    let spec = mask_of(c)
+    let noted = read_event(c, spec, ev("lock", "acquired", [
+        artery.diagnostics.text("key", "planted-key")
+        artery.diagnostics.text("owner", "planted-owner")
+        artery.diagnostics.text("token", "planted-token")
+        artery.diagnostics.text("table", "notes")
+        artery.diagnostics.uint("team_id", 9)
+        artery.diagnostics.uint("removed", 2)
+        artery.diagnostics.flag("forced", true)
+    ]))
+    let .Plain { name, attrs, warning } = move noted else {
+        assert false
+        return
+    }
+    assert name == "artery.lock.acquired"
+    assert !warning
+    assert attrs.len() == 4
+    assert attr_text(attrs.view_of(), "artery.token") == "[REDACTED]"
+    assert attr_text(attrs.view_of(), "artery.table") == "notes"
+    assert attr_text(attrs.view_of(), "artery.removed") == "2"
+    assert attr_text(attrs.view_of(), "artery.forced") == "true"
+}
+
+test "who did it is sent only when the app says so" {
+    let plain = Config {}
+    let asked = Config { fields: ["user_id"] }
+    let signed_in = ev("login", "signed_in", [artery.diagnostics.uint("user_id", 7)])
+    let .Plain { attrs: without, .. } = read_event(plain, mask_of(plain), signed_in) else {
+        assert false
+        return
+    }
+    assert without.is_empty()
+    let .Plain { attrs: with_it, .. } = read_event(asked, mask_of(asked), signed_in) else {
+        assert false
+        return
+    }
+    assert attr_text(with_it.view_of(), "artery.user_id") == "7"
+}
+
+test "the route is the pattern, and an unmatched path is never read" {
+    let c = Config {}
+    let spec = mask_of(c)
+    let noted = read_event(c, spec, ev("http", "matched", [artery.diagnostics.text("route", "GET-/reset/:token-x")]))
+    let .Route(pattern) = move noted else {
+        assert false
+        return
+    }
+    assert pattern == "/reset/:token-x"
+    assert read_event(c, spec, ev("http", "unmatched", [artery.diagnostics.text("path", "/planted")])) is .Skip
+    assert read_event(c, spec, ev("telescope", "entry_recorded", [])) is .Skip
+}
+
+test "a query is a client span without its values or its error message" {
+    let c = Config { database: "sqlite" }
+    let e = ev("orm", "query", [artery.diagnostics.text("sql", "SELECT * FROM notes WHERE a = 'planted'"), artery.diagnostics.uint("us", 1500), artery.diagnostics.text("error", "Constraint: planted@example.com")])
+    let .Child { name, kind, took_ns, attrs, failed } = read_event(c, mask_of(c), e) else {
+        assert false
+        return
+    }
+    assert name == "SELECT notes"
+    assert kind == CLIENT
+    assert took_ns == 1_500_000
+    assert failed
+    assert attr_text(attrs.view_of(), "db.system.name") == "sqlite"
+    assert attr_text(attrs.view_of(), "db.query.text") == "SELECT * FROM notes WHERE a = ?"
+    assert attr_text(attrs.view_of(), "error.type") == "Constraint"
+}
+
+test "a span holds no more than its limit, and says how many went" {
+    let a = Active { trace_id: TRACE, span_id: "1111111111111111", start_ns: 100, start_mono: 0 }
+    for _ in 0..MAX_PER_SPAN + 3 { a.note(.Plain { name: "e", attrs: [], warning: false }, 200, "") }
+    for _ in 0..MAX_PER_SPAN + 2 { a.note(.Child { name: "c", kind: 1, took_ns: 1000, attrs: [], failed: false }, 200, "2222222222222222") }
+    assert a.events.len() == MAX_PER_SPAN
+    assert a.children.len() == MAX_PER_SPAN
+    assert a.dropped == 5
+    // Never before its parent.
+    assert a.children[0].start_ns == 100
+}
+
+test "a ratio keeps about that part of the traces, the same ones each time" {
+    let kept: u64 = 0
+    for i in 0u64..2000 {
+        let id = artery.context.random_trace_id(i)
+        if sampled_by_ratio(id, 0.25) { kept += 1 }
+        assert sampled_by_ratio(id, 1.0)
+        assert !sampled_by_ratio(id, 0.0)
+    }
+    assert kept > 400 && kept < 600
+}
+
+// ---- a request, from end to end inside the program ----
+
+layer Page: artery.server.Site needs { artery.diagnostics.Events, Current } {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let context = artery.server.context_of(request, 1)
+        provide { artery.context.Scope.With(context.clone()) } {
+            artery.diagnostics.emit("http", "matched", .None) { => [artery.diagnostics.text("route", "GET-/notes/:id")] }
+            artery.diagnostics.emit("cache", "hit", .None) { => [artery.diagnostics.text("key", "planted-cache-key")] }
+            let q = artery.diagnostics.point_event("orm", "query", .None, [artery.diagnostics.text("sql", "SELECT 1 FROM notes WHERE t = 'planted-sql'"), artery.diagnostics.uint("us", 10)])
+            artery.diagnostics.Events.publish(q)
+        }
+        // What the app would send on.
+        artery.http.HttpResponse.new().status(500).text(context.to_traceparent_header(2))
+    }
+}
+
+fn asked(target: str, traceparent: str) -> artery.http.HttpRequest fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.create("GET", target)?
+    request.headers.add("cookie", "session=planted-cookie")
+    request.headers.add("authorization", "Bearer planted-bearer")
+    if !traceparent.is_empty() { request.headers.add("traceparent", traceparent) }
+    request
+}
+
+fn answered(otel: Exporter, request: artery.http.HttpRequest) -> str needs { std.sys.Clock } {
+    provide { artery.diagnostics.Events.Silent, Collect(otel.share()) } {
+        provide { Page } {
+            provide { Requests } {
+                let response = artery.server.Site.answer(request)
+                response.body_text()
+            }
+        }
+    }
+}
+
+test "a request is a span that continues the caller's trace" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let otel = Exporter.new(Config { endpoint: "http://c", database: "sqlite" })
+        defer otel.release()
+        let sent_on = answered(otel, asked("/notes/planted-path?q=planted-query", PARENT)?)
+        let all = waiting(otel)
+        let spans = spans_of(otel)
+        assert spans.len() == 2
+        let query = spans[0].clone()
+        let request = spans[1].clone()
+        assert request.name == "GET /notes/:id"
+        assert request.kind == SERVER
+        assert request.failed
+        assert request.trace_id == TRACE
+        assert request.parent_id == "b7ad6b7169203331"
+        assert query.parent_id == request.span_id
+        assert query.trace_id == TRACE
+        assert query.name == "SELECT notes"
+        assert query.start_ns >= request.start_ns && query.end_ns <= request.end_ns
+        assert request.events.len() == 1
+        assert request.events[0].name == "artery.cache.hit"
+        assert sent_on == "00-$TRACE-${request.span_id}-01"
+        assert attr_text(request.attrs.view_of(), "http.response.status_code") == "500"
+        assert !all.contains("planted")
+    }
+}
+
+test "a trace started here has ids of its own, and the flag not to sample is kept" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let otel = Exporter.new(Config { endpoint: "http://c" })
+        defer otel.release()
+        let _ = answered(otel, asked("/a", "")?)
+        let _ = answered(otel, asked("/a", "")?)
+        let spans = spans_of(otel)
+        assert spans.len() == 4
+        assert spans[1].trace_id.len() == 32 && spans[1].span_id.len() == 16
+        assert spans[1].parent_id == ""
+        assert spans[1].trace_id != spans[3].trace_id
+        let sent_on = answered(otel, asked("/a", "00-$TRACE-b7ad6b7169203331-00")?)
+        assert sent_on.ends_with("-00")
+        assert spans_of(otel).is_empty()
+        // Not sampled, still counted.
+        assert waiting(otel).contains("\"count\":\"1\"")
+    }
+}
+
+test "skipped paths and a program without an endpoint record nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let otel = Exporter.new(Config { endpoint: "http://c" })
+        defer otel.release()
+        let _ = answered(otel, asked("/health", "")?)
+        assert spans_of(otel).is_empty()
+        let off = Exporter.new(Config {})
+        defer off.release()
+        let sent_on = answered(off, asked("/a", PARENT)?)
+        assert sent_on == "00-$TRACE-b7ad6b7169203331-01"
+        assert spans_of(off).is_empty()
+        assert logs_of(off) == 0
+    }
+}
+
+test "the oldest go first when too many wait, and are counted" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let otel = Exporter.new(Config { endpoint: "http://c", max_queue: 10 })
+        defer otel.release()
+        std.sync.Shared.with<Hub, ()>(otel.hub, |h: Hub| {
+            for i in 0u64..100 { h.add_log(LogRecord { at_ns: i, name: "n" }) }
+        })
+        let stats = otel.stats()
+        assert stats.waiting_logs == 10
+        assert stats.dropped_logs == 90
+        let oldest: u64 = std.sync.Shared.with<Hub, u64>(otel.hub, |h: Hub| -> u64 { h.outbox.with { mut o => o.logs[0].at_ns } })
+        assert oldest == 90
+    }
+}
+
+test "routes past the limit share one series" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let otel = Exporter.new(Config { endpoint: "http://c", max_series: 2 })
+        defer otel.release()
+        std.sync.Shared.with<Hub, ()>(otel.hub, |h: Hub| {
+            for i in 0u64..20 { h.observe("GET", "/r$i", 200, "http", 1) }
+        })
+        let n: u64 = std.sync.Shared.with<Hub, u64>(otel.hub, |h: Hub| -> u64 { h.outbox.with { mut o => o.series.len() } })
+        assert n == 3
+        assert waiting(otel).contains("otel.metric.overflow")
+    }
+}
+
+// ---- sending ----
+
+test "what to do after a status" {
+    let c = Config { retry_ms: 100, max_retry_ms: 500 }
+    assert after(c, 200, .None, 0) == .Delivered
+    assert after(c, 400, .None, 0) == .Refused
+    assert after(c, 401, .None, 0) == .Refused
+    assert after(c, 500, .None, 0) == .Refused
+    for status in [429u16, 502, 503, 504] {
+        assert after(c, status, .None, 0) == .Again { wait_ms: 100 }
+        assert after(c, status, .Some(7), 0) == .Again { wait_ms: 7000 }
+    }
+    assert after(c, 503, .None, 2) == .Again { wait_ms: 400 }
+    assert after(c, 503, .None, 9) == .Again { wait_ms: 500 }
+}
+
+test "a partial success is read" {
+    assert rejected_of("{}") == 0
+    assert rejected_of("not json") == 0
+    assert rejected_of("{\"partialSuccess\":{\"rejectedSpans\":\"3\"}}") == 3
+    assert rejected_of("{\"partialSuccess\":{\"rejectedLogRecords\":2}}") == 2
+}
+
+/// Sends one log record against a collector that answers `status`, up to `rounds` times.
+fn delivery(status: u16, retry_after: str, rounds: u64, give_up_ms: u64) -> Stats
+    needs { std.sys.Clock, std.sys.Random } {
+    let otel = Exporter.new(Config { endpoint: "http://collector.test", retry_ms: 5, give_up_ms })
+    defer otel.release()
+    std.sync.Shared.with<Hub, ()>(otel.hub, |h: Hub| { h.add_log(LogRecord { at_ns: 1, name: "n" }) })
+    let headers = http.ClientHeaders.new()
+    if !retry_after.is_empty() {
+        let put: Option<()> = try headers.set("retry-after", retry_after)
+        let _ = put.is_some()
+    }
+    let routes: Vec<http.StubRoute> = [http.StubRoute { matcher: .Any, reply: .Ok { status, headers } }]
+    provide { http.Client.Stub(http.ClientStubConfig { routes }) } {
+        let lane = Lane { path: "/v1/logs" }
+        for _ in 0..rounds {
+            // A deadline far off: everything waiting is due.
+            std.sync.Shared.with<Hub, ()>(otel.hub, |h: Hub| { let _ = h.serve_lane(mut lane, 0) })
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+    otel.stats()
+}
+
+test "delivered, refused, retried, and given up on" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let ok = delivery(200, "", 2, 60_000)
+        assert ok.sent_logs == 1 && ok.dropped_logs == 0 && ok.last_error == ""
+        let refused = delivery(400, "", 3, 60_000)
+        assert refused.sent_logs == 0 && refused.dropped_logs == 1 && refused.last_error == "status 400"
+        let later = delivery(503, "", 3, 60_000)
+        assert later.sent_logs == 0 && later.dropped_logs == 0 && later.last_error == "status 503"
+        let given_up = delivery(503, "", 12, 30)
+        assert given_up.dropped_logs == 1
+        // Asked to wait longer than a batch is kept.
+        let too_long = delivery(429, "120", 2, 60_000)
+        assert too_long.dropped_logs == 1 && too_long.last_error == "status 429"
+    }
+}
+
+// ---- calls and jobs ----
+
+struct Sent { headers: std.sync.Mutex<Vec<str>> }
+
+/// Keeps the `traceparent` of every call, "" for none.
+layer Spy(move seen: std.sync.Shared<Sent>): http.Client needs { http.Client } {
+    defer let_go_seen(move seen)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        see(seen, req)
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        for req in reqs { see(seen, req) }
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+fn see(seen: std.sync.Shared<Sent>, req: http.ClientRequest) {
+    let header = match req.headers.get("traceparent") {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+    std.sync.Shared.with<Sent, ()>(seen, |s: Sent| { push_header(s, header) })
+}
+
+fn push_header(s: Sent, header: str) {
+    s.headers.with { mut all => all.push(header.clone()) }
+}
+
+fn let_go_seen(move seen: std.sync.Shared<Sent>) {
+    std.sync.Shared.release_with<Sent>(move seen, |move s: Sent| {
+        let Sent { headers } = move s
+        let _ = headers.into_inner()
+    })
+}
+
+fn headers_of(seen: std.sync.Shared<Sent>) -> Vec<str> {
+    std.sync.Shared.with<Sent, Vec<str>>(seen, |s: Sent| -> Vec<str> { all_of(s) })
+}
+
+fn all_of(s: Sent) -> Vec<str> {
+    s.headers.with { mut all => all.clone() }
+}
+
+layer Caller: artery.server.Site needs { http.Client } {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let url = "https://api.test/planted-path?key=planted-query"
+        let one: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(http.ClientRequest.get(url))
+        let two = http.Client.execute_all([http.ClientRequest.get(url), http.ClientRequest.get(url)], 2)
+        artery.http.HttpResponse.new().status(200).text("${one.is_ok()} ${two.len()} ${request.pathname()}")
+    }
+}
+
+fn calling(otel: Exporter, seen: std.sync.Shared<Sent>, request: artery.http.HttpRequest) needs { std.sys.Clock } {
+    let routes: Vec<http.StubRoute> = [http.StubRoute { matcher: .Any, reply: .Ok { status: 404 } }]
+    provide { artery.diagnostics.Events.Silent, Collect(otel.share()) } {
+        provide { http.Client.Stub(http.ClientStubConfig { routes }), Spy(seen.share()), Calls(Current.here()) } {
+            provide { Caller } {
+                provide { Requests } {
+                    let _ = artery.server.Site.answer(request)
+                }
+            }
+        }
+    }
+}
+
+test "a call carries the trace and is a client span without path or query" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let otel = Exporter.new(Config { endpoint: "http://c" })
+        defer otel.release()
+        let seen = std.sync.Shared.new(Sent { headers: std.sync.Mutex.new([]) })
+        defer let_go_seen(move seen)
+        calling(otel, seen, asked("/a", PARENT)?)
+        let all = waiting(otel)
+        let spans = spans_of(otel)
+        assert spans.len() == 3
+        let single = spans[0].clone()
+        let batch = spans[1].clone()
+        let server = spans[2].clone()
+        assert single.name == "GET" && single.kind == CLIENT && single.parent_id == server.span_id
+        assert single.failed
+        assert attr_text(single.attrs.view_of(), "server.address") == "api.test"
+        assert attr_text(single.attrs.view_of(), "server.port") == "443"
+        assert attr_text(single.attrs.view_of(), "http.response.status_code") == "404"
+        assert batch.name == "HTTP batch" && batch.parent_id == server.span_id
+        assert attr_text(batch.attrs.view_of(), "artery.batch.calls") == "2"
+        let headers = headers_of(seen)
+        assert headers.len() == 3
+        assert headers[0] == "00-$TRACE-${single.span_id}-01"
+        assert headers[1] == "00-$TRACE-${batch.span_id}-01" && headers[2] == headers[1]
+        assert !all.contains("planted")
+    }
+}
+
+fn worked(otel: Exporter) needs { std.sys.Clock } {
+    provide { artery.diagnostics.Events.Silent, Collect(otel.share()) } {
+        let claim = artery.queue.Claim { id: 1, queue: "default", name: "send_email", payload: "planted-payload", attempt: 2, tries: 3 }
+        job(mut claim, { mut c => fail_it(mut c) })
+    }
+}
+
+fn fail_it(mut c: artery.queue.Claim) needs { artery.diagnostics.Events } {
+    let q = artery.diagnostics.point_event("orm", "query", .None, [artery.diagnostics.text("sql", "DELETE FROM a")])
+    artery.diagnostics.Events.publish(q)
+    c.outcome = .Error { message: "planted-error for someone" }
+}
+
+test "a job is a span of its own with its queries, and no message or payload" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let otel = Exporter.new(Config { endpoint: "http://c" })
+        defer otel.release()
+        worked(otel)
+        let all = waiting(otel)
+        let spans = spans_of(otel)
+        assert spans.len() == 2
+        assert spans[1].name == "job send_email" && spans[1].kind == CONSUMER && spans[1].failed
+        assert spans[1].parent_id == ""
+        assert spans[0].parent_id == spans[1].span_id && spans[0].name == "DELETE a"
+        assert attr_text(spans[1].attrs.view_of(), "error.type") == "job_failed"
+        assert !all.contains("planted")
+    }
+}

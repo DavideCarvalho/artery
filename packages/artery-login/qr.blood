@@ -1,0 +1,403 @@
+namespace artery.login
+
+// A QR code (ISO/IEC 18004) for an `otpauth:` link: byte mode, error correction level M, the
+// smallest of versions 1 to 40 that holds the text. It is drawn here, so that the secret in the
+// link is sent to nobody else to be drawn.
+
+/// For level M, by version from 1: error correction bytes of one block, and the number of blocks.
+const QR_ECC: [u64; 40] = [
+    10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26,
+    26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+]
+const QR_BLOCKS: [u64; 40] = [
+    1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16,
+    17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49,
+]
+
+/// The clear border a reader needs around the code, in modules.
+const QR_QUIET: u64 = 4
+
+/// Modules left for data and error correction once the fixed patterns are drawn, in bytes.
+fn qr_bytes(version: u64) -> u64 {
+    let bits = (16 * version + 128) * version + 64
+    if version >= 2 {
+        let aligns = version / 7 + 2
+        bits -= (25 * aligns - 10) * aligns - 55
+        if version >= 7 { bits -= 36 }
+    }
+    bits / 8
+}
+
+fn qr_data_bytes(version: u64) -> u64 { qr_bytes(version) - QR_ECC[version - 1] * QR_BLOCKS[version - 1] }
+
+/// Byte mode counts the bytes in 8 bits up to version 9, then in 16.
+fn qr_count_bits(version: u64) -> u64 { if version <= 9 { 8 } else { 16 } }
+
+fn qr_version(length: u64) -> Option<u64> {
+    for version in 1..=40 {
+        if 4 + qr_count_bits(version) + 8 * length <= 8 * qr_data_bytes(version) { return .Some(version) }
+    }
+    .None
+}
+
+fn push_bits(mut bits: Vec<u8>, value: u64, count: u64) {
+    for i in 0..count { bits.push(((value >> (count - 1 - i).to_u32()) & 1).to_u8()) }
+}
+
+/// The data bytes: the mode, the length, the text, the end mark and the padding.
+fn qr_data(text: str, version: u64) -> Vec<u8> {
+    let room = 8 * qr_data_bytes(version)
+    let bits: Vec<u8> = []
+    push_bits(mut bits, 4, 4)
+    push_bits(mut bits, text.len(), qr_count_bits(version))
+    for i in 0..text.len() { push_bits(mut bits, text.byte(i).to_u64(), 8) }
+    for _ in 0..4 { if bits.len() < room { bits.push(0) } }
+    while bits.len() % 8 != 0 { bits.push(0) }
+    let out: Vec<u8> = []
+    for i in 0..bits.len() / 8 {
+        let byte: u64 = 0
+        for j in 0..8 { byte = (byte << 1) | bits[i * 8 + j].to_u64() }
+        out.push(byte.to_u8())
+    }
+    let pad: u64 = 236
+    while out.len() < room / 8 {
+        out.push(pad.to_u8())
+        pad = if pad == 236 { 17 } else { 236 }
+    }
+    out
+}
+
+/// Exclusive or, bit by bit, of two bytes held in `u64`.
+fn gf_times(x: u8, y: u8) -> u8 {
+    let product: u64 = 0
+    for i in 0..8 {
+        // x^8 + x^4 + x^3 + x^2 + 1.
+        product = (product << 1) ^ ((product >> 7) * 0x11D)
+        product = product ^ (((y.to_u64() >> (7 - i).to_u32()) & 1) * x.to_u64())
+    }
+    (product & 255).to_u8()
+}
+
+/// The generator polynomial of `degree`, without its leading 1.
+fn rs_divisor(degree: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..degree - 1 { out.push(0) }
+    out.push(1)
+    let root: u8 = 1
+    for _ in 0..degree {
+        for i in 0..degree {
+            let next = gf_times(out[i], root)
+            out[i] = if i + 1 < degree { next ^ out[i + 1] } else { next }
+        }
+        root = gf_times(root, 2)
+    }
+    out
+}
+
+fn rs_remainder(data: Vec<u8>, from: u64, count: u64, divisor: Vec<u8>) -> Vec<u8> {
+    let degree = divisor.len()
+    let out: Vec<u8> = []
+    for _ in 0..degree { out.push(0) }
+    for i in from..from + count {
+        let factor = data[i] ^ out[0]
+        for j in 0..degree {
+            let shifted: u8 = if j + 1 < degree { out[j + 1] } else { 0 }
+            out[j] = shifted ^ gf_times(divisor[j], factor)
+        }
+    }
+    out
+}
+
+/// The data cut in blocks, each with its error correction, and all of them interleaved.
+fn qr_codewords(data: Vec<u8>, version: u64) -> Vec<u8> {
+    let blocks = QR_BLOCKS[version - 1]
+    let ecc = QR_ECC[version - 1]
+    let all = qr_bytes(version)
+    // The first blocks are one byte shorter than the others.
+    let short_blocks = blocks - all % blocks
+    let short_data = all / blocks - ecc
+    let divisor = rs_divisor(ecc)
+    let starts: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let checks: Vec<u8> = []
+    let at: u64 = 0
+    for b in 0..blocks {
+        let size = short_data + if b < short_blocks { 0 } else { 1 }
+        starts.push(at)
+        sizes.push(size)
+        let remainder = rs_remainder(data, at, size, divisor)
+        for i in 0..ecc { checks.push(remainder[i]) }
+        at += size
+    }
+    let out: Vec<u8> = []
+    for i in 0..short_data + 1 {
+        for b in 0..blocks {
+            if i < sizes[b] { out.push(data[starts[b] + i]) }
+        }
+    }
+    for i in 0..ecc {
+        for b in 0..blocks { out.push(checks[b * ecc + i]) }
+    }
+    out
+}
+
+/// The square being drawn: 1 is dark. `fixed` marks what the data and the mask leave alone.
+struct Grid {
+    size: u64
+    dark: Vec<u8>
+    fixed: Vec<u8>
+}
+
+fn Grid.put(mut g: Grid, x: u64, y: u64, dark: bool) {
+    let at = y * g.size + x
+    g.dark[at] = if dark { 1 } else { 0 }
+    g.fixed[at] = 1
+}
+
+fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// A finder with the light line round it, centred at `(cx, cy)`, cut at the edges.
+fn Grid.finder(mut g: Grid, cx: u64, cy: u64) {
+    for dy in 0..9 {
+        for dx in 0..9 {
+            if cx + dx < 4 || cy + dy < 4 { continue }
+            let x = cx + dx - 4
+            let y = cy + dy - 4
+            if x >= g.size || y >= g.size { continue }
+            let ring = std.num.max<u64>(distance(dx, 4), distance(dy, 4))
+            g.put(x, y, ring != 2 && ring != 4)
+        }
+    }
+}
+
+fn Grid.alignment(mut g: Grid, cx: u64, cy: u64) {
+    for dy in 0..5 {
+        for dx in 0..5 {
+            let ring = std.num.max<u64>(distance(dx, 2), distance(dy, 2))
+            g.put(cx + dx - 2, cy + dy - 2, ring != 1)
+        }
+    }
+}
+
+/// The centres of the alignment patterns, the same across as down.
+fn alignment_places(version: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if version == 1 { return out }
+    let count = version / 7 + 2
+    let step: u64 = if version == 32 { 26 } else { (version * 4 + count * 2 + 1) / (count * 2 - 2) * 2 }
+    out.push(6)
+    let last = version * 4 + 10
+    for i in 0..count - 1 { out.push(last - (count - 2 - i) * step) }
+    out
+}
+
+/// The level and the mask, twice, protected by a BCH code. Level M is `00`.
+fn Grid.format(mut g: Grid, mask: u64) {
+    let rest = mask
+    for _ in 0..10 { rest = (rest << 1) ^ ((rest >> 9) * 0x537) }
+    let bits = ((mask << 10) | rest) ^ 0x5412
+    let size = g.size
+    for i in 0..15 {
+        let dark = (bits >> i.to_u32()) & 1 == 1
+        if i < 6 { g.put(8, i, dark) }
+        else if i == 6 { g.put(8, 7, dark) }
+        else if i == 7 { g.put(8, 8, dark) }
+        else if i == 8 { g.put(7, 8, dark) }
+        else { g.put(14 - i, 8, dark) }
+        if i < 8 { g.put(size - 1 - i, 8, dark) } else { g.put(8, size - 15 + i, dark) }
+    }
+    g.put(8, size - 8, true)
+}
+
+/// From version 7 the version is written too, twice.
+fn Grid.version_bits(mut g: Grid, version: u64) {
+    if version < 7 { return }
+    let rest = version
+    for _ in 0..12 { rest = (rest << 1) ^ ((rest >> 11) * 0x1F25) }
+    let bits = (version << 12) | rest
+    for i in 0..18 {
+        let dark = (bits >> i.to_u32()) & 1 == 1
+        let a = g.size - 11 + i % 3
+        let b = i / 3
+        g.put(a, b, dark)
+        g.put(b, a, dark)
+    }
+}
+
+fn qr_grid(version: u64) -> Grid {
+    let size = version * 4 + 17
+    let dark: Vec<u8> = []
+    let fixed: Vec<u8> = []
+    for _ in 0..size * size {
+        dark.push(0)
+        fixed.push(0)
+    }
+    let g = Grid { size, dark, fixed }
+    for i in 0..size {
+        g.put(6, i, i % 2 == 0)
+        g.put(i, 6, i % 2 == 0)
+    }
+    g.finder(3, 3)
+    g.finder(size - 4, 3)
+    g.finder(3, size - 4)
+    let places = alignment_places(version)
+    let n = places.len()
+    for i in 0..n {
+        for j in 0..n {
+            // The three corners with finders have none.
+            if (i == 0 && j == 0) || (i == 0 && j == n - 1) || (i == n - 1 && j == 0) { continue }
+            g.alignment(places[i], places[j])
+        }
+    }
+    g.format(0)
+    g.version_bits(version)
+    g
+}
+
+/// The bytes, most significant bit first, up and down in columns of two from the right.
+fn Grid.place(mut g: Grid, words: Vec<u8>) {
+    let size = g.size
+    let total = words.len() * 8
+    let at: u64 = 0
+    let right = size - 1
+    while right >= 1 {
+        // The column of the timing pattern is stepped over.
+        if right == 6 { right = 5 }
+        let upward = ((right + 1) / 2) % 2 == 0
+        for step in 0..size {
+            let y = if upward { size - 1 - step } else { step }
+            for j in 0..2 {
+                let x = right - j
+                let cell = y * size + x
+                if g.fixed[cell] == 0 && at < total {
+                    g.dark[cell] = ((words[at / 8].to_u64() >> (7 - at % 8).to_u32()) & 1).to_u8()
+                    at += 1
+                }
+            }
+        }
+        if right < 2 { break }
+        right -= 2
+    }
+}
+
+fn masked(mask: u64, x: u64, y: u64) -> bool {
+    if mask == 0 { (x + y) % 2 == 0 }
+    else if mask == 1 { y % 2 == 0 }
+    else if mask == 2 { x % 3 == 0 }
+    else if mask == 3 { (x + y) % 3 == 0 }
+    else if mask == 4 { (x / 3 + y / 2) % 2 == 0 }
+    else if mask == 5 { x * y % 2 + x * y % 3 == 0 }
+    else if mask == 6 { (x * y % 2 + x * y % 3) % 2 == 0 }
+    else { ((x + y) % 2 + x * y % 3) % 2 == 0 }
+}
+
+/// Turn over the data modules the mask covers. Done twice, it is undone.
+fn Grid.apply(mut g: Grid, mask: u64) {
+    for y in 0..g.size {
+        for x in 0..g.size {
+            let cell = y * g.size + x
+            if g.fixed[cell] == 0 && masked(mask, x, y) { g.dark[cell] = 1 - g.dark[cell] }
+        }
+    }
+}
+
+/// The module `i` of the line `line`, a row or, when `down`, a column.
+fn Grid.along(g: Grid, down: bool, line: u64, i: u64) -> u8 {
+    if down { g.dark[i * g.size + line] } else { g.dark[line * g.size + i] }
+}
+
+/// How hard the picture is to read, by the four rules of the standard. A lower one is better.
+fn Grid.penalty(g: Grid) -> u64 {
+    let size = g.size
+    let total: u64 = 0
+    for down in [false, true] {
+        for line in 0..size {
+            let run: u64 = 0
+            let colour: u8 = 2
+            // The last 11 modules, as bits: to find a finder's shape where there is none.
+            let window: u64 = 0
+            for i in 0..size {
+                let here = g.along(down, line, i)
+                if here == colour {
+                    run += 1
+                    if run == 5 { total += 3 } else if run > 5 { total += 1 }
+                } else {
+                    colour = here
+                    run = 1
+                }
+                window = ((window << 1) | here.to_u64()) & 0x7FF
+                if i >= 10 && (window == 0x5D0 || window == 0x05D) { total += 40 }
+            }
+        }
+    }
+    let count: u64 = 0
+    for y in 0..size {
+        for x in 0..size {
+            let here = g.dark[y * size + x]
+            count += here.to_u64()
+            if x + 1 < size && y + 1 < size && here == g.dark[y * size + x + 1]
+                && here == g.dark[(y + 1) * size + x] && here == g.dark[(y + 1) * size + x + 1]
+            {
+                total += 3
+            }
+        }
+    }
+    let share = count * 20
+    let half = size * size * 10
+    total + distance(share, half) / (size * size) * 10
+}
+
+/// The finished square for `text`, with the mask given or the best one. Nothing when the text
+/// is too long for one code (2331 bytes).
+fn qr_draw(text: str, mask: Option<u64>) -> Option<Grid> {
+    let .Some(version) = qr_version(text.len()) else { return .None }
+    let g = qr_grid(version)
+    g.place(qr_codewords(qr_data(text, version), version))
+    let chosen: u64 = 0
+    match mask {
+        .Some(given) => chosen = given
+        .None => {
+            let best: u64 = 0
+            for one in 0..8 {
+                g.apply(one)
+                g.format(one)
+                let score = g.penalty()
+                if one == 0 || score < best {
+                    best = score
+                    chosen = one
+                }
+                g.apply(one)
+            }
+        }
+    }
+    g.apply(chosen)
+    g.format(chosen)
+    .Some(g)
+}
+
+/// An SVG picture of a QR code that reads as `text`, dark on a light ground with the clear
+/// border a reader needs, whatever the colours of the page. `None` for a text of more than
+/// 2331 bytes. Show it as an image: `"data:image/svg+xml," + encodeURIComponent(svg)`.
+pub fn qr_svg(text: str) -> Option<str> {
+    let .Some(g) = qr_draw(text, .None) else { return .None }
+    let size = g.size
+    let side = size + 2 * QR_QUIET
+    let parts: Vec<str> = []
+    parts.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $side $side\" width=\"${side * 4}\" height=\"${side * 4}\" shape-rendering=\"crispEdges\">")
+    parts.push("<rect width=\"$side\" height=\"$side\" fill=\"#fff\"/><path fill=\"#000\" d=\"")
+    for y in 0..size {
+        let x: u64 = 0
+        while x < size {
+            if g.dark[y * size + x] == 0 {
+                x += 1
+                continue
+            }
+            let run: u64 = 1
+            while x + run < size && g.dark[y * size + x + run] == 1 { run += 1 }
+            parts.push("M${x + QR_QUIET} ${y + QR_QUIET}h${run}v1h-${run}z")
+            x += run
+        }
+    }
+    parts.push("\"/></svg>")
+    .Some(std.text.join(parts, ""))
+}

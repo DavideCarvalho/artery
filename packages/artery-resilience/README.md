@@ -6,7 +6,7 @@ resilience policies: timeout, retry with backoff/jitter/predicates, circuit brea
 outer-to-inner wrap composition, typed errors, events, metrics and a named-policy
 registry with no framework binding.
 
-- Package: `artery.resilience` (`package.blood`, version `0.19.0`)
+- Package: `artery.resilience` (`package.blood`, version `0.20.0`)
 - Namespace: `artery.resilience`
 - Implementation: `resilience.blood`
 - Tests: `resilience_tests.blood`

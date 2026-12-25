@@ -49,7 +49,7 @@ const NEEDS = [
   ['Controllers', ['controller', 'validate', 'http', 'server', 'web']],
   ['An API with docs', ['openapi', 'graphql', 'api', 'filter']],
   ['Pages', ['inertia', 'web', 'session', 'i18n']],
-  ['Login', ['login', 'login-oauth', 'login-sql', 'teams', 'authkit', 'hash']],
+  ['Login', ['login', 'login-passkeys', 'login-oauth', 'login-sql', 'teams', 'authkit', 'hash']],
   ['E-mail and notifications', ['mail', 'mail-smtp', 'mail-preview', 'notify-sql']],
   ['Permissions', ['authz', 'authz-sql']],
   ['Payments', ['payments', 'payments-sql', 'payments-stripe']],
@@ -59,7 +59,7 @@ const NEEDS = [
   ['Files and content', ['media', 'media-folder', 'media-s3', 'media-sql', 'media-images', 'cms']],
   ['Safe releases', ['flags', 'flags-sql', 'config']],
   ['AI', ['ai', 'ai-anthropic', 'ai-openai', 'agent', 'mcp', 'chat', 'chat-sql']],
-  ['Answers at 3 a.m.', ['telescope-ui', 'telescope', 'events']],
+  ['Answers at 3 a.m.', ['telescope-ui', 'telescope', 'telescope-otlp', 'events']],
 ]
 
 export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {

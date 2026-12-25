@@ -1,0 +1,325 @@
+namespace artery.telescope.otlp
+
+/// What one thread is doing now: the request or the job in hand. `Collect` provides it.
+pub service Current {
+    /// A request begins. `.None` when it is not traced; else the `traceparent` it is to carry.
+    fn request_began(path: str, traceparent: Option<str>, turn: bool) -> Option<str>
+    fn request_ended(method: str, status: u16, scheme: str)
+    fn job_began()
+    /// `error` is `""` when it worked.
+    fn job_ended(job: str, queue: str, attempt: u32, error: str)
+    /// This thread, for `Calls`.
+    fn here() -> Here
+}
+
+/// A call in flight.
+pub struct Call {
+    pub trace_id: str
+    pub span_id: str
+    pub parent_id: str
+    pub sampled: bool
+    pub start_ns: u64
+    pub start_mono: u64
+}
+
+/// The header that continues this trace in the service called.
+pub fn Call.traceparent(c: Call) -> str {
+    artery.context.format_traceparent(c.trace_id, c.span_id, if c.sampled { "01" } else { "00" })
+}
+
+struct Desk {
+    active: Option<Active> = .None
+}
+
+struct Slot {
+    desk: std.sync.Mutex<Desk>
+}
+
+/// One thread of the program: what it is doing, and where to send it.
+pub struct Here {
+    hub: std.sync.Shared<Hub>
+    slot: std.sync.Shared<Slot>
+}
+
+fn Here.new(otel: Exporter) -> Here {
+    Here { hub: otel.hub.share(), slot: std.sync.Shared.new(Slot { desk: std.sync.Mutex.new(Desk {}) }) }
+}
+
+fn Here.share(h: Here) -> Here { Here { hub: h.hub.share(), slot: h.slot.share() } }
+
+fn Here.release(move h: Here) {
+    let Here { hub, slot } = move h
+    std.sync.Shared.release_with<Slot>(move slot, |move s: Slot| {
+        let Slot { desk } = move s
+        let _ = desk.into_inner()
+    })
+    let otel = Exporter { hub: move hub }
+    otel.release()
+}
+
+fn Here.hub<R: ?Discard>(h: Here, f: |Hub| -> R) -> R {
+    std.sync.Shared.with<Hub, R>(h.hub, f)
+}
+
+fn Here.desk<R: ?Discard>(h: Here, f: |mut Desk| -> R) -> R {
+    std.sync.Shared.with<Slot, R>(h.slot, |s: Slot| -> R { std.sync.Mutex.with<Desk, R>(s.desk, f) })
+}
+
+fn mono_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+fn Hub.start(e: Hub, path_parent: Option<str>, start_ns: u64, start_mono: u64) -> Active {
+    let upstream: Option<artery.context.ParsedTraceparent> = match path_parent {
+        .Some(raw) => artery.context.parse_traceparent(raw)
+        .None => .None
+    }
+    match upstream {
+        .Some(found) => Active {
+            trace_id: found.trace_id.clone(), span_id: e.span_id(), parent_id: found.parent_id.clone() ?? ""
+            sampled: found.sampled(), start_ns, start_mono
+        }
+        .None => {
+            let trace_id = e.trace_id()
+            let sampled = sampled_by_ratio(trace_id, e.config.sample)
+            Active { trace_id, span_id: e.span_id(), sampled, start_ns, start_mono }
+        }
+    }
+}
+
+fn Hub.event(e: Hub, here: Here, ev: artery.diagnostics.DiagnosticEvent) needs { std.sys.Clock } {
+    let noted = read_event(e.config, e.mask, ev)
+    if noted is .Skip { return }
+    let mono = mono_ns()
+    let outside = noted
+    let span_id = e.span_id()
+    let held: Option<Noted> = .Some(outside)
+    let inside = here.desk(|mut d: Desk| -> bool {
+        let taken = std.mem.replace(mut d.active, .None)
+        match move taken {
+            .Some(active) => {
+                let mine = active
+                if std.mem.replace(mut held, .None) is .Some(one) {
+                    if mine.sampled {
+                        let now = mine.at(mono)
+                        mine.note(move one, now, span_id.clone())
+                    }
+                }
+                d.active = .Some(mine)
+                true
+            }
+            .None => false
+        }
+    })
+    if inside || !e.config.logs { return }
+    let .Some(left) = move held else { return }
+    let trace_id: str = ev.trace_id.clone() ?? ""
+    let now = wall_ns()
+    match move left {
+        .Plain { name, attrs, warning } => e.add_log(LogRecord { at_ns: now, name, warning, trace_id: wire_trace(trace_id), attrs })
+        .Child { name, kind: _, took_ns, attrs, failed } => {
+            // Work outside any request or job has no parent to be a span under.
+            attrs.push(int_attr("artery.duration_us", took_ns / 1000))
+            e.add_log(LogRecord { at_ns: now, name: "artery.${ev.lib}.${ev.event}", warning: failed, trace_id: wire_trace(trace_id), attrs })
+        }
+        _ => {}
+    }
+}
+
+/// A trace id OTLP can hold, or none.
+fn wire_trace(id: str) -> str {
+    if id.len() != 32 { return "" }
+    for i in 0..32 {
+        let c: u8 = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return "" }
+    }
+    id.clone()
+}
+
+/// Reads the events of one thread and passes them on. Provide it around the thread's other
+/// layers, so that what they publish reaches it:
+///
+/// ```blood
+/// provide { artery.telescope.otlp.Collect(otel) } { .. }
+/// ```
+pub layer Collect(move otel: Exporter): artery.diagnostics.Events, Current needs { artery.diagnostics.Events, std.sys.Clock } {
+    let mine: Here = Here.new(otel)
+    defer Here.release(move mine)
+    defer Exporter.release(move otel)
+
+    fn listening(lib: str) -> bool {
+        (otel.enabled() && lib != "telescope" && lib != "context") || artery.diagnostics.Events.listening(lib)
+    }
+    fn publish(ev: artery.diagnostics.DiagnosticEvent) -> () {
+        mine.hub(|h: Hub| {
+            if h.config.enabled() { h.event(mine, ev) }
+        })
+        if artery.diagnostics.Events.listening(ev.lib) { artery.diagnostics.Events.publish(ev) }
+    }
+    fn request_began(path: str, traceparent: Option<str>, turn: bool) -> Option<str> { mine.request_began(path, traceparent, turn) }
+    fn request_ended(method: str, status: u16, scheme: str) { mine.request_ended(method, status, scheme) }
+    fn job_began() { mine.job_began() }
+    fn job_ended(job: str, queue: str, attempt: u32, error: str) { mine.job_ended(job, queue, attempt, error) }
+    fn here() -> Here { mine.share() }
+}
+
+fn Here.request_began(here: Here, path: str, traceparent: Option<str>, turn: bool) -> Option<str> needs { std.sys.Clock } {
+    let wall = wall_ns()
+    let mono = mono_ns()
+    let made: Option<Active> = here.hub(|h: Hub| -> Option<Active> {
+        if !h.config.enabled() || turn { return .None }
+        for prefix in h.config.skip {
+            if path.starts_with(prefix) { return .None }
+        }
+        .Some(h.start(traceparent, wall, mono))
+    })
+    let .Some(active) = move made else { return .None }
+    let header = artery.context.format_traceparent(active.trace_id, active.span_id, if active.sampled { "01" } else { "00" })
+    let held: Option<Active> = .Some(active)
+    here.desk(|mut d: Desk| { d.active = std.mem.replace(mut held, .None) })
+    .Some(header)
+}
+
+fn Here.request_ended(here: Here, method: str, status: u16, scheme: str) needs { std.sys.Clock } {
+    let taken = here.desk(|mut d: Desk| -> Option<Active> { std.mem.replace(mut d.active, .None) })
+    let .Some(active) = move taken else { return }
+    let took = mono_ns() - active.start_mono
+    let end = active.start_ns + took
+    let verb = known_method(method)
+    let held: Option<Active> = .Some(active)
+    here.hub(|h: Hub| {
+        if std.mem.replace(mut held, .None) is .Some(one) {
+            h.observe(verb, one.route, status.to_u64(), scheme, took / 1000)
+            if one.sampled { h.add_spans(one.request_spans(verb, status.to_u64(), scheme, end)) }
+        }
+    })
+}
+
+fn Here.job_began(here: Here) needs { std.sys.Clock } {
+    let wall = wall_ns()
+    let mono = mono_ns()
+    let made: Option<Active> = here.hub(|h: Hub| -> Option<Active> {
+        if !h.config.enabled() { return .None }
+        .Some(h.start(.None, wall, mono))
+    })
+    here.desk(|mut d: Desk| { d.active = std.mem.replace(mut made, .None) })
+}
+
+fn Here.job_ended(here: Here, job: str, queue: str, attempt: u32, error: str) needs { std.sys.Clock } {
+    let taken = here.desk(|mut d: Desk| -> Option<Active> { std.mem.replace(mut d.active, .None) })
+    let .Some(active) = move taken else { return }
+    if !active.sampled { return }
+    let end = active.at(mono_ns())
+    let held: Vec<Span> = active.job_spans(job, queue, attempt.to_u64(), error, end)
+    here.hub(|h: Hub| { h.add_spans(std.mem.take(mut held)) })
+}
+
+/// A call from this thread begins. `.None` outside a request or job.
+pub fn Here.call_began(here: Here) -> Option<Call> needs { std.sys.Clock } {
+    let found: Option<(str, str, bool)> = here.desk(|mut d: Desk| -> Option<(str, str, bool)> {
+        match d.active {
+            .Some(a) => .Some((a.trace_id.clone(), a.span_id.clone(), a.sampled))
+            .None => .None
+        }
+    })
+    let .Some((trace_id, parent_id, sampled)) = found else { return .None }
+    let span_id: str = here.hub(|h: Hub| -> str { h.span_id() })
+    .Some(Call { trace_id, parent_id, sampled, span_id, start_ns: wall_ns(), start_mono: mono_ns() })
+}
+
+/// The call ended: `status` is 0 when no answer came, and then `error` says what happened.
+pub fn Here.call_ended(here: Here, call: Call, method: str, url: str, status: u16, error: str) needs { std.sys.Clock } {
+    if !call.sampled { return }
+    here.put(call_span(call, method, url, status, error, mono_ns()))
+}
+
+/// `calls` calls made at once ended, `failed` of them badly.
+fn Here.batch_ended(here: Here, call: Call, calls: u64, failed: u64) needs { std.sys.Clock } {
+    if !call.sampled { return }
+    let end = mono_ns()
+    let took = if end > call.start_mono { end - call.start_mono } else { 0 }
+    let attrs: Vec<Attr> = [int_attr("artery.batch.calls", calls), int_attr("artery.batch.failed", failed)]
+    here.put(Span { trace_id: call.trace_id.clone(), span_id: call.span_id.clone(), parent_id: call.parent_id.clone(), name: "HTTP batch", kind: INTERNAL, start_ns: call.start_ns, end_ns: call.start_ns + took, attrs, failed: failed > 0 })
+}
+
+/// A finished child of the request or job in hand.
+fn Here.put(here: Here, move span: Span) {
+    let held: Vec<Span> = [span]
+    here.desk(|mut d: Desk| {
+        let taken = std.mem.replace(mut d.active, .None)
+        match move taken {
+            .Some(active) => {
+                let mine = active
+                if held.len() > 0 && mine.span_id == held[0].parent_id {
+                    let spans = std.mem.take(mut held)
+                    for one in move spans {
+                        if mine.children.len() < MAX_PER_SPAN { mine.children.push(move one) } else { mine.dropped += 1 }
+                    }
+                }
+                d.active = .Some(mine)
+            }
+            .None => {}
+        }
+    })
+    // Its request ended first: it still goes.
+    if !held.is_empty() {
+        here.hub(|h: Hub| { h.add_spans(std.mem.take(mut held)) })
+    }
+}
+
+/// The client span of a call. No path and no query: both can hold a secret.
+pub fn call_span(call: Call, method: str, url: str, status: u16, error: str, end_mono: u64) -> Span {
+    let verb = known_method(method)
+    let attrs: Vec<Attr> = [text_attr("http.request.method", verb)]
+    let parsed: Option<http.Url> = try http.parse_url(url)
+    if parsed is .Some(u) {
+        attrs.push(text_attr("server.address", u.host))
+        attrs.push(int_attr("server.port", u.port.to_u64()))
+    }
+    if status > 0 { attrs.push(int_attr("http.response.status_code", status.to_u64())) }
+    let failed = !error.is_empty() || status >= 400
+    if failed { attrs.push(text_attr("error.type", if error.is_empty() { "$status" } else { error.clone() })) }
+    let took = if end_mono > call.start_mono { end_mono - call.start_mono } else { 0 }
+    let name: str = if verb == "_OTHER" { "HTTP" } else { verb }
+    Span { trace_id: call.trace_id.clone(), span_id: call.span_id.clone(), parent_id: call.parent_id.clone(), name, kind: CLIENT, start_ns: call.start_ns, end_ns: call.start_ns + took, attrs, failed }
+}
+
+/// A span for each request a `Site` answers, and its count in the histogram. Provide it right
+/// around the server, after the app's own site:
+///
+/// ```blood
+/// provide { MySite } {
+///     provide { artery.telescope.otlp.Requests } { seat.attend() }
+/// }
+/// ```
+///
+/// The request it hands on carries the `traceparent` of this span, so that
+/// `artery.server.context_of` gives the app the same trace id, and
+/// `context.to_traceparent_header` continues it.
+pub layer Requests: artery.server.Site needs { artery.server.Site, Current } {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        let began = Current.request_began(request.pathname(), request.header("traceparent"), request.turn.is_some())
+        let .Some(header) = began else { return artery.server.Site.answer(request) }
+        let carried = request.clone()
+        carried.headers.set("traceparent", header)
+        let response = artery.server.Site.answer(carried)
+        // The server has no TLS: a proxy says what the person used.
+        let scheme: str = if (request.header("x-forwarded-proto") ?? "") == "https" { "https" } else { "http" }
+        Current.request_ended(request.method(), response.get_status(), scheme)
+        response
+    }
+}
+
+/// A span for a job of `artery.queue`, with the queries it makes:
+///
+/// ```blood
+/// seat.work({ mut claim => artery.telescope.otlp.job(mut claim, { mut c => run_job(mut c) }) })
+/// ```
+pub fn job(mut claim: artery.queue.Claim, work: (mut artery.queue.Claim) -> ()) needs { Current } {
+    Current.job_began()
+    work(mut claim)
+    let error: str = match claim.outcome {
+        .Error { .. } => "job_failed"
+        .Unreadable { .. } => "job_unreadable"
+        _ => ""
+    }
+    Current.job_ended(claim.name, claim.queue, claim.attempt, error)
+}

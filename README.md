@@ -3,7 +3,7 @@
 **Artery is the batteries-included framework for [Blood](https://blood-lang.org).**
 Controllers with validation and docs, an ORM, an HTTP server, auth, sessions, permissions, payments, cache, locks, rate limits,
 feature flags, durable workflows, media, a CMS, collaboration, agents and observability:
-76 modules, written in Blood, released together and made to work together.
+78 modules, written in Blood, released together and made to work together.
 
 ```blood
 @derive(artery.Controller)
@@ -49,7 +49,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.19.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.20.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -71,6 +71,7 @@ packages/
   artery-login/              artery.login               accounts: sign up, sign in, password reset
   artery-login-sql/          artery.login.sql           accounts in SQLite, PostgreSQL or MySQL
   artery-login-oauth/        artery.login.oauth         sign in with Google, GitHub or OpenID Connect
+  artery-login-passkeys/     artery.login.passkeys      sign in with a fingerprint, face or device PIN
   artery-session/            artery.session             session store, flash, cookies
   artery-server/             artery.server              serves the router over HTTP, and static files
   artery-web/                artery.web                 CORS, CSRF and security headers
@@ -111,6 +112,7 @@ packages/
   artery-telescope/          artery.telescope           entries, sampling, redaction, alerts
   artery-telescope-server/   artery.telescope.server    ingest, dedupe, retention, traces
   artery-telescope-ui/       artery.telescope.ui        the dashboard at /telescope
+  artery-telescope-otlp/     artery.telescope.otlp      traces, metrics and logs to OpenTelemetry
   artery-durable/            artery.durable             replayable workflows, signals, timers
   artery-crypto/             artery.crypto              versioned keys, envelopes, audit
   artery-authkit/            artery.authkit             PATs, PKCE, passwords, lockout
@@ -203,6 +205,7 @@ which includes every test that records events.
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
 | Telescope | `artery.telescope` | 58 | 46, 12 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
+| Telescope to OpenTelemetry | `artery.telescope.otlp` | 21 | 12, 9 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
 | Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
@@ -210,7 +213,7 @@ which includes every test that records events.
 | Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 55 | 45, 10 refused | 0 | Drive/Lucid/TUS/HLS, streaming, dashboard |
-| Media on a folder | `artery.media.folder` | 4 | 0, 4 refused | 0 | streaming |
+| Media on a folder | `artery.media.folder` | 8 | 0, 8 refused | 0 | streaming |
 | Media on S3 | `artery.media.s3` | 10 | 6, 4 refused | 0 | a run against AWS, R2 or MinIO, streaming, temporary AWS credentials |
 | Media records | `artery.media.sql` | 7 | 1, 6 refused | 0 | other databases |
 | Picture sizes | `artery.media.images` | 15 | 6, 9 refused | 0 | HEIC/AVIF, lossy WebP, video, sizes on demand |
@@ -253,10 +256,11 @@ which includes every test that records events.
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
 | Mail preview | `artery.mail.preview` | 3 | 0, 3 refused | 0 | production use |
 | SMTP | `artery.mail.smtp` | 16 | 9, 7 refused | 0 | a run against a real provider, TLS 1.2, OAuth, pooling |
-| Login | `artery.login` | 35 | 8, 27 refused | 0 | passkeys, "remember me" choices |
-| Login in SQL | `artery.login.sql` | 11 | 0, 11 refused | 0 | other databases |
+| Login | `artery.login` | 49 | 12, 37 refused | 0 | "remember me" choices |
+| Login in SQL | `artery.login.sql` | 18 | 0, 18 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
-| **Total** | **76 modules** | **2,399** | **1,539, 860 refused** | **0** | |
+| Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
+| **Total** | **78 modules** | **2,483** | **1,576, 907 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

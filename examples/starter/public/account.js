@@ -7,6 +7,8 @@ for (const form of document.querySelectorAll("form[data-post]")) {
     event.preventDefault();
     const body = Object.fromEntries(new FormData(form));
     if (token) body.token = token;
+    // A box is sent as true or false, not as the "on" a form would send.
+    for (const box of form.querySelectorAll("input[type=checkbox][name]")) body[box.name] = box.checked;
     const answer = await fetch(form.dataset.post, {
       method: "POST",
       headers: { "content-type": "application/json" },

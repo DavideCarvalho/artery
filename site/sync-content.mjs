@@ -64,6 +64,7 @@ const modules = [
   { id: 'login', folder: 'artery-login', title: 'Login', group: 'Security', ns: 'artery.login', blurb: 'Sign up, sign in, sessions and forgotten passwords, ready to use.' },
   { id: 'login-sql', folder: 'artery-login-sql', title: 'Login in SQL', group: 'Security', ns: 'artery.login.sql', blurb: 'Accounts and sessions in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'login-oauth', folder: 'artery-login-oauth', title: 'Google and GitHub', group: 'Security', ns: 'artery.login.oauth', blurb: 'Sign in with Google, GitHub or any OpenID Connect provider.' },
+  { id: 'login-passkeys', folder: 'artery-login-passkeys', title: 'Passkeys', group: 'Security', ns: 'artery.login.passkeys', blurb: 'Sign in with a fingerprint, a face or a device PIN.' },
   { id: 'teams', folder: 'artery-teams', title: 'Teams', group: 'Security', ns: 'artery.teams', blurb: 'Roles, and invitations by e-mail that only the invited person can use.' },
   { id: 'teams-sql', folder: 'artery-teams-sql', title: 'Teams in SQL', group: 'Security', ns: 'artery.teams.sql', blurb: 'Who is in which team, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'hash',      folder: 'artery-hash',            title: 'Hash',             group: 'Security',              ns: 'artery.hash',            blurb: 'Password hashing, verification and rehash checks.' },
@@ -74,6 +75,7 @@ const modules = [
   { id: 'events',    folder: 'artery-diagnostics',     title: 'Events & diagnostics', group: 'Observability',     ns: 'artery.diagnostics',     blurb: 'The built-in event bus every module publishes to.' },
   { id: 'telescope', folder: 'artery-telescope',       title: 'Telescope',        group: 'Observability',         ns: 'artery.telescope',       blurb: 'Entry store, sampling, redaction, fingerprints and alerts.' },
   { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Dashboard', group: 'Observability', ns: 'artery.telescope.ui', blurb: 'Every request on a page, with its queries and what failed.' },
+  { id: 'telescope-otlp', folder: 'artery-telescope-otlp', title: 'OpenTelemetry', group: 'Observability', ns: 'artery.telescope.otlp', blurb: 'Traces, metrics and logs in Grafana, Datadog or any collector.' },
   { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', group: 'Observability', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
   // Product
   { id: 'payments',  folder: 'artery-payments',        title: 'Payments',         group: 'Product',               ns: 'artery.payments',        blurb: 'Money, customers, subscriptions, invoices and webhooks.' },

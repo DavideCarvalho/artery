@@ -1,0 +1,545 @@
+namespace artery.login.passkeys
+
+// Passkeys for the accounts of `artery.login`: add, list, rename, remove, and sign in with one and
+// nothing else. A passkey here always checks who holds it (a fingerprint, a face or a PIN), so it
+// counts as both factors and no code is asked for.
+
+/// How long a challenge, and the cookie beside it, lasts.
+priv const CHALLENGE_SEC: u64 = 300
+/// Passkeys one account may have.
+priv const MAX_PASSKEYS: u64 = 20
+priv const MAX_NAME: u64 = 100
+
+/// One answer for every sign in that fails, whatever was wrong.
+priv const DID_NOT_WORK: str = "that passkey did not work"
+
+/// What the browser is given to make a passkey: see the script.
+@derive(std.Json)
+pub struct AddOptions {
+    pub challenge: str
+    pub rp_id: str
+    pub rp_name: str
+    pub user_id: str
+    pub user_name: str
+    /// Credential ids the account has already, which the authenticator will not add again.
+    pub exclude: Vec<str>
+}
+
+/// What the browser is given to sign in.
+@derive(std.Json)
+pub struct SignInOptions {
+    pub challenge: str
+    pub rp_id: str
+}
+
+@derive(Eq, std.Json)
+pub struct PasskeyInfo {
+    pub id: str
+    pub name: str
+    pub created_ms: u64
+    /// 0 when it never signed in.
+    pub used_ms: u64
+    /// Whether it is kept in more than one device.
+    pub synced: bool
+}
+
+@derive(std.Json)
+pub struct PasskeyList {
+    pub passkeys: Vec<PasskeyInfo>
+}
+
+@derive(artery.Input)
+pub struct Proof {
+    pub password: str = ""
+}
+
+/// What `navigator.credentials.create` answered, each part in base64url.
+@derive(artery.Input)
+pub struct NewPasskey {
+    pub name: str = ""
+    @artery.Input(max: 1400) pub id: str
+    @artery.Input(max: 11000) pub client_data: str
+    @artery.Input(max: 16384) pub attestation: str
+}
+
+/// What `navigator.credentials.get` answered.
+@derive(artery.Input)
+pub struct SignedChallenge {
+    @artery.Input(max: 1400) pub id: str
+    @artery.Input(max: 11000) pub client_data: str
+    @artery.Input(max: 5500) pub authenticator_data: str
+    @artery.Input(max: 1400) pub signature: str
+    @artery.Input(max: 100) pub user_handle: str
+}
+
+@derive(artery.Input)
+pub struct Rename {
+    @artery.Input(max: 64) pub id: str
+    pub name: str
+}
+
+@derive(artery.Input)
+pub struct Removal {
+    @artery.Input(max: 64) pub id: str
+    pub password: str = ""
+}
+
+/// The routes, under `/auth/passkeys`. Provide `Passkeys.Live` over `artery.login.Login.Full` and
+/// a `PasskeyStore`, and add `Passkeys.endpoints()` to the router.
+@derive(artery.Controller)
+pub service Passkeys {
+    /// The passkeys of who is signed in.
+    @artery.get(path: "/auth/passkeys")
+    fn list(ctx: artery.http.HttpContext) -> artery.Reply<PasskeyList> fails { artery.Failure }
+
+    /// Start adding one. Asks for the password, as other changes to an account do.
+    @artery.post(path: "/auth/passkeys/options/add")
+    fn add_options(body: Proof, ctx: artery.http.HttpContext) -> artery.Reply<AddOptions> fails { artery.Failure }
+
+    /// Keep the one the browser made.
+    @artery.post(path: "/auth/passkeys", status: 201)
+    fn add(body: NewPasskey, ctx: artery.http.HttpContext) -> artery.Reply<PasskeyInfo> fails { artery.Failure }
+
+    /// Give one another name.
+    @artery.post(path: "/auth/passkeys/rename")
+    fn rename(body: Rename, ctx: artery.http.HttpContext) -> artery.login.Said fails { artery.Failure }
+
+    /// Remove one. Asks for the password.
+    @artery.post(path: "/auth/passkeys/remove")
+    fn remove(body: Removal, ctx: artery.http.HttpContext) -> artery.login.Said fails { artery.Failure }
+
+    /// Start signing in. No e-mail: the authenticator offers the accounts it has.
+    @artery.post(path: "/auth/passkeys/options/login")
+    fn sign_in_options(ctx: artery.http.HttpContext) -> artery.Reply<SignInOptions> fails { artery.Failure }
+
+    /// Sign in with what the authenticator signed.
+    @artery.post(path: "/auth/passkeys/login")
+    fn sign_in(body: SignedChallenge, ctx: artery.http.HttpContext) -> artery.Reply<artery.login.User> fails { artery.Failure }
+}
+
+/// The host of an origin, which is what a passkey belongs to (the "RP ID").
+pub fn rp_id_of(origin: str) -> str {
+    let at: u64 = if origin.starts_with("https://") { 8 } else if origin.starts_with("http://") { 7 } else { 0 }
+    let end = at
+    let inside = false
+    while end < origin.len() {
+        let c = origin.byte(end)
+        if c == '[' { inside = true }
+        if c == ']' { inside = false }
+        if c == ':' && !inside { break }
+        end += 1
+    }
+    origin[at..end].clone()
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+priv fn random_text() -> str needs { std.sys.Random } fails { artery.Failure } {
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(32)
+    let .Some(bytes) = drawn else { fail artery.Failure.Broken }
+    if bytes.len() != 32 { fail artery.Failure.Broken }
+    b64(bytes.view_of())
+}
+
+priv fn guarded(config: artery.login.Config, ctx: artery.http.HttpContext) -> () fails { artery.Failure } {
+    if !config.allows(ctx.request) { fail artery.Failure.Forbidden { message: "send application/json from this app" } }
+}
+
+priv fn stored<T>(move result: Result<T, artery.login.StoreError>) -> T fails { artery.Failure } {
+    match move result {
+        .Ok(value) => value
+        .Err(_) => fail artery.Failure.Broken
+    }
+}
+
+// ── The cookie of a challenge ────────────────────────────────────────────────
+
+/// Apart for adding and for signing in, so that a sign in page open beside the account page does
+/// not take the other's challenge.
+priv fn cookie_name(config: artery.login.Config, adding: bool) -> str {
+    let kind: str = if adding { "add" } else { "in" }
+    "${config.cookie_name()}_passkey_$kind"
+}
+
+priv fn challenge_cookie(config: artery.login.Config, adding: bool, value: str, seconds: u64) -> str {
+    let secure: str = if config.secure() { "; Secure" } else { "" }
+    "${cookie_name(config, adding)}=$value; Path=/; Max-Age=$seconds; HttpOnly; SameSite=Strict$secure"
+}
+
+/// Write down the challenge a browser was given, so that it is taken once.
+priv fn keep_challenge(challenge: str, user_id: u64, version: u64, kind: str) -> ()
+    needs { artery.login.LoginStore, std.sys.Clock, std.sys.Random } fails { artery.Failure }
+{
+    let now = now_ms()
+    // Now and then, drop what expired: a page that offers passkeys makes one each time it opens.
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(1)
+    if drawn is .Some(byte) && byte[0] == 0 {
+        let purged: Result<(), artery.login.StoreError> = try artery.login.LoginStore.purge(now)
+        let _ = purged.is_ok()
+    }
+    stored(try artery.login.LoginStore.add_token(artery.login.TokenRow {
+        hash: artery.authkit.hash_opaque_token(challenge), user_id, kind: kind.clone(), version
+        created_ms: now, expires_ms: now + CHALLENGE_SEC * 1000
+    }))?
+}
+
+/// The challenge of this browser's cookie, used up by this look. `None` for none, one used before,
+/// one that expired or one of another kind.
+priv fn take_challenge(config: artery.login.Config, ctx: artery.http.HttpContext, adding: bool)
+    -> Option<(str, artery.login.TokenRow)>
+    needs { artery.login.LoginStore, std.sys.Clock } fails { artery.Failure }
+{
+    let challenge: str = config.cookie_of(ctx.request, cookie_name(config, adding)) ?? ""
+    if challenge.len() != 43 { return .None }
+    let hash = artery.authkit.hash_opaque_token(challenge)
+    let taken: Option<artery.login.TokenRow> = stored(try artery.login.LoginStore.take_token(hash))?
+    let .Some(row) = taken else { return .None }
+    let fits = if adding { row.kind.starts_with("passkey:add:") } else { row.kind == "passkey:in" }
+    if !fits || now_ms() >= row.expires_ms { return .None }
+    .Some((challenge, row))
+}
+
+priv fn expected(config: artery.login.Config, challenge: str) -> Expected {
+    Expected { origin: config.origin.clone(), rp_id: rp_id_of(config.origin), challenge: challenge.clone() }
+}
+
+// ── E-mails ──────────────────────────────────────────────────────────────────
+
+/// An e-mail about one passkey of an account.
+priv struct Letter {
+    kind: str
+    subject: str
+    text: str
+    passkey: str
+}
+
+/// A mail that fails undoes nothing: it is told as an event.
+priv fn tell(config: artery.login.Config, to: str, letter: Letter) -> ()
+    needs { artery.mail.Mailer, std.sys.Clock, artery.diagnostics.Events }
+{
+    let message = artery.mail.from_text(letter.subject, letter.text).sent_to(to)
+    message.from = config.from.clone()
+    message.kind = letter.kind.clone()
+    message.values.insert("name", config.name.clone())
+    message.values.insert("passkey", letter.passkey.clone())
+    let sent: Result<str, artery.mail.MailError> = try artery.mail.Mailer.send(message)
+    if sent.is_err() { artery.diagnostics.emit("login", "mail_failed", .Some(now_ms())) { => [] } }
+}
+
+priv fn told_added(config: artery.login.Config, to: str, name: str) -> ()
+    needs { artery.mail.Mailer, std.sys.Clock, artery.diagnostics.Events }
+{
+    tell(config, to, Letter {
+        kind: "login.passkey_added", subject: "A passkey was added to your account on ${config.name}", passkey: name.clone()
+        text: "The passkey \"$name\" can now sign in to your account, with no password and no code.\n\nIf it was not you, remove it from your account and set a new password at ${config.origin}\n"
+    })
+}
+
+priv fn told_removed(config: artery.login.Config, to: str, name: str) -> ()
+    needs { artery.mail.Mailer, std.sys.Clock, artery.diagnostics.Events }
+{
+    tell(config, to, Letter {
+        kind: "login.passkey_removed", subject: "A passkey was removed from your account on ${config.name}", passkey: name.clone()
+        text: "The passkey \"$name\" no longer signs in to your account.\n\nIf it was not you, set a new password now at ${config.origin}\n"
+    })
+}
+
+// ── The flows ────────────────────────────────────────────────────────────────
+
+/// A name a person gave: a line of text, `""` when it is not one.
+priv fn tidy_name(raw: str) -> str {
+    let name: str = raw.trim().clone()
+    let count: u64 = 0
+    for c: u32 in name.chars() {
+        // Control characters, and those that turn text round.
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 8232 && c <= 8238) || (c >= 8294 && c <= 8297) { return "" }
+        count += 1
+    }
+    if count > MAX_NAME { "" } else { name }
+}
+
+priv fn info(row: artery.login.PasskeyRow) -> PasskeyInfo {
+    PasskeyInfo { id: row.id.clone(), name: row.name.clone(), created_ms: row.created_ms, used_ms: row.used_ms, synced: row.backed_up }
+}
+
+priv fn signed_in_user(config: artery.login.Config, ctx: artery.http.HttpContext) -> artery.login.User
+    needs { artery.login.Login } fails { artery.Failure }
+{
+    let found = try { artery.login.Login.user(config.token_of(ctx.request) ?? "")? } catch {
+        error => fail artery.login.refusal(error)
+    }
+    match move found {
+        .Some(user) => user
+        .None => fail artery.Failure.Unauthorized { message: "sign in first" }
+    }
+}
+
+priv fn start_add(config: artery.login.Config, body: Proof, ctx: artery.http.HttpContext) -> artery.Reply<AddOptions>
+    needs { artery.login.Security, artery.login.LoginStore, artery.login.PasskeyStore, std.sys.Clock, std.sys.Random }
+    fails { artery.Failure }
+{
+    let user = try { artery.login.Security.prove(config.token_of(ctx.request) ?? "", body.password)? } catch {
+        error => fail artery.login.refusal(error)
+    }
+    let found: Option<artery.login.UserRow> = stored(try artery.login.LoginStore.user_by_id(user.id))?
+    let .Some(account) = found else { fail artery.Failure.Unauthorized { message: "sign in first" } }
+    let rows: Vec<artery.login.PasskeyRow> = stored(try artery.login.PasskeyStore.passkeys(user.id))?
+    if rows.len() >= MAX_PASSKEYS {
+        fail artery.Failure.Unprocessable { message: "you have too many passkeys: remove one first" }
+    }
+    // One handle for an account, so that an authenticator replaces its passkey and makes no second.
+    let handle: str = if rows.is_empty() { random_text()? } else { rows[0].handle.clone() }
+    let exclude: Vec<str> = []
+    for i in 0..rows.len() { exclude.push(rows[i].credential.clone()) }
+    let challenge = random_text()?
+    keep_challenge(challenge, user.id, account.version, "passkey:add:$handle")?
+    let cookie = challenge_cookie(config, true, challenge, CHALLENGE_SEC)
+    artery.Reply.new(AddOptions {
+        challenge, rp_id: rp_id_of(config.origin), rp_name: config.name.clone(), user_id: handle
+        user_name: user.email.clone(), exclude
+    }).header("set-cookie", cookie).header("cache-control", "no-store")
+}
+
+priv fn checked_new(want: Expected, body: NewPasskey) -> Made fails { Flaw } {
+    let credential = unb64(body.id)?
+    let client_data = unb64(body.client_data)?
+    let attestation = unb64(body.attestation)?
+    check_registration(want, credential.view_of(), client_data.view_of(), attestation.view_of())?
+}
+
+priv fn refused_add(flaw: str, user_id: u64) -> () needs { std.sys.Clock, artery.diagnostics.Events } {
+    artery.diagnostics.emit("login", "passkey_refused", .Some(now_ms())) { =>
+        [artery.diagnostics.uint("user_id", user_id), artery.diagnostics.text("why", flaw)]
+    }
+}
+
+priv fn finish_add(config: artery.login.Config, body: NewPasskey, ctx: artery.http.HttpContext) -> artery.Reply<PasskeyInfo>
+    needs { artery.login.Login, artery.login.LoginStore, artery.login.PasskeyStore, artery.mail.Mailer, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.Failure }
+{
+    let user = signed_in_user(config, ctx)?
+    let again = artery.Failure.Unprocessable { message: "that took too long, or was done already: try again" }
+    let name = if body.name.trim().is_empty() { "Passkey" } else { tidy_name(body.name) }
+    if name.is_empty() { fail artery.Failure.Unprocessable { message: "name is one line of up to $MAX_NAME characters" } }
+    let .Some((challenge, row)) = take_challenge(config, ctx, true)? else { fail again }
+    let found: Option<artery.login.UserRow> = stored(try artery.login.LoginStore.user_by_id(user.id))?
+    let .Some(account) = found else { fail again }
+    // Asked for by this account, and with the password it still has.
+    if row.user_id != user.id || row.version != account.version { fail again }
+    let handle: str = row.kind[12..row.kind.len()].clone()
+    let checked: Result<Made, Flaw> = try checked_new(expected(config, challenge), body)
+    let made: Made = match move checked {
+        .Ok(made) => made
+        .Err(flaw) => {
+            refused_add(why(flaw), user.id)
+            fail artery.Failure.Unprocessable { message: "that passkey cannot be used here" }
+        }
+    }
+    let credential = b64(made.credential.view_of())
+    let kept = artery.login.PasskeyRow {
+        id: artery.authkit.hash_opaque_token(credential), user_id: user.id, credential, handle
+        public_key: made.public_key.clone(), sign_count: made.sign_count, backup_eligible: made.backup_eligible
+        backed_up: made.backed_up, name, created_ms: now_ms(), used_ms: 0
+    }
+    // Whichever account has it: a credential signs in to one.
+    if !stored(try artery.login.PasskeyStore.add_passkey(kept))? {
+        refused_add("CredentialId", user.id)
+        fail artery.Failure.Unprocessable { message: "that passkey cannot be used here" }
+    }
+    artery.diagnostics.emit("login", "passkey_added", .Some(now_ms())) { => [artery.diagnostics.uint("user_id", user.id)] }
+    told_added(config, user.email, kept.name)
+    artery.Reply.new(info(kept)).header("set-cookie", challenge_cookie(config, true, "", 0)).header("cache-control", "no-store")
+}
+
+priv fn do_rename(config: artery.login.Config, body: Rename, ctx: artery.http.HttpContext) -> artery.login.Said
+    needs { artery.login.Login, artery.login.PasskeyStore } fails { artery.Failure }
+{
+    let user = signed_in_user(config, ctx)?
+    let name = tidy_name(body.name)
+    if name.is_empty() { fail artery.Failure.Unprocessable { message: "name is one line of up to $MAX_NAME characters" } }
+    if !stored(try artery.login.PasskeyStore.rename_passkey(user.id, body.id, name))? {
+        fail artery.Failure.NotFound { message: "no such passkey" }
+    }
+    artery.login.Said { message: "renamed" }
+}
+
+priv fn do_remove(config: artery.login.Config, body: Removal, ctx: artery.http.HttpContext) -> artery.login.Said
+    needs { artery.login.Security, artery.login.PasskeyStore, artery.mail.Mailer, std.sys.Clock, artery.diagnostics.Events }
+    fails { artery.Failure }
+{
+    let token: str = config.token_of(ctx.request) ?? ""
+    let user = try { artery.login.Security.prove(token, body.password)? } catch {
+        error => fail artery.login.refusal(error)
+    }
+    let account = try { artery.login.Security.overview(token)? } catch {
+        error => fail artery.login.refusal(error)
+    }
+    let rows: Vec<artery.login.PasskeyRow> = stored(try artery.login.PasskeyStore.passkeys(user.id))?
+    let name: str = ""
+    let mine = false
+    for i in 0..rows.len() {
+        if rows[i].id == body.id {
+            mine = true
+            name = rows[i].name.clone()
+        }
+    }
+    if !mine { fail artery.Failure.NotFound { message: "no such passkey" } }
+    // With no password and no other provider, the last passkey is the only way in.
+    let keep_last = !account.has_password && account.linked.is_empty()
+    if !stored(try artery.login.PasskeyStore.delete_passkey(user.id, body.id, keep_last))? {
+        fail artery.Failure.Unprocessable { message: "it is your only way in: set a password first, with \"forgot password\"" }
+    }
+    artery.diagnostics.emit("login", "passkey_removed", .Some(now_ms())) { => [artery.diagnostics.uint("user_id", user.id)] }
+    told_removed(config, user.email, name)
+    artery.login.Said { message: "removed" }
+}
+
+priv fn start_sign_in(config: artery.login.Config, ctx: artery.http.HttpContext) -> artery.Reply<SignInOptions>
+    needs { artery.login.LoginStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure }
+{
+    try { artery.login.count_visit(config, config.address(ctx.request), "passkey")? } catch {
+        error => fail artery.login.refusal(error)
+    }
+    let challenge = random_text()?
+    keep_challenge(challenge, 0, 0, "passkey:in")?
+    let cookie = challenge_cookie(config, false, challenge, CHALLENGE_SEC)
+    artery.Reply.new(SignInOptions { challenge, rp_id: rp_id_of(config.origin) })
+        .header("set-cookie", cookie).header("cache-control", "no-store")
+}
+
+priv fn decoded_assertion(body: SignedChallenge) -> (str, Assertion) fails { Flaw } {
+    // Written again from the bytes: one credential id has one spelling here.
+    let credential = b64(unb64(body.id)?.view_of())
+    let given = Assertion {
+        client_data: unb64(body.client_data)?, auth_data: unb64(body.authenticator_data)?
+        signature: unb64(body.signature)?, handle: unb64(body.user_handle)?
+    }
+    (credential, given)
+}
+
+/// The passkey that signed, once all of it holds, or why not.
+priv enum Checked {
+    Good { key: artery.login.PasskeyRow, seen: Seen }
+    Refused { flaw: Flaw }
+}
+
+priv fn checked_sign_in(want: Expected, body: SignedChallenge) -> Checked
+    needs { artery.login.PasskeyStore } fails { artery.login.StoreError }
+{
+    let read: Result<(str, Assertion), Flaw> = try decoded_assertion(body)
+    let (credential, given): (str, Assertion) = match move read {
+        .Ok(pair) => pair
+        .Err(flaw) => return Checked.Refused { flaw }
+    }
+    let found: Option<artery.login.PasskeyRow> = artery.login.PasskeyStore.passkey(artery.authkit.hash_opaque_token(credential))?
+    let .Some(key) = found else { return Checked.Refused { flaw: Flaw.CredentialId } }
+    let ended: Result<Seen, Flaw> = try check_assertion(want, key, given)
+    match move ended {
+        .Ok(seen) => Checked.Good { key: move key, seen }
+        .Err(flaw) => Checked.Refused { flaw }
+    }
+}
+
+priv fn refused_sign_in(flaw: str) -> () needs { std.sys.Clock, artery.diagnostics.Events } {
+    artery.diagnostics.emit("login", "passkey_failed", .Some(now_ms())) { => [artery.diagnostics.text("why", flaw)] }
+}
+
+priv fn finish_sign_in(config: artery.login.Config, body: SignedChallenge, ctx: artery.http.HttpContext) -> artery.Reply<artery.login.User>
+    needs { artery.login.LoginStore, artery.login.PasskeyStore, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+    fails { artery.Failure }
+{
+    try { artery.login.count_request(config, config.address(ctx.request))? } catch {
+        error => fail artery.login.refusal(error)
+    }
+    let no = artery.Failure.Unauthorized { message: DID_NOT_WORK }
+    let .Some((challenge, _)) = take_challenge(config, ctx, false)? else {
+        refused_sign_in("Challenge")
+        fail no
+    }
+    let checked: Checked = stored(try checked_sign_in(expected(config, challenge), body))?
+    let (key, seen): (artery.login.PasskeyRow, Seen) = match move checked {
+        .Good { key, seen } => (move key, seen)
+        .Refused { flaw } => {
+            refused_sign_in(why(flaw))
+            fail no
+        }
+    }
+    let found: Option<artery.login.UserRow> = stored(try artery.login.LoginStore.user_by_id(key.user_id))?
+    let .Some(account) = found else {
+        refused_sign_in("CredentialId")
+        fail no
+    }
+    // Of two requests with one counter, one gets past here.
+    if !stored(try artery.login.PasskeyStore.use_passkey(key.id, seen.sign_count, seen.backed_up, now_ms()))? {
+        refused_sign_in("Counter")
+        fail no
+    }
+    let old: str = config.token_of(ctx.request) ?? ""
+    let ended: Result<artery.login.Session, artery.login.LoginError> = try artery.login.sign_in_proven(config, account.id, account.version, old)
+    let session: artery.login.Session = match move ended {
+        .Ok(session) => session
+        .Err(error) => match error {
+            // Not confirmed, say.
+            .WrongCredentials => fail no
+            _ => fail artery.Failure.Broken
+        }
+    }
+    let artery.login.Session { token, user } = move session
+    artery.Reply.new(move user)
+        .header("set-cookie", config.session_cookie(token))
+        .header("set-cookie", challenge_cookie(config, false, "", 0))
+        .header("set-cookie", config.cleared_second_cookie())
+        .header("cache-control", "no-store")
+}
+
+/// `Passkeys` over `artery.login.Login.Full` and a `PasskeyStore`.
+pub layer Passkeys.Live: Passkeys
+    needs { artery.login.Login, artery.login.Security, artery.login.LoginStore, artery.login.PasskeyStore, artery.mail.Mailer, std.sys.Clock, std.sys.Random, artery.diagnostics.Events }
+{
+    fn list(ctx: artery.http.HttpContext) -> artery.Reply<PasskeyList> fails { artery.Failure } {
+        let user = signed_in_user(artery.login.Login.config(), ctx)?
+        let rows: Vec<artery.login.PasskeyRow> = stored(try artery.login.PasskeyStore.passkeys(user.id))?
+        let out: Vec<PasskeyInfo> = []
+        for i in 0..rows.len() { out.push(info(rows[i])) }
+        artery.Reply.new(PasskeyList { passkeys: out }).header("cache-control", "no-store")
+    }
+
+    fn add_options(body: Proof, ctx: artery.http.HttpContext) -> artery.Reply<AddOptions> fails { artery.Failure } {
+        let config = artery.login.Login.config()
+        guarded(config, ctx)?
+        start_add(config, body, ctx)?
+    }
+
+    fn add(body: NewPasskey, ctx: artery.http.HttpContext) -> artery.Reply<PasskeyInfo> fails { artery.Failure } {
+        let config = artery.login.Login.config()
+        guarded(config, ctx)?
+        finish_add(config, body, ctx)?
+    }
+
+    fn rename(body: Rename, ctx: artery.http.HttpContext) -> artery.login.Said fails { artery.Failure } {
+        let config = artery.login.Login.config()
+        guarded(config, ctx)?
+        do_rename(config, body, ctx)?
+    }
+
+    fn remove(body: Removal, ctx: artery.http.HttpContext) -> artery.login.Said fails { artery.Failure } {
+        let config = artery.login.Login.config()
+        guarded(config, ctx)?
+        do_remove(config, body, ctx)?
+    }
+
+    fn sign_in_options(ctx: artery.http.HttpContext) -> artery.Reply<SignInOptions> fails { artery.Failure } {
+        let config = artery.login.Login.config()
+        guarded(config, ctx)?
+        start_sign_in(config, ctx)?
+    }
+
+    fn sign_in(body: SignedChallenge, ctx: artery.http.HttpContext) -> artery.Reply<artery.login.User> fails { artery.Failure } {
+        let config = artery.login.Login.config()
+        guarded(config, ctx)?
+        finish_sign_in(config, body, ctx)?
+    }
+}

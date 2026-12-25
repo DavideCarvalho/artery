@@ -41,8 +41,8 @@ Provide [`artery.mysql`](../artery-mysql) in place of `sql.sqlite.Open`, and mak
 with `artery.orm.migrate` (`sql.migrate` refuses MySQL). To the `package.blood` of [Server](/docs/modules/server/#install), add:
 
 ```blood
-Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.19.0", path: "packages/artery-orm" }, caps: [.Clock] }
+Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.20.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.20.0", path: "packages/artery-orm" }, caps: [.Clock] }
 ```
 
 `artery.mysql` needs `tls` with `.Fs` and
