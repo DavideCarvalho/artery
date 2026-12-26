@@ -166,7 +166,7 @@ path that was sent, the query, a header or a body.
 ```blood
 let apis = artery.client.Apis.new([artery.client.Settings.new("github", "https://api.github.com")])
 defer apis.release()
-provide { http.DnsLookup, http.ClientFetch(apis.transport()) } {
+provide { artery.client.Names, http.ClientFetch(apis.transport()) } {
     provide { artery.client.Calls.Live(apis.share()) } {
         provide { GitHub.Remote } { .. }
     }
@@ -183,7 +183,7 @@ and `Calls` is in the `needs` of `answer`, `respond`, `run_job` and the tests' `
 
 ## Limits
 
-- Each call opens a connection. The first of a thread also reads the certificates of the system.
+- Each call opens a connection. `Names` keeps the address of a service for 10 seconds. The first of a thread also reads the certificates of the system.
 - HTTP/1.1. No streaming, no multipart, no cookies kept, and a redirect is `Refused` with its 3xx.
 - A call holds its thread until it ends. Put a slow one in a job.
 - `private()` or an API on this machine lets the client reach private addresses for all of them:
@@ -199,4 +199,4 @@ blood test packages/artery-client
 
 ## Module layout
 
-Package `artery-client` (implementation in `call.blood`, `derive.blood`, `fake.blood`, `live.blood`, `settings.blood`; tests in `derive_tests.blood`, `live_tests.blood`, `resilient_tests.blood`).
+Package `artery-client` (implementation in `call.blood`, `derive.blood`, `fake.blood`, `live.blood`, `names.blood`, `settings.blood`; tests in `derive_tests.blood`, `live_tests.blood`, `names_tests.blood`, `resilient_tests.blood`).
