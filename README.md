@@ -121,7 +121,10 @@ packages/
   artery-telescope-otlp/     artery.telescope.otlp      traces, metrics and logs to OpenTelemetry
   artery-telescope-fleet/    artery.telescope.fleet     one dashboard for several apps
   artery-apps/               artery.apps                apps that call each other: keys, tokens, capabilities
+  artery-fleet/              artery.fleet               a library kept by one app for the others, or shown by one for all
   artery-durable/            artery.durable             replayable workflows, signals, timers
+  artery-durable-ui/         artery.durable.ui          the dashboard of runs and schedules
+  artery-durable-fleet/      artery.durable.fleet       runs kept by a central app, workers without a database
   artery-crypto/             artery.crypto              versioned keys, envelopes, audit
   artery-authkit/            artery.authkit             PATs, PKCE, passwords, lockout
   artery-media/              artery.media               files that stay: collections, checks, owners, uploads
@@ -129,6 +132,8 @@ packages/
   artery-media-s3/           artery.media.s3            files in S3 or R2, tried only on this machine
   artery-media-sql/          artery.media.sql           file records in SQLite, PostgreSQL or MySQL
   artery-media-images/       artery.media.images        thumbnails and other sizes of pictures, made by a job
+  artery-media-ui/           artery.media.ui            the dashboard of files
+  artery-media-fleet/        artery.media.fleet         files kept by a central app, or shown by one for all
   artery-payments/           artery.payments            money, subscriptions, webhooks
   artery-cms/                artery.cms                 collections, drafts, versions
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence

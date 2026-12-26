@@ -734,7 +734,7 @@ The following parts of `@adonis-agora/media` are intentionally left out of this
 Blood port:
 
 - Google Drive, Lucid and HLS. (S3, tus and uploads over HTTP are above.)
-- Dashboard, federation, Telescope integration and the Adonis provider.
+- Telescope integration and the Adonis provider. The dashboard is `artery.media.ui`, and several apps `artery.media.fleet`.
 - `sharp` / native image processing, transforms, metadata stripping, `prefix`
   and multi-artifact (`files`) conversion outputs.
 - Access control and tenancy.

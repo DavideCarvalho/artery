@@ -255,12 +255,28 @@ delivered/buffered.
 
 ## Intentionally omitted
 
-Lucid/Postgres/Redis adapters and queues, BullMQ/transports, distributed
-workers and leases, admission/singleton gates and queue backpressure, the
-control plane/run gateway/HTTP endpoints, dashboards and React UI, the Adonis
+Lucid/Postgres/Redis adapters and queues, BullMQ/transports, admission/singleton gates and queue backpressure, React UI, the Adonis
 IoC provider, OpenTelemetry/Telescope/diagnostics bridges, event triggers and
 fan-out subscribers, child workflows/entities/webhooks, the ESLint plugin and
 Python/JS SDKs.
+
+## The other packages
+
+| Package | What it adds |
+| --- | --- |
+| [artery.durable.sql](../artery-durable-sql/README.md) | Runs in a database, workers and schedules |
+| [artery.durable.ui](../artery-durable-ui/README.md) | A dashboard of runs and schedules |
+| [artery.durable.fleet](../artery-durable-fleet/README.md) | Runs of several apps: a central one that keeps them, workers without a database, one dashboard |
+
+Controllers use the `Runs` service, which is the same wherever the runs are kept:
+
+```blood
+let id = artery.durable.start("close_month", CloseMonth { month: input.month })?
+let _ = artery.durable.signal(id, "approved", Approval { by: user.name })?
+let run = artery.durable.find_run(id)?
+```
+
+`start_once` takes a key, `cancel` and `retry` an id, and `list_runs` gives a page, newest first.
 
 ## Keeping runs in a database
 
