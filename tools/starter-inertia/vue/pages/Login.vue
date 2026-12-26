@@ -8,7 +8,8 @@ import { problem, providers, type Provider } from './providers'
 
 const form = useForm({ email: '', password: '' })
 const forgot = useForm({ email: '' })
-const wrong = problem()
+const wrong = ref('')
+onMounted(() => { wrong.value = problem() })
 const others = ref<Provider[]>([])
 onMounted(async () => {
   if (usePage().props.account) others.value = await providers()

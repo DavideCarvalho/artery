@@ -269,16 +269,23 @@ def inertia_changes(starter):
         (
             "    dev: Option<str> = .None\n",
             "    dev: Option<str> = .None\n    /// VITE_URL, set by `artery dev`: where the pages are served from then.\n"
-            "    vite: Option<str> = .None\n",
+            "    vite: Option<str> = .None\n"
+            "    /// SSR_URL, such as http://127.0.0.1:13714: the process that draws the first visit of a page, which\n    /// `artery build` writes in build/ssr. Without it the browser draws. Under `artery dev` it is Vite.\n    ssr: Option<str> = .None\n",
         ),
         (
             '        dev: std.sys.Env.var("ARTERY_DEV")\n',
-            '        dev: std.sys.Env.var("ARTERY_DEV")\n        vite: std.sys.Env.var("VITE_URL")\n',
+            '        dev: std.sys.Env.var("ARTERY_DEV")\n        vite: std.sys.Env.var("VITE_URL")\n'
+            '        ssr: match std.sys.Env.var("VITE_URL") { .Some(url) => .Some(url.clone()), .None => std.sys.Env.var("SSR_URL") }\n',
         ),
         (
             'artery.server.Folder.at("/", "public") }',
             'artery.server.Folder.at("/", "public").immutable("build/assets") }',
         ),
+    )
+    change(
+        "apis.blood",
+        ("fn apis(_config: Settings) -> Vec<artery.client.Settings> needs { std.sys.Env } {\n    [\n", "fn apis(config: Settings) -> Vec<artery.client.Settings> needs { std.sys.Env } {\n    let all: Vec<artery.client.Settings> = [\n"),
+        ("        // artery:apis\n    ]\n", "        // artery:apis\n    ]\n    if config.ssr is .Some(url) { all.push(artery.inertia.ssr.api(url)) }\n    all\n"),
     )
     change(
         "routes.blood",
@@ -297,11 +304,11 @@ def inertia_changes(starter):
         "support_tests.blood",
         (
             "{ response.status(500) } else { artery.i18n.answered(request, move response) }",
-            '{ response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")), false, words, request, artery.i18n.answered(request, move response)) }',
+            '{ response.status(500) } else { dress(artery.inertia.Front.new("Starter", artery.inertia.Vite.dev("http://vite.test")).browser_only(["*"]), false, words, request, artery.i18n.answered(request, move response)) }',
         ),
     )
-    made[".gitignore"] = starter[".gitignore"] + "node_modules/\npublic/build/\n"
-    made[".dockerignore"] = "node_modules\npublic/build\n.blood\n.env\n*.db*\n"
+    made[".gitignore"] = starter[".gitignore"] + "node_modules/\npublic/build/\nbuild/\n"
+    made[".dockerignore"] = "node_modules\npublic/build\nbuild\n.blood\n.env\n*.db*\n"
     # The notes are pages here: a token reads and writes them as JSON under /api.
     change(
         "README.md",
@@ -328,14 +335,33 @@ artery.inertia.render("Notes/Index", NotesPage { notes: Note.newest(50)? })
 `artery make:crud Post title:str body:text` writes a list with search, a form and a page to read
 one. `artery make:page Notes/Show` writes a page, and `artery make:types` writes `pages/types.ts`
 from the props' structs (`artery dev` keeps it up to date). `artery build` builds the pages into
-`public/build` and the program; the app then needs no Node.
+`public/build` and the program.
+
+### The first visit, drawn on the server
+
+`artery dev` draws the first visit of a page on the server, so it is there before any script runs, and
+search engines read it. In production a small Node process does it, beside the app. `artery build`
+writes it, with all it needs, in `build/ssr`:
+
+```sh
+node build/ssr/ssr.js                          # answers this machine alone, on port 13714
+SSR_URL=http://127.0.0.1:13714 ./starter
+```
+
+It is optional. Without `SSR_URL`, or while that process is down or slow, the browser draws the page as
+it would without this. Nothing in a component's body may use `window` or `document`: put that in
+`useEffect`, `onMounted` or `onMount`. For pages that gain nothing from it, such as those behind a sign
+in, say `.browser_only(["Notes/"])` on the `Front` in `front.blood`. With Docker:
+`docker build --target drawing -t starter-pages .`, and `SSR_URL` with its name.
 """
 
 
 def inertia_dockerfile(dockerfile):
     stage = (
         "FROM node:24-trixie-slim AS pages\nWORKDIR /src\nCOPY package.json package-lock.json ./\n"
-        "RUN npm ci\nCOPY . .\nRUN npm run build && chmod -R a+rX public\n\n"
+        "RUN npm ci\nCOPY . .\nRUN npm run build && chmod -R a+rX public build\n\n"
+        "# Draws the first visit of a page, if you want it: docker build --target drawing -t starter-pages .\n"
+        "FROM node:24-trixie-slim AS drawing\nWORKDIR /app\nCOPY --from=pages /src/build/ssr /app\nENV SSR_HOST=0.0.0.0\nUSER node\nEXPOSE 13714\nCMD [\"node\", \"ssr.js\"]\n\n"
         "FROM debian:trixie-slim AS build\n"
     )
     out = changed(dockerfile, "Dockerfile", "FROM debian:trixie-slim AS build\n", stage)
@@ -349,7 +375,7 @@ def inertia_dockerfile(dockerfile):
 
 def inertia_manifest(manifest):
     line = '        Dep { name: "artery.http" }\n'
-    return changed(manifest, "package.blood", line, line + '        Dep { name: "artery.inertia" }\n')
+    return changed(manifest, "package.blood", line, line + '        Dep { name: "artery.inertia" }\n        Dep { name: "artery.inertia.ssr", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n')
 
 
 def inertia_files(framework, database):

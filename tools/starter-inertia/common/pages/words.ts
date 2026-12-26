@@ -21,6 +21,15 @@ export type Language = { locale: string; name: string }
 
 // The attributes of <html> for a language: Arabic is written from right to left.
 export function setLanguage(locale: string) {
+  // The server wrote it itself, when it is the one that draws.
+  if (typeof document === 'undefined') return
   document.documentElement.lang = locale
   document.documentElement.dir = locale.split('-')[0] === 'ar' ? 'rtl' : 'ltr'
+}
+
+// A moment in milliseconds, as a date or a date and a time. `here` is false until the browser has the
+// page: the server does not know the reader's time zone, so it writes UTC and the browser its own.
+export function when(ms: number, locale: string, time: boolean, here: boolean): string {
+  const zone = here ? undefined : 'UTC'
+  return time ? new Date(ms).toLocaleString(locale, { timeZone: zone }) : new Date(ms).toLocaleDateString(locale, { timeZone: zone })
 }

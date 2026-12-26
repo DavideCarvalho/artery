@@ -8,7 +8,8 @@
 
   const form = useForm({ email: '', password: '' })
   const forgot = useForm({ email: '' })
-  const wrong = problem()
+  let wrong = $state('')
+  onMount(() => { wrong = problem() })
   let others = $state<Provider[]>([])
   onMount(async () => {
     if (page.props.account) others = await providers()

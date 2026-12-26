@@ -16,6 +16,9 @@ export default function Login() {
     if (account) providers().then(setOthers)
   }, [account])
 
+  const [wrong, setWrong] = useState('')
+  useEffect(() => setWrong(problem()), [])
+
   // Passkeys: see passkeys.ts.
   const [passkeyProblem, setPasskeyProblem] = useState('')
   const [passkeys, setPasskeys] = useState<ReturnType<typeof passkeySignIn> | null>(null)
@@ -36,7 +39,7 @@ export default function Login() {
 
   return (
     <Layout title={t('pages.login.title')}>
-      {problem() ? <p className="error">{t(problem())}</p> : null}
+      {wrong ? <p className="error">{t(wrong)}</p> : null}
       {passkeyProblem ? <p className="error">{t(passkeyProblem)}</p> : null}
       {passkeys ? <p><button type="button" onClick={passkeys.press}>{t('pages.login.passkey')}</button></p> : null}
       {others.map((one) => <p key={one.name}><a href={`/auth/oauth/${one.name}`}>{t('pages.login.with', { label: one.label })}</a></p>)}
