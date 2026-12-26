@@ -53,7 +53,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.21.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.21.1 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -223,7 +223,7 @@ which includes every test that records events.
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
 | Background jobs | `artery.queue` | 13 | 13 | 0 | batches, chains, rate limits |
-| Crypto | `artery.crypto` | 62 | 57, 5 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
+| Crypto | `artery.crypto` | 64 | 56, 8 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 55 | 45, 10 refused | 0 | Drive/Lucid/TUS/HLS, streaming, dashboard |
 | Media on a folder | `artery.media.folder` | 8 | 0, 8 refused | 0 | streaming |
@@ -274,7 +274,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **83 packages** | **2,593** | **1,609, 984 refused** | **0** | |
+| **Total** | **83 packages** | **2,595** | **1,608, 987 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

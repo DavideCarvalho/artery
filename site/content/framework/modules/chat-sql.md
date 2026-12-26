@@ -13,8 +13,8 @@ In `package.blood`, next to what [artery.chat](../artery-chat/README.md#install)
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.chat", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.0", path: "packages/artery-chat" }, caps: [.Random] }
-        Dep { name: "artery.chat.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.0", path: "packages/artery-chat-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.chat", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-chat" }, caps: [.Random] }
+        Dep { name: "artery.chat.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-chat-sql" }, caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]

@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -25,6 +25,7 @@ Package {
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
         Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.crypto"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.web"], caps: [.Random] }

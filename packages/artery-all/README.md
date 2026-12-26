@@ -14,7 +14,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -24,6 +24,7 @@ Package {
         Grant { via: ["artery.all", "artery.login"], caps: [.Clock, .Random] }
         Grant { via: ["artery.all", "artery.mail.terminal"], caps: [.Stdio] }
         Grant { via: ["artery.all", "artery.telescope.ui"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.crypto"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.web"], caps: [.Random] }

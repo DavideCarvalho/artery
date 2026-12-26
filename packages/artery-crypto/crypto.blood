@@ -278,6 +278,7 @@ pub enum CryptoError {
     TooLarge
     NotExportable
     Conflict
+    RandomUnavailable
 }
 
 pub fn CryptoError.code(e: CryptoError) -> str {
@@ -299,6 +300,7 @@ pub fn CryptoError.code(e: CryptoError) -> str {
         .TooLarge => "too_large"
         .NotExportable => "not_exportable"
         .Conflict => "conflict"
+        .RandomUnavailable => "random_unavailable"
     }
 }
 
@@ -321,6 +323,7 @@ pub fn CryptoError.status(e: CryptoError) -> u64 {
         .TooLarge => 413u64
         .NotExportable => 403u64
         .Conflict => 409u64
+        .RandomUnavailable => 503u64
     }
 }
 
@@ -823,9 +826,13 @@ priv fn derive_bytes(
     std.crypto.sha256(buf.view_of())
 }
 
-priv fn derive_nonce(seed: [u8; 32], domain: str, partition: str, name: str, version: u64, counter: u64) -> [u8; 12] {
-    let digest = derive_bytes(seed, domain, partition, name, version, counter)
-    bytes12(digest)
+/// Bytes that nothing can repeat. A nonce, an ephemeral key and a data key are never derived from the
+/// seed: a server started again with the same seed would make the same ones for other messages.
+priv fn fresh_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { CryptoError } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(n)
+    let .Some(out) = bytes else { fail CryptoError.RandomUnavailable }
+    if out.len() != n { fail CryptoError.RandomUnavailable }
+    out
 }
 
 priv fn jwk_thumbprint(crv: str, x: str) -> str {
@@ -992,7 +999,6 @@ pub struct CryptoServer {
     pub capabilities: Vec<str>
     pub store: MemoryStore
     priv seed: [u8; 32]
-    priv counter: u64
 }
 
 pub fn CryptoServer.new(partition: str, actor: str, capabilities: [str], seed: [u8; 32]) -> CryptoServer {
@@ -1004,7 +1010,6 @@ pub fn CryptoServer.new(partition: str, actor: str, capabilities: [str], seed: [
         capabilities: caps,
         store: MemoryStore.new(),
         seed,
-        counter: 0u64,
     }
 }
 
@@ -1018,12 +1023,6 @@ pub fn CryptoServer.clear_capabilities(mut s: CryptoServer) {
 
 pub fn CryptoServer.set_actor(mut s: CryptoServer, actor: str) {
     s.actor = actor.clone()
-}
-
-priv fn CryptoServer.take_counter(mut s: CryptoServer) -> u64 {
-    let n = s.counter
-    s.counter = n + 1u64
-    n
 }
 
 priv fn CryptoServer.push_audit(
@@ -1486,11 +1485,12 @@ pub fn CryptoServer.encrypt(
     aad: Option<str>,
     context: Option<str>,
     now_ms: u64,
-) -> EncryptResult needs { artery.diagnostics.Events } fails { CryptoError } {
+) -> EncryptResult needs { std.sys.Random, artery.diagnostics.Events } fails { CryptoError } {
     s.run_encrypt(key, plaintext, aad, context, now_ms, .None)?
 }
 
-/// Encrypt with a caller-provided 12-byte GCM nonce (deterministic tests).
+/// Encrypt with a nonce of the caller's, for tests. Two messages under one key with the same nonce give
+/// both away and let others forge more: outside a test, use `encrypt`.
 pub fn CryptoServer.encrypt_with_nonce(
     mut s: CryptoServer,
     key: str,
@@ -1499,7 +1499,7 @@ pub fn CryptoServer.encrypt_with_nonce(
     nonce: [u8; 12],
     context: Option<str>,
     now_ms: u64,
-) -> EncryptResult needs { artery.diagnostics.Events } fails { CryptoError } {
+) -> EncryptResult needs { std.sys.Random, artery.diagnostics.Events } fails { CryptoError } {
     s.run_encrypt(key, plaintext, aad, context, now_ms, .Some(nonce))?
 }
 
@@ -1511,7 +1511,7 @@ priv fn CryptoServer.run_encrypt(
     context: Option<str>,
     now_ms: u64,
     forced_nonce: Option<[u8; 12]>,
-) -> EncryptResult needs { artery.diagnostics.Events } fails { CryptoError } {
+) -> EncryptResult needs { std.sys.Random, artery.diagnostics.Events } fails { CryptoError } {
     s.unauthorized_scope()?
     validate_context(context)?
     let required = single_scope(crypto_scope("encrypt", key))
@@ -1536,37 +1536,10 @@ priv fn CryptoServer.encrypt_inner(
     plaintext: str,
     aad: Option<str>,
     forced_nonce: Option<[u8; 12]>,
-) -> EncryptResult fails { CryptoError } {
+) -> EncryptResult needs { std.sys.Random } fails { CryptoError } {
     validate_plaintext(plaintext)?
     validate_aad(aad)?
-    let meta = active_meta(s.store, s.partition, key)?
-    if meta.key_type != "aes256-gcm" && meta.key_type != "x25519" { fail CryptoError.KeyTypeMismatch }
-    let version = meta.latest_version
-    let rec = version_for(s.store, meta, version)?
-    let ciphertext = if meta.key_type == "aes256-gcm" {
-        let counter = s.take_counter()
-        let nonce: [u8; 12] = match forced_nonce {
-            .Some(n) => n
-            .None => derive_nonce(s.seed, "artery.crypto:v1:nonce:", s.partition, key, version, counter),
-        }
-        let purpose = aead_purpose(key, version, aad)
-        let sealed = aes_seal_b64(rec.secret.view_of(), nonce, purpose, plaintext)?
-        let nonce_b64 = b64(nonce)
-        "artery:ct1:${key}:${version}:${nonce_b64}:${sealed}"
-    } else {
-        let counter = s.take_counter()
-        let ephemeral_private = derive_bytes(s.seed, "artery.crypto:v1:ephemeral:", s.partition, key, version, counter)
-        let nonce: [u8; 12] = match forced_nonce {
-            .Some(n) => n
-            .None => derive_nonce(s.seed, "artery.crypto:v1:nonce:", s.partition, key, version, counter),
-        }
-        let private_arr = bytes32(rec.secret.view_of())
-        let recipient_public: [u8; 32] = std.crypto.x25519_public(private_arr)
-        let recipient_x = b64(recipient_public)
-        let kid = jwk_thumbprint("X25519", recipient_x)
-        pk1_seal(recipient_public, recipient_x, kid, plaintext, aad, ephemeral_private, nonce)?
-    }
-    EncryptResult { key: key.clone(), version, ciphertext }
+    s.encrypt_into(key, plaintext, aad, forced_nonce)?
 }
 
 pub fn CryptoServer.decrypt(
@@ -1680,7 +1653,7 @@ pub fn CryptoServer.rewrap(
     to_aad: Option<str>,
     context: Option<str>,
     now_ms: u64,
-) -> RewrapResult fails { CryptoError } {
+) -> RewrapResult needs { std.sys.Random } fails { CryptoError } {
     s.unauthorized_scope()?
     validate_context(context)?
     validate_aad(aad)?
@@ -1704,7 +1677,7 @@ pub fn CryptoServer.rewrap(
         let opened = s.decrypt_inner(key, ciphertext, aad)?
         let target = active_meta(s.store, s.partition, destination)?
         if target.key_type != "aes256-gcm" && target.key_type != "x25519" { fail CryptoError.KeyTypeMismatch }
-        let enc = s.encrypt_into(destination, opened.plaintext, dest_aad)?
+        let enc = s.encrypt_into(destination, opened.plaintext, dest_aad, .None)?
         RewrapResult { key: destination.clone(), version: enc.version, ciphertext: enc.ciphertext }
     } catch {
         err => {
@@ -1719,22 +1692,28 @@ pub fn CryptoServer.rewrap(
 }
 
 /// Encrypt under a key's latest version without capability checks or auditing (used by rewrap).
-priv fn CryptoServer.encrypt_into(mut s: CryptoServer, key: str, plaintext: str, aad: Option<str>) -> EncryptResult fails { CryptoError } {
+priv fn CryptoServer.encrypt_into(
+    mut s: CryptoServer,
+    key: str,
+    plaintext: str,
+    aad: Option<str>,
+    forced_nonce: Option<[u8; 12]>,
+) -> EncryptResult needs { std.sys.Random } fails { CryptoError } {
     let meta = active_meta(s.store, s.partition, key)?
     if meta.key_type != "aes256-gcm" && meta.key_type != "x25519" { fail CryptoError.KeyTypeMismatch }
     let version = meta.latest_version
     let rec = version_for(s.store, meta, version)?
+    let nonce: [u8; 12] = match forced_nonce {
+        .Some(n) => n
+        .None => bytes12(fresh_bytes(12)?.view_of()),
+    }
     let ciphertext = if meta.key_type == "aes256-gcm" {
-        let counter = s.take_counter()
-        let nonce = derive_nonce(s.seed, "artery.crypto:v1:nonce:", s.partition, key, version, counter)
         let purpose = aead_purpose(key, version, aad)
         let sealed = aes_seal_b64(rec.secret.view_of(), nonce, purpose, plaintext)?
         let nonce_b64 = b64(nonce)
         "artery:ct1:${key}:${version}:${nonce_b64}:${sealed}"
     } else {
-        let counter = s.take_counter()
-        let ephemeral_private = derive_bytes(s.seed, "artery.crypto:v1:ephemeral:", s.partition, key, version, counter)
-        let nonce = derive_nonce(s.seed, "artery.crypto:v1:nonce:", s.partition, key, version, counter)
+        let ephemeral_private = bytes32(fresh_bytes(32)?.view_of())
         let private_arr = bytes32(rec.secret.view_of())
         let recipient_public: [u8; 32] = std.crypto.x25519_public(private_arr)
         let recipient_x = b64(recipient_public)
@@ -1751,7 +1730,7 @@ pub fn CryptoServer.generate_data_key(
     include_plaintext: bool,
     context: Option<str>,
     now_ms: u64,
-) -> DataKeyResult fails { CryptoError } {
+) -> DataKeyResult needs { std.sys.Random } fails { CryptoError } {
     s.unauthorized_scope()?
     validate_context(context)?
     validate_aad(aad)?
@@ -1765,12 +1744,9 @@ pub fn CryptoServer.generate_data_key(
         if meta.key_type != "aes256-gcm" { fail CryptoError.KeyTypeMismatch }
         let version = meta.latest_version
         let rec = version_for(s.store, meta, version)?
-        let counter = s.take_counter()
-        let data_key_digest = derive_bytes(s.seed, "artery.crypto:v1:datakey:", s.partition, key, version, counter)
-        let data_key_bytes = data_key_digest.to_vec()
+        let data_key_bytes = fresh_bytes(32)?
         let data_key = b64(data_key_bytes.view_of())
-        let nonce_counter = s.take_counter()
-        let nonce = derive_nonce(s.seed, "artery.crypto:v1:nonce:", s.partition, key, version, nonce_counter)
+        let nonce = bytes12(fresh_bytes(12)?.view_of())
         let purpose = aead_purpose(key, version, aad)
         let sealed = aes_seal_b64(rec.secret.view_of(), nonce, purpose, data_key)?
         let nonce_b64 = b64(nonce)
@@ -2032,7 +2008,7 @@ pub fn Envelope.seal(
     body_json: str,
     now_ms: u64,
     extra_aad: Option<str>,
-) -> str needs { artery.diagnostics.Events } fails { CryptoError } {
+) -> str needs { std.sys.Random, artery.diagnostics.Events } fails { CryptoError } {
     let body = std.text.trim(body_json)
     validate_json_text(body)?
     let aad: Option<str> = match extra_aad {

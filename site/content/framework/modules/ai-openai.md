@@ -10,8 +10,8 @@ It is not part of the `artery` package, because it needs the network. In `packag
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.ai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.0", path: "packages/artery-ai" } }
-        Dep { name: "artery.ai.openai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.0", path: "packages/artery-ai-openai" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.ai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-ai" } }
+        Dep { name: "artery.ai.openai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-ai-openai" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [

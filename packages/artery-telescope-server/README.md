@@ -13,7 +13,7 @@ response/stat helpers.
 - Sibling Blood package reference for Entry/Store shapes:
   `packages/artery-telescope/store.blood`.
 - Blood package files:
-  - `package.blood` — package `artery.telescope.server` (`version: "0.21.0"`).
+  - `package.blood` — package `artery.telescope.server` (`version: "0.21.1"`).
   - `server.blood` — implementation (`namespace artery.telescope.server`).
   - `server_tests.blood` — sibling tests (22 tests).
   - `README.md` — this file.
