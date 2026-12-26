@@ -1,0 +1,159 @@
+namespace artery.config.fleet
+
+fn token(c: str) -> str { std.text.repeat(c, 40) }
+
+fn central() -> artery.fleet.Fleet {
+    artery.fleet.Fleet.new("config", artery.fleet.Config {
+        apps: artery.apps.parse_callers("billing=${token("b")},shop=${token("s")}", [])
+        read_token: token("r"), act_token: token("a")
+        peers: artery.apps.parse_peers("crm|CRM|https://crm.example.com|${token("c")};hr|HR|https://hr.example.com|${token("h")}")
+        acts: ["hr"]
+    })
+}
+
+fn place() -> artery.config.Place { artery.config.Place {} }
+
+/// Tells whose configuration it was asked about.
+fn told(app: str) -> Result<artery.config.Answer, artery.Failure> {
+    .Ok(.Entries { version: 0, entries: [artery.config.EntryLine { key: "of:$app", json: "", secret: false, description: "", updated_at: "", updated_by: "" }] })
+}
+
+fn whose(answer: Option<artery.config.Answer>) -> str {
+    match answer { .Some(.Entries { entries, .. }) => entries[0].key.clone(), _ => "?" }
+}
+
+fn asks(token: str, question: artery.config.Question) -> str fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.post("/_config/v1/ask")?.with_header("authorization", "Bearer $token").with_raw_body(std.json.encode(question))
+    let .Some(response) = answer(central(), request, { app, _ => told(app) }) else { return "none" }
+    if response.get_status() != 200 { return "${response.get_status()}" }
+    whose(try std.json.decode<artery.config.Answer>(response.body_text()))
+}
+
+fn changing() -> Vec<artery.config.Question> {
+    [
+        .Put { place: place(), key: "a", value: "1", secret: false, by: "ana" }
+        .Unset { place: place(), key: "a", by: "ana" }
+        .Rollback { place: place(), version: 1, by: "ana" }
+    ]
+}
+
+test "each token reaches one configuration, and no dashboard reads the values" {
+    let values: artery.config.Question = .Values { place: place(), have: 0 }
+    assert asks(token("b"), values)? == "of:billing" && asks(token("s"), values)? == "of:shop"
+    assert asks(token("r"), values)? == "403" && asks(token("a"), values)? == "403"
+    for question in changing() {
+        assert asks(token("b"), question)? == "of:billing"
+        assert asks(token("r"), question)? == "403" && asks(token("a"), question)? == "of:"
+    }
+    let entries: artery.config.Question = .Entries { place: place() }
+    assert asks(token("r"), entries)? == "of:" && asks(token("b"), entries)? == "of:billing"
+    for nobody in ["x", "c", "h"] { assert asks(token(nobody), entries)? == "401" }
+}
+
+fn stream(token: str) -> (u16, Option<artery.sse.Stream>) fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.get("/_config/v1/changes")?.with_header("authorization", "Bearer $token")
+    let .Some(response) = answer(central(), request, { app, _ => told(app) }) else { return (0, .None) }
+    (response.get_status(), artery.sse.requested(response))
+}
+
+test "an app hears of its own changes, and nobody else does" {
+    let all = rules(artery.broadcast.Rules.new())
+    let (status, asked) = stream(token("b"))?
+    assert status == 200
+    let .Some(open) = asked else { assert false; return }
+    assert open.topics == [topic_of("billing")]
+    assert all.check(.Subscribe, .Some(open.principal.clone()), topic_of("billing")) is .Allow
+    assert all.check(.Subscribe, .Some(open.principal.clone()), topic_of("shop")) is .Deny
+    // A user of the central app whose id is the name of an app.
+    assert all.check(.Subscribe, .Some("billing"), topic_of("billing")) is .Deny
+    assert all.check(.Subscribe, .None, topic_of("billing")) is .Deny
+    assert all.check(.Publish, .Some(open.principal.clone()), topic_of("billing")) is .Deny
+    for t in ["r", "a"] { assert stream(token(t))?.0 == 403 }
+    assert stream(token("x"))?.0 == 401
+    // Apps whose names are alike, and the longest there is.
+    assert topic_of("a.b") != topic_of("a_b") && topic_of("A") != topic_of("a")
+    assert artery.broadcast.valid_topic(topic_of("x".repeat(64)))
+}
+
+fn on_board(app: str, question: artery.config.Question) -> str needs { artery.client.Calls } {
+    let answered: Result<artery.config.Answer, artery.Failure> = try board(central(), app, question, { of, _ => told(of) })
+    match answered {
+        .Ok(found) => whose(.Some(found.clone()))
+        .Err(.Forbidden { .. }) => "403"
+        .Err(.NotFound { .. }) => "404"
+        _ => "other"
+    }
+}
+
+test "the dashboard changes what is kept here, and has a peer change its own" {
+    provide { artery.client.Calls.Fake } {
+        for app in ["", "billing", "hr", "crm"] { assert on_board(app, .Values { place: place(), have: 0 }) == "403" }
+        for question in changing() { assert on_board("", question) == "of:" && on_board("billing", question) == "of:billing" && on_board("crm", question) == "403" }
+        assert on_board("nobody", .Places) == "404"
+        assert artery.client.Faked.sent().is_empty()
+        let there: artery.config.Answer = .Entries { version: 1, entries: [artery.config.EntryLine { key: "there", json: "", secret: false, description: "", updated_at: "", updated_by: "" }] }
+        for api in ["config-of-hr", "config-of-crm"] { artery.client.fake_status(api, "PUT", "/_config/v1/ask", 200, std.json.encode(there)) }
+        for question in changing() { assert on_board("hr", question) == "there" }
+        assert on_board("crm", .Entries { place: place() }) == "there"
+    }
+}
+
+fn snapshot(version: u64, pairs: Vec<(str, str)>) -> str {
+    let values: Vec<artery.config.Pair> = []
+    for (key, json) in pairs { values.push(artery.config.Pair { key: key.clone(), json: json.clone() }) }
+    std.json.encode<artery.config.Answer>(.Values { snapshot: artery.config.Snapshot { version, values } })
+}
+
+test "an app takes what is newer, and keeps what it has when nobody answers" {
+    provide { std.sys.Host, artery.client.Calls.Fake } {
+        let fleet = artery.fleet.Fleet.new("config", artery.fleet.Config { central: "https://hub.example.com/", token: token("t") })
+        let live = Live.new()
+        defer live.release()
+        // Given in turn, one for each call.
+        artery.client.fake_down("config-central", "PUT", "/_config/v1/ask")
+        artery.client.fake_status("config-central", "PUT", "/_config/v1/ask", 200, snapshot(3, [("mail.from", "\"shop@example.com\""), ("mail.tries", "4"), ("mail.on", "true"), ("mail.to", "[\"a\",\"b\"]"), ("mail.rate", "-1.5")]))
+        artery.client.fake_status("config-central", "PUT", "/_config/v1/ask", 200, snapshot(2, [("mail.from", "\"old\"")]))
+        artery.client.fake_status("config-central", "PUT", "/_config/v1/ask", 200, "\"Same\"")
+        artery.client.fake_down("config-central", "PUT", "/_config/v1/ask")
+        artery.client.fake_status("config-central", "PUT", "/_config/v1/ask", 200, snapshot(4, []))
+        provide { Following(live.share()) } {
+            assert artery.config.text("mail.from", "nobody") == "nobody" && artery.config.Values.version() == 0
+            let failed: Option<bool> = try pull(fleet, live, place())
+            assert failed.is_none() && live.heard() == (0, "the central app is not answering")
+            assert pull(fleet, live, place())?
+            assert artery.config.text("mail.from", "") == "shop@example.com" && artery.config.count("mail.tries", 0) == 4 && artery.config.flag("mail.on", false)
+            assert artery.config.read<Vec<str>>("mail.to") == .Some(["a", "b"]) && artery.config.number("mail.rate", 0.0) == -1.5
+            // Of another kind, so the fallback.
+            assert artery.config.count("mail.rate", 7) == 7 && artery.config.text("mail.tries", "x") == "x" && !artery.config.flag("mail.from", false)
+            // An answer that was late, then one that says nothing changed, then nobody.
+            assert !pull(fleet, live, place())?
+            assert !pull(fleet, live, place())?
+            let gone: Option<bool> = try pull(fleet, live, place())
+            assert gone.is_none() && artery.config.text("mail.from", "") == "shop@example.com" && live.version() == 3
+            // A key that is no longer there.
+            assert pull(fleet, live, place())? && artery.config.text("mail.from", "none") == "none"
+            assert artery.client.Faked.sent()[2].body == "{\"Values\":{\"place\":{\"environment\":\"production\",\"label\":\"main\"},\"have\":3}}"
+        }
+    }
+}
+
+test "the stream tells of a change however its bytes are cut" {
+    let said = "retry: 3000\nid: 5\n\n: \n\nid: 6\r\nevent: changed\ndata: {}\n\n"
+    for cut in 0..said.len() {
+        let line: Vec<u8> = []
+        let first = notices(mut line, std.bytes.of_str(said[0..cut].clone()))
+        let second = notices(mut line, std.bytes.of_str(said[cut..said.len()].clone()))
+        assert first != second
+    }
+    let line: Vec<u8> = []
+    assert !notices(mut line, std.bytes.of_str(": heartbeat\n\ndata: event: changed\n\nevent: other\n"))
+    assert notices(mut line, std.bytes.of_str("event: artery:gap\n"))
+    assert !notices(mut line, std.bytes.of_str("x".repeat(100_000))) && line.len() <= MAX_LINE
+}
+
+test "the follower reaches a hub on this machine or on a private network only when it is one" {
+    for (url, private, plain, near) in [("https://hub.example.com", false, false, false), ("http://localhost:3333", false, true, true), ("https://127.0.0.1:1", false, false, true), ("http://10.0.0.5", true, true, true), ("https://localhost.example.com", false, false, false)] {
+        let config = transport(artery.fleet.Fleet.new("config", artery.fleet.Config { central: url.clone(), token: token("t"), private }))
+        assert config.allow_http == plain && config.allow_private_ips == near
+    }
+}

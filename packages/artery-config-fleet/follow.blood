@@ -1,0 +1,127 @@
+namespace artery.config.fleet
+
+/// How this app keeps up with the central one.
+@derive(Copy)
+pub struct Options {
+    /// The values are asked for this often, whatever was heard: a notice can be lost.
+    pub every_ms: u64 = 15_000
+    /// Hear of a change as it happens. When the central app keeps no event streams, asking is all
+    /// there is.
+    pub listen: bool = true
+}
+
+/// Wait before trying the stream again: from the first, twice as long each time, to the last.
+const FIRST_WAIT_MS: u64 = 500
+const LAST_WAIT_MS: u64 = 30_000
+/// How long it waits at once, so that it stops when the app does.
+const NAP_MS: u64 = 100
+/// The longest line of the stream.
+const MAX_LINE: u64 = 4_096
+
+/// Keep `live` as the central app has it, until `stopping`. It runs for as long as the app does: give
+/// it a thread of its own, one for each process.
+///
+/// `changed` is told each version that is taken. When the central app does not answer, `live` stays as
+/// it is.
+///
+/// The `http.Client` is one that gives an answer as it comes, such as `http.Client.Reactor`:
+///
+/// ```blood
+/// provide { artery.client.Names, http.Client.Reactor(artery.config.fleet.transport(fleet)) } {
+///     artery.config.fleet.follow(fleet, live, place, artery.config.fleet.Options {}, { => seat.closing() }, { version => () })
+/// }
+/// ```
+pub fn follow(
+    fleet: artery.fleet.Fleet,
+    live: Live,
+    place: artery.config.Place,
+    options: Options,
+    stopping: () -> bool,
+    changed: (u64) -> (),
+) -> () needs { artery.client.Calls, http.Client, std.sys.Clock } {
+    let wait = FIRST_WAIT_MS
+    while !stopping() {
+        look(fleet, live, place, changed)
+        let heard = false
+        if options.listen { heard = listen(fleet, live, place, options, stopping, changed) }
+        if heard { wait = FIRST_WAIT_MS } else { wait = std.num.min<u64>(wait * 2, LAST_WAIT_MS) }
+        let pause = if options.listen { std.num.min<u64>(wait, options.every_ms) } else { options.every_ms }
+        let until = std.sys.Clock.now() + pause * 1_000_000
+        while std.sys.Clock.now() < until && !stopping() { std.sys.Clock.sleep(std.time.millis(NAP_MS.to_i64())) }
+    }
+}
+
+/// What the `http.Client` of `follow` has to allow for this central app.
+pub fn transport(fleet: artery.fleet.Fleet) -> http.ClientReactorConfig {
+    let near = fleet.is_private()
+    let plain = false
+    if fleet.central_at("") is .Some((url, _)) {
+        plain = url.starts_with("http://")
+        for host in ["http://localhost", "http://127.0.0.1", "https://localhost", "https://127.0.0.1"] { if url.starts_with("$host:") || url.starts_with("$host/") { near = true } }
+    }
+    http.ClientReactorConfig { allow_http: plain, allow_private_ips: near }
+}
+
+fn look(fleet: artery.fleet.Fleet, live: Live, place: artery.config.Place, changed: (u64) -> ()) needs { artery.client.Calls, std.sys.Clock } {
+    let took: Option<bool> = try pull(fleet, live, place)
+    if took == .Some(true) { changed(live.version()) }
+}
+
+/// Read the stream until it ends, and look each time it says that something changed. Whether it was
+/// open at all.
+fn listen(
+    fleet: artery.fleet.Fleet,
+    live: Live,
+    place: artery.config.Place,
+    options: Options,
+    stopping: () -> bool,
+    changed: (u64) -> (),
+) -> bool needs { artery.client.Calls, http.Client, std.sys.Clock } {
+    let .Some((url, token)) = fleet.central_at(CHANGES) else { return false }
+    let made: Result<http.ClientRequest, http.InvalidHeader> = try {
+        http.ClientRequest.new(http.Method.Get, url)
+            .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 0, idle_ms: 5 * HEARTBEAT_MS })
+            .with_header("accept", "text/event-stream")?
+            .with_header("authorization", "Bearer $token")?
+    }
+    let request = match move made { .Ok(found) => found, .Err(_) => return false }
+    let opened: Result<http.OpenedResponse, http.ClientError> = try http.Client.open(request)
+    let response = match move opened { .Ok(found) => found, .Err(_) => return false }
+    let events = response.is_ok() && (response.header("content-type") ?? "").starts_with("text/event-stream")
+    let (_, _, body) = response.into_parts()
+    if events {
+        // What changed between the last look and now was told to nobody.
+        look(fleet, live, place, changed)
+        let looked = std.sys.Clock.now()
+        let line: Vec<u8> = []
+        while !stopping() {
+            let read: Result<http.ClientBodyChunk, http.ClientError> = try http.Client.read_body(mut body, 4_096)
+            let chunk = match move read { .Ok(found) => found, .Err(_) => break }
+            let told = notices(mut line, chunk.data)
+            let due = std.sys.Clock.now() - looked >= options.every_ms * 1_000_000
+            if told || due {
+                look(fleet, live, place, changed)
+                looked = std.sys.Clock.now()
+            }
+            if chunk.done { break }
+        }
+    }
+    let _ = http.Client.close_body(move body) ?? ()
+    events
+}
+
+/// Whether these bytes end a line that names a change, or say that some were missed. `line` keeps
+/// what was not a whole line yet.
+fn notices(mut line: Vec<u8>, bytes: Vec<u8>) -> bool {
+    let told = false
+    for b in bytes {
+        if b == '\n' {
+            let text = std.text.from_utf8_lossy(line.view_of()).trim()
+            if text == "event: $CHANGED" || text == "event: artery:gap" { told = true }
+            line.clear()
+        } else if line.len() < MAX_LINE {
+            line.push(b)
+        }
+    }
+    told
+}
