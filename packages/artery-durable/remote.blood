@@ -1,0 +1,163 @@
+namespace artery.durable
+
+// A worker without a database. The app that keeps the runs hands one out with all there is to
+// replay it, the worker executes it, and sends back what was new. Nothing it sends is believed
+// further than that: see `Progress.turn_over`.
+
+/// A run handed to a worker, to execute until `lease_ms` is over.
+@derive(std.Json, Eq, Show)
+pub struct Assignment {
+    pub run: RunRecord
+    pub signals: Vec<SignalRecord>
+    pub worker: str
+    pub fence: u64
+    pub lease_ms: i64
+    /// The clock of the app that keeps the run. Every time in a run is of that clock.
+    pub now_ms: i64
+}
+
+/// What one turn of a worker did.
+@derive(std.Json, Eq, Show)
+pub struct Progress {
+    pub run_id: str
+    pub worker: str
+    pub fence: u64
+    pub lease_ms: i64
+    /// `RunRecord.version` of the assignment. With the steps, it tells a report that is sent
+    /// again, because its answer was lost, from a new one.
+    pub version: u64
+    /// How many steps, from the first, are as they were in the assignment.
+    pub kept: u64
+    /// All the steps after those.
+    pub steps: Vec<StepRecord>
+    pub consumed: Vec<u64>
+    pub events: Vec<EngineEvent>
+    /// The turn stopped to be saved, and there is more to do.
+    pub yielded: bool
+    /// The worker is stopping, and gives the run back.
+    pub stopping: bool
+    pub output_json: str = ""
+    /// How it stopped, unless it came to its end.
+    pub stopped: Option<WorkflowError> = .None
+    pub suspended_kind: str = ""
+    pub suspended_name: str = ""
+    pub last_failed_seq: Option<u64> = .None
+    pub last_failed_step: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub enum WorkQuestion {
+    /// A run that is due, of one of these workflows.
+    Next { worker: str, workflows: Vec<str>, lease_ms: i64 }
+    Report { progress: Progress }
+    /// Give a run back without executing it.
+    GiveBack { run_id: str, worker: str, fence: u64 }
+}
+
+@derive(std.Json, Eq, Show)
+pub enum WorkAnswer {
+    /// To `Next`: none is due.
+    Nothing
+    /// To `Next`, and to a `Report` that yielded: execute this.
+    Work { assignment: Assignment }
+    /// To a `Report`: the turn is over, and this is how the run is.
+    Over { run: RunResult }
+    GivenBack { held: bool }
+}
+
+/// The most new steps of one report.
+pub const REPORT_STEPS: u64 = 1000
+/// The longest a run is handed out for.
+pub const MAX_LEASE_MS: i64 = 3_600_000
+
+/// What `turn`, made from `given`, adds to it.
+pub fn Progress.of(given: Assignment, turn: Turn, stopping: bool) -> Progress {
+    let kept: u64 = 0
+    while kept < given.run.steps.len() && kept < turn.ctx.steps.len() && given.run.steps[kept] == turn.ctx.steps[kept] { kept += 1 }
+    let steps: Vec<StepRecord> = []
+    for i in kept..turn.ctx.steps.len() { steps.push(turn.ctx.steps[i].clone()) }
+    let (output_json, stopped): (str, Option<WorkflowError>) = match turn.outcome {
+        .Ok(out) => (out.clone(), .None)
+        .Err(err) => ("", .Some(err.clone()))
+    }
+    Progress {
+        run_id: given.run.id.clone(), worker: given.worker.clone(), fence: given.fence, lease_ms: given.lease_ms
+        version: given.run.version, kept, steps, consumed: turn.ctx.consumed_signal_ids.clone(), events: turn.ctx.events.clone()
+        yielded: turn.ctx.yielded, stopping, output_json, stopped
+        suspended_kind: turn.ctx.suspended_kind.clone(), suspended_name: turn.ctx.suspended_name.clone()
+        last_failed_seq: turn.ctx.last_failed_seq, last_failed_step: turn.ctx.last_failed_step.clone()
+    }
+}
+
+/// Whether this was already written to `run`, and only its answer was lost. The fence is
+/// compared before: nobody else wrote to the run since it was handed out.
+pub fn Progress.is_written(p: Progress, run: RunRecord) -> bool {
+    // A turn that ends moves the version on.
+    if run.version != p.version { return true }
+    if p.steps.is_empty() { return false }
+    let last = p.steps[p.steps.len() - 1]
+    // One that ends in a wait goes on after all when the signal is already there: the store then
+    // keeps the steps before the wait, at the same version.
+    let sure: u64 = if p.yielded { p.steps.len() } else if last.kind == .WaitSignal && last.status == .Waiting { p.steps.len() - 1 } else { 0 }
+    if sure == 0 { return false }
+    if run.steps.len() < p.kept + sure { return false }
+    for i in 0..sure { if run.steps[p.kept + i] != p.steps[i] { return false } }
+    true
+}
+
+/// The turn this says there was, over the run as the store has it. A worker may add steps and
+/// finish those that were not: whatever else it says is refused, as `InvalidInput`. The run's
+/// name, input and finished steps are the store's and never looked at in a report.
+pub fn Progress.turn_over(p: Progress, run: RunRecord, signals: Vec<SignalRecord>, now_ms: i64) -> Turn fails { WorkflowError } {
+    if p.kept > run.steps.len() || p.kept + p.steps.len() < run.steps.len() { fail refused("it leaves out steps") }
+    if p.kept + p.steps.len() > run.steps.len() + REPORT_STEPS { fail refused("it has too many steps") }
+    let steps: Vec<StepRecord> = []
+    for i in 0..p.kept { steps.push(run.steps[i].clone()) }
+    for i in 0..p.steps.len() {
+        let at = p.kept + i
+        let step = p.steps[i]
+        if step.seq != at { fail refused("its steps are out of order") }
+        if at < run.steps.len() {
+            let before = run.steps[at]
+            if before != step && (before.status == .Completed || before.status == .Cancelled) { fail refused("it changes a finished step") }
+            if before.name != step.name || before.kind != step.kind { fail refused("it changes what a step is") }
+        }
+        // The app that keeps the run is who cancels.
+        if step.status == .Cancelled { fail refused("it cancels a step") }
+        steps.push(step.clone())
+    }
+    for id in p.consumed {
+        if !signals.any({ signal => signal.id == id }) { fail refused("it takes a signal there is not") }
+    }
+    if p.events.len() > REPORT_STEPS * 4 { fail refused("it has too many events") }
+    for event in p.events {
+        let of_step = event.kind == .StepStarted || event.kind == .StepCompleted || event.kind == .StepFailed
+        if !of_step || event.run_id != run.id { fail refused("it has an event that is not of its steps") }
+    }
+    if p.last_failed_seq is .Some(seq) && seq >= steps.len() { fail refused("a step that failed is not there") }
+    // A run that waits for nothing would wait for ever.
+    if !p.yielded && p.stopped is .Some(.Suspended { .. }) && !steps.any({ step => step.status == .Waiting }) { fail refused("it waits for nothing") }
+    if p.output_json.len() > 0 && decode_json<std.json.Value>(p.output_json) is .None { fail refused("its output is not JSON") }
+    let outcome: Result<str, WorkflowError> = match p.stopped {
+        .Some(err) => .Err(err.clone())
+        .None => .Ok(p.output_json.clone())
+    }
+    Turn {
+        ctx: WorkflowCtx {
+            run_id: run.id.clone(), workflow: run.workflow.clone(), clock_ms: now_ms, seq: steps.len(), steps
+            signals: signals.clone(), consumed_signal_ids: p.consumed.clone()
+            suspended_kind: p.suspended_kind.clone(), suspended_name: p.suspended_name.clone()
+            last_failed_seq: p.last_failed_seq, last_failed_step: p.last_failed_step.clone(), events: p.events.clone()
+            new_steps_left: .None, ran_step: false, unsaved: false, step_failed: false, yielded: p.yielded
+        }
+        outcome
+    }
+}
+
+fn refused(why: str) -> WorkflowError { WorkflowError.InvalidInput { message: "the report of a worker is not taken: $why" } }
+
+/// Where a worker without a database gets its runs and says what it did.
+/// `artery.durable.fleet.CentralWork` asks the central app.
+pub service WorkDesk {
+    fn ask(question: WorkQuestion) -> WorkAnswer fails { artery.Failure }
+}

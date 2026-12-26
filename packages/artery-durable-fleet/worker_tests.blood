@@ -1,0 +1,194 @@
+namespace artery.durable.fleet
+
+// The worker against a real store, over the same JSON as the network's. The desk loses answers
+// and questions as it is told: every place where a call can fail is tried.
+
+@derive(Copy)
+enum Loss { Nothing, Question, Answer }
+
+service Losing {
+    /// Lose call number `at`, counted from 1.
+    fn lose(at: u64, how: Loss)
+    fn calls() -> u64
+}
+
+@derive(Copy)
+struct Plan { at: u64 = 0, how: Loss = .Nothing, calls: u64 = 0 }
+
+fn new_plan() -> std.sync.Mutex<Plan> { std.sync.Mutex.new(Plan {}) }
+
+layer LossyDesk: artery.durable.WorkDesk, Losing needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let plan: std.sync.Mutex<Plan> = new_plan()
+
+    fn lose(at: u64, how: Loss) { plan.with { mut p => { p.at = at; p.how = how; p.calls = 0 } } }
+    fn calls() -> u64 { plan.with { mut p => p.calls } }
+    fn ask(question: artery.durable.WorkQuestion) -> artery.durable.WorkAnswer fails { artery.Failure } {
+        let lost: u64 = plan.with { mut p =>
+            p.calls += 1
+            if p.calls != p.at { 0 } else {
+                match p.how { .Nothing => 0, .Question => 1, .Answer => 2 }
+            }
+        }
+        if lost == 1 { fail artery.fleet.not_answering() }
+        let .Some(read) = artery.durable.decode_json<artery.durable.WorkQuestion>(std.json.encode(question)) else { fail artery.Failure.Broken }
+        let answered = artery.durable.sql.SqlStore.new().work_for("billing", read)?
+        if lost == 2 { fail artery.fleet.not_answering() }
+        let .Some(back) = artery.durable.decode_json<artery.durable.WorkAnswer>(std.json.encode(answered)) else { fail artery.Failure.Broken }
+        back
+    }
+}
+
+service Seen {
+    fn did(what: str)
+    fn list() -> Vec<str>
+}
+
+fn no_lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+
+layer Seen.Kept: Seen {
+    let lines: std.sync.Mutex<Vec<str>> = no_lines()
+    fn did(what: str) { lines.with { mut l => l.push(what.clone()) } }
+    fn list() -> Vec<str> { lines.with { mut l => l.clone() } }
+}
+
+fn close_month(mut ctx: artery.durable.WorkflowCtx, month: str) -> str needs { Seen } fails { artery.durable.WorkflowError } {
+    let first = ctx.step_key()
+    let total: u64 = ctx.step<u64, artery.durable.WorkflowError>("total", { => { Seen.did("total $first"); 40 } })?
+    let _ = ctx.now_ms()?
+    let more: u64 = ctx.wait_for_signal<u64>("approved")?
+    let last = ctx.step_key()
+    let sum: u64 = ctx.step<u64, artery.durable.WorkflowError>("send", { => { Seen.did("send $last"); total + more } })?
+    "$month $sum"
+}
+
+fn one() -> Worker { Worker { name: "w1", workflows: ["close_month"], until_idle: true } }
+
+fn go() -> Worked needs { artery.durable.WorkDesk, artery.durable.sql.Stop, artery.diagnostics.Events, std.sys.Clock, Seen } {
+    let worker = one()
+    work(worker, { job => try execute<str, str>(worker, job, { mut ctx, month => try close_month(mut ctx, month) }) })
+}
+
+fn stored() -> artery.durable.sql.SqlStore { artery.durable.sql.SqlStore.new() }
+
+fn start_one(early: bool) -> str needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
+    let now = artery.durable.sql.now_ms()
+    let id = stored().start<str>("@billing/close_month", "2026-12", now)?
+    if early { let _ = stored().signal<u64>(id, "approved", 2, now)? }
+    id
+}
+
+/// The run ended well, and each step happened once.
+fn whole(id: str, steps: u64) needs { sql.Db, artery.diagnostics.Events, Seen } fails { sql.Error, artery.durable.sql.StoreError } {
+    let .Some(run) = stored().get_run(id)? else { assert false; return }
+    assert run.status == .Completed
+    assert run.output_json == "\"2026-12 42\""
+    assert run.workflow == "@billing/close_month"
+    assert run.steps.len() == 4
+    assert Seen.list().len() == steps
+}
+
+test "a worker with no database executes a run to its end, waits for its signal and goes on" {
+    provide { artery.diagnostics.Events.Silent, std.sys.Clock.Test, artery.durable.sql.Stop.Manual, Seen.Kept, sql.sqlite.Memory } {
+        let _ = sql.migrate(artery.durable.sql.migrations(1, .Sqlite))?
+        provide { LossyDesk } {
+            let id = start_one(false)?
+            assert go() == Worked { taken: 1, executed: 1 }
+            let .Some(waits) = stored().get_run(id)? else { assert false; return }
+            assert waits.status == .Waiting && waits.steps.len() == 3
+            assert stored().signal<u64>(id, "approved", 2, artery.durable.sql.now_ms())? == .Delivered
+            assert go().executed == 1
+            whole(id, 2)?
+            assert Seen.list() == ["total $id/0", "send $id/3"]
+        }
+    }
+}
+
+test "whichever answer is lost, the run ends the same and no step is written twice" {
+    provide { artery.diagnostics.Events.Silent, std.sys.Clock.Test, artery.durable.sql.Stop.Manual, Seen.Kept, sql.sqlite.Memory } {
+        let _ = sql.migrate(artery.durable.sql.migrations(1, .Sqlite))?
+        provide { LossyDesk } {
+            // How many calls a run takes when none is lost.
+            let calls: u64 = with_loss(0, .Nothing, true)?
+            assert calls > 3
+            for at in 1..calls + 1 {
+                let _ = with_loss(at, .Answer, true)?
+                let _ = with_loss(at, .Question, true)?
+                let _ = with_loss(at, .Answer, false)?
+            }
+        }
+    }
+}
+
+fn with_loss(at: u64, how: Loss, early: bool) -> u64
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, artery.durable.sql.Stop, artery.durable.WorkDesk, Losing, Seen }
+    fails { sql.Error, artery.durable.sql.StoreError, artery.durable.WorkflowError } {
+    let before = Seen.list().len()
+    let id = start_one(early)?
+    Losing.lose(at, how)
+    let _ = go()
+    let calls = Losing.calls()
+    Losing.lose(0, .Nothing)
+    // What was handed out and never heard of comes back when its lease ends.
+    std.sys.Clock.sleep(std.time.millis(31_000))
+    let _ = go()
+    if !early {
+        let _ = stored().signal<u64>(id, "approved", 2, artery.durable.sql.now_ms())?
+        let _ = go()
+    }
+    whole(id, before + 2)?
+    calls
+}
+
+test "a worker gets and changes nothing of another app, nor what it no longer holds" {
+    provide { artery.diagnostics.Events.Silent, std.sys.Clock.Test, artery.durable.sql.Stop.Manual, Seen.Kept, sql.sqlite.Memory } {
+        let _ = sql.migrate(artery.durable.sql.migrations(1, .Sqlite))?
+        let store = stored()
+        let now = artery.durable.sql.now_ms()
+        let own = store.start<str>("close_month", "x", now)?
+        let shop = store.start<str>("@shop/close_month", "x", now)?
+        let next: artery.durable.WorkQuestion = .Next { worker: "w1", workflows: ["close_month", "@shop/close_month", "../close_month"], lease_ms: 30_000 }
+        assert store.work_for("billing", next)? == .Nothing
+        let none: Option<artery.durable.WorkAnswer> = try store.work_for("", next)
+        assert none.is_none()
+        let id = start_one(true)?
+        let given = store.work_for("billing", next)?
+        let .Work { assignment } = given else { assert false; return }
+        assert assignment.run.id == id && assignment.run.workflow == "close_month"
+        let turn = artery.durable.run_turn_with<str, str>(assignment.run, assignment.signals, 1, .Some(1), { mut ctx, m => try close_month(mut ctx, m) })
+        let fine = artery.durable.Progress.of(assignment, turn, false)
+        for change in 0..5 {
+            let p = fine.clone()
+            if change == 0 { p.run_id = own.clone() }
+            if change == 1 { p.run_id = shop.clone() }
+            if change == 2 { p.fence += 1 }
+            if change == 3 { p.worker = "w2" }
+            if change == 4 { p.steps[0].seq = 3 }
+            let taken: Option<artery.durable.WorkAnswer> = try store.work_for("billing", .Report { progress: p })
+            assert taken.is_none()
+        }
+        let elsewhere: Option<artery.durable.WorkAnswer> = try store.work_for("shop", .Report { progress: fine.clone() })
+        assert elsewhere.is_none()
+        assert store.work_for("shop", .GiveBack { run_id: id.clone(), worker: "w1", fence: assignment.fence })? == .GivenBack { held: false }
+        // Cancelled while the step ran: nothing more is written.
+        let _ = store.cancel(id, now)?
+        let late: Option<artery.durable.WorkAnswer> = try store.work_for("billing", .Report { progress: fine.clone() })
+        assert late.is_none()
+        for untouched in [own, shop] {
+            let .Some(run) = store.get_run(untouched)? else { assert false; return }
+            assert run.status == .Pending && run.steps.is_empty()
+        }
+    }
+}
+
+test "a run that kills its workers is given up" {
+    provide { artery.diagnostics.Events.Silent, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let _ = sql.migrate(artery.durable.sql.migrations(1, .Sqlite))?
+        let id = start_one(true)?
+        for _ in 0..11 {
+            let _ = stored().work_for("billing", .Next { worker: "w1", workflows: ["close_month"], lease_ms: 1000 })?
+            std.sys.Clock.sleep(std.time.millis(1500))
+        }
+        let .Some(run) = stored().get_run(id)? else { assert false; return }
+        assert run.status == .Failed && run.error.contains("given up")
+    }
+}

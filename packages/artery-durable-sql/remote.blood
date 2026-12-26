@@ -1,0 +1,138 @@
+namespace artery.durable.sql
+
+// Runs of an app whose workers have no database: see `artery.durable.Progress`. The app that
+// keeps them answers here, for the app that asks as its token says.
+
+/// A run handed out this many times in a row without a report is marked `failed`, as with
+/// `Worker.max_attempts`.
+const REMOTE_ATTEMPTS: u32 = 10
+/// The most workflow names of one question. Each is a query.
+const REMOTE_WORKFLOWS: u64 = 50
+
+/// Answer a worker of `app`, which is given, and may write to, its own runs only. `app` is the
+/// key its token says, never empty.
+pub fn SqlStore.work_for(_s: SqlStore, app: str, question: artery.durable.WorkQuestion) -> artery.durable.WorkAnswer
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { artery.Failure } {
+    if app.is_empty() { fail artery.Failure.Forbidden { message: "only an app that keeps its runs here has workers here" } }
+    try {
+        match question {
+            .Next { worker, workflows, lease_ms } => hand_out(app, worker, workflows, lease_ms)?
+            .Report { progress } => take_report(app, progress)?
+            .GiveBack { run_id, worker, fence } => {
+                let claim = Claim { run_id: run_id.clone(), workflow: "", worker: worker.clone(), fence, lease_ms: 0, attempts: 0 }
+                artery.durable.WorkAnswer.GivenBack { held: is_of(app, run_id)? && take_back(claim)? }
+            }
+        }
+    } catch {
+        StoreError.LeaseLost { .. } | StoreError.Busy { .. } => fail not_held()
+        StoreError.Corrupt => fail artery.Failure.Broken
+        artery.durable.WorkflowError.InvalidInput { message } => fail artery.Failure.Unprocessable { message: message.clone() }
+        artery.durable.WorkflowError.NotFound { .. } => fail not_held()
+        artery.durable.WorkflowError.StepFailed { .. } | artery.durable.WorkflowError.Fatal { .. } | artery.durable.WorkflowError.Suspended { .. } | artery.durable.WorkflowError.NonDeterministic { .. } | artery.durable.WorkflowError.Cancelled | artery.durable.WorkflowError.Conflict { .. } | artery.durable.WorkflowError.InvalidDuration { .. } => fail artery.Failure.Broken
+        artery.Failure.Unprocessable { message } => fail artery.Failure.Unprocessable { message: message.clone() }
+        _ => fail artery.Failure.Unavailable { message: "the runs cannot be reached now" }
+    }
+}
+
+/// Also what a run of another app answers, and one that is not there.
+fn not_held() -> artery.Failure { artery.Failure.Conflict { message: "that run is not this worker's any more" } }
+
+fn is_of(app: str, run_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT workflow FROM durable_runs WHERE id = $run_id".query_opt<OfWorkflow>()? {
+        .Some(row) => artery.durable.owner_of(row.workflow).0 == app
+        .None => false
+    }
+}
+
+@derive(sql.Row)
+struct OfWorkflow { workflow: str }
+
+fn take_back(claim: Claim) -> bool needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    SqlStore.new().release(claim)?
+}
+
+/// A run as its own app calls it.
+fn as_theirs(run: artery.durable.RunRecord) -> artery.durable.RunRecord {
+    let out = run.clone()
+    out.workflow = artery.durable.owner_of(run.workflow).1
+    out.idempotency_key = artery.durable.owner_of(run.idempotency_key).1
+    out
+}
+
+fn hand_out(app: str, worker: str, workflows: [str], lease_ms: i64) -> artery.durable.WorkAnswer
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError, artery.Failure } {
+    if workflows.is_empty() || workflows.len() > REMOTE_WORKFLOWS { fail artery.Failure.Unprocessable { message: "a worker names 1 to $REMOTE_WORKFLOWS workflows" } }
+    if worker.is_empty() || worker.len() > 200 { fail artery.Failure.Unprocessable { message: "a worker needs a name of 1 to 200 bytes" } }
+    if lease_ms < 1000 || lease_ms > artery.durable.MAX_LEASE_MS { fail artery.Failure.Unprocessable { message: "a run is handed out for 1000 to ${artery.durable.MAX_LEASE_MS} ms" } }
+    let names: Vec<str> = []
+    for name in workflows { names.push(artery.durable.stored_name(app, name)) }
+    // One that cannot go on is dealt with here, and the next is tried.
+    for _ in 0..10 {
+        let taken = claim_where(worker, names.view_of(), 1, lease_ms)?
+        if taken.is_empty() { return .Nothing }
+        let claim = taken[0].claim
+        if taken[0].stalls > REMOTE_ATTEMPTS {
+            give_up(claim, REMOTE_ATTEMPTS)?
+            continue
+        }
+        // Whether the input is what the workflow takes, the worker finds out.
+        let opened = open<std.json.Value>(claim, false)?
+        if opened.0 is .Going(run) {
+            return .Work { assignment: assigned(claim, run, opened.1) }
+        }
+    }
+    .Nothing
+}
+
+fn assigned(claim: Claim, run: artery.durable.RunRecord, signals: Vec<artery.durable.SignalRecord>) -> artery.durable.Assignment needs { std.sys.Clock } {
+    artery.durable.Assignment { run: as_theirs(run), signals: signals.clone(), worker: claim.worker.clone(), fence: claim.fence, lease_ms: claim.lease_ms, now_ms: now_ms() }
+}
+
+fn take_report(app: str, progress: artery.durable.Progress) -> artery.durable.WorkAnswer
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    if progress.lease_ms < 1000 || progress.lease_ms > artery.durable.MAX_LEASE_MS { fail artery.durable.WorkflowError.InvalidInput { message: "not a lease" } }
+    retried<artery.durable.WorkAnswer>({ => try {
+        Result<artery.durable.WorkAnswer, sql.Error>.Ok(report_once(app, progress)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+/// As `commit_once`, over what the database has and not what the worker says it had.
+fn report_once(app: str, progress: artery.durable.Progress) -> artery.durable.WorkAnswer
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let now = now_ms()
+    provide { artery.orm.Atomic() } {
+        let claim = Claim { run_id: progress.run_id.clone(), workflow: "", worker: progress.worker.clone(), fence: progress.fence, lease_ms: progress.lease_ms, attempts: 0 }
+        let row = lock_claimed(claim)?
+        if artery.durable.owner_of(row.workflow).0 != app { fail StoreError.LeaseLost { run_id: claim.run_id.clone() } }
+        let loaded = load(claim.run_id)?
+        let run = loaded.engine.store.load(claim.run_id)?
+        let held_by_it = row.lease_owner == progress.worker
+        if progress.is_written(run) {
+            // Its answer was lost. What it did is there, so only say again how things are.
+            if held_by_it && run.status == .Running && !progress.stopping {
+                return .Work { assignment: assigned(claim, run, loaded.engine.store.signals.clone()) }
+            }
+            return .Over { run: artery.durable.RunResult.from_run(run) }
+        }
+        // Given back or never this worker's: the fence alone would let it write.
+        if !held_by_it || run.status != .Running { fail StoreError.LeaseLost { run_id: claim.run_id.clone() } }
+        let turn = progress.turn_over(run, loaded.engine.store.signals.clone(), now)?
+        take_late_signal(mut turn, run, loaded.engine.store.signals)
+        let goes_on = turn.ctx.yielded && !progress.stopping
+        let result = loaded.engine.close_turn(run, turn, now)?
+        let held = if goes_on { renewed(claim, loaded, now) } else { released(loaded) }
+        save(mut loaded, claim.run_id, held, true)?
+        if goes_on {
+            .Work { assignment: assigned(claim, loaded.engine.store.load(claim.run_id)?, loaded.engine.store.signals.clone()) }
+        } else {
+            .Over { run: result }
+        }
+    }
+}

@@ -1,0 +1,107 @@
+/// Workflow runs of several apps: kept by one app for the others, or looked into from one
+/// dashboard. See README.md.
+namespace artery.durable.fleet
+
+/// The settings named `DURABLE_..` in the environment: see `artery.fleet.Config.from_env`.
+pub fn from_env() -> artery.fleet.Fleet needs { std.sys.Env } {
+    artery.fleet.Fleet.new("durable", artery.fleet.Config.from_env("DURABLE"))
+}
+
+/// This app's runs are kept by the central app. Give it to the controllers in place of
+/// `artery.durable.sql.SqlRuns`:
+///
+/// ```blood
+/// provide { artery.durable.fleet.CentralRuns(fleet.clone()) } { .. }
+/// ```
+///
+/// A start with no key is given one here, so that a lost answer is asked for again and the run
+/// still starts once.
+pub layer CentralRuns(fleet: artery.fleet.Fleet): artery.durable.Runs needs { artery.client.Calls, std.sys.Random } {
+    fn ask(question: artery.durable.Question) -> artery.durable.Answer fails { artery.Failure } { ask_central(fleet, question)? }
+}
+
+fn ask_central(fleet: artery.fleet.Fleet, question: artery.durable.Question) -> artery.durable.Answer
+    needs { artery.client.Calls, std.sys.Random } fails { artery.Failure } {
+    let sent: artery.durable.Question = match question {
+        .Start { workflow, input_json, key } if key.is_empty() => .Start { workflow: workflow.clone(), input_json: input_json.clone(), key: fresh_key()? }
+        _ => question.clone()
+    }
+    fleet.ask<artery.durable.Question, artery.durable.Answer>("", sent, same_twice(sent))?
+}
+
+/// Whether asking twice leaves things as asking once does.
+fn same_twice(question: artery.durable.Question) -> bool {
+    match question {
+        .Start { key, .. } => !key.is_empty()
+        .Cancel { .. } | .PauseSchedule { .. } | .ResumeSchedule { .. } => true
+        _ => question.reads()
+    }
+}
+
+fn fresh_key() -> str needs { std.sys.Random } fails { artery.Failure } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+    let .Some(found) = bytes else { fail artery.Failure.Broken }
+    "once-${std.enc.base64_str(found.view_of(), .UrlNoPad)}"
+}
+
+/// Answer another app, or `None` when the request is not from one. Ask it before the site's own
+/// routes. `runs` and `work` are the database's:
+///
+/// ```blood
+/// let answered = artery.durable.fleet.answer(fleet, request,
+///     { app, question => try store.answer_for(app, question) },
+///     { app, question => try store.work_for(app, question) })
+/// if answered is .Some(response) { return response }
+/// ```
+///
+/// An app asks about its own runs and nothing else. Another dashboard asks about this app's own,
+/// and changes something only with the token for that.
+pub fn answer(
+    fleet: artery.fleet.Fleet,
+    request: artery.http.HttpRequest,
+    runs: (str, artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure>,
+    work: (str, artery.durable.WorkQuestion) -> Result<artery.durable.WorkAnswer, artery.Failure>,
+) -> Option<artery.http.HttpResponse> {
+    let asked = fleet.answer<artery.durable.Question, artery.durable.Answer>(request, "ask", { who, question =>
+        match who {
+            .App { key } => runs(key, question)
+            .Dashboard { acts } => if acts || question.reads() { runs("", question) } else {
+                .Err(artery.Failure.Forbidden { message: "that token only looks" })
+            }
+        }
+    })
+    if asked.is_some() { return asked }
+    fleet.answer<artery.durable.WorkQuestion, artery.durable.WorkAnswer>(request, "work", { who, question =>
+        match who {
+            .App { key } => work(key, question)
+            .Dashboard { .. } => .Err(artery.Failure.Forbidden { message: "that token executes nothing" })
+        }
+    })
+}
+
+/// What the dashboard asks: about this app's runs (`""`) and those it keeps, of `runs`, and
+/// about a peer's, of the peer.
+///
+/// ```blood
+/// artery.durable.ui.answer(request, dashboard, fleet.others(), { app, question =>
+///     try artery.durable.fleet.board(fleet, app, question, { app, question => try store.answer_for(app, question) })
+/// })
+/// ```
+///
+/// Where the central app keeps this app's runs, `runs` is `{ _, question => try Runs.ask(question) }`.
+pub fn board(
+    fleet: artery.fleet.Fleet,
+    app: str,
+    question: artery.durable.Question,
+    runs: (str, artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure>,
+) -> artery.durable.Answer needs { artery.client.Calls } fails { artery.Failure } {
+    if app.is_empty() || fleet.keeps(app) {
+        return match runs(app, question) { .Ok(answered) => answered.clone(), .Err(failure) => fail failure.clone() }
+    }
+    for one in fleet.others() {
+        if one.key != app { continue }
+        if !one.acts && !question.reads() { fail artery.Failure.Forbidden { message: "this app is only looked at from here" } }
+        return fleet.ask<artery.durable.Question, artery.durable.Answer>(app, question, same_twice(question))?
+    }
+    fail artery.Failure.NotFound { message: "no such app" }
+}
