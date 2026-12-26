@@ -9,11 +9,30 @@ Blood port of the Agora crypto server/client core from
 > until both the language runtime's cryptography and this package have been independently
 > reviewed.
 
+## If you used it before 0.21.1
+
+**Up to 0.21.0, a server started again with the same seed repeated the nonces of the one before.**
+They came from the seed and a counter that began at zero in every process. Two messages encrypted under
+one key with the same nonce give away what they say, and let others forge messages under that key. The
+data keys of `generate_data_key` and the one-time keys of `x25519` boxes came back in the same way.
+
+It concerns you if you call `encrypt`, `rewrap`, `generate_data_key` or `Envelope.seal` of this package,
+and a process has started more than once (or runs more than once) with one seed. Then:
+
+1. Update. The compiler asks for `needs { std.sys.Random }` where those are called.
+2. Make a key under a new name, and move each stored message to it: `rewrap(old, ciphertext, .Some(new), ..)`.
+   Old messages still open. Encrypt again, with a new data key, what an old data key protected.
+3. Stop accepting messages under the old key: they can be forged.
+4. Treat what those messages said as possibly read, if others could copy them: change the passwords and
+   tokens among them.
+
+`artery.encryption` was never affected.
+
 ## Files
 
-- `package.blood` — package `artery.crypto` (`0.21.0`).
+- `package.blood` — package `artery.crypto` (`0.21.1`).
 - `crypto.blood` — implementation, namespace `artery.crypto`.
-- `crypto_tests.blood` — sibling tests (55 tests).
+- `crypto_tests.blood`, `tools_tests.blood` — tests (64).
 - `README.md` — this document.
 
 ## Quick test commands
@@ -28,8 +47,8 @@ blood check
 blood lint packages/artery-crypto
 ```
 
-All tests use explicit `now_ms` values, explicit caller nonces where determinism matters,
-and a seed derived from a fixed string, so results are reproducible.
+The tests use explicit `now_ms` values and a fixed seed. Most draw from `std.sys.Random.Fixed`; those that
+check that nothing repeats draw from the system, and run on the native engine only.
 
 ## What was ported
 
@@ -59,7 +78,7 @@ and a seed derived from a fixed string, so results are reproducible.
   audit trail, partition listing, rotate, policy update, delete. Deleted keys keep their
   name reserved, destroy all version material, and show up in listings with no versions.
 - `CryptoServer`: in-process service holding a partition, actor, capabilities, store, a
-  32-byte master seed and a nonce counter. Keys are derived deterministically from the
+  32-byte master seed. Keys are derived deterministically from the
   seed, partition, key name, version and type with SHA-256 domain separation, so a server
   recreated with the same seed/partition derives the same key material.
 - Keys: `create_key`, `create_key_full` (takes a `KeyOptions` struct for description,
@@ -129,7 +148,8 @@ pub fn assert_key_name(value: str) -> str fails { CryptoError }
 pub enum CryptoError { Unauthenticated, CapabilityDenied, Invalid, KeyNotFound,
   VersionNotFound, VersionRetired, KeyExists, Deleted, Malformed, Stale,
   KeyTypeMismatch, UnsupportedKeyType, UnsupportedOperation, Unreadable, TooLarge,
-  NotExportable, Conflict }
+  NotExportable, Conflict,
+  RandomUnavailable }
 pub fn CryptoError.code(e: CryptoError) -> str
 pub fn CryptoError.status(e: CryptoError) -> u64
 
@@ -201,15 +221,15 @@ pub fn CryptoServer.export_key(mut s, name, version: Option<u64>, now_ms)
 pub fn CryptoServer.public_key(mut s, name, now_ms) -> PublicKeyResult fails { CryptoError }
 pub fn CryptoServer.jwks(mut s, name, now_ms) -> Vec<PublicKeyResult> fails { CryptoError }
 pub fn CryptoServer.encrypt(mut s, key, plaintext, aad, context, now_ms)
-  -> EncryptResult needs { artery.diagnostics.Events } fails { CryptoError }
+  -> EncryptResult needs { std.sys.Random, artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.encrypt_with_nonce(mut s, key, plaintext, aad, nonce: [u8; 12], context, now_ms)
-  -> EncryptResult needs { artery.diagnostics.Events } fails { CryptoError }
+  -> EncryptResult needs { std.sys.Random, artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.decrypt(mut s, key, ciphertext, aad, context, now_ms)
   -> DecryptResult needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.rewrap(mut s, key, ciphertext, to_key: Option<str>, aad,
-  to_aad: Option<str>, context, now_ms) -> RewrapResult fails { CryptoError }
+  to_aad: Option<str>, context, now_ms) -> RewrapResult needs { std.sys.Random } fails { CryptoError }
 pub fn CryptoServer.generate_data_key(mut s, key, aad, include_plaintext: bool, context, now_ms)
-  -> DataKeyResult fails { CryptoError }
+  -> DataKeyResult needs { std.sys.Random } fails { CryptoError }
 pub fn CryptoServer.sign(mut s, key, message, now_ms) -> SignResult needs { artery.diagnostics.Events } fails { CryptoError }
 pub fn CryptoServer.sign_with_encoding(mut s, key, message, encoding, now_ms)
   -> SignResult needs { artery.diagnostics.Events } fails { CryptoError }
@@ -229,7 +249,7 @@ pub struct Envelope { pub key: str, pub max_age_sec: u64, pub clock_skew_sec: u6
   pub aad: Option<str> }
 pub fn Envelope.new(key) / with_aad(key, aad) / with_limits(key, max_age_sec, clock_skew_sec, aad)
 pub fn Envelope.seal(e, mut server, body_json, now_ms, extra_aad: Option<str>)
-  -> str needs { artery.diagnostics.Events } fails { CryptoError }
+  -> str needs { std.sys.Random, artery.diagnostics.Events } fails { CryptoError }
 pub fn Envelope.open(e, mut server, ciphertext, now_ms, extra_aad: Option<str>)
   -> str needs { artery.diagnostics.Events } fails { CryptoError }
 ```
@@ -246,15 +266,16 @@ Nothing here is simulated or stubbed: unsupported post-quantum types fail explic
   GCM AAD is the length-prefixed purpose string
   `["artery:ct1","<key>",<version>,<aad or null>]`. This differs from the AdonisJS
   ciphertext payload shape; it is an intentional Blood format documented here.
-- **Nonces**: `encrypt` uses a deterministic server counter nonce derived from the seed
-  (`artery.crypto:v1:nonce:`), so consecutive encryptions differ. `encrypt_with_nonce`
-  accepts a caller-supplied 12-byte nonce for reproducible tests. `rewrap`/data-key paths
-  also use counter-derived nonces. Nonces must never be reused with the same key/version.
+- **Nonces**: 12 bytes from `std.sys.Random` for each message, in `encrypt`, `rewrap`,
+  `generate_data_key` and `Envelope.seal`. Nothing is encrypted when the system gives no random
+  bytes (`RandomUnavailable`). Rotate a key before it has encrypted 2^32 messages (about four
+  billion), the limit for random nonces. `encrypt_with_nonce` takes the caller's nonce and is for
+  tests: a nonce used twice with one key and version gives both messages away.
 - **Rewrap**: decrypts under the source key/version and re-encrypts under the destination
   key's latest version (or the same key with a new AAD); `to_key` naming the source key is
   rejected as `Invalid`.
-- **Data keys**: `generate_data_key` derives a 256-bit key from the seed domain
-  `artery.crypto:v1:datakey:` and wraps it with the key's AES-256-GCM key;
+- **Data keys**: `generate_data_key` takes 32 bytes from `std.sys.Random` and wraps them with the
+  key's AES-256-GCM key;
   `include_plaintext` controls whether the raw base64url key is returned.
 - **HMAC-SHA256**: `std.crypto.hmac_sha256` with the derived key, output base64url
   (`hmac_with_encoding` accepts `"utf8"` or `"base64url"` messages). `hmac_verify` compares
@@ -264,7 +285,7 @@ Nothing here is simulated or stubbed: unsupported post-quantum types fail explic
   `artery:sig1:<kid>:<base64url(64-byte signature)>`, where `kid` is the base64url SHA-256
   JWK thumbprint of the OKP public key. Verification scans every stored version and
   honors the key's rotation history; retired versions remain verifiable.
-- **X25519 sealed boxes**: `std.crypto.x25519_public` + `x25519_shared`,
+- **X25519 sealed boxes**: a one-time key of 32 bytes from `std.sys.Random`, `std.crypto.x25519_public` + `x25519_shared`,
   HKDF-SHA256 with info `["artery:pk1", kid, ephemeral_pub, recipient_pub]`, and
   AES-256-GCM. Wire format:
   `artery:pk1:<kid>:<ephX_b64url>:<iv_b64url>:<tag_b64url>:<body_b64url>`.
@@ -273,9 +294,8 @@ Nothing here is simulated or stubbed: unsupported post-quantum types fail explic
 - **Public keys/JWKS**: x25519 and ed25519 only; `public_key` returns the latest version's
   `kid`, base64url `x`, and an OKP JWK JSON string. `jwks` lists every version newest
   first. Non-asymmetric key types fail `KeyTypeMismatch`.
-- **Key derivation**: `SHA-256` over canonical structured inputs with domain prefixes
-  (`artery.crypto:v1:key:`, `artery.crypto:v1:nonce:`, `artery.crypto:v1:ephemeral:`,
-  `artery.crypto:v1:datakey:`). Keys are never stored in plaintext on disk.
+- **Key derivation**: `SHA-256` over the seed, the domain prefix `artery.crypto:v1:key:`, the partition, the name
+  and the version. Only the named keys are derived. Keys are never stored in plaintext on disk.
 - **Envelope**: JSON document `{"v":1,"iat":<seconds>,"aad":<string or absent>,"body":<raw JSON>}`
   encrypted with the configured key under AAD `artery:envelope:v1:<aad>` (or
   `artery:envelope:v1:` without AAD). `open` validates document JSON/version/fields,
@@ -285,7 +305,7 @@ Nothing here is simulated or stubbed: unsupported post-quantum types fail explic
 ## Events
 
 Published through `artery.diagnostics.Events` under the lib name `crypto`. Functions
-that emit declare `needs { artery.diagnostics.Events }`; provide `Events.Silent`
+that emit declare `needs { artery.diagnostics.Events }`, and those that encrypt `std.sys.Random` too; provide `Events.Silent`
 to drop them. No payload carries messages, AAD, audit context,
 ciphertexts, signatures or key material.
 
