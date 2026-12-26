@@ -9,6 +9,12 @@ Blood port of the Agora crypto server/client core from
 > until both the language runtime's cryptography and this package have been independently
 > reviewed.
 
+```blood
+Dep { name: "artery.crypto", caps: [.Random] }
+```
+
+`.Random` is for nonces, one-time keys and data keys.
+
 ## If you used it before 0.21.1
 
 **Up to 0.21.0, a server started again with the same seed repeated the nonces of the one before.**
@@ -19,7 +25,9 @@ data keys of `generate_data_key` and the one-time keys of `x25519` boxes came ba
 It concerns you if you call `encrypt`, `rewrap`, `generate_data_key` or `Envelope.seal` of this package,
 and a process has started more than once (or runs more than once) with one seed. Then:
 
-1. Update. The compiler asks for `needs { std.sys.Random }` where those are called.
+1. Update, and let the package draw random bytes: `caps: [.Random]` in its `Dep`, or, if you use `artery.all`,
+   `Grant { via: ["artery.all", "artery.crypto"], caps: [.Random] }`. The compiler asks for
+   `needs { std.sys.Random }` where those are called.
 2. Make a key under a new name, and move each stored message to it: `rewrap(old, ciphertext, .Some(new), ..)`.
    Old messages still open. Encrypt again, with a new data key, what an old data key protected.
 3. Stop accepting messages under the old key: they can be forged.

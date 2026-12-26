@@ -94,6 +94,7 @@ Package {
     grants: [
         Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
+        Grant { via: ["artery.all", "artery.crypto"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
         Grant { via: ["artery.all", "artery.login"], caps: [.Clock, .Random] }
