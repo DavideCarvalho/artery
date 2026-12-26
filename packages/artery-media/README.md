@@ -276,7 +276,7 @@ are the ones `Media` uses, which gained one field: `public`.
 
 | File | Purpose |
 | --- | --- |
-| `package.blood` | Package manifest (`artery.media`, `0.22.0`). |
+| `package.blood` | Package manifest (`artery.media`, `0.23.0`). |
 | `disk.blood`, `service.blood`, `records.blood`, `live.blood` | `Disk`, `Media`, `MediaRecords` and `MediaLive`. |
 | `clean.blood` | `strip_metadata` and `orientation_of`. |
 | `fakes.blood` | `MemoryFiles` and `MemoryRecords`, for the tests of an app. |

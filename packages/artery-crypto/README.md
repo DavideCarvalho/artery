@@ -44,7 +44,7 @@ and a process has started more than once (or runs more than once) with one seed.
 
 ## Files
 
-- `package.blood` — package `artery.crypto` (`0.22.0`).
+- `package.blood` — package `artery.crypto` (`0.23.0`).
 - `crypto.blood` — implementation, namespace `artery.crypto`.
 - `crypto_tests.blood`, `tools_tests.blood` — tests (64).
 - `README.md` — this document.
