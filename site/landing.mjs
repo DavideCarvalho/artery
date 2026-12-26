@@ -192,6 +192,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
         <div><dt>Forms that answer</dt><dd>What breaks a rule goes back to the form, next to its field. What works says so on the next page.</dd></div>
         <div><dt>At once</dt><dd>Change a page and it changes in the browser. React and Vue keep what you had typed. Vite runs inside <code>artery dev</code>.</dd></div>
         <div><dt>Typed</dt><dd>The TypeScript types of a page's props are written from your Blood structs.</dd></div>
+        <div><dt>Drawn on the server too</dt><dd>The first visit arrives ready, so it shows sooner and search engines read it. If that part is down, the browser draws.</dd></div>
         <div><dt>In your reader's language</dt><dd>A new app speaks English and Portuguese. Add one file for Spanish, French, Japanese or any of 16 languages.</dd></div>
       </dl>
       <a class="more" href="docs/modules/inertia/">Inertia reference</a>

@@ -65,6 +65,7 @@ const modules = [
   { id: 'client-sealed', folder: 'artery-client-sealed', title: 'Encrypted calls', ns: 'artery.client.sealed', blurb: 'What your apps say to each other, encrypted and signed.' },
   { id: 'client-sealed-fleet', folder: 'artery-client-sealed-fleet', title: 'Keys for sealed calls', ns: 'artery.client.sealed.fleet', blurb: 'A central app makes the keys and gives them out.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          ns: 'artery.inertia',         blurb: 'Pages in React, Vue or Svelte, answered by a controller.' },
+  { id: 'inertia-ssr', folder: 'artery-inertia-ssr', title: 'Server rendering', ns: 'artery.inertia.ssr', blurb: 'The first visit of a React, Vue or Svelte page, drawn on the server.' },
   { id: 'controller', folder: 'artery', title: 'Controller', ns: 'artery', blurb: 'Routes from a service, with inputs checked and docs written for you.' },
   { id: 'web', folder: 'artery-web', title: 'CORS and CSRF', ns: 'artery.web', blurb: 'Which other sites may read yours, and which may not touch it.' },
   { id: 'links', folder: 'artery-links', title: 'Signed links', ns: 'artery.links', blurb: 'Links that expire and cannot be changed, for a download or an e-mail.' },
@@ -154,7 +155,7 @@ const FRAMEWORK = {
 // The rest are parts of one of those: where it keeps its data, a provider it speaks to, or what it
 // is made of. Each has its page, under the whole.
 const PART_OF = {
-  mysql: 'orm', swap: 'orm', 'config-sql': 'config', 'config-fleet': 'config', 'config-ui': 'config', follow: 'config', 'flags-fleet': 'flags', 'flags-ui': 'flags', 'client-sealed-fleet': 'client', 'durable-sql': 'durable', 'durable-ui': 'durable', 'durable-fleet': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
+  'inertia-ssr': 'inertia', mysql: 'orm', swap: 'orm', 'config-sql': 'config', 'config-fleet': 'config', 'config-ui': 'config', follow: 'config', 'flags-fleet': 'flags', 'flags-ui': 'flags', 'client-sealed-fleet': 'client', 'durable-sql': 'durable', 'durable-ui': 'durable', 'durable-fleet': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
   'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', notify: 'notify-sql',
   controller: 'http', server: 'http', web: 'http', api: 'http',
   'login-passkeys': 'login', 'login-oauth': 'login', teams: 'login', 'teams-sql': 'login', 'login-sql': 'login', authkit: 'login',

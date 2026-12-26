@@ -53,7 +53,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.24.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.25.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -109,6 +109,7 @@ packages/
   artery-http/               artery.http                router, request/response, middleware
   artery-i18n/               artery.i18n                translations, plurals, numbers, dates and money, e-mails
   artery-inertia/            artery.inertia             Inertia.js pages from controllers, Vite, partial reloads
+  artery-inertia-ssr/        artery.inertia.ssr         the first visit of a page, drawn on the server
   artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
   artery-encryption/         artery.encryption          AES-256-GCM / ChaCha20-Poly1305
   artery-context/            artery.context             request context, baggage, traceparent
@@ -219,7 +220,8 @@ which includes every test that records events.
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
 | Translations | `artery.i18n` | 26 | 2, 24 refused | 0 | artery's own words beyond English and Portuguese |
-| Inertia | `artery.inertia` | 37 | 36, 1 refused | 0 | SSR runtime |
+| Inertia | `artery.inertia` | 37 | 36, 1 refused | 0 | Edge tags |
+| Pages drawn on the server | `artery.inertia.ssr` | 2 | 0, 2 refused | 0 | streaming, keeping what was drawn |
 | Hash | `artery.hash` | 32 | 17, 15 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 14, 6 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |

@@ -18,6 +18,7 @@ export const SEO = {
   'modules/validate': ['Input validation for Blood structs', 'Put rules on the fields of a struct: e-mail, length, range, one of a list. A bad request is answered with every problem at once, and where each one is.'],
   'modules/links': ['Signed URLs that expire, for Blood', 'Make a link that cannot be changed and stops working when you say, for a private download, an e-mail confirmation or an unsubscribe page.'],
   'modules/inertia': ['Inertia.js for Blood: React, Vue and Svelte', 'Build pages in React, Vue or Svelte and answer them from a Blood controller, with no API in between. Vite, partial reloads, form errors and flash messages.'],
+  'modules/inertia-ssr': ['Server-side rendering (SSR) for Blood', 'Draw the first visit of a React, Vue or Svelte page on the server, so that it shows sooner and search engines read it. If Node is down, the browser draws it.'],
   'modules/session': ['Sessions and cookies for Blood web apps', 'Keep who is signed in and what is in the cart between requests. Session ids that change at sign in, flash messages, and stores in memory, SQL or Redis.'],
   'modules/openapi': ['OpenAPI docs for Blood: Swagger and Scalar', 'Get an OpenAPI 3.1 document from your controllers, and a page to read and try it with Scalar, Swagger UI, Redoc or Elements. Nothing to write twice.'],
   'modules/graphql': ['GraphQL server for Blood, without N+1', 'Make a GraphQL API from the structs and services you have. Data loaders, subscriptions, connections, and limits on how deep and costly a query may be.'],
