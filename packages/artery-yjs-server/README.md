@@ -50,11 +50,13 @@ The server's own thread answers the request that opens the socket, with the `Sit
 
 ## Where they are kept
 
-`Documents` has two operations, `load` and `add`. [artery.yjs.sql](../artery-yjs-sql/README.md) keeps them
+`Documents` has three operations, `load`, `add` and `mark`. [artery.yjs.sql](../artery-yjs-sql/README.md) keeps them
 in a database, and `Documents.Memory` in memory, for tests. An update is kept before anybody hears of it
 and before the client is told that it was, so what the client shows as saved is saved.
 
-With several servers, provide `artery.broadcast.redis` in place of the broadcast in memory.
+With several servers on one database, provide [artery.broadcast.redis](../artery-broadcast-redis/README.md)
+in place of the broadcast in memory. When Redis cannot be reached people go on writing, and those on
+another server see it within a minute.
 
 ## What works
 
@@ -84,5 +86,5 @@ With several servers, provide `artery.broadcast.redis` in place of the broadcast
 ## Tests
 
 `blood test packages/artery-yjs-server`. The client of Hocuspocus 4.11 was run against
-`examples/documents`: two people, twelve at once, dropped connections, readers, and the server killed
-while they wrote.
+`examples/documents`: two people, twelve at once, dropped connections, readers, the server killed
+while they wrote, and two servers over Redis with one of them and then Redis killed.

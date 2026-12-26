@@ -19,3 +19,5 @@ provider.document.getText('body').insert(0, 'Hello. ')
 Run it in two terminals: each sees what the other writes. The token `reader` may only read, and names that
 begin with `private/` are for `ana`. The documents are in `documents.db`: stop the server and start it again,
 and they are there.
+
+Several servers: give each the same `DATABASE` and a `REDIS_URL`, such as `redis://127.0.0.1:6379`.
