@@ -125,7 +125,10 @@ packages/
   artery-durable/            artery.durable             replayable workflows, signals, timers
   artery-durable-ui/         artery.durable.ui          the dashboard of runs and schedules
   artery-durable-fleet/      artery.durable.fleet       runs kept by a central app, workers without a database
-  artery-crypto/             artery.crypto              versioned keys, envelopes, audit
+  artery-crypto/             artery.crypto              versioned keys, public keys, envelopes, audit
+  artery-crypto-fleet/       artery.crypto.fleet        keys kept by a central app, or looked after by one for all
+  artery-crypto-sql/         artery.crypto.sql          keys in SQLite, PostgreSQL or MySQL, under a master key
+  artery-crypto-ui/          artery.crypto.ui           the dashboard of keys
   artery-authkit/            artery.authkit             PATs, PKCE, passwords, lockout
   artery-media/              artery.media               files that stay: collections, checks, owners, uploads
   artery-media-folder/       artery.media.folder        files in a folder of the server
@@ -231,7 +234,10 @@ which includes every test that records events.
 | Workflows of several apps | `artery.durable.fleet` | 7 | 1, 6 refused | 0 | TLS between machines, workers in other languages |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
 | Background jobs | `artery.queue` | 13 | 13 | 0 | batches, chains, rate limits |
-| Crypto | `artery.crypto` | 64 | 56, 8 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
+| Crypto | `artery.crypto` | 67 | 56, 11 refused | 0 | post-quantum, RSA and P-256 keys, cloud KMS, browser code |
+| Keys in the database | `artery.crypto.sql` | 4 | 1, 3 refused | 0 | encrypted columns of the ORM, exporting a key |
+| Keys of several apps | `artery.crypto.fleet` | 3 | 1, 2 refused | 0 | a run between machines with TLS |
+| Crypto dashboard | `artery.crypto.ui` | 14 | 13, 1 refused | 0 | who, of the people it lets in, made a change |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
 | Media | `artery.media` | 57 | 46, 11 refused | 0 | Drive/Lucid/HLS, streaming |
 | Media dashboard | `artery.media.ui` | 11 | 10, 1 refused | 0 | a run against S3, folders, moving files |
@@ -284,7 +290,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **88 packages** | **2,651** | **1,639, 1,012 refused** | **0** | |
+| **Total** | **91 packages** | **2,675** | **1,654, 1,021 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
