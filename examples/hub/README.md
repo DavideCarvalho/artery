@@ -11,7 +11,12 @@ CONFIG_CENTRAL_URL=http://localhost:3333 CONFIG_TOKEN=$TOKEN PORT=3334 ./hub    
 
 ```sh
 curl localhost:3334
-curl -X POST 'localhost:3333/set?app=billing&key=mail.from' -d '"ana@example.com"'
+```
+
+Open <http://localhost:3333/telescope/config?app=billing>, add the key `mail.from` with the text
+`ana@example.com`, and ask again:
+
+```sh
 curl localhost:3334
 ```
 
@@ -24,4 +29,4 @@ curl 'localhost:3334/checkout?user=7'
 Each second answer has the new value, and the app was not started again. Stop the first program: the
 app goes on. Keep `CONFIG_KEY`: without it the secrets do not open.
 
-`/set` and `/turn` have no password: they are here in place of a dashboard.
+The page opens for this machine alone. `/turn` has no password: it is here in place of a dashboard.
