@@ -81,7 +81,7 @@ const modules = [
   { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Telescope', ns: 'artery.telescope.ui', blurb: 'Telemetry: every request, its queries and what failed.' },
   { id: 'telescope-fleet', folder: 'artery-telescope-fleet', title: 'Several apps', ns: 'artery.telescope.fleet', blurb: 'One Telescope for all your apps.' },
   { id: 'apps', folder: 'artery-apps', title: 'Apps that call each other', ns: 'artery.apps', blurb: 'Who may call whom: keys, tokens and what each may do.' },
-  { id: 'fleet', folder: 'artery-fleet', title: 'Share a library between apps', ns: 'artery.fleet', blurb: 'What the central and federated modes are made of, for a library of your own.' },
+  { id: 'fleet', folder: 'artery-fleet', title: 'Share a library between apps', ns: 'artery.fleet', blurb: 'One app keeps your library for the others, or one shows it for all.' },
   { id: 'telescope-otlp', folder: 'artery-telescope-otlp', title: 'OpenTelemetry', ns: 'artery.telescope.otlp', blurb: 'Traces, metrics and logs in Grafana, Datadog or any collector.' },
   { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
   // Product
@@ -99,7 +99,7 @@ const modules = [
   { id: 'media-sql', folder: 'artery-media-sql', title: 'Media in the database', ns: 'artery.media.sql', blurb: 'Which file is whose, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'media-images', folder: 'artery-media-images', title: 'Thumbnails', ns: 'artery.media.images', blurb: 'The sizes of a picture, made in the background.' },
   { id: 'media-ui', folder: 'artery-media-ui', title: 'Media dashboard', ns: 'artery.media.ui', blurb: 'The files of an app, with previews, on a page under Telescope.' },
-  { id: 'media-fleet', folder: 'artery-media-fleet', title: 'Files of several apps', ns: 'artery.media.fleet', blurb: 'One app keeps the files of the others, or one dashboard shows them all.' },
+  { id: 'media-fleet', folder: 'artery-media-fleet', title: 'Files of several apps', ns: 'artery.media.fleet', blurb: 'A central app keeps the files, or one dashboard shows them all.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
   // Realtime
   { id: 'broadcast', folder: 'artery-broadcast',       title: 'Broadcast',        ns: 'artery.broadcast',       blurb: 'Topics, who may listen, and replay for those who come back.' },

@@ -282,6 +282,18 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   </div>
 </section>
 
+<section class="docs-shot" id="workflows" aria-labelledby="workflows-title">
+  <div class="wrap">
+    <div class="lead-in">
+      <h2 id="workflows-title">Long work, <em>finished anyway.</em></h2>
+      <p>Close a month, wait two days for an approval, then send it. Each step is kept, so a crash or a deploy goes on from the last one. See every run, cancel it or try it again, and see the files people sent on the page beside it.</p>
+    </div>
+    <img src="assets/img/durable.webp" alt="The Durable dashboard: the runs of an app called billing, and one of them open with its steps: add up, wait for the approval, send" width="1440" height="820" loading="lazy">
+    <div class="lead-in"><p>It works for one app and for many. <strong>Standalone</strong>: each app keeps its own. <strong>Control plane</strong>: one app keeps the runs and files of the others, which then need no database for them. <strong>Federated</strong>: each keeps its own, and one dashboard shows them all. Your controllers are the same in the three.</p></div>
+    <a class="more" href="docs/modules/durable-fleet/">Workflows of several apps</a>
+  </div>
+</section>
+
 ${film}
 
 <section class="reader" id="together" aria-labelledby="together-title">
