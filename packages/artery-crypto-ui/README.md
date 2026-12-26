@@ -9,7 +9,7 @@ The page never uses a key: it does not encrypt, decrypt, sign or check, and no k
 any of its answers.
 
 ```blood
-Dep { name: "artery.crypto.ui", caps: [.Clock] }
+Dep { name: "artery.crypto.ui", caps: [.Clock, .Random] }
 ```
 
 The questions are those of [`artery.crypto`](../artery-crypto), answered by

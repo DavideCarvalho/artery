@@ -7,7 +7,7 @@ master key that is not in the database.
 > not protect production secrets with it until both have been independently reviewed.
 
 ```blood
-Dep { name: "artery.crypto.sql", caps: [.Random] }
+Dep { name: "artery.crypto.sql", caps: [.Clock, .Random] }
 ```
 
 It works on SQLite, PostgreSQL, MySQL and MariaDB.
