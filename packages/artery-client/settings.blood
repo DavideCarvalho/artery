@@ -1,0 +1,208 @@
+namespace artery.client
+
+/// How one API is called: its address, what every call carries, and what happens when it fails.
+/// It holds secrets, so it cannot be printed.
+pub struct Settings {
+    /// The name the code calls it by, such as `github`.
+    pub name: str
+    /// Where its paths start, such as `https://api.github.com/v3`.
+    pub base: str
+    /// For the whole call, the tries after the first included.
+    pub timeout_ms: u64 = 10_000
+    /// For connecting, in each try.
+    pub connect_ms: u64 = 3_000
+    /// Tries after the first. See `Settings.retry`.
+    pub retries: u64 = 2
+    pub backoff: artery.resilience.Backoff = artery.resilience.Backoff.Exponential { base_ms: 200, factor: 2, max_ms: .Some(2_000), jitter: .None }
+    /// Failures in a row that stop the calls, and for how long. A threshold of 0 never stops them.
+    pub breaker: artery.resilience.BreakerConfig = artery.resilience.BreakerConfig { threshold: 10, cooldown_ms: 10_000, half_open_max: 1 }
+    /// Calls at once, in this process. 0 is no limit.
+    pub max_concurrent: u64 = 0
+    pub max_response_bytes: u64 = 10_485_760
+    /// It may be at an address of a private network.
+    pub inside: bool = false
+    priv headers: Vec<Header> = []
+    /// What the failures and the calls at once are counted under. The API's name, unless one
+    /// operation has limits of its own.
+    priv counted: str = ""
+    priv room: str = ""
+}
+
+/// What `@artery.client.resilient` says, over the settings.
+struct Limits {
+    timeout_ms: Option<u64> = .None
+    retries: Option<u64> = .None
+    stop_after: Option<u64> = .None
+    rest_ms: Option<u64> = .None
+    at_most: Option<u64> = .None
+    /// Said on the operation, and so counted apart from the rest of the API.
+    own_breaker: bool = false
+    own_room: bool = false
+}
+
+fn Settings.limited(move s: Settings, call: Call) -> Settings {
+    let l = call.limits
+    let one = "${s.name}.${call.action}"
+    if l.timeout_ms is .Some(ms) { s.timeout_ms = ms }
+    if l.retries is .Some(times) { s.retries = times }
+    if l.stop_after is .Some(failures) { s.breaker.threshold = failures }
+    if l.rest_ms is .Some(ms) { s.breaker.cooldown_ms = ms }
+    if l.at_most is .Some(calls) { s.max_concurrent = calls }
+    s.counted = if l.own_breaker { one.clone() } else { s.name.clone() }
+    s.room = if l.own_room { one } else { s.name.clone() }
+    s
+}
+
+struct Header {
+    name: str
+    value: str
+}
+
+/// The API `name` at `base`, with the defaults.
+pub fn Settings.new(name: str, base: str) -> Settings {
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    Settings { name: name.clone(), base: base[0..end].clone() }
+}
+
+/// Send this header in every call.
+pub fn Settings.header(move s: Settings, name: str, value: str) -> Settings {
+    s.headers.push(Header { name: name.clone(), value: value.clone() })
+    s
+}
+
+/// `Authorization: Bearer <token>` in every call.
+pub fn Settings.bearer(move s: Settings, token: str) -> Settings { s.header("authorization", "Bearer $token") }
+
+/// `Authorization: Basic ..` in every call.
+pub fn Settings.basic(move s: Settings, user: str, password: str) -> Settings {
+    let pair = std.enc.base64_str(std.bytes.of_str("$user:$password").view_of(), .Standard)
+    s.header("authorization", "Basic $pair")
+}
+
+/// Give up after this long, all tries together.
+pub fn Settings.timeout(move s: Settings, ms: u64) -> Settings {
+    s.timeout_ms = ms
+    s
+}
+
+/// Try again up to `times` times when it did not answer or answered 429, 502, 503 or 504. A call
+/// that may already have been done is repeated only when doing it twice is the same as once:
+/// GET, HEAD, PUT, DELETE, or one with an `Idempotency-Key`.
+pub fn Settings.retry(move s: Settings, times: u64) -> Settings {
+    s.retries = times
+    s
+}
+
+/// After `failures` in a row, fail at once for `rest_ms`, then let one call through to see.
+pub fn Settings.stop_after(move s: Settings, failures: u64, rest_ms: u64) -> Settings {
+    s.breaker = artery.resilience.BreakerConfig { threshold: failures, cooldown_ms: rest_ms, half_open_max: 1 }
+    s
+}
+
+/// At most this many calls at once, in this process: the next fails with `CallError.Busy`.
+pub fn Settings.at_most(move s: Settings, calls: u64) -> Settings {
+    s.max_concurrent = calls
+    s
+}
+
+/// It is inside your network: a private address is allowed, and so is plain `http`.
+pub fn Settings.private(move s: Settings) -> Settings {
+    s.inside = true
+    s
+}
+
+fn Settings.local(s: Settings) -> bool {
+    let read: Option<http.Url> = try http.parse_url(s.base)
+    let .Some(url) = read else { return false }
+    url.host == "localhost" || url.host == "127.0.0.1" || url.host == "[::1]" || url.host == "::1"
+}
+
+/// What is wrong with it, or nothing.
+fn Settings.problem(s: Settings) -> str {
+    if s.name.is_empty() { return "an API has no name" }
+    // Nothing here quotes the address or a header: both can hold a secret.
+    if s.base.contains("?") || s.base.contains("#") { return "the address of `${s.name}` has a `?` or a `#`" }
+    let read: Option<http.Url> = try http.parse_url(s.base)
+    let .Some(_) = read else { return "the address of `${s.name}` is not a web address" }
+    if s.base.starts_with("http://") && !s.local() && !s.inside {
+        return "the address of `${s.name}` is not https: use https, or `.private()` for one inside your network"
+    }
+    let headers = http.ClientHeaders.new()
+    for h in s.headers {
+        let set: Option<()> = try headers.set(h.name, h.value)
+        if set.is_none() { return "the header `${h.name}` of `${s.name}` cannot be sent: its name or its value has a character that a header may not have" }
+    }
+    ""
+}
+
+/// Every API the app calls, and how each is doing. Make one, and give a `share` of it to each
+/// thread's `Calls.Live`: a service that is down for one thread is then down for all.
+pub struct Apis {
+    priv list: std.sync.Shared<Listed>
+}
+
+struct Listed {
+    apis: Vec<Settings>
+    health: std.sync.Mutex<Health>
+}
+
+struct Health {
+    circuits: artery.resilience.InMemoryStore
+    running: artery.resilience.BulkheadStore
+}
+
+pub fn Apis.new(move list: Vec<Settings>) -> Apis {
+    let health = std.sync.Mutex.new(Health { circuits: artery.resilience.InMemoryStore.new(), running: artery.resilience.BulkheadStore.new() })
+    Apis { list: std.sync.Shared.new(Listed { apis: list, health: move health }) }
+}
+
+/// The same ones, for another thread.
+pub fn Apis.share(a: Apis) -> Apis { Apis { list: a.list.share() } }
+
+pub fn Apis.release(move a: Apis) {
+    let Apis { list } = move a
+    std.sync.Shared.release_with<Listed>(move list, |move l: Listed| {
+        let Listed { apis: _, health } = move l
+        let _ = health.into_inner()
+    })
+}
+
+fn Apis.health<R: ?Discard>(a: Apis, f: |mut Health| -> R) -> R {
+    std.sync.Shared.with<Listed, R>(a.list, |l: Listed| -> R { std.sync.Mutex.with<Health, R>(l.health, f) })
+}
+
+fn Apis.settings(a: Apis) -> Vec<Settings> { std.sync.Shared.with<Listed, Vec<Settings>>(a.list, |l: Listed| -> Vec<Settings> { l.apis.clone() }) }
+
+/// What is wrong with the settings, to print when the app starts. Such an API fails every call
+/// with `CallError.Invalid`.
+pub fn Apis.problems(a: Apis) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for s in a.settings() {
+        let problem = s.problem()
+        if !problem.is_empty() { out.push(problem) }
+        if seen.contains(s.name) { out.push("two APIs are called `${s.name}`") }
+        seen.push(s.name.clone())
+    }
+    out
+}
+
+/// What the `http.ClientFetch` under `Calls.Live` has to allow: plain `http` and private addresses
+/// only when one of the APIs is on this machine or `.private()`.
+pub fn Apis.transport(a: Apis) -> http.ClientFetchConfig {
+    let plain = false
+    let near = false
+    for s in a.settings() {
+        if s.base.starts_with("http://") { plain = true }
+        if s.inside || s.local() { near = true }
+    }
+    http.ClientFetchConfig { allow_http: plain, allow_private_ips: near }
+}
+
+fn Apis.find(a: Apis, name: str) -> Option<Settings> {
+    std.sync.Shared.with<Listed, Option<Settings>>(a.list, |l: Listed| -> Option<Settings> {
+        for s in l.apis { if s.name == name { return .Some(s.clone()) } }
+        .None
+    })
+}

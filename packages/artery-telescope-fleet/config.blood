@@ -1,0 +1,147 @@
+/// Telescope for several apps: this one sends to a central one, takes what others send, reads
+/// others, or any of these together. See README.md.
+namespace artery.telescope.fleet
+
+/// What an app needs to send its entries here.
+pub const INGEST: str = "telescope:ingest"
+/// What another dashboard needs to read this app's entries.
+pub const READ: str = "telescope:read"
+
+/// The most apps whose dashboards are read.
+pub const MAX_PEERS: u64 = 32
+/// The most apps that may send here.
+pub const MAX_APPS: u64 = 64
+
+/// Everything is off until it is set. It holds tokens: do not print it.
+pub struct Config {
+    /// What the dashboard calls this app. "This app" when empty.
+    pub name: str = ""
+
+    /// The central app to send to, such as `https://central.example.com`. It needs `token` too.
+    pub central: str = ""
+    /// The token the central app knows this one by: that alone says who is sending.
+    pub token: str = ""
+    /// This app's key there. Sent along for whoever reads the central app's access log; the
+    /// central app goes by the token.
+    pub app: str = ""
+
+    /// The apps that may call. One with no capabilities may send (`INGEST`).
+    pub apps: Vec<artery.apps.Caller> = []
+    /// Lets another app's dashboard read this one (`READ`).
+    pub read_token: str = ""
+
+    /// The apps read live.
+    pub peers: Vec<artery.apps.Peer> = []
+
+    /// Allow plain `http` to an address that is not this machine, on a private network.
+    pub private: bool = false
+
+    /// Entries kept of each app that sends here. The oldest of that app go first.
+    pub max_entries_per_app: u64 = 1000
+    /// Entries waiting to be sent. The oldest go first.
+    pub max_queue: u64 = 2000
+    pub max_batch: u64 = 100
+    /// How often what is new is sent.
+    pub interval_ms: u64 = 1000
+    /// How long one batch may take to send.
+    pub timeout_ms: u64 = 5000
+    /// The wait before the second try; twice as long before each one after.
+    pub retry_ms: u64 = 1000
+    pub max_retry_ms: u64 = 30_000
+    /// How long a stop may spend sending what waits.
+    pub flush_ms: u64 = 2000
+    /// How long the dashboard waits for another app.
+    pub read_timeout_ms: u64 = 2000
+}
+
+/// Read the settings from the environment:
+///
+/// - `TELESCOPE_NAME`: what the dashboard calls this app.
+/// - `TELESCOPE_CENTRAL_URL`, `TELESCOPE_TOKEN`, `TELESCOPE_APP`: send to a central app.
+/// - `TELESCOPE_APPS`: who may send here, as `billing=TOKEN,shop=TOKEN|OLDTOKEN`.
+/// - `TELESCOPE_PEERS`: apps read live, as `billing|Billing|https://billing.example.com|TOKEN`,
+///   several apart by `;`.
+/// - `TELESCOPE_READ_TOKEN`: lets another app's dashboard read this one.
+/// - `TELESCOPE_PRIVATE=true`: allow plain `http` to another machine.
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    let private: str = (std.sys.Env.var("TELESCOPE_PRIVATE") ?? "").trim()
+    Config {
+        name: (std.sys.Env.var("TELESCOPE_NAME") ?? "").trim()
+        central: (std.sys.Env.var("TELESCOPE_CENTRAL_URL") ?? "").trim()
+        token: (std.sys.Env.var("TELESCOPE_TOKEN") ?? "").trim()
+        app: (std.sys.Env.var("TELESCOPE_APP") ?? "").trim()
+        apps: artery.apps.parse_callers(std.sys.Env.var("TELESCOPE_APPS") ?? "", [INGEST])
+        read_token: (std.sys.Env.var("TELESCOPE_READ_TOKEN") ?? "").trim()
+        peers: artery.apps.parse_peers(std.sys.Env.var("TELESCOPE_PEERS") ?? "")
+        private: private == "true" || private == "1"
+    }
+}
+
+/// The settings that can be used, who may call, and what was wrong with the rest. No token and
+/// no address goes into a message.
+fn checked(config: Config) -> (Config, artery.apps.Registry, Vec<str>) {
+    let problems: Vec<str> = []
+    let out = config.clone()
+
+    out.central = ""
+    if !config.central.is_empty() || !config.token.is_empty() || !config.app.is_empty() {
+        if !artery.apps.is_token(config.token) {
+            problems.push("nothing is sent: ${artery.apps.Problem.describe(.Token)}")
+        } else if !config.app.is_empty() && !artery.apps.is_key(config.app) {
+            problems.push("nothing is sent: ${artery.apps.Problem.describe(.Key)}")
+        } else {
+            match artery.apps.address(config.central, config.private) {
+                .Some(found) => out.central = found
+                .None => problems.push("nothing is sent: ${artery.apps.Problem.describe(.Address)}")
+            }
+        }
+    }
+
+    let callers = artery.apps.Registry.new()
+    out.apps = []
+    for one in config.apps {
+        if out.apps.len() == MAX_APPS {
+            problems.push("some apps may not call: at most $MAX_APPS")
+            break
+        }
+        let caller = one.clone()
+        if caller.capabilities.is_empty() { caller.capabilities = [INGEST] }
+        // A key that is not one is not written out: it may be a token put in the wrong place.
+        let who: str = if artery.apps.is_key(caller.app) { "app ${caller.app}" } else { "an app of the list" }
+        match callers.add(caller) {
+            .Some(problem) => {
+                problems.push("$who: ${problem.describe()}")
+                if problem != .Previous { continue }
+                caller.previous = ""
+            }
+            .None => {}
+        }
+        out.apps.push(caller)
+    }
+    if !config.read_token.is_empty() {
+        let reader = artery.apps.Caller { app: "telescope.reader", token: config.read_token.clone(), capabilities: [READ] }
+        if callers.add(reader) is .Some(problem) { problems.push("this app cannot be read: ${problem.describe()}") }
+    }
+
+    out.peers = []
+    let keys: Vec<str> = []
+    for one in out.apps {
+        if one.capabilities.contains(INGEST) { keys.push(one.app.clone()) }
+    }
+    for one in config.peers {
+        let who: str = if artery.apps.is_key(one.app) { "app ${one.app} is not read" } else { "an app of the list is not read" }
+        if keys.contains(one.app) { problems.push("$who: its key is already taken"); continue }
+        if out.peers.len() == MAX_PEERS { problems.push("$who: at most $MAX_PEERS apps"); continue }
+        let peer = one.clone()
+        if config.private { peer.private = true }
+        let checked: Result<artery.apps.Peer, artery.apps.Problem> = try peer.checked()
+        match checked {
+            .Ok(kept) => {
+                keys.push(kept.app.clone())
+                out.peers.push(kept.clone())
+            }
+            .Err(problem) => problems.push("$who: ${problem.describe()}")
+        }
+    }
+    (out, callers, problems)
+}

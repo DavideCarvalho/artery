@@ -11,7 +11,7 @@ To keep rulesets in a SQL database, with versions, an audit trail and safe concu
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | Package manifest (`artery.flags`, 0.20.1). |
+| `package.blood` | Package manifest (`artery.flags`, 0.21.0). |
 | `value.blood` | `Value` JSON value wrapper, constructors, accessors and type helpers. |
 | `ruleset.blood` | `Ruleset` / flag / rule / condition / segment / layer / metric structs, operators and builders. |
 | `bucket.blood` | MurmurHash3 x86 32-bit, `BUCKET_COUNT`, `bucket_of`, `pick_variant`. |

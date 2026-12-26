@@ -6,10 +6,10 @@ namespace artery.telescope.ui
 /// The most entries one listing gives.
 pub const MAX_LIMIT: u64 = 1000
 
-priv const MAX_TRACE: u64 = 500
-priv const BEATS: u64 = 160
-priv const ROUTES: u64 = 6
-priv const FAILURES: u64 = 5
+const MAX_TRACE: u64 = 500
+const BEATS: u64 = 160
+const ROUTES: u64 = 6
+const FAILURES: u64 = 5
 
 /// One entry as a line of a list.
 @derive(std.Json)
@@ -25,6 +25,10 @@ struct Row {
     /// The HTTP status, or 0.
     pub status: u64
     pub failed: bool
+    /// The app the entry is of, when it is not this one.
+    pub app: str = ""
+    /// What that app is called. Set on the rows of a trace that more than one app is in.
+    pub from: str = ""
 }
 
 @derive(std.Json)
@@ -85,7 +89,7 @@ struct Problem { pub message: str }
 /// requests some other way.
 pub fn serve(request: artery.http.HttpRequest, config: Config) -> artery.http.HttpResponse
     needs { artery.telescope.Recorder, std.sys.Clock } {
-    route(request, config, false, { _ => Option<artery.queue.Board>.None })
+    route(request, config, false, { _ => Option<artery.queue.Board>.None }, { _ => FleetAnswer.Nothing })
 }
 
 /// `serve`, with the Jobs tab. See `watch_jobs`.
@@ -94,24 +98,47 @@ pub fn serve_jobs(
     config: Config,
     jobs: artery.queue.BoardAction -> Option<artery.queue.Board>,
 ) -> artery.http.HttpResponse needs { artery.telescope.Recorder, std.sys.Clock } {
-    route(request, config, true, jobs)
+    route(request, config, true, jobs, { _ => FleetAnswer.Nothing })
 }
 
-priv fn route(
+fn route(
     request: artery.http.HttpRequest,
     config: Config,
     queued: bool,
     jobs: artery.queue.BoardAction -> Option<artery.queue.Board>,
+    fleet: FleetQuestion -> FleetAnswer,
 ) -> artery.http.HttpResponse needs { artery.telescope.Recorder, std.sys.Clock } {
-    if refusal(request, config.access) is .Some(no) { return no.clone() }
     let path = request.pathname()
     let method = request.intended_method.clone()
+    let reading = method == "GET" || method == "HEAD"
+    // Another app's dashboard, with the read token: it reads what this app recorded, and no
+    // more. See `FleetQuestion.Reader`.
+    if path.starts_with("/telescope/api/") {
+        let authorization = request.header("authorization") ?? ""
+        if authorization.starts_with("Bearer ") || authorization.starts_with("bearer ") {
+            if fleet(.Reader { authorization: authorization.clone() }) is .Reader { status } {
+                if status == 200 {
+                    if !reading { return problem(403, "the read token only reads") }
+                    return read_only(request, config)
+                }
+                // A header of the app's own, on a caller the dashboard lets in anyway.
+                if refusal(request, config.access).is_some() {
+                    let no = problem(status, "that token opens nothing")
+                    return if status == 401 { no.header("www-authenticate", "Bearer") } else { no }
+                }
+            }
+        }
+    }
+    if refusal(request, config.access) is .Some(no) { return no.clone() }
+    let elsewhere: str = request.qs().get_str("app") ?? ""
     if path == "/telescope/api/clear" {
         if method != "POST" { return problem(405, "send POST").header("allow", "POST") }
+        if !elsewhere.is_empty() { return problem(403, "another app can only be read") }
         return forget(request, config)
     }
     if queued && (path == "/telescope/api/jobs/retry" || path == "/telescope/api/jobs/delete") {
         if method != "POST" { return problem(405, "send POST").header("allow", "POST") }
+        if !elsewhere.is_empty() { return problem(403, "another app can only be read") }
         if !own_page(request) { return problem(403, "only the dashboard itself may change a job") }
         let id: Option<u64> = try std.num.parse_u64(request.qs().get_str("id") ?? "")
         let .Some(id) = id else { return problem(400, "which job?") }
@@ -122,13 +149,24 @@ priv fn route(
         if !board.changed { return problem(404, "there is no failed job with that number: it may be gone or running") }
         return answer(std.json.encode(board))
     }
-    if method != "GET" && method != "HEAD" {
+    if !reading {
         return problem(405, "the dashboard only reads").header("allow", "GET, HEAD")
     }
-    let query = request.qs()
     if path == PATH || path == "/telescope/" { return page() }
+    if path == "/telescope/api/apps" { return answer(std.json.encode(apps_of(fleet(.Apps)))) }
+    if path == "/telescope/api/trace" {
+        let id = request.qs().get_str("id") ?? ""
+        let own = timeline(artery.telescope.Recorder.by_trace(id), id)
+        if !id.is_empty() {
+            if fleet(.Trace { id: id.clone(), path: "trace?id=${encoded(id)}" }) is .Trace { held, told } {
+                return answer(std.json.encode(across(own, fleet(.Apps), held, told)))
+            }
+        }
+        return answer(std.json.encode(own))
+    }
+    if !elsewhere.is_empty() { return of_app(elsewhere, request, config, fleet) }
     if path == "/telescope/api/summary" {
-        let out = summary(config)
+        let out = summary(artery.telescope.Recorder.list(artery.telescope.EntryFilter {}), config)
         if queued {
             out.jobs = true
             if jobs(.Count) is .Some(board) {
@@ -144,31 +182,62 @@ priv fn route(
         return answer(std.json.encode(board))
     }
     if path == "/telescope/api/entries" {
-        let wanted = Wanted {
-            kind: query.get_str("type") ?? ""
-            tag: query.get_str("tag") ?? ""
-            search: query.get_str("q") ?? ""
-            trace: query.get_str("trace") ?? ""
-            only: query.get_str("only") ?? ""
-            limit: number(query.get_str("limit") ?? "", 100)
-        }
-        return answer(std.json.encode(listing(wanted, config.slow_ms)))
+        let wanted = wanted_of(request)
+        return answer(std.json.encode(listing(artery.telescope.Recorder.list(filter_of(wanted)), wanted, config.slow_ms)))
     }
     if path == "/telescope/api/entry" {
-        let id = query.get_str("id") ?? ""
-        let found = for e in artery.telescope.Recorder.list(artery.telescope.EntryFilter {}) {
-            if e.id == id { break Option.Some(e.clone()) }
-        } else { Option<artery.telescope.Entry>.None }
-        let .Some(entry) = found else { return problem(404, "no such entry: it may have made room for newer ones") }
-        return answer(std.json.encode(Detail {
-            row: row_of(entry), origin: entry.origin.clone(), family: entry.family_hash.clone() ?? ""
-            tags: entry.tags.clone(), content: entry.content.clone()
-        }))
-    }
-    if path == "/telescope/api/trace" {
-        return answer(std.json.encode(timeline(query.get_str("id") ?? "")))
+        let id = request.qs().get_str("id") ?? ""
+        return detail(artery.telescope.Recorder.list(artery.telescope.EntryFilter {}), id)
     }
     problem(404, "not found")
+}
+
+/// What the read token opens: the entries of this app, and nothing of the others, so that
+/// apps that read each other do not go round.
+priv fn read_only(request: artery.http.HttpRequest, config: Config) -> artery.http.HttpResponse
+    needs { artery.telescope.Recorder, std.sys.Clock } {
+    let path = request.pathname()
+    if path == "/telescope/api/summary" {
+        let out = summary(artery.telescope.Recorder.list(artery.telescope.EntryFilter {}), config)
+        out.clear = false
+        return answer(std.json.encode(out))
+    }
+    if path == "/telescope/api/entries" {
+        let wanted = wanted_of(request)
+        return answer(std.json.encode(listing(artery.telescope.Recorder.list(filter_of(wanted)), wanted, config.slow_ms)))
+    }
+    if path == "/telescope/api/entry" {
+        let id = request.qs().get_str("id") ?? ""
+        return detail(artery.telescope.Recorder.list(artery.telescope.EntryFilter {}), id)
+    }
+    if path == "/telescope/api/trace" {
+        let id = request.qs().get_str("id") ?? ""
+        return answer(std.json.encode(timeline(artery.telescope.Recorder.by_trace(id), id)))
+    }
+    problem(404, "not found")
+}
+
+fn detail(entries: Vec<artery.telescope.Entry>, id: str) -> artery.http.HttpResponse {
+    let found = for e in entries {
+        if e.id == id { break Option.Some(e.clone()) }
+    } else { Option<artery.telescope.Entry>.None }
+    let .Some(entry) = found else { return problem(404, "no such entry: it may have made room for newer ones") }
+    answer(std.json.encode(Detail {
+        row: row_of(entry), origin: entry.origin.clone(), family: entry.family_hash.clone() ?? ""
+        tags: entry.tags.clone(), content: entry.content.clone()
+    }))
+}
+
+fn wanted_of(request: artery.http.HttpRequest) -> Wanted {
+    let query = request.qs()
+    Wanted {
+        kind: query.get_str("type") ?? ""
+        tag: query.get_str("tag") ?? ""
+        search: query.get_str("q") ?? ""
+        trace: query.get_str("trace") ?? ""
+        only: query.get_str("only") ?? ""
+        limit: number(query.get_str("limit") ?? "", 100)
+    }
 }
 
 fn answer(json: str) -> artery.http.HttpResponse {
@@ -312,7 +381,7 @@ fn row_of(e: artery.telescope.Entry) -> Row {
 
 // ---- the list ----
 
-priv struct Wanted {
+struct Wanted {
     kind: str
     tag: str
     search: str
@@ -334,8 +403,11 @@ priv fn keeps(row: Row, only: str, slow_ms: u64) -> bool {
     true
 }
 
-priv fn listing(wanted: Wanted, slow_ms: u64) -> Listing needs { artery.telescope.Recorder } {
-    let limit = if wanted.limit == 0 || wanted.limit > MAX_LIMIT { MAX_LIMIT } else { wanted.limit }
+fn limit_of(wanted: Wanted) -> u64 {
+    if wanted.limit == 0 || wanted.limit > MAX_LIMIT { MAX_LIMIT } else { wanted.limit }
+}
+
+fn filter_of(wanted: Wanted) -> artery.telescope.EntryFilter {
     let filter = artery.telescope.EntryFilter {
         entry_type: set(wanted.kind)
         tag: set(wanted.tag)
@@ -343,10 +415,15 @@ priv fn listing(wanted: Wanted, slow_ms: u64) -> Listing needs { artery.telescop
         trace_id: set(wanted.trace)
     }
     // Without a test of the row the store can stop as soon as it has enough.
-    if wanted.only.is_empty() { filter.size = .Some(limit + 1) }
+    if wanted.only.is_empty() { filter.size = .Some(limit_of(wanted) + 1) }
+    filter
+}
+
+fn listing(entries: Vec<artery.telescope.Entry>, wanted: Wanted, slow_ms: u64) -> Listing {
+    let limit = limit_of(wanted)
     let rows: Vec<Row> = []
     // Whether there is a row beyond the last one given.
-    let more = for e in artery.telescope.Recorder.list(filter) {
+    let more = for e in entries {
         let row = row_of(e)
         if !keeps(row, wanted.only, slow_ms) { continue }
         if rows.len() == limit { break true }
@@ -356,9 +433,9 @@ priv fn listing(wanted: Wanted, slow_ms: u64) -> Listing needs { artery.telescop
 }
 
 /// Everything under one trace: the request first, then the rest as it was recorded.
-priv fn timeline(trace: str) -> Timeline needs { artery.telescope.Recorder } {
-    let entries = artery.telescope.Recorder.by_trace(trace)
+fn timeline(move found: Vec<artery.telescope.Entry>, trace: str) -> Timeline {
     if trace.is_empty() { return Timeline { rows: [], cut: false } }
+    let entries = found
     entries.sort_by { a, b => a.sequence.cmp(b.sequence) }
     let rows: Vec<Row> = []
     for e in entries {
@@ -472,8 +549,7 @@ priv fn note_trouble(mut troubles: Vec<Trouble>, mut at: Map<str, u64>, e: arter
     }
 }
 
-priv fn summary(config: Config) -> Summary needs { artery.telescope.Recorder, std.sys.Clock } {
-    let entries = artery.telescope.Recorder.list(artery.telescope.EntryFilter {})
+fn summary(entries: Vec<artery.telescope.Entry>, config: Config) -> Summary needs { std.sys.Clock } {
     let matched = routes_of(entries)
     let out = Summary {
         now: wall_ms(), total: entries.len(), requests: 0, ok: 0, redirect: 0, client: 0, server: 0

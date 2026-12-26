@@ -5,7 +5,7 @@ namespace artery.cli
 
 /// The release an app made by `artery new` depends on.
 fn release() -> str {
-    "0.20.1"
+    "0.21.0"
 }
 
 struct TemplateFile {
@@ -41,8 +41,24 @@ server
 # The app's own language, one of the files of messages/: en (the default) or pt-BR.
 # APP_LOCALE=pt-BR
 
+# Traces, metrics and logs to an OpenTelemetry collector (Grafana, Datadog): off without it.
+# OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+# OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer your-key"
+# OTEL_SERVICE_NAME=starter
+
+# One Telescope for several apps. Tokens have 32 bytes or more: head -c 32 /dev/urandom | base64
+# To send what this app records to a central one, which lists it in its TELESCOPE_APPS:
+# TELESCOPE_CENTRAL_URL=https://central.example.com
+# TELESCOPE_TOKEN=
+# To be the central one:
+# TELESCOPE_APPS="shop=TOKEN,billing=TOKEN"
+# To show apps that keep their own, each with a TELESCOPE_READ_TOKEN:
+# TELESCOPE_PEERS="billing|Billing|https://billing.example.com|TOKEN"
+# TELESCOPE_READ_TOKEN=
+
 # A second factor, and signing in with other providers: off without these.
 # AUTH_KEY is 32 bytes in base64: head -c 32 /dev/urandom | base64
+# It also signs links that expire. Without it they end when the app stops, and each process has its own.
 # AUTH_KEY=
 # The provider sends the browser back to <ORIGIN>/auth/oauth/<google|github|oidc>/callback
 # GOOGLE_CLIENT_ID=
@@ -237,6 +253,34 @@ let _ = client.post("/notes", NewNote { title: "Hi" })?.status(201)?.has("title"
 ```
 
 The checks and the client are in the README of `artery.testing`.
+
+## Other services
+
+`artery make:client GitHub https://api.github.com` declares another service's API in
+`clients/git_hub.blood`, as a controller is declared, and lists it in `apis.blood`. A controller
+that `needs { GitHub }` calls it:
+
+```blood
+try { GitHub.item(params)? } catch { error => fail error.as_failure() }
+```
+
+A slow service is given up after 10 seconds, a call that is safe to repeat is tried again, and one
+that keeps failing is left alone for a while. A test says what it answers, with
+`artery.client.fake(..)`, and uses no network. A job provides `GitHub.Remote` around what calls.
+
+## Traces in Grafana and the like
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT`, such as `http://localhost:4318`, and each request, query, call
+and job is sent to that OpenTelemetry collector: Grafana's LGTM, Datadog, Honeycomb. An app that
+calls another one with a client shows in the same trace, when both have it set. To see it here:
+
+```sh
+docker run --rm -p 127.0.0.1:3000:3000 -p 127.0.0.1:4318:4318 grafana/otel-lgtm
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 artery dev      # then http://localhost:3000, Explore, Tempo
+```
+
+Without it nothing is kept or sent. What leaves and what does not is in the README of
+`artery.telescope.otlp`; the settings are in `running.blood`.
 
 ## Jobs
 
@@ -886,8 +930,9 @@ fn account_on(_config: Settings) -> bool { true }
 
 /// AUTH_KEY, the providers of the environment, and the OpenID Connect one, which is asked about
 /// itself once, now.
-fn with_providers(move config: Settings) -> Settings needs { std.sys.Host } {
+fn with_providers(move config: Settings) -> Settings needs { std.sys.Host } fails { std.os.Errno } {
     config.auth_key = std.sys.Env.var("AUTH_KEY") ?? ""
+    config.link_key = if config.auth_key.is_empty() { std.enc.hex_str(std.sys.Random.bytes(32)?) } else { config.auth_key.clone() }
     let google_id: str = std.sys.Env.var("GOOGLE_CLIENT_ID") ?? ""
     if !google_id.is_empty() {
         config.oauth.providers.push(artery.login.oauth.google(google_id, std.sys.Env.var("GOOGLE_CLIENT_SECRET") ?? ""))
@@ -924,6 +969,10 @@ fn outgoing(issuer: str, private_network: bool) -> http.ClientFetchConfig {
 
 /// False, with the reason printed, for a key that cannot be used.
 fn key_fits(config: Settings) -> bool needs { std.sys.Stdio } {
+    if links(config).problem() is .Some(problem) {
+        std.sys.Stdio.eprintln("ORIGIN: $problem")
+        return false
+    }
     if config.auth_key.is_empty() || artery.login.valid_secret_key(config.auth_key) { return true }
     std.sys.Stdio.eprintln("AUTH_KEY is not 32 bytes in base64: make one with `head -c 32 /dev/urandom | base64`")
     false
@@ -946,9 +995,19 @@ fn fetching(config: Settings) -> http.ClientFetchConfig {
 
 fn account_pages() -> artery.server.Folder { artery.server.Folder.at("/", "account-pages") }
 
+/// The account's routes, which `routes` lists too.
+fn account_endpoints() -> Vec<Vec<artery.Endpoint>> {
+    [
+        artery.login.AccountSecurity.endpoints(),
+        artery.login.AccountDevices.endpoints(),
+        artery.login.oauth.SocialLogin.endpoints(),
+        artery.login.passkeys.Passkeys.endpoints(),
+    ]
+}
+
 fn account_table() -> artery.http.RouteTable {
     let router = artery.http.Router.new()
-    let added = try artery.add_to(mut router, [artery.login.AccountSecurity.endpoints(), artery.login.AccountDevices.endpoints(), artery.login.oauth.SocialLogin.endpoints(), artery.login.passkeys.Passkeys.endpoints()])
+    let added = try artery.add_to(mut router, account_endpoints())
     let committed = try router.commit()
     let table: Option<artery.http.RouteTable> = try router.table()
     assert added.is_ok() && committed.is_ok() && table.is_some()
@@ -976,6 +1035,59 @@ fn account_answer(providers: artery.login.oauth.OAuth, ctx: artery.http.HttpCont
             }
         }
     }
+}
+"#
+        },
+        TemplateFile {
+            path: "apis.blood"
+            text: r#"namespace starter
+
+/// The other services the app calls: one `artery.client.Settings` for each, by name. `artery
+/// make:client` adds yours. A slow one is given up after 10 seconds, a call that is safe to repeat
+/// is tried again, and one that keeps failing is left alone for a while.
+fn apis(_config: Settings) -> Vec<artery.client.Settings> needs { std.sys.Env } {
+    [
+        // artery:apis
+    ]
+}
+"#
+        },
+        TemplateFile {
+            path: "commands.blood"
+            text: r#"namespace starter
+
+// The commands of the app, typed as `artery run close-month 2026-12`. The built program takes
+// the same: `starter run close-month 2026-12`. `artery make:command` writes one here.
+
+/// One `line.on` for each command. `run` alone lists them, and `run <name> --help` says what one
+/// takes. A command that needs another service adds it here, and db_commands.blood provides it.
+fn run_app_command(mut line: artery.Command)
+    needs { sql.Db, artery.client.Calls, artery.links.Links, artery.diagnostics.Events, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // artery:commands
+}
+"#
+        },
+        TemplateFile {
+            path: "commands_tests.blood"
+            text: r#"namespace starter
+
+/// `try_command(["close-month", "2026-12"]).status`, where a test provides a database and
+/// `Testing`.
+fn try_command(words: Vec<str>) -> artery.CommandResult
+    needs { sql.Db, artery.client.Calls, artery.links.Links, artery.diagnostics.Events, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    artery.run_commands(words) { mut line => run_app_command(mut line) }
+}
+
+test "a command the app does not have is refused" {
+    provide { sql.sqlite.Memory, Testing } {
+        assert try_command(["no-such-command"]).status == 2
+    }
+}
+
+test "the routes of the app are listed, the account's too" {
+    let lists = all_endpoints()
+    assert artery.route_lines(lists, "/notes").len() > 0
+    assert artery.route_lines(lists, "AccountSecurity.").len() > 0
 }
 "#
         },
@@ -1086,7 +1198,7 @@ fn run_command(words: [str], config: Settings) -> u8 needs { std.sys.Host } fail
 }
 
 /// One thread of the server, with a database connection of its own.
-fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+fn work(seat: artery.server.Seat, app: Running, hashing: std.sync.Semaphore, config: Settings)
     needs { artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     // Opening fails `Busy` while another thread is opening the same file.
     for _ in 0..100 {
@@ -1100,7 +1212,7 @@ fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Se
     std.sys.Stdio.eprintln("a thread could not open ${config.database}")
 }
 
-fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+fn attend(seat: artery.server.Seat, app: Running, hashing: std.sync.Semaphore, config: Settings)
     needs { artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     // `trusted`: `prepare` already had the whole file checked. Otherwise each write by another
     // thread makes this connection check it all again.
@@ -1110,14 +1222,14 @@ fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.
 
 /// One thread of the workers, with a database connection of its own. One that cannot open
 /// it returns, and is run again.
-fn work_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn work_jobs(seat: artery.queue.sql.Seat, app: Running, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let ended: Result<(), sql.Error> = try attend_jobs(seat, app, config)
     let _ = ended.is_ok()
 }
 
-fn attend_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn attend_jobs(seat: artery.queue.sql.Seat, app: Running, config: Settings)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { trusted: true }) } { serve_jobs(seat, app, config) }
 }
 
@@ -1135,10 +1247,10 @@ fn count_jobs(database: str) -> artery.queue.sql.Counts needs { std.sys.Host } f
             path: "db_commands.blood"
             text: r#"namespace starter
 
-/// `db:status` and the others, when the app was started with one of them.
+/// `db:status` and the others, and `run`, when the app was started with one of them.
 fn database_words() -> Option<Vec<str>> needs { std.sys.Env } {
     let first: str = std.sys.Env.arg(0) ?? ""
-    if !first.starts_with("db:") {
+    if !first.starts_with("db:") && first != "run" {
         return .None
     }
     let words: Vec<str> = []
@@ -1149,10 +1261,40 @@ fn database_words() -> Option<Vec<str>> needs { std.sys.Env } {
     .Some(words)
 }
 
+/// `run <name> ..`: a command of commands.blood. Its exit status is the program's.
+fn run_app(words: [str], config: Settings) -> u8
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let typed: Vec<str> = []
+    for i in 1..words.len() { typed.push(words[i].clone()) }
+    let called = artery.client.Apis.new(apis(config))
+    defer called.release()
+    provide { artery.client.Names, http.ClientFetch(called.transport()) } {
+        provide { artery.client.Calls.Live(called.share()), artery.links.Links.With(links(config)) } { answer_command(typed) }
+    }
+}
+
+fn answer_command(typed: Vec<str>) -> u8
+    needs { sql.Db, artery.client.Calls, artery.links.Links, artery.diagnostics.Events, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let done = artery.run_commands(typed) { mut line => run_app_command(mut line) }
+    print_lines(done.out)
+    for line in done.err { std.sys.Stdio.eprintln(line) }
+    done.status
+}
+
+/// To standard output. A reader that went away, as in `| head`, is not a failure.
+fn print_lines(lines: Vec<str>) needs { std.sys.Stdio } {
+    for line in lines {
+        let text = "$line\n"
+        let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())
+        let _ = written.is_ok()
+    }
+}
+
 /// Run one of them, on the database that `database.blood` opened.
 fn run_database(words: [str], config: Settings) -> u8
-    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio }
     fails { sql.Error, artery.Failure, std.sys.IoError } {
+    if words[0] == "run" { return run_app(words, config) }
     try {
         let lines: Vec<str> = if words[0] == "db:seed" {
             seed()?
@@ -1218,7 +1360,7 @@ test "behind a proxy nobody counts as this machine, and login reads the address 
 
 /// One line for each kind of job. `artery make:job` adds yours.
 fn run_job(mut claim: artery.queue.Claim)
-    needs { sql.Db, artery.mail.Mailer, std.sys.Clock } {
+    needs { sql.Db, artery.mail.Mailer, artery.client.Calls, artery.links.Links, std.sys.Clock } {
     claim.on({ job => try send_email(job) })
     claim.on({ job => try forget_old_email(job) })
     // artery:jobs
@@ -1431,7 +1573,7 @@ test "a request is answered, and its e-mail written, in its own language" {
 // also keeps the connections of open pages.
 
 /// The server alone, until Ctrl+C or SIGTERM.
-fn listen(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+fn listen(app: Running, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
     needs { std.sys.Host, std.tasks.Tasks } {
     // Nobody is told anything: see the top of this file.
     provide { artery.broadcast.Broadcast.Silent } {
@@ -1446,13 +1588,13 @@ fn listen(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Setting
 }
 
 /// Until Ctrl+C or SIGTERM: the server and the jobs stop together.
-fn listen_and_work(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+fn listen_and_work(app: Running, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
     needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
     artery.queue.sql.run_beside(worker_settings(config), { seat => work_jobs(seat, app, config) }, { over => listen_until(app, hashing, config, failed, over) })?
 }
 
 /// The server beside the workers, which watch the signals and say when with `over`.
-fn listen_until(app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>)
+fn listen_until(app: Running, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     // Nobody is told anything: see the top of this file.
     provide { artery.broadcast.Broadcast.Silent } {
@@ -1508,26 +1650,29 @@ test "a test can be somebody from its first line" {
             path: "main.blood"
             text: r#"namespace starter
 
-pub fn main() -> u8 fails { sql.Error, artery.Failure, std.sys.IoError, artery.queue.sql.RunError } {
-    let app = artery.app.AppState.new(artery.app.AppConfig {})
-    defer app.release()
+pub fn main() -> u8 fails { std.os.Errno, sql.Error, artery.Failure, std.sys.IoError, artery.queue.sql.RunError } {
     // Checking a password takes memory on purpose: at most four at once.
     let hashing = std.sync.Semaphore.new(4)
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        // `starter routes [text]` needs no setting and no database.
+        if std.sys.Env.arg(0) == .Some("routes") { return print_routes(std.sys.Env.arg(1) ?? "") }
         // A broken file of words stops the app here, with the line.
-        let .Some(config) = with_words(with_providers(settings())) else { return 1 }
+        let .Some(config) = with_words(with_providers(settings())?) else { return 1 }
         if !key_fits(config) { return 1 }
+        // `starter db:status`, `starter run close-month` and the like.
+        if database_words() is .Some(words) {
+            // A command of the app finds its tables, as the server does.
+            if words[0] == "run" && !prepare(config)? { return 1 }
+            return run_command(words.view_of(), config)?
+        }
+        let app = Running.new(config)
+        defer app.release()
+        if !app.fits() { return 1 }
         // `starter work` runs the jobs and no server.
-        if std.sys.Env.arg(0) == .Some("work") { return work_only(app, config)? }
-        // `starter db:status` and the like.
-        if database_words() is .Some(words) { return run_command(words.view_of(), config)? }
+        if std.sys.Env.arg(0) == .Some("work") { return work_beside_senders(app.fleet, app, config)? }
         if !prepare(config)? { return 1 }
         let failed = std.sync.Atomic.new(false)
-        if config.workers == 0 {
-            listen(app, hashing, config, failed)
-        } else {
-            listen_and_work(app, hashing, config, failed)?
-        }
+        serve_beside_senders(app.fleet, app, hashing, config, failed)?
         if failed.load(.Acquire) { 1 } else { 0 }
     }
 }
@@ -1973,10 +2118,12 @@ test "a script reads with its token and may not write without the ability" {
         Dep { name: "artery" }
         Dep { name: "artery.app" }
         Dep { name: "artery.broadcast" }
+        Dep { name: "artery.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.context" }
         Dep { name: "artery.diagnostics" }
         Dep { name: "artery.http" }
         Dep { name: "artery.i18n", caps: [.Fs, .Stdio] }
+        Dep { name: "artery.links", caps: [.Clock] }
         Dep { name: "artery.login", caps: [.Clock, .Random] }
         Dep { name: "artery.login.oauth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.login.passkeys", caps: [.Clock, .Fs, .Random] }
@@ -1990,6 +2137,8 @@ test "a script reads with its token and may not write without the ability" {
         Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.fleet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "artery.telescope.otlp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "artery.telescope.ui", caps: [.Clock] }
         Dep { name: "artery.web", caps: [.Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -2277,9 +2426,22 @@ fn endpoints() -> Vec<Vec<artery.Endpoint>> {
     ]
 }
 
+/// Every endpoint the app answers, for `routes`.
+fn all_endpoints() -> Vec<Vec<artery.Endpoint>> {
+    let lists = endpoints()
+    for list in account_endpoints() { lists.push(list.clone()) }
+    lists
+}
+
+/// `starter routes [text]`.
+fn print_routes(text: str) -> u8 needs { std.sys.Stdio } {
+    print_lines(artery.route_lines(all_endpoints(), text))
+    0
+}
+
 /// The first controller that knows the route answers.
 fn answer(docs: artery.Docs, ctx: artery.http.HttpContext) -> artery.http.HttpResponse
-    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.diagnostics.Events, artery.i18n.Words, std.sys.Clock } {
+    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.client.Calls, artery.links.Links, artery.diagnostics.Events, artery.i18n.Words, std.sys.Clock } {
     provide {
         artery.login.Accounts.Live,
         artery.login.AccessTokens.Live,
@@ -2313,6 +2475,93 @@ fn routes(docs: artery.Docs) -> artery.http.RouteTable {
     // Two actions with one route, or two routes with one name: a mistake in the program.
     assert added.is_ok() && committed.is_ok() && table.is_some()
     table ?? artery.http.RouteTable.new()
+}
+"#
+        },
+        TemplateFile {
+            path: "running.blood"
+            text: r#"namespace starter
+
+/// What every thread of the running app shares: Telescope and the cache, how the services the app calls are doing,
+/// what waits to be sent to OpenTelemetry, and the other apps that Telescope shows.
+linear struct Running {
+    state: artery.app.AppState
+    apis: artery.client.Apis
+    otel: artery.telescope.otlp.Exporter
+    fleet: artery.telescope.fleet.Fleet
+}
+
+fn Running.new(config: Settings) -> Running needs { std.sys.Clock, std.sys.Env, std.sys.Random } {
+    Running {
+        state: artery.app.AppState.new(artery.app.AppConfig {})
+        apis: artery.client.Apis.new(apis(config))
+        otel: artery.telescope.otlp.Exporter.new(tracing())
+        fleet: artery.telescope.fleet.Fleet.new(several_apps())
+    }
+}
+
+fn Running.release(move app: Running) {
+    let Running { state, apis, otel, fleet } = move app
+    fleet.release()
+    otel.release()
+    apis.release()
+    state.release()
+}
+
+/// False, with the reasons printed, when a service the app calls cannot be called as it is set.
+fn Running.fits(app: Running) -> bool needs { std.sys.Stdio } {
+    let problems = app.apis.problems()
+    for problem in problems { std.sys.Stdio.eprintln(problem) }
+    problems.is_empty()
+}
+
+/// One Telescope for several apps: this one may send what it records to a central app
+/// (TELESCOPE_CENTRAL_URL), be one (TELESCOPE_APPS), or show apps that keep their own
+/// (TELESCOPE_PEERS). Without these it shows itself. See the README of artery.telescope.fleet.
+fn several_apps() -> artery.telescope.fleet.Config needs { std.sys.Env } {
+    let config = artery.telescope.fleet.Config.from_env()
+    if config.name.is_empty() { config.name = "starter" }
+    config
+}
+
+/// Requests, queries, calls and jobs, sent to an OpenTelemetry collector: Grafana, Datadog and
+/// the like. OTEL_EXPORTER_OTLP_ENDPOINT turns it on. Until then nothing is kept for it.
+fn tracing() -> artery.telescope.otlp.Config needs { std.sys.Env } {
+    let config = artery.telescope.otlp.Config.from_env()
+    if config.service_name == "unknown_service" { config.service_name = "starter" }
+    config
+}
+
+// What is sent elsewhere goes from threads of its own, beside the server and the jobs: to another
+// app's Telescope, and to OpenTelemetry. With nothing to send there are none.
+
+/// `fleet` is the app's own, taken apart because threads use it.
+fn serve_beside_senders(fleet: artery.telescope.fleet.Fleet, app: Running, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.telescope.fleet.run(fleet, app.state.recording(), { => serve_traced(app, hashing, config, failed)? })
+}
+
+fn work_beside_senders(fleet: artery.telescope.fleet.Fleet, app: Running, config: Settings) -> u8
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.telescope.fleet.run(fleet, app.state.recording(), { => work_traced(app, config)? })
+}
+
+/// The server, and the jobs unless WORKERS=0, with what goes to OpenTelemetry sent beside them.
+fn serve_traced(app: Running, hashing: std.sync.Semaphore, config: Settings, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.telescope.otlp.run(app.otel, { =>
+        if config.workers == 0 {
+            listen(app, hashing, config, failed)
+        } else {
+            listen_and_work(app, hashing, config, failed)?
+        }
+    })
+}
+
+/// The jobs alone, in the same way.
+fn work_traced(app: Running, config: Settings) -> u8
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
+    artery.telescope.otlp.run(app.otel, { => work_only(app, config)? })
 }
 "#
         },
@@ -2354,18 +2603,18 @@ fn seed() -> Vec<str>
             text: r#"namespace starter
 
 /// What a thread of the server does with its database connection. `database.blood` calls it.
-fn serve(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+fn serve(seat: artery.server.Seat, app: Running, hashing: std.sync.Semaphore, config: Settings)
     needs { sql.Db, artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    provide { artery.diagnostics.Events.Silent, artery.server.Outlet.At(seat) } {
-        provide { artery.app.App.Over(app) } {
+    provide { artery.diagnostics.Events.Silent, artery.telescope.otlp.Collect(app.otel.share()), artery.server.Outlet.At(seat) } {
+        provide { artery.app.App.Over(app.state) } {
             // E-mails go in the queue: see jobs/send_email.blood.
             provide { artery.login.sql.SqlLogins, artery.login.sql.SqlSecurity, artery.login.sql.SqlPasskeys, artery.login.sql.SqlTokens, artery.mail.Mailer.Memory } {
                 // `Full` asks for a second factor of whoever turned one on. Keep it even with
                 // AUTH_KEY unset.
-                provide { artery.login.Login.Full(accounts(config), security_config(config), hashing), artery.login.Tokens.With(token_settings()), http.DnsLookup, http.ClientFetch(fetching(config)) } {
-                    // An e-mail to the account for each API token made.
-                    provide { artery.login.Tokens.Announced(artery.login.TokenNotice {}) } {
-                        provide { Site(telescope(config), account_on(config), config.oauth.again(), policy().dev(config.dev), config.words, config.dev.is_some()) } { seat.attend_live() }
+                provide { artery.login.Login.Full(accounts(config), security_config(config), hashing), artery.login.Tokens.With(token_settings()), artery.client.Names, http.ClientFetch(app.apis.transport()), artery.telescope.otlp.Calls(artery.telescope.otlp.Current.here()) } {
+                    // An e-mail to the account for each API token made. The services of apis.blood.
+                    provide { artery.login.Tokens.Announced(artery.login.TokenNotice {}), artery.client.Calls.Live(app.apis.share()), artery.links.Links.With(links(config)) } {
+                        serve_site(seat, app, config)
                     }
                 }
             }
@@ -2373,8 +2622,19 @@ fn serve(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.S
     }
 }
 
-layer Site(dashboard: artery.telescope.ui.Config, more: bool, providers: artery.login.oauth.OAuth, web: artery.web.Web, words: artery.i18n.Catalog, developing: bool): artery.server.Site
-    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.login.LoginStore, artery.login.PasskeyStore, artery.mail.Mailer, http.Client, std.sys.Random, artery.mail.Outbox, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+/// The site itself. Signing in with a provider has its own way out, which may reach less.
+fn serve_site(seat: artery.server.Seat, app: Running, config: Settings)
+    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.login.LoginStore, artery.login.PasskeyStore, artery.mail.Mailer, artery.mail.Outbox, artery.client.Calls, artery.links.Links, artery.telescope.Recorder, artery.telescope.otlp.Current, artery.http.Outlet, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { http.DnsLookup, http.ClientFetch(fetching(config)), artery.telescope.otlp.Calls(artery.telescope.otlp.Current.here()) } {
+        provide { Site(app.fleet, telescope(config), account_on(config), config.oauth.again(), policy().dev(config.dev), config.words, config.dev.is_some()) } {
+            // Around the site: a request that comes from another service goes on with its trace.
+            provide { artery.telescope.otlp.Requests } { seat.attend_live() }
+        }
+    }
+}
+
+layer Site(fleet: artery.telescope.fleet.Fleet, dashboard: artery.telescope.ui.Config, more: bool, providers: artery.login.oauth.OAuth, web: artery.web.Web, words: artery.i18n.Catalog, developing: bool): artery.server.Site
+    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.login.LoginStore, artery.login.PasskeyStore, artery.mail.Mailer, http.Client, artery.client.Calls, artery.links.Links, std.sys.Random, artery.mail.Outbox, artery.telescope.Recorder, artery.http.Outlet, artery.diagnostics.Events, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let docs: artery.Docs = documentation()
     let table: artery.http.RouteTable = routes(documentation())
     let public: artery.server.Folder = files()
@@ -2386,7 +2646,7 @@ layer Site(dashboard: artery.telescope.ui.Config, more: bool, providers: artery.
         // The last e-mails, as they look: in development only.
         if artery.mail.preview.answer(request, mail_folder(dashboard), dashboard) is .Some(page) { return page }
         let context = artery.server.context_of(request, std.sys.Clock.now())
-        artery.telescope.ui.watch_jobs(request, context.trace_id, dashboard, { action => artery.queue.sql.board(action) }) { =>
+        artery.telescope.ui.watch_fleet_jobs(request, context.trace_id, dashboard, { action => artery.queue.sql.board(action) }, { question => fleet.answer(question) }) { =>
             if web.before(request) is .Some(refused) { return refused }
             let page: Option<artery.http.HttpResponse> = if more { account.answer(request) } else { .None }
             let file: Option<artery.http.HttpResponse> = match move page {
@@ -2439,10 +2699,11 @@ fn health() -> artery.http.HttpResponse needs { sql.Db } {
 
 /// What the modules record in here belongs to this request.
 fn respond(table: artery.http.RouteTable, docs: artery.Docs, words: artery.i18n.Catalog, developing: bool, request: artery.http.HttpRequest, context: artery.context.Context) -> artery.http.HttpResponse
-    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.mail.Outbox, artery.diagnostics.Events, std.sys.Clock, std.sys.Stdio } {
+    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.mail.Outbox, artery.client.Calls, artery.links.Links, artery.diagnostics.Events, std.sys.Clock, std.sys.Stdio } {
     provide { artery.context.Scope.With(context.clone()) } {
-        // Each query, shown in Telescope under its request.
-        provide { artery.orm.Watched, artery.i18n.Words.In(words, language_of(words, request), developing) } {
+        // Each query, shown in Telescope under its request. A service that is called goes on with
+        // this request's trace.
+        provide { artery.orm.Watched, artery.client.Calls.Traced, artery.i18n.Words.In(words, language_of(words, request), developing) } {
             let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
             // E-mails go in the queue: see jobs/send_email.blood.
             if (try queue_mail()).is_err() { std.sys.Stdio.eprintln("an e-mail could not be queued, and is lost") }
@@ -2476,6 +2737,8 @@ struct Settings {
     workers: u64
     /// AUTH_KEY, and the providers to sign in with: see account.blood.
     auth_key: str = ""
+    /// What signs links that expire: AUTH_KEY, or without one a key that ends with this process.
+    link_key: str = ""
     oauth: artery.login.oauth.OAuth = artery.login.oauth.OAuth {}
     /// OIDC_PRIVATE=yes
     oidc_private: bool = false
@@ -2531,6 +2794,13 @@ fn token_settings() -> artery.login.TokenConfig {
     artery.login.TokenConfig { abilities: ["notes:read", "notes:write"] }
 }
 
+/// Links that expire and cannot be changed, for a download or an e-mail: a controller, a job or a
+/// command writes one with `artery.links.Links.sign_whole("/files/7", 3600)`, and the action
+/// checks it with `artery.links.require(ctx.request)?`.
+fn links(config: Settings) -> artery.links.Settings {
+    artery.links.Settings { origin: config.origin.clone(), keys: [config.link_key.clone()] }
+}
+
 /// Other sites may not change anything here. To let one read, add `.cors(..)`.
 fn policy() -> artery.web.Web { artery.web.Web.new() }
 
@@ -2544,10 +2814,11 @@ fn files() -> artery.server.Folder { artery.server.Folder.at("/", "public") }
 
 // What `artery.testing.Client` asks: the app's own routes, on the database a test provides.
 
-/// A test provides a database and this.
-bundle Testing = { std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent, TestApp, TestAccounts }
+/// A test provides a database and this. A service the app calls answers what the test says, with
+/// `artery.client.fake("github", "GET", "/repos/ana/shop", Repo { .. })`.
+bundle Testing = { std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, artery.mail.Mailer.Memory, artery.diagnostics.Events.Silent, artery.client.Calls.Fake, artery.links.Links.ForTests, TestApp, TestAccounts }
 
-layer TestApp: artery.testing.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, artery.diagnostics.Events } {
+layer TestApp: artery.testing.App needs { sql.Db, artery.client.Calls, artery.links.Links, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, artery.diagnostics.Events } {
     /// The words of `messages/`, as the app reads them.
     let words: artery.i18n.Catalog = test_words()
     let docs: artery.Docs = documentation()
@@ -2578,7 +2849,7 @@ fn test_accounts() -> artery.login.Config { artery.login.Config.new("http://loca
 
 /// As `server.blood` answers, with its e-mails put in the queue.
 fn asked(words: artery.i18n.Catalog, table: artery.http.RouteTable, docs: artery.Docs, hashing: std.sync.Semaphore, request: artery.http.HttpRequest) -> artery.http.HttpResponse
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, artery.diagnostics.Events } {
+    needs { sql.Db, artery.client.Calls, artery.links.Links, std.sys.Clock, std.sys.Random, std.sys.Stdio, artery.diagnostics.Events } {
     provide { artery.login.sql.SqlLogins, artery.login.sql.SqlSecurity, artery.login.sql.SqlTokens, artery.mail.Mailer.Memory } {
         provide { artery.login.Login.Full(test_accounts(), artery.login.SecurityConfig {}, hashing) } {
             provide { artery.login.Tokens.With(token_settings()) } { asked_in(words, table, docs, request) }
@@ -2588,7 +2859,7 @@ fn asked(words: artery.i18n.Catalog, table: artery.http.RouteTable, docs: artery
 
 /// The same, in the request's language.
 fn asked_in(words: artery.i18n.Catalog, table: artery.http.RouteTable, docs: artery.Docs, request: artery.http.HttpRequest) -> artery.http.HttpResponse
-    needs { sql.Db, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.mail.Outbox, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events } {
+    needs { sql.Db, artery.client.Calls, artery.links.Links, artery.login.Login, artery.login.Security, artery.login.Tokens, artery.mail.Outbox, std.sys.Clock, std.sys.Stdio, artery.diagnostics.Events } {
     provide { artery.i18n.Words.In(words, language_of(words, request), false) } {
         let response = table.dispatch_with(request) { ctx => answer(docs, ctx) }.into_response()
         // A test that queues sees an e-mail that could not be queued as a failure.
@@ -2641,26 +2912,37 @@ fn worker_settings(config: Settings) -> artery.queue.sql.Config {
 }
 
 /// What a thread of the workers does with its database connection. `database.blood` calls it.
-fn serve_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
-    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    provide { artery.diagnostics.Events.Silent } {
-        provide { artery.app.App.Over(app) } {
+fn serve_jobs(seat: artery.queue.sql.Seat, app: Running, config: Settings)
+    needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { artery.diagnostics.Events.Silent, artery.telescope.otlp.Collect(app.otel.share()) } {
+        provide { artery.app.App.Over(app.state) } {
             // E-mails are printed here. `artery.mail.smtp.Smtp` sends them.
             provide { artery.mail.terminal.Terminal(artery.mail.terminal.Config {}) } {
                 // In development each is also kept, for /telescope/mail.
-                provide { artery.mail.preview.Kept(mail_folder(telescope(config))) } {
-                    seat.work({ mut claim =>
-                        run_job(mut claim)
-                        report(claim)
-                    })
+                provide { artery.mail.preview.Kept(mail_folder(telescope(config))), artery.client.Names, http.ClientFetch(app.apis.transport()), artery.telescope.otlp.Calls(artery.telescope.otlp.Current.here()) } {
+                    // The services of apis.blood.
+                    provide { artery.client.Calls.Live(app.apis.share()), artery.links.Links.With(links(config)) } {
+                        seat.work({ mut claim =>
+                            artery.telescope.otlp.job(mut claim, { mut c => run_watched(mut c, config) })
+                            report(claim)
+                        })
+                    }
                 }
             }
         }
     }
 }
 
+/// A job, with each of its queries shown.
+fn run_watched(mut claim: artery.queue.Claim, config: Settings)
+    needs { sql.Db, artery.mail.Mailer, artery.client.Calls, artery.links.Links, artery.diagnostics.Events, std.sys.Clock } {
+    provide { artery.orm.Watched } {
+        run_job(mut claim)
+    }
+}
+
 /// `starter work`: the workers alone, for a server started with `WORKERS=0`.
-fn work_only(app: artery.app.AppState, config: Settings) -> u8
+fn work_only(app: Running, config: Settings) -> u8
     needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, artery.queue.sql.RunError } {
     if !tables_made(config.database) {
         std.sys.Stdio.eprintln("the database has no tables yet, or does not answer: start the server once first")
@@ -2836,7 +3118,7 @@ fn run_command(words: [str], config: Settings) -> u8 needs { std.sys.Host } fail
 
 /// One thread of the server, with connections of its own: one, unless a request needs a
 /// second while it holds a transaction.
-fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+fn work(seat: artery.server.Seat, app: Running, hashing: std.sync.Semaphore, config: Settings)
     needs { artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let ended: Result<(), sql.Error> = try attend(seat, app, hashing, config)
     if ended.is_err() {
@@ -2844,7 +3126,7 @@ fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Se
     }
 }
 
-fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+fn attend(seat: artery.server.Seat, app: Running, hashing: std.sync.Semaphore, config: Settings)
     needs { artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { sql.Error } {
     provide { sql.pg.Open(pooled(config.database, 4)?) } { serve(seat, app, hashing, config) }
@@ -2852,13 +3134,13 @@ fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.
 
 /// One thread of the workers, with connections of its own. One that cannot open them
 /// returns, and is run again.
-fn work_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+fn work_jobs(seat: artery.queue.sql.Seat, app: Running, config: Settings)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let ended: Result<(), sql.Error> = try attend_jobs(seat, app, config)
     let _ = ended.is_ok()
 }
 
-fn attend_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+fn attend_jobs(seat: artery.queue.sql.Seat, app: Running, config: Settings)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     provide { sql.pg.Open(pooled(config.database, 4)?) } { serve_jobs(seat, app, config) }
 }
@@ -2906,10 +3188,12 @@ fn migrate_scratch(migrations: [artery.orm.Migration]) -> Vec<str> needs { sql.D
         Dep { name: "artery" }
         Dep { name: "artery.app" }
         Dep { name: "artery.broadcast" }
+        Dep { name: "artery.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.context" }
         Dep { name: "artery.diagnostics" }
         Dep { name: "artery.http" }
         Dep { name: "artery.i18n", caps: [.Fs, .Stdio] }
+        Dep { name: "artery.links", caps: [.Clock] }
         Dep { name: "artery.login", caps: [.Clock, .Random] }
         Dep { name: "artery.login.oauth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.login.passkeys", caps: [.Clock, .Fs, .Random] }
@@ -2923,6 +3207,8 @@ fn migrate_scratch(migrations: [artery.orm.Migration]) -> Vec<str> needs { sql.D
         Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.fleet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "artery.telescope.otlp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "artery.telescope.ui", caps: [.Clock] }
         Dep { name: "artery.web", caps: [.Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -2966,8 +3252,24 @@ fn mysql_template() -> Vec<TemplateFile> {
 # The app's own language, one of the files of messages/: en (the default) or pt-BR.
 # APP_LOCALE=pt-BR
 
+# Traces, metrics and logs to an OpenTelemetry collector (Grafana, Datadog): off without it.
+# OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+# OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer your-key"
+# OTEL_SERVICE_NAME=starter
+
+# One Telescope for several apps. Tokens have 32 bytes or more: head -c 32 /dev/urandom | base64
+# To send what this app records to a central one, which lists it in its TELESCOPE_APPS:
+# TELESCOPE_CENTRAL_URL=https://central.example.com
+# TELESCOPE_TOKEN=
+# To be the central one:
+# TELESCOPE_APPS="shop=TOKEN,billing=TOKEN"
+# To show apps that keep their own, each with a TELESCOPE_READ_TOKEN:
+# TELESCOPE_PEERS="billing|Billing|https://billing.example.com|TOKEN"
+# TELESCOPE_READ_TOKEN=
+
 # A second factor, and signing in with other providers: off without these.
 # AUTH_KEY is 32 bytes in base64: head -c 32 /dev/urandom | base64
+# It also signs links that expire. Without it they end when the app stops, and each process has its own.
 # AUTH_KEY=
 # The provider sends the browser back to <ORIGIN>/auth/oauth/<google|github|oidc>/callback
 # GOOGLE_CLIENT_ID=
@@ -3148,7 +3450,7 @@ fn run_command(words: [str], config: Settings) -> u8 needs { std.sys.Host } fail
 
 /// One thread of the server, with connections of its own: one, unless a request needs a
 /// second while it holds a transaction.
-fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+fn work(seat: artery.server.Seat, app: Running, hashing: std.sync.Semaphore, config: Settings)
     needs { artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let ended: Result<(), sql.Error> = try attend(seat, app, hashing, config)
     if ended.is_err() {
@@ -3156,7 +3458,7 @@ fn work(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Se
     }
 }
 
-fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.Semaphore, config: Settings)
+fn attend(seat: artery.server.Seat, app: Running, hashing: std.sync.Semaphore, config: Settings)
     needs { artery.broadcast.Broadcast, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { sql.Error } {
     provide { artery.mysql.Open(pooled(config.database, 4)?) } { serve(seat, app, hashing, config) }
@@ -3164,13 +3466,13 @@ fn attend(seat: artery.server.Seat, app: artery.app.AppState, hashing: std.sync.
 
 /// One thread of the workers, with connections of its own. One that cannot open them
 /// returns, and is run again.
-fn work_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+fn work_jobs(seat: artery.queue.sql.Seat, app: Running, config: Settings)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let ended: Result<(), sql.Error> = try attend_jobs(seat, app, config)
     let _ = ended.is_ok()
 }
 
-fn attend_jobs(seat: artery.queue.sql.Seat, app: artery.app.AppState, config: Settings)
+fn attend_jobs(seat: artery.queue.sql.Seat, app: Running, config: Settings)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     provide { artery.mysql.Open(pooled(config.database, 4)?) } { serve_jobs(seat, app, config) }
 }
@@ -3218,10 +3520,12 @@ GRANT ALL PRIVILEGES ON `artery\_scratch\_%`.* TO 'app'@'%';
         Dep { name: "artery" }
         Dep { name: "artery.app" }
         Dep { name: "artery.broadcast" }
+        Dep { name: "artery.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.context" }
         Dep { name: "artery.diagnostics" }
         Dep { name: "artery.http" }
         Dep { name: "artery.i18n", caps: [.Fs, .Stdio] }
+        Dep { name: "artery.links", caps: [.Clock] }
         Dep { name: "artery.login", caps: [.Clock, .Random] }
         Dep { name: "artery.login.oauth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.login.passkeys", caps: [.Clock, .Fs, .Random] }
@@ -3235,6 +3539,8 @@ GRANT ALL PRIVILEGES ON `artery\_scratch\_%`.* TO 'app'@'%';
         Dep { name: "artery.queue.sql", caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "artery.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "artery.telescope" }
+        Dep { name: "artery.telescope.fleet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "artery.telescope.otlp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "artery.telescope.ui", caps: [.Clock] }
         Dep { name: "artery.web", caps: [.Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -53,7 +53,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.20.1 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.21.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -69,6 +69,7 @@ packages/
   artery-lock/               artery.lock                named mutexes & leases
   artery-cache/              artery.cache               TTL/tags/LRU cache + manager
   artery-limiter/            artery.limiter             fixed-window rate limits
+  artery-links/              artery.links               signed links that expire
   artery-state/              artery.state               cache, limits, locks and sessions in SQLite, PostgreSQL or MySQL
   artery-redis/              artery.redis               a connection to Redis that comes back
   artery-state-redis/        artery.state.redis         the same four stores in Redis
@@ -116,7 +117,10 @@ packages/
   artery-telescope/          artery.telescope           entries, sampling, redaction, alerts
   artery-telescope-server/   artery.telescope.server    ingest, dedupe, retention, traces
   artery-telescope-ui/       artery.telescope.ui        the dashboard at /telescope
+  artery-client/             artery.client              calls to other services: declared APIs, tries, tests
   artery-telescope-otlp/     artery.telescope.otlp      traces, metrics and logs to OpenTelemetry
+  artery-telescope-fleet/    artery.telescope.fleet     one dashboard for several apps
+  artery-apps/               artery.apps                apps that call each other: keys, tokens, capabilities
   artery-durable/            artery.durable             replayable workflows, signals, timers
   artery-crypto/             artery.crypto              versioned keys, envelopes, audit
   artery-authkit/            artery.authkit             PATs, PKCE, passwords, lockout
@@ -188,7 +192,7 @@ which includes every test that records events.
 
 | Module | Package | Tests (native) | VM | Lint | Deliberately left out (see README) |
 | --- | --- | --- | --- | --- | --- |
-| App | `artery.app` | 15 | 0, 15 refused | 0 | tenant and control-plane layers (need a network) |
+| App | `artery.app` | 16 | 0, 16 refused | 0 | tenant and control-plane layers (need a network) |
 | Lock | `artery.lock` | 11 | 10, 1 refused | 0 | Redis/SQL drivers, IoC provider |
 | Cache | `artery.cache` | 43 | 0, 43 refused | 0 | Redis/file/DB drivers, grace/stale, timers, IoC |
 | Rate limiter | `artery.limiter` | 41 | 37, 4 refused | 0 | Redis/SQL stores, HTTP middleware, IoC |
@@ -209,10 +213,13 @@ which includes every test that records events.
 | Filter | `artery.filter` | 64 | 59, 5 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
 | Events & diagnostics | `artery.diagnostics` | 36 | 32, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
-| Telescope | `artery.telescope` | 58 | 46, 12 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
+| HTTP client | `artery.client` | 18 | 0, 18 refused | 0 | streaming, multipart, cookies, kept connections |
+| Telescope | `artery.telescope` | 59 | 46, 13 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
-| Telescope to OpenTelemetry | `artery.telescope.otlp` | 21 | 12, 9 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
-| Telescope dashboard | `artery.telescope.ui` | 19 | 2, 17 refused | 0 | the caller's address, charts over time, several processes in one view |
+| Telescope to OpenTelemetry | `artery.telescope.otlp` | 23 | 13, 10 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
+| Telescope dashboard | `artery.telescope.ui` | 30 | 3, 27 refused | 0 | the caller's address, charts over time |
+| Telescope for several apps | `artery.telescope.fleet` | 27 | 4, 23 refused | 0 | storage, jobs of another app, one list of all apps |
+| Apps that call each other | `artery.apps` | 11 | 11 | 0 | signed requests, expiry |
 | Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
 | Background jobs | `artery.queue` | 13 | 13 | 0 | batches, chains, rate limits |
@@ -240,13 +247,13 @@ which includes every test that records events.
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 31 | 7, 24 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
-| ORM | `artery.orm` | 113 | 13, 100 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
+| ORM | `artery.orm` | 114 | 13, 101 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | MySQL and MariaDB | `artery.mysql` | 23 | 6, 17 refused | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
 | Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
 | Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
 | Durable in SQL | `artery.durable.sql` | 46 | 2, 44 refused | 0 | renewing a lease during a step |
-| Controllers and inputs | `artery` | 50 | 48, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
+| Controllers and inputs | `artery` | 64 | 62, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 10 | 10 | 0 | per-path CORS, tokens tied to a session |
 | Jobs in SQL | `artery.queue.sql` | 7 | 0, 7 refused | 0 | a history of done jobs |
@@ -256,7 +263,7 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 5, 22 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 4 | 0, 4 refused | 0 | pruning |
-| Command line | `artery.cli` | 53 | 20, 33 refused | 0 | other databases, removing what it wrote |
+| Command line | `artery.cli` | 60 | 20, 40 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
 | Mail | `artery.mail` | 11 | 9, 2 refused | 0 | — |
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
@@ -266,7 +273,8 @@ which includes every test that records events.
 | Login in SQL | `artery.login.sql` | 18 | 0, 18 refused | 0 | other databases |
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
-| **Total** | **78 packages** | **2,483** | **1,576, 907 refused** | **0** | |
+| Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
+| **Total** | **83 packages** | **2,593** | **1,609, 984 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

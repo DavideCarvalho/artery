@@ -1,0 +1,232 @@
+namespace artery.client
+
+fn reply(status: u16, body: str) -> http.StubReply { http.StubReply.Ok { status, body: std.bytes.of_str(body) } }
+
+fn later(status: u16, seconds: str) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    let set: Option<()> = try headers.set("retry-after", seconds)
+    assert set.is_some()
+    http.StubReply.Ok { status, headers, body: [] }
+}
+
+fn stub(move answer: http.StubReply) -> http.ClientStubConfig {
+    let config = http.ClientStubConfig.empty()
+    config.default_reply = .Some(answer)
+    config
+}
+
+fn cut() -> http.StubReply { http.StubReply.Err { kind: http.RequestError.Transport { detail: "SECRET" } } }
+fn away() -> http.StubReply { http.StubReply.Err { kind: http.RequestError.Connect { detail: "SECRET" } } }
+
+fn one() -> Settings { Settings.new("shop", "https://shop.example.com/v1/") }
+fn only(move s: Settings) -> Apis { Apis.new([s]) }
+
+fn status(ended: Result<Response, CallError>) -> str {
+    match ended {
+        .Ok(r) => "${r.status}"
+        .Err(e) => e.kind()
+    }
+}
+
+@derive(std.Json) struct Order { id: u64 }
+
+test "what goes on the wire" {
+    let apis = only(one().bearer("top-secret").header("x-app", "a"))
+    defer apis.release()
+    provide { std.sys.Clock.Test, artery.diagnostics.Events.Silent, http.Client.Stub(stub(reply(200, "{\"id\":3}"))) } {
+        provide { Calls.Live(apis.share()) } {
+            assert post("shop", "/orders?dry=1").json(Order { id: 3 }).header("X-App", "b").send()?.json<Order>()?.id == 3
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1
+            assert sent[0].url == "https://shop.example.com/v1/orders?dry=1"
+            assert sent[0].method == http.Method.Post
+            assert sent[0].headers.get("authorization") == .Some("Bearer top-secret")
+            // The call's own wins, and is there once.
+            assert sent[0].headers.get("x-app") == .Some("b")
+            assert sent[0].headers.get("content-type") == .Some("application/json")
+            assert sent[0].timeout.connect_ms == 3_000 && sent[0].timeout.total_ms <= 10_000
+        }
+    }
+}
+
+test "a GET is tried again and a POST that may have been done is not" {
+    let apis = only(one().stop_after(0, 0))
+    defer apis.release()
+    provide { std.sys.Clock.Test, artery.diagnostics.Events.Silent, http.Client.Stub(stub(reply(503, ""))) } {
+        provide { Calls.Live(apis.share()) } {
+            assert status(try get("shop", "/a").send()) == "503"
+            assert http.ClientStubCtrl.request_count() == 3
+            // 200 ms and 400 ms.
+            assert std.sys.Clock.now() / 1_000_000 >= 600
+            assert status(try post("shop", "/a").send()) == "503"
+            assert http.ClientStubCtrl.request_count() == 4
+            assert status(try post("shop", "/a").header("Idempotency-Key", "k").send()) == "503"
+            assert http.ClientStubCtrl.request_count() == 7
+            http.ClientStubCtrl.set_default_reply(.Some(cut()))
+            assert status(try patch("shop", "/a").send()) == "unreachable"
+            assert http.ClientStubCtrl.request_count() == 8
+            // Never sent, so any method may go again.
+            http.ClientStubCtrl.set_default_reply(.Some(away()))
+            assert status(try post("shop", "/a").send()) == "unreachable"
+            assert http.ClientStubCtrl.request_count() == 11
+            // It would be the same again.
+            for code in [400u16, 404, 422, 500] {
+                http.ClientStubCtrl.clear_requests()
+                http.ClientStubCtrl.set_default_reply(.Some(reply(code, "")))
+                assert status(try get("shop", "/a").send()) == "$code"
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+        }
+    }
+}
+
+test "Retry-After is waited for when there is time, and else the answer is given" {
+    let apis = only(one().stop_after(0, 0))
+    defer apis.release()
+    provide { std.sys.Clock.Test, artery.diagnostics.Events.Silent, http.Client.Stub(stub(later(429, "3"))) } {
+        provide { Calls.Live(apis.share()) } {
+            assert status(try get("shop", "/a").send()) == "429"
+            assert http.ClientStubCtrl.request_count() == 3
+            assert std.sys.Clock.now() / 1_000_000_000 == 6
+            for long in ["60", "99999999999999999999", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+                http.ClientStubCtrl.clear_requests()
+                http.ClientStubCtrl.set_default_reply(.Some(later(503, long)))
+                assert status(try get("shop", "/a").send()) == "503"
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+        }
+    }
+}
+
+test "the time is for all the tries together" {
+    let apis = only(one().timeout(500).retry(50).stop_after(0, 0))
+    defer apis.release()
+    provide { std.sys.Clock.Test, artery.diagnostics.Events.Silent, http.Client.Stub(stub(away())) } {
+        provide { Calls.Live(apis.share()) } {
+            assert status(try get("shop", "/a").send()) == "unreachable"
+            assert std.sys.Clock.now() / 1_000_000 <= 500
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "one that keeps failing is left alone, then tried with one call" {
+    let apis = only(one().retry(0).stop_after(3, 10_000))
+    defer apis.release()
+    provide { std.sys.Clock.Test, artery.diagnostics.Events.Recorded(), http.Client.Stub(stub(cut())) } {
+        provide { Calls.Live(apis.share()) } {
+            for _ in 0..3 { assert status(try get("shop", "/a").send()) == "unreachable" }
+            for _ in 0..5 { assert status(try get("shop", "/a").send()) == "resting" }
+            assert http.ClientStubCtrl.request_count() == 3
+        }
+        // Another thread's layer over the same `Apis` knows too.
+        provide { Calls.Live(apis.share()) } { assert status(try get("shop", "/a").send()) == "resting" }
+        provide { Calls.Live(apis.share()) } {
+            std.sys.Clock.sleep(std.time.millis(10_001))
+            assert status(try get("shop", "/a").send()) == "unreachable"
+            assert status(try get("shop", "/a").send()) == "resting"
+            std.sys.Clock.sleep(std.time.millis(10_001))
+            http.ClientStubCtrl.set_default_reply(.Some(reply(404, "")))
+            assert status(try get("shop", "/a").send()) == "404"
+            assert status(try get("shop", "/a").send()) == "404"
+        }
+        let said: Vec<str> = []
+        for ev in artery.diagnostics.EventLog.all() { if ev.lib == "resilience" { said.push(ev.event.clone()) } }
+        assert std.text.join(said, " ") == "breaker_opened breaker_half_open breaker_opened breaker_half_open breaker_closed"
+    }
+}
+
+test "what is recorded holds no secret" {
+    let apis = only(Settings.new("bot", "https://api.example.com/botTOKEN").bearer("TOKEN").stop_after(0, 0).retry(0))
+    defer apis.release()
+    provide { std.sys.Clock.Test, artery.diagnostics.Events.Recorded(), http.Client.Stub(stub(reply(500, "TOKEN"))) } {
+        provide { Calls.Live(apis.share()) } {
+            let ended: Result<Response, CallError> = try get("bot", "/send/:id?key=TOKEN").params(Order { id: 5 }).send()
+            assert ended.is_ok()
+            http.ClientStubCtrl.set_default_reply(.Some(cut()))
+            let lost: Result<Response, CallError> = try get("bot", "/x").send()
+            let .Err(error) = lost else { assert false; return }
+            assert !"$error".contains("SECRET")
+        }
+        let text = "${artery.diagnostics.EventLog.all()}"
+        assert text.contains("/send/:id") && text.contains("unreachable")
+        assert !text.contains("TOKEN") && !text.contains("SECRET") && !text.contains("example.com")
+    }
+}
+
+test "settings that cannot work say so and send nothing" {
+    let bad: Vec<Settings> = [
+        Settings.new("a", "shop.example.com")
+        Settings.new("b", "http://shop.example.com")
+        Settings.new("c", "https://u:SECRET@shop.example.com")
+        Settings.new("d", "https://shop.example.com/?k=SECRET")
+        Settings.new("e", "https://shop.example.com").bearer("SECRET\r\nx-admin: 1")
+        Settings.new("f", "https://shop.example.com")
+        Settings.new("f", "https://shop.example.com")
+    ]
+    let apis = Apis.new(bad)
+    defer apis.release()
+    let problems = apis.problems()
+    assert problems.len() == 6
+    for p in problems { assert !p.contains("SECRET") }
+    provide { std.sys.Clock.Test, artery.diagnostics.Events.Silent, http.Client.Stub(stub(reply(200, ""))) } {
+        provide { Calls.Live(apis.share()) } {
+            for name in ["a", "b", "c", "d", "e"] { assert status(try get(name, "/").send()) == "invalid" }
+            assert status(try get("nobody", "/").send()) == "not_configured"
+            assert status(try get("f", "@evil.com/").send()) == "invalid"
+            assert status(try get("f", "/a\r\nx: 1").send()) == "invalid"
+            assert status(try get("f", "/a").header("x-a", "1\r\nx-b: 2").send()) == "invalid"
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+fn transport_of(move s: Settings) -> http.ClientFetchConfig {
+    let apis = only(s)
+    defer apis.release()
+    assert apis.problems().is_empty()
+    apis.transport()
+}
+
+test "private addresses are only for who asks" {
+    let public_only = transport_of(one())
+    assert !public_only.allow_http && !public_only.allow_private_ips
+    let here = transport_of(Settings.new("a", "http://localhost:3334"))
+    assert here.allow_http && here.allow_private_ips
+    let inside = transport_of(Settings.new("a", "http://orders.internal:8080").private())
+    assert inside.allow_http && inside.allow_private_ips
+}
+
+test "the trace of the request goes on in the service called" {
+    let apis = only(one())
+    defer apis.release()
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let context = artery.context.Context { trace_id: trace.clone() }
+    provide { std.sys.Clock.Test, artery.diagnostics.Events.Recorded(), http.Client.Stub(stub(reply(200, ""))) } {
+        provide { artery.context.Scope.With(context) } {
+            provide { Calls.Live(apis.share()), Calls.Traced } {
+                let _ = get("shop", "/a").send()?
+                let _ = get("shop", "/a").header("Traceparent", "mine").send()?
+            }
+        }
+        let sent = http.ClientStubCtrl.requests()
+        // The event says it too, though it is published outside the scope.
+        assert artery.diagnostics.EventLog.all().any({ ev => ev.lib == "client" && ev.trace_id == .Some(trace.clone()) })
+        assert (sent[0].headers.get("traceparent") ?? "").starts_with("00-$trace-")
+        assert sent[1].headers.get("traceparent") == .Some("mine")
+    }
+}
+
+test "a body that is too large, and one at a time" {
+    let apis = Apis.new([Settings { max_response_bytes: 3, ..one() }, Settings.new("b", "https://b.example.com").at_most(1)])
+    defer apis.release()
+    provide { std.sys.Clock.Test, artery.diagnostics.Events.Silent, http.Client.Stub(stub(reply(200, "12345"))) } {
+        provide { Calls.Live(apis.share()) } {
+            assert status(try get("shop", "/a").send()) == "unreadable"
+            for _ in 0..3 { assert status(try get("b", "/a").send()) == "200" }
+            // Somebody else is calling.
+            assert apis.health(|mut h: Health| -> bool { h.running.try_acquire("b", 1) })
+            assert status(try get("b", "/a").send()) == "busy"
+        }
+    }
+}

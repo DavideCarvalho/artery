@@ -29,6 +29,12 @@ artery make:teams
 artery make:graphql Post
 # /graphql, which tells open pages what changed
 
+artery make:client Billing https://billing.example.com
+# another service's API, to call from a controller
+
+artery make:command close_month month:str
+artery run close-month 2026-12
+
 artery new shop --postgres      # or --mysql
 artery new shop --redis         # for more than one server
 artery new shop --inertia react`
@@ -56,6 +62,7 @@ const NEEDS = [
   ['Real time', ['broadcast', 'websocket', 'sse']],
   ['Your reader\'s language', ['i18n']],
   ['Passwords and secrets', ['hash', 'encryption', 'config']],
+  ['Other services', ['client', 'links']],
   ['Tools', ['cli', 'testing', 'events']],
 ]
 
@@ -244,6 +251,34 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
       <a class="more" href="docs/modules/orm/">ORM reference</a>
     </div>
     ${codeBlock(tour.model, 'blood')}
+  </div>
+</section>
+
+<section class="reader" id="services" aria-labelledby="services-title">
+  <div class="wrap reader-grid">
+    <div class="lead-in">
+      <h2 id="services-title">Call another service <em>like your own.</em></h2>
+      <p>Declare its API the way you declare a controller. The calls are written for you, and a controller uses it as it uses anything else.</p>
+      <dl>
+        <div><dt>It does not hang</dt><dd>A slow service is given up, a call that is safe to repeat is tried again, and one that keeps failing is left alone for a while. One line on the declaration changes any of it.</dd></div>
+        <div><dt>Down is an answer</dt><dd>Your caller gets a 503, or whatever you say with <code>??</code>.</dd></div>
+        <div><dt>Tests without a network</dt><dd>The test says what the other side answers, also when it does not.</dd></div>
+      </dl>
+      <a class="more" href="docs/modules/client/">HTTP client reference</a>
+    </div>
+    ${codeTabs('client-code', tour.client, codeBlock, esc)}
+  </div>
+</section>
+
+<section class="docs-shot" id="traces" aria-labelledby="traces-title">
+  <div class="wrap">
+    <div class="lead-in">
+      <h2 id="traces-title">One request, <em>through every app.</em></h2>
+      <p>When one Artery app calls another, both write in the same trace. Set <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> in each and see it whole in Grafana, Datadog or any OpenTelemetry collector. This is Grafana: a shop asks for an order, and the query is the other app's.</p>
+    </div>
+    <img src="assets/img/trace.webp" alt="A trace in Grafana: the request of the shop, its call, the request of the orders app inside it, and the database query inside that" width="1952" height="982" loading="lazy">
+    <div class="lead-in"><p>Without Grafana, Telescope does it too, in three ways. <strong>Standalone</strong>: each app shows itself. <strong>Control plane</strong>: the apps send what they record to a central one. <strong>Federated</strong>: each app keeps its own, and one dashboard reads them all.</p></div>
+    <a class="more" href="docs/modules/telescope-fleet/">Telescope for several apps</a>
   </div>
 </section>
 

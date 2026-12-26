@@ -1,0 +1,263 @@
+/// Links that expire and cannot be changed.
+namespace artery.links
+
+// The signature covers what the router acts on: the path as `artery.http` decodes it, whether
+// its params are decoded again, and the query string as it came. So no other request can pass
+// for the signed one, and a browser that writes `é` as `%C3%A9` changes nothing.
+
+/// The fewest bytes of a key.
+pub const MIN_KEY_BYTES: u64 = 32
+
+/// The longest path and query that is signed or checked.
+pub const MAX_LINK_BYTES: u64 = 8192
+
+priv const MARK: str = "&signature="
+priv const TAG_HEX: u64 = 64
+
+/// The app's address and the keys.
+pub struct Settings {
+    /// `https://shop.example.com`, put in front of a whole link.
+    pub origin: str
+    /// The first signs, and all of them check, so that a key can be changed. Each has at least
+    /// `MIN_KEY_BYTES` bytes. The app's `AUTH_KEY` can be one.
+    pub keys: Vec<str>
+}
+
+/// What is wrong with the settings, in words that show no key, or `.None`.
+pub fn Settings.problem(settings: Settings) -> Option<str> {
+    if settings.keys.is_empty() { return .Some("links need a key") }
+    for i in 0..settings.keys.len() {
+        if settings.keys[i].len() < MIN_KEY_BYTES {
+            return .Some("key ${i + 1} of the links is shorter than $MIN_KEY_BYTES bytes")
+        }
+    }
+    let origin: str = settings.origin.clone()
+    let scheme: u64 = if origin.starts_with("https://") { 8 } else if origin.starts_with("http://") { 7 } else { 0 }
+    if scheme == 0 || origin.len() == scheme || origin.byte(scheme) == 47 || !printable(origin) || origin.contains("?") || origin.contains("#") {
+        return .Some("the origin of the links is an address such as https://example.com")
+    }
+    .None
+}
+
+/// What a request's link turned out to be.
+@derive(Copy, Eq, Show)
+pub enum Checked {
+    Good
+    /// The signature is right and its time has passed.
+    Expired
+    /// Not a link that was signed here: changed, cut, or never signed.
+    Altered
+}
+
+pub shareable service Links {
+    /// `path` with its expiry and signature: "/files/7?expires=...&signature=...". Relative.
+    /// `""` for a path that cannot be signed: see `path_problem`.
+    fn sign(path: str, seconds: u64) -> str
+    /// The same with the app's address in front, for an e-mail.
+    fn sign_whole(path: str, seconds: u64) -> str
+    fn check(request: artery.http.HttpRequest) -> Checked
+}
+
+/// Stops the program here when `Settings.problem` says something: a link signed with a weak
+/// key is worse than no server.
+pub layer Links.With(settings: Settings): Links needs { std.sys.Clock } {
+    let keys: Vec<Vec<u8>> = derived_keys(settings)
+    let origin: str = bare_origin(settings)
+
+    fn sign(path: str, seconds: u64) -> str {
+        signed(keys, path, std.u64.saturating_add(now_seconds(), seconds))
+    }
+
+    fn sign_whole(path: str, seconds: u64) -> str {
+        let link = signed(keys, path, std.u64.saturating_add(now_seconds(), seconds))
+        if link.is_empty() { "" } else { "$origin$link" }
+    }
+
+    fn check(request: artery.http.HttpRequest) -> Checked { checked(keys, request, now_seconds()) }
+}
+
+/// `Links.With` with a key that everybody knows. For tests.
+pub layer Links.ForTests: Links needs { std.sys.Clock } {
+    let keys: Vec<Vec<u8>> = derived_keys(Settings { origin: "http://localhost:3333", keys: ["a key that is only for the tests, and is no secret"] })
+
+    fn sign(path: str, seconds: u64) -> str { signed(keys, path, std.u64.saturating_add(now_seconds(), seconds)) }
+    fn sign_whole(path: str, seconds: u64) -> str {
+        let link = signed(keys, path, std.u64.saturating_add(now_seconds(), seconds))
+        if link.is_empty() { "" } else { "http://localhost:3333$link" }
+    }
+    fn check(request: artery.http.HttpRequest) -> Checked { checked(keys, request, now_seconds()) }
+}
+
+/// For a controller: goes on when the request came by a good link, and answers 403 otherwise.
+///
+/// ```blood
+/// artery.links.require(ctx.request)?
+/// ```
+pub fn require(request: artery.http.HttpRequest) -> () needs { Links } fails { artery.Failure } {
+    match Links.check(request) {
+        .Good => {}
+        .Expired => fail artery.Failure.Forbidden { message: "this link has expired" }
+        .Altered => fail artery.Failure.Forbidden { message: "this link is not valid" }
+    }
+}
+
+/// Why `sign` answers `""` for this path, or `.None`. A path is written as it goes on the
+/// wire: spaces and letters beyond ASCII are percent-encoded already.
+pub fn path_problem(path: str) -> Option<str> {
+    if path.len() > MAX_LINK_BYTES - 128 { return .Some("the path is too long") }
+    if !path.starts_with("/") || path.starts_with("//") { return .Some("the path starts with one `/`") }
+    if !printable(path) { return .Some("the path has a space, a control character or a letter beyond ASCII: percent-encode it") }
+    let at = path.find("?") ?? path.len()
+    let base: str = path[0..at].clone()
+    let query: str = if at < path.len() { path[at + 1..path.len()].clone() } else { "" }
+    // A browser rewrites these before it sends them, and the signature would not match.
+    for c in ["\"", "#", "<", ">", "\\", "`", "{", "}", "|", "^"] {
+        if path.contains(c) { return .Some("the path has a `$c`: percent-encode it") }
+    }
+    if query.contains("'") { return .Some("the query has a `'`: percent-encode it") }
+    if !whole_escapes(path) { return .Some("the path has a `%` that is not followed by two hex digits") }
+    for part in base.split("/") {
+        let dots = std.text.ascii_lower_str(part).replace("%2e", ".")
+        if dots == "." || dots == ".." { return .Some("the path has a `.` or `..` part, which a browser takes away") }
+    }
+    for pair in query.split("&") {
+        let name: str = pair_name(pair)
+        if reserved(name, "expires") || reserved(name, "signature") {
+            return .Some("the path has an `expires` or a `signature` of its own")
+        }
+    }
+    let read: Result<artery.http.ParsedUrl, artery.http.HttpError> = try artery.http.safe_decode_uri(path, false)
+    match read {
+        .Err(_) => .Some("the path does not decode to text")
+        .Ok(parsed) => {
+            for i in 0..parsed.path.len() {
+                if parsed.path.byte(i) < 32 || parsed.path.byte(i) == 127 { return .Some("the path holds a control character") }
+            }
+            .None
+        }
+    }
+}
+
+priv fn printable(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) <= 32 || text.byte(i) >= 127 { return false }
+    }
+    true
+}
+
+priv fn hex_digit(c: u8) -> bool {
+    std.text.is_ascii_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+priv fn whole_escapes(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) != 37 { continue }
+        if i + 2 >= text.len() || !hex_digit(text.byte(i + 1)) || !hex_digit(text.byte(i + 2)) { return false }
+    }
+    true
+}
+
+/// The name of one `name=value` of a query, decoded.
+priv fn pair_name(pair: str) -> str {
+    let end = pair.find("=") ?? pair.len()
+    let name: str = pair[0..end].clone()
+    let spaced: str = name.replace("+", " ").clone()
+    artery.http.decode_component(spaced)
+}
+
+/// `signature` and `signature[0]` are read as one field.
+priv fn reserved(name: str, word: str) -> bool {
+    name == word || name.starts_with("$word[")
+}
+
+/// The origin without a `/` at its end.
+priv fn bare_origin(settings: Settings) -> str {
+    let end = settings.origin.len()
+    while end > 0 && settings.origin.byte(end - 1) == 47 { end -= 1 }
+    settings.origin[0..end].clone()
+}
+
+priv fn derived_keys(settings: Settings) -> Vec<Vec<u8>> {
+    assert settings.problem().is_none()
+    let out: Vec<Vec<u8>> = []
+    for key in settings.keys { out.push(derive_key(key)) }
+    out
+}
+
+/// A key of its own for links, so that one secret of the app can serve other purposes too.
+priv fn derive_key(key: str) -> Vec<u8> {
+    let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str("artery.links").view_of(), std.bytes.of_str(key).view_of())
+    let made: Option<Vec<u8>> = try std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("artery.links signature v1").view_of(), 32)
+    // 32 bytes are within what HKDF gives.
+    assert made.is_some()
+    made ?? []
+}
+
+priv fn tag(key: [u8], path: str, again: bool, query: str) -> str {
+    let message = "artery.links v1\n${if again { "1" } else { "0" }}\n$path\n$query"
+    std.enc.hex_str(std.crypto.hmac_sha256(key, message))
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000_000 }
+}
+
+priv fn signed(keys: Vec<Vec<u8>>, path: str, expires: u64) -> str {
+    if path_problem(path).is_some() { return "" }
+    let join: str = if !path.contains("?") { "?" } else if path.ends_with("?") { "" } else { "&" }
+    let unsigned = "$path${join}expires=$expires"
+    // Read as the server will read the link, so that both sides sign the same.
+    let read: Result<artery.http.ParsedUrl, artery.http.HttpError> = try artery.http.safe_decode_uri(unsigned, false)
+    match read {
+        .Ok(parsed) => "$unsigned$MARK${tag(keys[0].view_of(), parsed.path, parsed.needs_param_decode, parsed.qs)}"
+        .Err(_) => ""
+    }
+}
+
+priv fn checked(keys: Vec<Vec<u8>>, request: artery.http.HttpRequest, now: u64) -> Checked {
+    let query: str = request.parsed.qs.clone()
+    if request.parsed.path.len() + query.len() > MAX_LINK_BYTES { return .Altered }
+    if query.len() < MARK.len() + TAG_HEX { return .Altered }
+    let cut = query.len() - TAG_HEX - MARK.len()
+    // Compared as bytes: a slice inside a letter of several bytes would stop the program.
+    for i in 0..MARK.len() {
+        if query.byte(cut + i) != MARK.byte(i) { return .Altered }
+    }
+    for i in cut + MARK.len()..query.len() {
+        if !hex_digit(query.byte(i)) { return .Altered }
+    }
+    let unsigned: str = query[0..cut].clone()
+    let given: str = query[cut + MARK.len()..query.len()].clone()
+    let pairs = unsigned.split("&")
+    let last: str = pairs[pairs.len() - 1].clone()
+    if !last.starts_with("expires=") { return .Altered }
+    for i in 0..pairs.len() {
+        let name: str = pair_name(pairs[i])
+        if reserved(name, "signature") || (reserved(name, "expires") && i + 1 < pairs.len()) { return .Altered }
+    }
+    let good = false
+    for key in keys {
+        let expected = tag(key.view_of(), request.parsed.path, request.parsed.needs_param_decode, unsigned)
+        if std.crypto.ct_eq(std.bytes.of_str(expected).view_of(), std.bytes.of_str(given).view_of()) { good = true }
+    }
+    if !good { return .Altered }
+    // A form may ask for another method with `_method`: only the one the link itself names.
+    let method: str = request.method()
+    if method != request.intended() && !names_method(pairs, method) { return .Altered }
+    let digits: str = last[8..last.len()].clone()
+    let until: Option<u64> = try std.num.parse_u64(digits)
+    match until {
+        .Some(at) => if now < at { .Good } else { .Expired }
+        .None => .Altered
+    }
+}
+
+priv fn names_method(pairs: Vec<str>, method: str) -> bool {
+    for pair in pairs {
+        if pair_name(pair) != "_method" { continue }
+        let at = pair.find("=") ?? pair.len()
+        if at < pair.len() && std.text.ascii_upper_str(artery.http.decode_component(pair[at + 1..pair.len()].clone())) == method { return true }
+    }
+    false
+}

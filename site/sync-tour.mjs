@@ -67,5 +67,13 @@ const login = [
   { tab: 'Controller', code: api.slice(at).trim().replace(' needs {', '\n    needs {').replace('Events, artery', 'Events,\n        artery').replaceAll(' fails {', '\n        fails {') },
   { tab: 'Routes', code: api.slice(api.indexOf('@derive(artery.Controller)'), at).trim() },
 ]
-writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, pages, login, controller: blocks.get('controller'), ai: blocks.get('ai'), chat: blocks.get('chat'), refusal, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
+// Another service: the whole example, and its first test.
+const calls = (file) => readFileSync(join(repo, 'examples/calls', file), 'utf8').replace(/^namespace .*\n+/, '').replaceAll('\t', '    ').trim()
+const tried = /\/\/ landing:begin\n([\s\S]*?)\/\/ landing:end/.exec(calls('calls_tests.blood')); if (!tried) throw new Error('no landing test in examples/calls')
+const client = [
+  { tab: 'billing.blood', code: calls('billing.blood') },
+  { tab: 'Controller', code: calls('orders.blood') },
+  { tab: 'Test', code: tried[1].trim() },
+]
+writeFileSync(join(site, 'content/tour.json'), JSON.stringify({ stops, pages, login, client, controller: blocks.get('controller'), ai: blocks.get('ai'), chat: blocks.get('chat'), refusal, reader: blocks.get('reader'), model: blocks.get('model'), together: blocks.get('together') }, null, 2) + '\n')
 console.log(`tour: ${stops.map((s) => `${s.title} (${s.events.length})`).join(', ')}`)
