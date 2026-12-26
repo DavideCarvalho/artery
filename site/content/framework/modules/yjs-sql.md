@@ -2,7 +2,7 @@ Keeps the documents of [artery.yjs.server](../artery-yjs-server/README.md) in SQ
 MariaDB.
 
 ```blood
-Dep { name: "artery.yjs.sql", caps: [.Clock] }
+Dep { name: "artery.yjs.sql", caps: [.Clock, .Random] }
 ```
 
 ```blood

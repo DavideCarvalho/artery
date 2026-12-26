@@ -3,7 +3,7 @@ A server for documents that several people edit at once, as in Google Docs. It s
 has a Yjs binding: Tiptap, ProseMirror, Lexical, CodeMirror, Monaco, Quill.
 
 ```blood
-Dep { name: "artery.yjs.server" }
+Dep { name: "artery.yjs.server", caps: [.Random] }
 ```
 
 ## In the browser
@@ -84,8 +84,8 @@ another server see it within a minute.
 ## Tests
 
 `blood test packages/artery-yjs-server`. The client of Hocuspocus 4.11 was run against
-`examples/documents`: two people, twelve at once, dropped connections, readers, the server killed
-while they wrote, and two servers over Redis with one of them and then Redis killed.
+`examples/documents`, from Node: two people, twelve at once, dropped connections, readers, the server killed
+while they wrote, and two servers over Redis with one of them and then Redis killed. The editor Tiptap 3.35 was tried in two browsers.
 
 ## Module layout
 
