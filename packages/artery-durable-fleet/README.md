@@ -16,8 +16,11 @@ The controllers are the same in each: `artery.durable.start("close_month", input
 | Federated | Each app's database | Each app's workers | Its page says that it is not answering |
 
 ```blood
+Dep { name: "artery.durable.sql", caps: [.Clock, .Process] }
 Dep { name: "artery.durable.fleet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
+
+`artery.durable.sql` needs `.Process` beside it, for a worker to hear Ctrl+C and SIGTERM.
 
 The settings are those of [artery.fleet](../artery-fleet/README.md), named `DURABLE_..`. A whole
 program, in every mode, is in [examples/fleet](../../examples/fleet).
@@ -50,9 +53,6 @@ fn dispatch(worker: artery.durable.fleet.Worker, job: artery.durable.Assignment)
     }
 }
 ```
-
-`Stop.OnSignals` hears Ctrl+C and SIGTERM, for which `artery.durable.sql` needs
-`caps: [.Clock, .Process]`.
 
 The workflow is the same function a worker with a database runs. Each worker needs a name of its
 own.
