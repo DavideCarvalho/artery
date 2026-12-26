@@ -56,6 +56,33 @@ The number it answers counts records, the sizes of pictures among them.
 The files disappear from the app with the commit, or not at all. Their objects are removed by
 the next `sweep`.
 
+## The list of files
+
+`SqlIndex` answers `artery.media.MediaIndex` from the same table: the files of one app, newest
+first, for [the dashboard](../artery-media-ui) and for other apps. It needs only `sql.Db` and no
+migration.
+
+```blood
+provide { artery.media.sql.SqlRecords, artery.media.sql.SqlIndex } { .. }
+```
+
+- Only ready files. The sizes made of a picture are not in the list.
+- Filters by owner type, owner id and collection combine. A name that cannot be one gives no files.
+- At most 100 files a page. `after` takes `next` of the page before; anything else gives an empty
+  page.
+- `count` and `bytes` are of all the app's ready files, whatever the filters say.
+
+Each page reads every ready file of the app, to count them and to sort, so its time grows with
+the number of files. With 50,000 rows in SQLite (40,000 of this app) a page of 50 took 13 to
+48 ms in a release build, and 62 to 225 ms in a test build.
+
+## Files of several apps
+
+One app can keep files for others: the app `billing` owner `users` is stored as
+`billing.users`. An owner type without a dot is this app's own. `artery.media.answer_for(app, ..)`
+and `SqlIndex` give an app its own files and nothing else: no filter, name or cursor reaches
+another's. Nothing about the table or the object keys changes.
+
 ## Guarantees
 
 Any number of threads and processes may share the table, each with its own connection. A

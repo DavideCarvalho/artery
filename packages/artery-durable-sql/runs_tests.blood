@@ -1,0 +1,643 @@
+namespace artery.durable.sql
+
+/// A step, a step that fails the first time, a step.
+@derive(Copy)
+struct OnceBadWf {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+fn once_bad_wf() -> OnceBadWf { OnceBadWf { a: 0, b: 0, c: 0 } }
+
+impl artery.durable.Workflow<u64, u64> for OnceBadWf {
+    fn run(mut wf: OnceBadWf, mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 fails { artery.durable.WorkflowError } {
+        let a = ctx.step<u64, artery.durable.WorkflowError>("a", { => {
+            wf.a += 1
+            input + 1
+        } })?
+        let b = ctx.step<u64, artery.durable.WorkflowError>("b", { => {
+            wf.b += 1
+            if wf.b == 1 { fail artery.durable.WorkflowError.StepFailed { step: "b", message: "not yet" } }
+            a * 2
+        } })?
+        ctx.step<u64, artery.durable.WorkflowError>("c", { => {
+            wf.c += 1
+            b + 5
+        } })?
+    }
+}
+
+/// One step that always fails, with two attempts.
+@derive(Copy)
+struct NeverWf {
+    pub tries: u64
+}
+
+impl artery.durable.Workflow<u64, u64> for NeverWf {
+    fn run(mut wf: NeverWf, mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 fails { artery.durable.WorkflowError } {
+        ctx.step_with<u64, artery.durable.WorkflowError>("never", artery.durable.StepPolicy.retrying(2, 0), { => {
+            wf.tries += 1
+            if wf.tries > 0 { fail artery.durable.WorkflowError.StepFailed { step: "never", message: "no" } }
+            input
+        } })?
+    }
+}
+
+fn ask_runs(app: str, question: artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    try SqlStore.new().answer_for(app, question)
+}
+
+/// The name of the failure, or `ok`.
+fn refusal(app: str, question: artery.durable.Question) -> str
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    match ask_runs(app, question) {
+        .Ok(_) => "ok"
+        .Err(failure) => match failure {
+            .NotFound { .. } => "missing"
+            .Conflict { .. } => "conflict"
+            .Unprocessable { .. } => "unprocessable"
+            .Unavailable { .. } => "unavailable"
+            .Broken => "broken"
+            _ => "other"
+        }
+    }
+}
+
+fn start_as(app: str, workflow: str, key: str) -> str
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    match ask_runs(app, .Start { workflow: workflow.clone(), input_json: "1", key: key.clone() }) {
+        .Ok(.Started { run_id }) => run_id.clone()
+        _ => "refused"
+    }
+}
+
+fn detail_as(app: str, run_id: str) -> Option<artery.durable.RunDetail>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    match ask_runs(app, .Run { run_id: run_id.clone() }) {
+        .Ok(.Run { found }) => match found {
+            .Some(detail) => .Some(detail.clone())
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+fn page_as(app: str, wanted: artery.durable.RunsWanted) -> artery.durable.RunsPage
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    match ask_runs(app, .Runs { wanted: wanted.clone() }) {
+        .Ok(.Runs { page }) => page.clone()
+        _ => artery.durable.RunsPage { runs: [], next: "refused", counts: artery.durable.RunCounts {} }
+    }
+}
+
+fn schedules_as(app: str) -> Vec<artery.durable.ScheduleLine>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    match ask_runs(app, .Schedules) {
+        .Ok(.Schedules { list }) => list.clone()
+        _ => []
+    }
+}
+
+/// Whether there was a schedule of this name for `app` to change.
+fn done_as(app: str, question: artery.durable.Question) -> str
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    match ask_runs(app, question) {
+        .Ok(.Done { found }) => "$found"
+        .Ok(.Started { .. }) => "started"
+        _ => "refused"
+    }
+}
+
+/// Everything that is stored, to see that nothing moved.
+fn stored_state() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for row in sql"SELECT id, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, event_count, signal_count FROM durable_runs ORDER BY ordinal".query_as<RunRow>()? {
+        out = "$out\n${row.id} ${row.workflow} ${row.status} ${row.version} ${row.fence} ${row.event_count} ${row.signal_count} ${row.updated_at}"
+    }
+    for row in sql"SELECT name, workflow, expression, zone, input, stamp, next_at, last_at, last_run, paused, seen_at FROM durable_schedules ORDER BY name".query_as<ScheduleRow>()? {
+        out = "$out\n${row.name} ${row.workflow} ${row.next_at} ${row.paused} ${row.last_run}"
+    }
+    out
+}
+
+fn prepare_runs() needs { sql.Db } fails { sql.Error } {
+    prepare_db()?
+    let _ = apply([migrations(1, sql.Db.dialect())[0].clone(), migrations(1, sql.Db.dialect())[1].clone(), schedule_migrations(3, sql.Db.dialect())[0].clone()])?
+}
+
+fn add_schedule(name: str, app: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, artery.cron.Bad } {
+    let one = schedule(name, "0 8 * * *", "UTC").runs<u64>(artery.durable.stored_name(app, "close_month"), 7)?
+    note_schedule(one, now_ms() + 3_600_000, now_ms())?
+}
+
+/// What one owner has: a run waiting for `go`, a failed one, a pending one and a schedule.
+struct Owned {
+    app: str
+    waiting: str
+    failed: str
+    pending: str
+    schedule: str
+}
+
+fn give(app: str) -> Owned
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.cron.Bad, artery.durable.WorkflowError } {
+    let store = SqlStore.new()
+    let waiting = start_as(app, "close_month", "waiting")
+    let approval = ApprovalWf { executed: [] }
+    assert store.run<u64, u64, ApprovalWf>(waiting, mut approval)?.status == .Waiting
+    let failed = start_as(app, "close_month", "failed")
+    let bad = once_bad_wf()
+    assert store.run<u64, u64, OnceBadWf>(failed, mut bad)?.status == .Failed
+    let pending = start_as(app, "close_month", "pending")
+    let schedule = "nightly-$app"
+    add_schedule(schedule, app)?
+    Owned { app: app.clone(), waiting, failed, pending, schedule }
+}
+
+/// Ids of a page, newest first.
+fn ids(page: artery.durable.RunsPage) -> Vec<str> {
+    let out: Vec<str> = []
+    for run in page.runs { out.push(run.id.clone()) }
+    out
+}
+
+fn total(counts: artery.durable.RunCounts) -> u64 {
+    counts.pending + counts.running + counts.waiting + counts.completed + counts.failed + counts.cancelled
+}
+
+/// Every question of `asker` about what `other` has.
+fn check_nothing_of(asker: str, other: Owned)
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error } {
+    let before = stored_state()?
+    for id in [other.waiting.clone(), other.failed.clone(), other.pending.clone()] {
+        assert detail_as(asker, id).is_none()
+        assert refusal(asker, .Signal { run_id: id.clone(), name: "go", payload_json: "5" }) == "missing"
+        assert refusal(asker, .Cancel { run_id: id.clone() }) == "missing"
+        assert refusal(asker, .Retry { run_id: id.clone() }) == "missing"
+        let page = page_as(asker, artery.durable.RunsWanted { before: id.clone() })
+        assert page.runs.is_empty() && page.next == ""
+    }
+    assert done_as(asker, .PauseSchedule { name: other.schedule.clone() }) == "false"
+    assert done_as(asker, .ResumeSchedule { name: other.schedule.clone() }) == "false"
+    assert done_as(asker, .RunSchedule { name: other.schedule.clone() }) == "false"
+    let filtered = artery.durable.RunsWanted { workflow: artery.durable.stored_name(other.app, "close_month") }
+    if !other.app.is_empty() { assert refusal(asker, .Runs { wanted: filtered }) == "unprocessable" }
+    assert stored_state()? == before
+}
+
+/// Every question of an owner about what it has.
+fn check_all_of(own: Owned)
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let app = own.app
+    let page = page_as(app, artery.durable.RunsWanted {})
+    assert ids(page) == [own.pending.clone(), own.failed.clone(), own.waiting.clone()]
+    assert total(page.counts) == 3 && page.counts.waiting == 1 && page.counts.failed == 1 && page.counts.pending == 1
+    for run in page.runs { assert run.workflow == "close_month" }
+    let older = page_as(app, artery.durable.RunsWanted { before: own.pending.clone() })
+    assert ids(older) == [own.failed.clone(), own.waiting.clone()]
+    assert ids(page_as(app, artery.durable.RunsWanted { workflow: "close_month" })).len() == 3
+
+    let .Some(detail) = detail_as(app, own.failed) else { assert false }
+    assert detail.run.workflow == "close_month" && detail.run.idempotency_key == "failed"
+    assert detail.run.steps.len() == 2 && !detail.events.is_empty()
+
+    let schedules = schedules_as(app)
+    assert schedules.len() == 1 && schedules[0].name == own.schedule && schedules[0].workflow == "close_month"
+    assert done_as(app, .PauseSchedule { name: own.schedule.clone() }) == "true"
+    assert done_as(app, .PauseSchedule { name: own.schedule.clone() }) == "true"
+    assert schedules_as(app)[0].paused && schedules_as(app)[0].next_at.is_none()
+    assert done_as(app, .ResumeSchedule { name: own.schedule.clone() }) == "true"
+    assert !schedules_as(app)[0].paused && schedules_as(app)[0].next_at.is_some()
+    assert done_as(app, .RunSchedule { name: own.schedule.clone() }) == "started"
+    let scheduled = schedules_as(app)[0].last_run.clone()
+    assert detail_as(app, scheduled).is_some()
+
+    // The same key is the same run for its owner, and another run for each owner.
+    assert start_as(app, "close_month", "waiting") == own.waiting
+    let signalled = ask_runs(app, .Signal { run_id: own.waiting.clone(), name: "go", payload_json: "5" })
+    assert signalled == .Ok(.Signalled { outcome: .Delivered })
+    match ask_runs(app, .Cancel { run_id: own.pending.clone() }) {
+        .Ok(.Now { run }) => assert run.status == .Cancelled
+        _ => assert false
+    }
+    match ask_runs(app, .Retry { run_id: own.failed.clone() }) {
+        .Ok(.Now { run }) => assert run.status == .Pending && run.error == ""
+        _ => assert false
+    }
+}
+
+fn check_no_owner_reaches_another()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.cron.Bad, artery.durable.WorkflowError } {
+    prepare_runs()?
+    let owners = [give("")?, give("billing")?, give("shop")?]
+    let seen: Set<str> = Set.new()
+    for one in owners {
+        assert seen.insert(one.waiting.clone()) && seen.insert(one.failed.clone()) && seen.insert(one.pending.clone())
+    }
+    for i in 0..owners.len() {
+        for j in 0..owners.len() {
+            if i != j { check_nothing_of(owners[i].app, owners[j])? }
+        }
+    }
+    for i in 0..owners.len() {
+        check_all_of(owners[i])
+    }
+}
+
+/// Names that are near each other in order, or in another case, are other apps.
+fn check_keys_that_are_near_are_other_apps()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_runs()?
+    let apps = ["", "bill", "billing", "Billing", "billing.eu", "billing-eu", "billing0", "billing_", "zz", "A", "0"]
+    let ids_by_app: Vec<str> = []
+    for app in apps { ids_by_app.push(start_as(app, "work", "same")) }
+    for i in 0..apps.len() {
+        let page = page_as(apps[i], artery.durable.RunsWanted {})
+        assert ids(page) == [ids_by_app[i].clone()] && total(page.counts) == 1
+        assert page.runs[0].workflow == "work"
+        for j in 0..apps.len() {
+            assert detail_as(apps[i], ids_by_app[j]).is_some() == (i == j)
+        }
+    }
+}
+
+fn check_pages_are_newest_first_and_bounded()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_runs()?
+    let mine: Vec<str> = []
+    for i in 0..130 {
+        mine.push(start_as("billing", if i % 2 == 0 { "even" } else { "odd" }, ""))
+        let _ = start_as("shop", "even", "")
+    }
+    let got: Vec<str> = []
+    let before = ""
+    let pages: u64 = 0
+    loop {
+        let page = page_as("billing", artery.durable.RunsWanted { before: before.clone(), limit: 40 })
+        assert page.counts.pending == 130 && total(page.counts) == 130
+        for id in ids(page) { got.push(id.clone()) }
+        pages += 1
+        if page.next.is_empty() { break }
+        before = page.next.clone()
+    }
+    assert pages == 4 && got.len() == 130
+    for i in 0..130 { assert got[i] == mine[129 - i] }
+
+    let most = page_as("billing", artery.durable.RunsWanted { limit: 100_000 })
+    assert most.runs.len() == 100 && most.next == most.runs[99].id
+    let none = page_as("billing", artery.durable.RunsWanted { limit: 0 })
+    assert none.runs.is_empty() && none.next == "" && none.counts.pending == 130
+    let exact = page_as("billing", artery.durable.RunsWanted { workflow: "odd", limit: 65 })
+    assert exact.runs.len() == 65 && exact.next == ""
+    assert page_as("billing", artery.durable.RunsWanted { status: .Some(.Failed) }).runs.is_empty()
+    assert page_as("billing", artery.durable.RunsWanted { status: .Some(.Pending), limit: 3 }).runs.len() == 3
+    assert page_as("billing", artery.durable.RunsWanted { before: "run-999999" }).runs.is_empty()
+    assert page_as("", artery.durable.RunsWanted {}).runs.is_empty()
+}
+
+/// Not one of these reaches the tables.
+fn check_hostile_questions_are_refused()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_runs()?
+    let long = "x".repeat(127)
+    let huge = "\"${"x".repeat(1_048_576)}\""
+    for workflow in ["", "@billing/close", "@", long.clone(), "a\0b"] {
+        for app in ["", "shop"] {
+            assert refusal(app, .Start { workflow: workflow.clone(), input_json: "1", key: "" }) == "unprocessable"
+        }
+    }
+    for app in ["bad/key", "@shop", "a b", "a".repeat(65)] {
+        assert refusal(app, .Start { workflow: "w", input_json: "1", key: "" }) == "unprocessable"
+        assert refusal(app, .Schedules) == "unprocessable"
+        assert refusal(app, .Runs { wanted: artery.durable.RunsWanted {} }) == "unprocessable"
+    }
+    for key in ["@billing/k", "schedule:nightly:1", "k".repeat(401), "a\0b"] {
+        assert refusal("", .Start { workflow: "w", input_json: "1", key: key.clone() }) == "unprocessable"
+    }
+    for input in ["", "{", "1 2", huge.clone(), "[".repeat(200_000)] {
+        assert refusal("", .Start { workflow: "w", input_json: input.clone(), key: "" }) == "unprocessable"
+    }
+    // The longest workflow of the longest app is more than MySQL keys on.
+    assert refusal("a".repeat(64), .Start { workflow: "x".repeat(126), input_json: "1", key: "" }) == "unprocessable"
+    assert refusal("a".repeat(64), .Start { workflow: "x".repeat(125), input_json: "1", key: "k".repeat(400) }) == "ok"
+    assert start_as("", "x".repeat(126), "") != "refused"
+
+    let id = start_as("", "w", "")
+    for name in ["", "n".repeat(192), "a\0b"] {
+        assert refusal("", .Signal { run_id: id.clone(), name: name.clone(), payload_json: "1" }) == "unprocessable"
+    }
+    assert refusal("", .Signal { run_id: id.clone(), name: "go", payload_json: "nope" }) == "unprocessable"
+    assert refusal("", .Signal { run_id: id.clone(), name: "go", payload_json: huge.clone() }) == "unprocessable"
+    for bad in ["", "r".repeat(100_000), "run-1\0", "run-1' OR '1'='1", "%"] {
+        assert detail_as("", bad).is_none()
+        assert refusal("", .Cancel { run_id: bad.clone() }) == "missing"
+        assert refusal("", .Retry { run_id: bad.clone() }) == "missing"
+        assert refusal("", .Signal { run_id: bad.clone(), name: "go", payload_json: "1" }) == "missing"
+    }
+    for name in ["", "n".repeat(100_000), "' OR 1=1 --", "a\0b"] {
+        assert done_as("", .PauseSchedule { name: name.clone() }) == "false"
+        assert done_as("", .ResumeSchedule { name: name.clone() }) == "false"
+        assert done_as("", .RunSchedule { name: name.clone() }) == "false"
+    }
+    assert refusal("", .Retry { run_id: id.clone() }) == "conflict"
+}
+
+/// The program's own code can give a run any key, another app's among them.
+fn check_a_key_of_another_owner_is_not_answered()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_runs()?
+    let own = SqlStore.new().start_with_key<u64>("work", 1, 0, "@billing/k")?
+    assert refusal("billing", .Start { workflow: "work", input_json: "1", key: "k" }) == "conflict"
+    assert detail_as("billing", own).is_none()
+}
+
+/// A schedule that moved to another app does not show that app the run of the one before.
+fn check_a_moved_schedule_keeps_its_last_run_to_itself()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, artery.cron.Bad } {
+    prepare_runs()?
+    add_schedule("nightly", "billing")?
+    assert done_as("billing", .RunSchedule { name: "nightly" }) == "started"
+    assert !schedules_as("billing")[0].last_run.is_empty()
+    let _ = sql"UPDATE durable_schedules SET workflow = '@shop/close_month' WHERE name = 'nightly'".exec()?
+    assert schedules_as("billing").is_empty()
+    assert schedules_as("shop")[0].last_run == ""
+}
+
+fn check_the_database_failing_says_nothing_of_it()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_runs()?
+    let id = start_as("", "work", "")
+    let _ = sql"UPDATE durable_runs SET status = 'nonsense' WHERE id = $id".exec()?
+    assert refusal("", .Run { run_id: id.clone() }) == "broken"
+    assert refusal("", .Runs { wanted: artery.durable.RunsWanted {} }) == "broken"
+    empty_db()?
+    match ask_runs("", .Schedules) {
+        .Err(.Unavailable { message, .. }) => assert message == "the database cannot be used"
+        _ => assert false
+    }
+}
+
+/// Claim and run until nothing is due, as a worker does.
+fn work_until_idle(mut wf: OnceBadWf)
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop } {
+    let store = SqlStore.new()
+    let _ = store.work(Worker { name: "w", until_idle: true },
+        { claim => try store.run_claimed<u64, u64, OnceBadWf>(claim, mut wf) })
+}
+
+fn check_a_retry_goes_on_from_the_failed_step()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_runs()?
+    let id = start_as("", "work", "")
+    let wf = once_bad_wf()
+    work_until_idle(mut wf)
+    assert SqlStore.new().get_run(id)?.map { move r => r.status } == .Some(.Failed)
+    assert wf.a == 1 && wf.b == 1 && wf.c == 0
+    // A failed run is not handed out by itself.
+    work_until_idle(mut wf)
+    assert wf.b == 1
+
+    let _ = sql"UPDATE durable_runs SET stalls = 99 WHERE id = $id".exec()?
+    match ask_runs("", .Retry { run_id: id.clone() }) {
+        .Ok(.Now { run }) => assert run.status == .Pending
+        _ => assert false
+    }
+    assert sql"SELECT stalls FROM durable_runs WHERE id = $id".scalar<u64>()? == 0
+    assert refusal("", .Retry { run_id: id.clone() }) == "conflict"
+    work_until_idle(mut wf)
+    assert wf.a == 1 && wf.b == 2 && wf.c == 1
+    let .Some(done) = SqlStore.new().get_run(id)? else { assert false }
+    // (1 + 1) * 2 + 5
+    assert done.status == .Completed && done.output_json == "9"
+    assert refusal("", .Retry { run_id: id.clone() }) == "conflict"
+
+    // Nor a run that waits, is cancelled or does not exist.
+    let parked = start_as("", "work", "")
+    let approval = ApprovalWf { executed: [] }
+    assert SqlStore.new().run<u64, u64, ApprovalWf>(parked, mut approval)?.status == .Waiting
+    assert refusal("", .Retry { run_id: parked.clone() }) == "conflict"
+    let _ = SqlStore.new().cancel(parked, now_ms())?
+    assert refusal("", .Retry { run_id: parked.clone() }) == "conflict"
+    assert refusal("", .Retry { run_id: "run-999" }) == "missing"
+}
+
+/// `count` runs of other apps, due since `at`.
+fn others_due(count: u64, at: i64)
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let store = SqlStore.new()
+    for i in 0..count {
+        let workflow = if i % 2 == 0 { "@billing/close" } else { "@shop/send" }
+        let _ = store.start<u64>(workflow, 1, at)?
+    }
+}
+
+/// A step that had used all its attempts gets one more for each retry.
+fn check_a_retry_gives_a_spent_step_one_more_try()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_runs()?
+    let store = SqlStore.new()
+    let id = start_as("", "work", "")
+    let wf = NeverWf { tries: 0 }
+    assert store.run<u64, u64, NeverWf>(id, mut wf)?.status == .Waiting
+    assert store.resume<u64, u64, NeverWf>(id, mut wf)?.status == .Failed && wf.tries == 2
+    assert store.retry(id, now_ms())?.status == .Pending
+    assert store.run<u64, u64, NeverWf>(id, mut wf)?.status == .Failed && wf.tries == 3
+    assert store.history(id)?[0].attempt == 3
+}
+
+fn check_a_worker_with_no_names_leaves_other_apps_alone()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error } {
+    prepare_runs()?
+    let store = SqlStore.new()
+    // Only other apps: nothing, and no error.
+    let now = now_ms()
+    others_due(6, now - 1_000)?
+    assert store.claim_due("one", 5, 30_000)?.is_empty()
+
+    let own: Vec<str> = []
+    for i in 0..7 {
+        own.push(store.start<u64>(if i % 3 == 0 { "close" } else { "send" }, 1, now - 20_000 + i.to_i64())?)
+    }
+    // Older foreign runs than these do not take their places, and the oldest own come first.
+    others_due(40, now - 30_000)?
+    let first = store.claim_due("one", 3, 30_000)?
+    assert first.len() == 3
+    for i in 0..3 { assert first[i].run_id == own[i] }
+    let rest = store.claim_due_for("one", [], 100, 30_000)?
+    assert rest.len() == 4
+    for i in 0..4 { assert rest[i].run_id == own[3 + i] }
+    assert store.claim_due("one", 100, 30_000)?.is_empty()
+
+    // Named, they are claimed.
+    let named = store.claim_due_for("two", ["@billing/close"], 100, 30_000)?
+    assert named.len() == 23
+    for claim in named { assert claim.workflow == "@billing/close" }
+
+    // A workflow of this app that only looks alike is claimed.
+    let odd = store.start<u64>("Abc", 1, now - 2_000)?
+    let upper = store.start<u64>("?x", 1, now - 1_000)?
+    let found = store.claim_due("three", 100, 30_000)?
+    assert found.len() == 2 && found[0].run_id == odd && found[1].run_id == upper
+}
+
+/// Controllers call the functions of `artery.durable`, with no store in sight.
+fn close_from_a_controller() -> str needs { artery.durable.Runs } fails { artery.Failure } {
+    let id = artery.durable.start_once<u64>("close_month", 12, "2026-12")?
+    assert artery.durable.start_once<u64>("close_month", 12, "2026-12")? == id
+    let page = artery.durable.list_runs(artery.durable.RunsWanted {})?
+    assert page.runs.len() == 1 && page.runs[0].id == id
+    assert artery.durable.signal<bool>(id, "approve", true)? == .Buffered
+    assert artery.durable.cancel(id)?.status == .Cancelled
+    assert artery.durable.find_run(id)?.map { move r => r.workflow.clone() } == .Some("close_month")
+    assert artery.durable.find_run("run-999")?.is_none()
+    id
+}
+
+fn check_the_layer_is_the_runs_of_this_app()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, artery.Failure } {
+    prepare_runs()?
+    let _ = start_as("billing", "close_month", "2026-12")
+    let id = provide { SqlRuns(SqlStore.new()) } { close_from_a_controller()? }
+    assert detail_as("billing", id).is_none()
+}
+
+fn check_no_table_of_schedules_is_no_schedules() needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
+    prepare_db()?
+    for app in ["", "billing"] { assert refusal(app, .Schedules) == "ok" && schedules_as(app).is_empty() }
+    // Without the rest of the tables it is a failure.
+    empty_db()?
+    assert refusal("", .Schedules) == refusal("", .Runs { wanted: artery.durable.RunsWanted {} })
+}
+
+fn check_runs_from_the_database()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop }
+    fails { sql.Error, StoreError, artery.cron.Bad, artery.durable.WorkflowError, artery.Failure } {
+    check_no_table_of_schedules_is_no_schedules()?
+    check_no_owner_reaches_another()?
+    check_keys_that_are_near_are_other_apps()?
+    check_pages_are_newest_first_and_bounded()?
+    check_hostile_questions_are_refused()?
+    check_a_key_of_another_owner_is_not_answered()?
+    check_a_moved_schedule_keeps_its_last_run_to_itself()?
+    check_the_database_failing_says_nothing_of_it()?
+    check_a_retry_goes_on_from_the_failed_step()?
+    check_a_retry_gives_a_spent_step_one_more_try()?
+    check_a_worker_with_no_names_leaves_other_apps_alone()?
+    check_the_layer_is_the_runs_of_this_app()?
+}
+
+test "no owner finds or changes what another has" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_no_owner_reaches_another()?
+    }
+}
+
+test "apps whose keys are near each other are apart" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_keys_that_are_near_are_other_apps()?
+    }
+}
+
+test "runs are listed newest first, a page at a time" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_pages_are_newest_first_and_bounded()?
+    }
+}
+
+test "hostile questions are refused" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_hostile_questions_are_refused()?
+    }
+}
+
+test "a key held by another owner is not answered" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_a_key_of_another_owner_is_not_answered()?
+    }
+}
+
+test "a moved schedule keeps its last run to itself" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_a_moved_schedule_keeps_its_last_run_to_itself()?
+    }
+}
+
+test "a failing database says nothing of itself" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_the_database_failing_says_nothing_of_it()?
+    }
+}
+
+test "a retried run goes on from the step that failed" {
+    provide { std.sys.Clock.Test, Stop.Manual, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_a_retry_goes_on_from_the_failed_step()?
+    }
+}
+
+test "a step with no attempts left gets one more for each retry" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_a_retry_gives_a_spent_step_one_more_try()?
+    }
+}
+
+test "a worker with no names leaves the runs of other apps" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_a_worker_with_no_names_leaves_other_apps_alone()?
+    }
+}
+
+test "the layer answers for this app" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_the_layer_is_the_runs_of_this_app()?
+    }
+}
+
+/// Refuses a transaction that would take SQLite's write lock.
+layer ReadsOnly(): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !s.starts_with("SELECT") && !s.starts_with("WITH") { fail sql.Error.Usage }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if !(mode is .Deferred) { fail sql.Error.Usage }
+        sql.Db.begin(mode)?
+    }
+    fn commit(id: u64) fails { sql.Error } { sql.Db.commit(id)? }
+    fn rollback(id: u64) fails { sql.Error } { sql.Db.rollback(id)? }
+    fn run_savepoint(scope: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(scope, op, seq)? }
+}
+
+test "on SQLite the questions that read write nothing and take no write lock" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        prepare_runs()?
+        add_schedule("nightly", "")?
+        let id = start_as("", "work", "")
+        let found = provide { ReadsOnly() } {
+            assert page_as("", artery.durable.RunsWanted { before: id.clone() }).next == ""
+            assert page_as("", artery.durable.RunsWanted {}).runs.len() == 1
+            assert schedules_as("").len() == 1
+            detail_as("", id)
+        }
+        assert found.is_some()
+        // The read transaction is over: a writer goes on.
+        assert refusal("", .Cancel { run_id: id }) == "ok"
+    }
+}

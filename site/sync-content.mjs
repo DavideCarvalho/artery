@@ -23,6 +23,8 @@ const modules = [
   { id: 'server',    folder: 'artery-server',          title: 'Server',           ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
   { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in the database',    ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
   { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in the database',   ns: 'artery.durable.sql',     blurb: 'Workflows that survive a crash, with API and workers apart.' },
+  { id: 'durable-ui', folder: 'artery-durable-ui', title: 'Durable dashboard', ns: 'artery.durable.ui', blurb: 'Runs, their steps and schedules, on a page under Telescope.' },
+  { id: 'durable-fleet', folder: 'artery-durable-fleet', title: 'Workflows of several apps', ns: 'artery.durable.fleet', blurb: 'Apps and workers without a database, and one dashboard for all.' },
   { id: 'payments-sql', folder: 'artery-payments-sql', title: 'Payments in the database',  ns: 'artery.payments.sql',    blurb: 'Charges and refunds that a crash neither repeats nor forgets.' },
   { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Authz in the database', ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
   { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in the database',     ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
@@ -79,6 +81,7 @@ const modules = [
   { id: 'telescope-ui', folder: 'artery-telescope-ui', title: 'Telescope', ns: 'artery.telescope.ui', blurb: 'Telemetry: every request, its queries and what failed.' },
   { id: 'telescope-fleet', folder: 'artery-telescope-fleet', title: 'Several apps', ns: 'artery.telescope.fleet', blurb: 'One Telescope for all your apps.' },
   { id: 'apps', folder: 'artery-apps', title: 'Apps that call each other', ns: 'artery.apps', blurb: 'Who may call whom: keys, tokens and what each may do.' },
+  { id: 'fleet', folder: 'artery-fleet', title: 'Share a library between apps', ns: 'artery.fleet', blurb: 'One app keeps your library for the others, or one shows it for all.' },
   { id: 'telescope-otlp', folder: 'artery-telescope-otlp', title: 'OpenTelemetry', ns: 'artery.telescope.otlp', blurb: 'Traces, metrics and logs in Grafana, Datadog or any collector.' },
   { id: 'telescope-server', folder: 'artery-telescope-server', title: 'Telescope server', ns: 'artery.telescope.server', blurb: 'Central ingest, app registry, querying and retention.' },
   // Product
@@ -95,6 +98,8 @@ const modules = [
   { id: 'media-s3', folder: 'artery-media-s3', title: 'Media in S3', ns: 'artery.media.s3', blurb: 'Files in AWS S3, Cloudflare R2 or anything that speaks S3.' },
   { id: 'media-sql', folder: 'artery-media-sql', title: 'Media in the database', ns: 'artery.media.sql', blurb: 'Which file is whose, in SQLite, PostgreSQL, MySQL or MariaDB.' },
   { id: 'media-images', folder: 'artery-media-images', title: 'Thumbnails', ns: 'artery.media.images', blurb: 'The sizes of a picture, made in the background.' },
+  { id: 'media-ui', folder: 'artery-media-ui', title: 'Media dashboard', ns: 'artery.media.ui', blurb: 'The files of an app, with previews, on a page under Telescope.' },
+  { id: 'media-fleet', folder: 'artery-media-fleet', title: 'Files of several apps', ns: 'artery.media.fleet', blurb: 'A central app keeps the files, or one dashboard shows them all.' },
   { id: 'cms',       folder: 'artery-cms',             title: 'CMS',              ns: 'artery.cms',             blurb: 'Schema-first collections, drafts, localization and versions.' },
   // Realtime
   { id: 'broadcast', folder: 'artery-broadcast',       title: 'Broadcast',        ns: 'artery.broadcast',       blurb: 'Topics, who may listen, and replay for those who come back.' },
@@ -138,12 +143,12 @@ const FRAMEWORK = {
 // The rest are parts of one of those: where it keeps its data, a provider it speaks to, or what it
 // is made of. Each has its page, under the whole.
 const PART_OF = {
-  mysql: 'orm', 'config-sql': 'config', 'durable-sql': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
+  mysql: 'orm', 'config-sql': 'config', 'durable-sql': 'durable', 'durable-ui': 'durable', 'durable-fleet': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
   'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', notify: 'notify-sql',
   controller: 'http', server: 'http', web: 'http', api: 'http',
   'login-passkeys': 'login', 'login-oauth': 'login', teams: 'login', 'teams-sql': 'login', 'login-sql': 'login', authkit: 'login',
-  'telescope-fleet': 'telescope-ui', apps: 'telescope-ui', 'telescope-otlp': 'telescope-ui', telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events',
-  'media-images': 'media', 'media-folder': 'media', 'media-s3': 'media', 'media-sql': 'media',
+  fleet: 'client', 'telescope-fleet': 'telescope-ui', apps: 'telescope-ui', 'telescope-otlp': 'telescope-ui', telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events',
+  'media-images': 'media', 'media-ui': 'media', 'media-fleet': 'media', 'media-folder': 'media', 'media-s3': 'media', 'media-sql': 'media',
   state: 'cache', 'state-redis': 'cache', redis: 'cache', 'broadcast-redis': 'broadcast', crypto: 'encryption',
   'mail-smtp': 'mail', 'mail-terminal': 'mail', 'mail-preview': 'mail',
   agent: 'ai', mcp: 'ai', chat: 'ai', 'chat-sql': 'ai', 'ai-anthropic': 'ai', 'ai-openai': 'ai',

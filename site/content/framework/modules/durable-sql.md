@@ -8,15 +8,15 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.22.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.22.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.22.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -67,25 +67,25 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.22.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.22.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.22.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.orm"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-orm" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.22.0", path: "packages/artery-orm" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.mysql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-mysql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.22.0", path: "packages/artery-mysql" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -230,7 +230,7 @@ and is then handed out again.
 | `Worker` field | Default | |
 | --- | --- | --- |
 | `name` | required | Written on the runs it holds. Give each process its own |
-| `workflows` | `[]`, all | Claim only runs of these workflows. List exactly what the closure handles |
+| `workflows` | `[]`, all of this app | Claim only runs of these workflows. List exactly what the closure handles. [Those of other apps](#runs-of-other-apps) must be named |
 | `limit` | 5 | Runs for each claim, executed one after another. The lease of each starts again when its turn comes |
 | `lease_ms` | 30 000 | How long a run stays held without progress. It must exceed the longest step |
 | `poll_ms` | 500 | Wait when nothing is due |
@@ -313,6 +313,106 @@ fn work_and_bill(name: str) -> ()
 ```
 
 Jobs run between runs, on the same thread: a long step delays them, and a long job delays runs.
+
+## Runs from anywhere
+
+`artery.durable.start`, `signal`, `cancel`, `retry`, `find_run` and `list_runs` ask the service
+`artery.durable.Runs`. `SqlRuns` answers it from this database, so a controller holds no store:
+
+```blood
+@derive(std.Json)
+struct CloseMonth { month: str }
+
+fn close_month(month: str) -> str needs { artery.durable.Runs } fails { artery.Failure } {
+    artery.durable.start_once<CloseMonth>("close_month", CloseMonth { month: month.clone() }, "close-$month")?
+}
+
+fn close_december() -> str
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { artery.Failure } {
+    provide { artery.durable.sql.SqlRuns(artery.durable.sql.SqlStore.new()) } {
+        close_month("2026-12")?
+    }
+}
+```
+
+The same questions with no layer: `store.answer_for("", question)`. A database that fails is
+`Unavailable`, a row that cannot be read `Broken`, and no message holds SQL or data of a run.
+
+**Trying a failed run again.** `store.retry(run_id, now_ms)`, or `artery.durable.retry(run_id)`,
+takes a `failed` run only. It becomes `pending`, due at once, and its count of claims without
+progress starts again. A worker then replays it: completed steps answer what they answered and
+the failed step executes. The step keeps its count of attempts, so one that had used all of
+`retrying(3, ..)` gets one more try each time. A step whose failure the body had caught executes
+again too.
+
+| A question carries | At most |
+| --- | --- |
+| Input or signal payload | 1 MiB of JSON |
+| Workflow name | 126 characters, not starting with `@`; with the app's key and two more, 191 |
+| Idempotency key | 400 characters, not starting with `@` or `schedule:` |
+| Signal or schedule name | 191 characters |
+| Runs of one page | 100 |
+
+## Runs of other apps
+
+An app can keep the runs of others in its own database. A run of `close_month` of the app
+`billing` is stored as `@billing/close_month` (`artery.durable.stored_name`), and its key the same
+way, so two apps may use the same key.
+
+`store.answer_for("billing", question)` answers for that app alone. It sees names as the app wrote
+them. A run or schedule of another app, or of this one, answers as one that does not exist: it is
+not found, listed, counted or changed. `""` never sees an `@` run. `answer_for` **does not
+authenticate**: decide from the caller's credentials which `app` to pass, never from the request.
+
+A worker with no `workflows`, and `claim_due`, leave the runs of other apps alone. To execute
+them here, name them:
+
+```blood
+fn billing_worker() -> artery.durable.sql.Worker {
+    artery.durable.sql.Worker { name: "w1", workflows: [artery.durable.stored_name("billing", "close_month")] }
+}
+```
+
+A schedule belongs to the app of its workflow. Its name is one for the whole database, and is
+shown as it is: give the schedules of apps names that cannot meet, such as `billing.nightly`.
+
+What still shows every app, by stored name: the program's own `list_runs`, `list_schedules`,
+`get_run` and the [MCP tools](#mcp-tools).
+
+On PostgreSQL and MySQL, a claim with no names that finds runs of other apps among the oldest
+due holds their row locks until it commits. A worker of that app looking in that moment skips
+them and takes them on its next look.
+
+### What the questions cost
+
+| Question | Queries | Index |
+| --- | --- | --- |
+| `Start` | 3, with a key 5 | key, id |
+| `Signal`, `Cancel`, `Retry` | 1 more than the store's own | id |
+| `Run` | 4 (SQLite), 5 | id |
+| `Runs` | the counts, the page, and 1 with `before` | see below |
+| `Schedules` | 2 | schedules are read whole |
+
+- **Page.** PostgreSQL, MySQL and MariaDB read it in one query. On SQLite with no `workflow`
+  asked for, it is one query for each workflow of the app and one more to find each name, on
+  `durable_runs_workflow`: Blood's SQLite takes the order from an index for one workflow only.
+  With a `status` it may use `durable_runs_status`, and then reads every run in that status.
+- **Counts.** One `GROUP BY` over every run of the app. For `""` it reads every run of the database.
+- **PostgreSQL** compares the names of an app byte by byte (`COLLATE "C"`), whatever the
+  database's collation, so no index on `workflow` serves that range.
+
+Measured on SQLite in memory, a development build on a busy machine, 20,000 runs. A page is 50
+runs and the counts:
+
+| | Time |
+| --- | --- |
+| Page of an app with all 20,000 | 10 to 20 ms, most of it the counts |
+| The same, `status: failed` (2,000 runs) | 17 to 34 ms |
+| Page of an app with 10 runs among 20,000 of this app | under 1 ms |
+| `""` with 10 runs among 20,000 of another app | 9 to 13 ms |
+| Claim of 5 with 20,000 due runs of another app | 0.1 to 0.4 ms |
+
+Before this, the same claim took about 0.2 ms and took the other app's runs.
 
 ## Schedules
 
@@ -596,11 +696,13 @@ a crash repeats up to the 10 steps since the last commit.
 | `SqlStore.new()`, `with_step_budget(n)`, `with_lease(ms)` | Budget 1 and a 30 s lease unless said otherwise |
 | `start`, `start_with_key` | Create a `pending` run; one run per key, also when raced |
 | `run`, `resume` | Execute one run; `Busy` while somebody holds it |
-| `claim_due(worker, limit, lease_ms)` | Claim runs that are pending, due or abandoned |
+| `claim_due(worker, limit, lease_ms)` | Claim runs of this app that are pending, due or abandoned |
 | `claim_due_for(worker, workflows, limit, lease_ms)` | The same, for the named workflows |
 | `renew_claim(claim)` | Start a claim's lease again |
 | `run_claimed(claim, workflow)`, `release(claim)` | Execute a claim, or give it back |
 | `signal`, `cancel` | As in `Engine` |
+| `retry(run_id, now_ms)` | Try a `failed` run again |
+| `answer_for(app, question)`, `SqlRuns(store)` | [Runs from anywhere](#runs-from-anywhere), of one app |
 | `get_run`, `history`, `events`, `list_runs(filter)` | Read |
 | `delete_run`, `prune(before_ms)` | Remove runs with their steps, signals and events |
 | `snapshot(request)` | A `MemoryRunStore` for one of the durable MCP tools |
@@ -661,4 +763,4 @@ one process. Stopping cannot interrupt a step.
 
 ## Module layout
 
-Package `artery-durable-sql` (implementation in `execute.blood`, `mysql.blood`, `role.blood`, `rows.blood`, `schedules.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `limits_tests.blood`, `loop_tests.blood`, `schedules_tests.blood`, `server_tests.blood`, `sqlite_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).
+Package `artery-durable-sql` (implementation in `execute.blood`, `mysql.blood`, `remote.blood`, `role.blood`, `rows.blood`, `runs.blood`, `schedules.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `limits_tests.blood`, `loop_tests.blood`, `runs_tests.blood`, `schedules_tests.blood`, `server_tests.blood`, `sqlite_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).

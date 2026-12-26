@@ -42,7 +42,7 @@ its accounts are made.
 `package.blood`:
 
 ```blood
-test_deps: [Dep { name: "artery.testing", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.21.1", path: "packages/artery-testing" } }]
+test_deps: [Dep { name: "artery.testing", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.22.0", path: "packages/artery-testing" } }]
 ```
 
 ## The client

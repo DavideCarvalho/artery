@@ -1,0 +1,242 @@
+namespace artery.durable.ui
+
+fn local() -> artery.telescope.ui.Config { artery.telescope.ui.Config { access: .Local } }
+
+fn others() -> Vec<artery.apps.Shown> {
+    [
+        artery.apps.Shown { key: "billing", label: "Billing", acts: true },
+        artery.apps.Shown { key: "reports", label: "" },
+    ]
+}
+
+fn request(method: str, url: str) -> artery.http.HttpRequest fails { artery.http.HttpError } {
+    artery.http.HttpRequest.create(method, url)?.with_header("host", "localhost:3000")
+}
+
+fn from_page(url: str) -> artery.http.HttpRequest fails { artery.http.HttpError } {
+    request("POST", url)?.with_header("x-telescope", "1").with_header("sec-fetch-site", "same-origin")
+}
+
+const SECRET: str = "s3cr3t-input"
+
+fn line(id: str, workflow: str) -> artery.durable.RunLine {
+    artery.durable.RunLine {
+        id: id.clone(), workflow: workflow.clone(), status: .Failed, current_step: "ship", error: "boom <script>",
+        created_at: 1, updated_at: 2, wake_at: .None, attempts: 2,
+    }
+}
+
+fn detail(input: str) -> artery.durable.RunDetail {
+    artery.durable.RunDetail {
+        run: artery.durable.RunRecord {
+            id: "run-1", workflow: "close_month", status: .Waiting, input_json: input.clone(), output_json: "",
+            error: "", current_step: "approval",
+            steps: [artery.durable.StepRecord {
+                seq: 1, name: "approval", kind: .WaitSignal, status: .Waiting, attempt: 1, max_attempts: 1,
+                retryable: true, backoff_ms: 0, backoff_max_ms: 0, jitter: false, input_json: SECRET.clone(),
+                output_json: "", error: "", started_at: 1, finished_at: 0, wake_at: .None,
+            }],
+            created_at: 1, updated_at: 2, wake_at: .None, attempts: 1, version: 1, idempotency_key: "key-token",
+        },
+        events: [],
+    }
+}
+
+/// Answers each question, and says which question it got by failing with it when the app is
+/// `reports`.
+fn fake(app: str, question: artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure> {
+    let answer: artery.durable.Answer = match question {
+        .Runs { wanted } => {
+            let said = "${std.json.encode(wanted)} of '$app'"
+            .Runs { page: artery.durable.RunsPage { runs: [line("run-1", said)], next: "", counts: artery.durable.RunCounts { failed: 1 } } }
+        }
+        .Run { run_id } => {
+            if run_id == "run-1" { .Run { found: .Some(detail("{\"card\":\"$SECRET\"}")) } }
+            else if run_id == "huge" { .Run { found: .Some(detail("9".repeat(MAX_SHOWN + 10))) } }
+            else { .Run { found: .None } }
+        }
+        .Cancel { run_id } | .Retry { run_id } => .Now { run: artery.durable.RunResult {
+            run_id: run_id.clone(), status: .Cancelled, output_json: SECRET.clone(), error: "", wake_at: .None,
+            current_step: "", attempts: 1, version: 2,
+        } }
+        .Signal { .. } => .Signalled { outcome: .Delivered }
+        .Schedules => .Schedules { list: [artery.durable.ScheduleLine {
+            name: "nightly <b>", workflow: "close_month", expression: "0 3 * * *", zone: "UTC", paused: false,
+            next_at: .Some(5), last_at: .None, last_run: "",
+        }] }
+        .PauseSchedule { name } | .ResumeSchedule { name } => .Done { found: name == "nightly" }
+        .RunSchedule { name } => .Started { run_id: "run-of-$name" }
+        .Start { .. } => return .Err(.Broken)
+    }
+    .Ok(answer)
+}
+
+fn send(move made: artery.http.HttpRequest) -> (u16, str) {
+    match answer(made, local(), others(), { app, question => fake(app, question) }) {
+        .Some(response) => (response.get_status(), response.body_text())
+        .None => (0, "")
+    }
+}
+
+fn get(path: str) -> (u16, str) fails { artery.http.HttpError } { send(request("GET", "$PATH$path")?) }
+
+fn post(path: str, body: str) -> (u16, str) fails { artery.http.HttpError } {
+    send(from_page("$PATH$path")?.with_raw_body(body))
+}
+
+/// Fails every question with the one failure, and says how many were asked.
+fn refusing(move made: artery.http.HttpRequest, failure: artery.Failure) -> (u16, str, str) {
+    match answer(made, local(), others(), { _, _ => Result<artery.durable.Answer, artery.Failure>.Err(failure.clone()) }) {
+        .Some(response) => (response.get_status(), response.body_text(), response.get_header("retry-after") ?? "")
+        .None => (0, "", "")
+    }
+}
+
+/// The status of a request that must not reach `ask`.
+fn unasked(move made: artery.http.HttpRequest, move access: artery.telescope.ui.Access) -> u16 {
+    let asked: u64 = 0
+    let dashboard = artery.telescope.ui.Config { access: move access }
+    let status: u16 = match answer(made, dashboard, others(), { _, _ =>
+        asked += 1
+        Result<artery.durable.Answer, artery.Failure>.Err(artery.Failure.Broken)
+    }) {
+        .Some(response) => response.get_status()
+        .None => 0
+    }
+    if asked == 0 { status } else { 999 }
+}
+
+fn refused(method: str, path: str) -> u16 fails { artery.http.HttpError } {
+    unasked(request(method, "$PATH$path")?.with_header("x-telescope", "1"), .Local)
+}
+
+test "the page is served under its own policy and holds no data" {
+    let made = request("GET", PATH)?
+    let response = answer(made, local(), others(), { app, question => fake(app, question) })
+    assert response.is_some()
+    if response is .Some(page) {
+        assert page.get_status() == 200
+        assert (page.get_header("content-security-policy") ?? "").contains("default-src 'none'")
+        let html = page.body_text()
+        assert html.contains("<title>Durable · Artery</title>") && !html.contains("run-1") && !html.contains("innerHTML")
+    }
+    assert get("/")?.0 == 200
+    assert send(request("GET", "/telescope")?).0 == 0
+    assert send(request("GET", "/telescope/durables")?).0 == 0
+    assert get("/nothing")?.0 == 404
+    assert get("/api/nothing")?.0 == 404
+}
+
+test "nobody the dashboard turns away gets anything, or reaches the app" {
+    for path in ["", "/api/runs", "/api/run?id=run-1", "/api/schedules", "/api/apps"] {
+        assert unasked(request("GET", "$PATH$path")?, .Denied) == 404
+        assert unasked(request("GET", "$PATH$path")?.with_header("x-forwarded-for", "203.0.113.9"), .Local) == 403
+        assert unasked(request("GET", "$PATH$path")?, .Password("a long enough password")) == 401
+    }
+    assert unasked(from_page("$PATH/api/cancel?id=run-1")?, .Denied) == 404
+}
+
+test "a change needs the page's own request, by POST" {
+    let changes = ["cancel?id=run-1", "retry?id=run-1", "signal?id=run-1&name=go", "schedule?name=nightly&do=run"]
+    for change in changes {
+        let url = "$PATH/api/$change"
+        assert unasked(request("GET", url)?.with_header("x-telescope", "1"), .Local) == 405
+        assert unasked(request("POST", url)?, .Local) == 403
+        assert unasked(request("POST", url)?.with_header("x-telescope", "1").with_header("sec-fetch-site", "cross-site"), .Local) == 403
+        assert unasked(request("POST", url)?.with_header("x-telescope", "1").with_header("origin", "https://evil.example"), .Local) == 403
+    }
+    assert refused("POST", "/api/runs")? == 405
+    assert refused("DELETE", "/api/run?id=run-1")? == 405
+    assert refused("POST", "")? == 405
+}
+
+test "another app must be known, and only one that acts is changed" {
+    assert refused("GET", "/api/runs?app=nobody")? == 404
+    assert refused("GET", "/api/run?id=run-1&app=nobody")? == 404
+    assert unasked(from_page("$PATH/api/cancel?id=run-1&app=nobody")?, .Local) == 404
+    assert unasked(from_page("$PATH/api/cancel?id=run-1&app=reports")?, .Local) == 403
+    assert unasked(from_page("$PATH/api/schedule?name=nightly&do=pause&app=reports")?, .Local) == 403
+    assert post("/api/cancel?id=run-1&app=billing", "")?.0 == 200
+    let (status, body) = get("/api/runs?app=reports")?
+    assert status == 200 && body.contains("of 'reports'")
+    let (_, apps) = get("/api/apps?app=nobody")?
+    assert apps.contains("\"key\":\"billing\",\"label\":\"Billing\",\"down\":false,\"act\":true")
+    assert apps.contains("\"key\":\"reports\",\"label\":\"reports\",\"down\":false,\"act\":false")
+}
+
+test "the filter reaches the app as asked" {
+    let (status, body) = get("/api/runs?status=failed&workflow=close%2Cmonth%20%26+x&before=run-9&limit=7")?
+    assert status == 200
+    assert body.contains("\\\"workflow\\\":\\\"close,month & x\\\"")
+    assert body.contains("\\\"before\\\":\\\"run-9\\\"") && body.contains("\\\"limit\\\":7")
+    assert body.contains("Failed") && body.contains("of ''")
+    for bad in ["status=nope", "limit=0", "limit=101", "limit=-1", "limit=x", "workflow=${"w".repeat(201)}", "before=${"b".repeat(201)}"] {
+        assert refused("GET", "/api/runs?$bad")? == 400
+    }
+    // 200 characters, not bytes.
+    assert get("/api/runs?workflow=${"%C3%A9".repeat(200)}")?.0 == 200
+}
+
+test "the list has no input or output, and the detail hides the caller's key" {
+    let (_, list) = get("/api/runs")?
+    assert !list.contains(SECRET) && !list.contains("input_json") && !list.contains("output_json")
+    let (status, one) = get("/api/run?id=run-1")?
+    assert status == 200 && one.contains(SECRET) && one.contains("WaitSignal")
+    assert !one.contains("key-token")
+    let (_, huge) = get("/api/run?id=huge")?
+    assert huge.contains("cut: too large") && huge.len() < MAX_SHOWN + 2000
+    assert get("/api/run?id=run-2")?.0 == 404
+    for change in ["cancel", "retry"] {
+        let (done, said) = post("/api/$change?id=run-1", "")?
+        assert done == 200 && !said.contains(SECRET) && said.contains("Cancelled")
+    }
+}
+
+test "ids and names are bounded" {
+    for path in ["/api/run", "/api/run?id=", "/api/run?id=${"r".repeat(201)}"] {
+        assert refused("GET", path)? == 400
+    }
+    for path in ["cancel", "retry?id=${"r".repeat(201)}", "signal?id=run-1", "signal?name=go", "signal?id=run-1&name=${"n".repeat(201)}",
+        "schedule?do=run", "schedule?name=nightly", "schedule?name=nightly&do=delete", "schedule?name=${"n".repeat(201)}&do=run"] {
+        assert unasked(from_page("$PATH/api/$path")?.with_raw_body("{}"), .Local) == 400
+    }
+}
+
+test "a payload is JSON, not too large and not too deep" {
+    let url = "/api/signal?id=run-1&name=go"
+    for body in ["{}", "5", "\"yes\"", "null", "[[1,{\"a\":\"[[[[\"}]]", "${"[".repeat(64)}${"]".repeat(64)}"] {
+        let (status, said) = post(url, body)?
+        assert status == 200 && said.contains("Delivered")
+    }
+    for body in ["", "{", "{} {}", "{'a':1}", "nope", "${"[".repeat(65)}${"]".repeat(65)}", "[".repeat(60000)] {
+        assert unasked(from_page("$PATH$url")?.with_raw_body(body), .Local) == 400
+    }
+    assert unasked(from_page("$PATH$url")?.with_raw_body("\"${"a".repeat(MAX_PAYLOAD)}\""), .Local) == 413
+    assert unasked(from_page("$PATH$url")?.with_body_bytes([255, 0, 7]), .Local) == 400
+}
+
+test "schedules are listed, paused, resumed and run" {
+    let (status, list) = get("/api/schedules")?
+    assert status == 200 && list.contains("nightly <b>") && list.contains("0 3 * * *")
+    assert post("/api/schedule?name=nightly&do=pause", "")?.0 == 200
+    assert post("/api/schedule?name=nightly&do=resume", "")?.0 == 200
+    assert post("/api/schedule?name=gone&do=pause", "")?.0 == 404
+    let (ran, said) = post("/api/schedule?name=a%26b%3Cscript%3E&do=run", "")?
+    assert ran == 200 && said.contains("run-of-a&b<script>")
+}
+
+test "a failure keeps its status and message, and a broken app says nothing" {
+    let url = "$PATH/api/runs"
+    assert refusing(request("GET", url)?, .NotFound { message: "no run" }).0 == 404
+    assert refusing(request("GET", url)?, .Forbidden { message: "no", challenge: "Basic" }).0 == 403
+    assert refusing(request("GET", url)?, .Unauthorized { message: "who" }).0 == 401
+    let (conflict, why, _) = refusing(from_page("$PATH/api/retry?id=run-1")?, .Conflict { message: "it is running" })
+    assert conflict == 409 && why.contains("it is running")
+    assert refusing(request("GET", url)?, .Unprocessable { message: "no" }).0 == 422
+    let (slow, _, after) = refusing(request("GET", url)?, .TooMany { message: "slow down", retry_after: 9 })
+    assert slow == 429 && after == "9"
+    let (down, said, _) = refusing(request("GET", url)?, .Unavailable { message: "billing is away" })
+    assert down == 503 && said.contains("billing is away")
+    let (broke, quiet, _) = refusing(request("GET", url)?, .Broken)
+    assert broke == 500 && quiet == "{\"message\":\"Something went wrong.\"}"
+}

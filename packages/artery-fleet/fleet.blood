@@ -1,0 +1,227 @@
+namespace artery.fleet
+
+/// The largest question taken. `artery.server` takes no more either, unless told otherwise.
+pub const MAX_QUESTION: u64 = 1_048_576
+/// JSON nested deeper than this is not read: the readers go down one call for each level.
+const MAX_DEPTH: u64 = 64
+
+/// One library's place among several apps. It never changes once made, so each thread can have a
+/// `clone`. It holds tokens: do not print it.
+pub struct Fleet {
+    priv kind: str
+    priv config: Config
+    priv callers: artery.apps.Registry
+    priv problems: Vec<str>
+}
+
+/// `kind` is the library, such as `durable`: it is in the paths, in the names of the APIs and in
+/// what a token may do, so that a token for one library opens nothing of another.
+pub fn Fleet.new(kind: str, config: Config) -> Fleet {
+    let (usable, callers, problems) = checked(kind, config)
+    Fleet { kind: kind.clone(), config: usable, callers, problems }
+}
+
+/// The settings that are not used, and why. Print them when the app starts.
+pub fn Fleet.problems(f: Fleet) -> Vec<str> { f.problems.clone() }
+
+/// What a dashboard calls this app.
+pub fn Fleet.name(f: Fleet) -> str { if f.config.name.is_empty() { "This app" } else { f.config.name.clone() } }
+
+/// Whether a central app keeps this app's things.
+pub fn Fleet.has_central(f: Fleet) -> bool { !f.config.central.is_empty() }
+
+/// Whether this app keeps things for `app`.
+pub fn Fleet.keeps(f: Fleet, app: str) -> bool { f.config.apps.any({ one => one.app == app }) }
+
+/// The other apps for a dashboard: those whose things are here, and those looked into.
+pub fn Fleet.others(f: Fleet) -> Vec<artery.apps.Shown> {
+    let out: Vec<artery.apps.Shown> = []
+    for one in f.config.apps {
+        out.push(artery.apps.Shown { key: one.app.clone(), label: artery.apps.name_of(one.app, one.label), acts: true })
+    }
+    for one in f.config.peers {
+        out.push(artery.apps.Shown { key: one.app.clone(), label: artery.apps.name_of(one.app, one.label), acts: f.config.acts.contains(one.app) })
+    }
+    out
+}
+
+/// The APIs this app calls because of it: add them to the ones it gives `artery.client.Apis.new`.
+pub fn Fleet.apis(f: Fleet) -> Vec<artery.client.Settings> {
+    let out: Vec<artery.client.Settings> = []
+    if f.has_central() {
+        out.push(allowed(artery.client.Settings.new(f.api_of(""), f.config.central).bearer(f.config.token).timeout(f.config.timeout_ms), f.config.private))
+    }
+    for peer in f.config.peers {
+        // Somebody waits in front of a dashboard, and it asks again by itself.
+        out.push(allowed(artery.client.Settings.new(f.api_of(peer.app), peer.url).bearer(peer.token).timeout(f.config.peer_timeout_ms).retry(0).stop_after(3, 5_000), peer.private))
+    }
+    out
+}
+
+priv fn allowed(move settings: artery.client.Settings, private: bool) -> artery.client.Settings {
+    if private { settings.private() } else { settings }
+}
+
+/// The name in `Apis` of the central app (`""`), or of a peer.
+pub fn Fleet.api_of(f: Fleet, app: str) -> str {
+    if app.is_empty() { "${f.kind}-central" } else { "${f.kind}-of-$app" }
+}
+
+/// Who is asking.
+@derive(Eq, Show)
+pub enum Who {
+    /// An app this one keeps things for: it may do anything with its own.
+    App { key: str }
+    /// Another app's dashboard, for what is this app's own.
+    Dashboard { acts: bool }
+}
+
+/// Who sent this request, by its token alone.
+pub fn Fleet.admit(f: Fleet, request: artery.http.HttpRequest) -> Who fails { artery.Failure } {
+    let authorization = request.header("authorization") ?? ""
+    let forbidden = false
+    for what in ["use", "read", "act"] {
+        let asked: Result<str, artery.apps.Refused> = try f.callers.admit(authorization, may(f.kind, what))
+        match asked {
+            .Ok(key) => return if what == "use" { Who.App { key: key.clone() } } else { Who.Dashboard { acts: what == "act" } }
+            .Err(refused) => if refused == .Forbidden { forbidden = true }
+        }
+    }
+    if forbidden { fail artery.Failure.Forbidden { message: "that token may not do this" } }
+    fail artery.Failure.Unauthorized { message: "a token is needed", challenge: "Bearer" }
+}
+
+/// Whether anybody may ask here at all. When not, the paths do not exist.
+pub fn Fleet.serves(f: Fleet) -> bool {
+    f.callers.grants(may(f.kind, "use")) || f.callers.grants(may(f.kind, "read")) || f.callers.grants(may(f.kind, "act"))
+}
+
+/// Where questions are sent: `/_durable/v1/ask`.
+pub fn Fleet.path(f: Fleet, rest: str) -> str { "/_${f.kind}/v1/$rest" }
+
+/// Answer a request from another app at `path(rest)`, or `None` when it is not one. `decide`
+/// gets who asks and the question, and answers.
+pub fn Fleet.answer<Q: std.Json, A: std.Json>(
+    f: Fleet,
+    request: artery.http.HttpRequest,
+    rest: str,
+    decide: (Who, Q) -> Result<A, artery.Failure>,
+) -> Option<artery.http.HttpResponse> {
+    if request.pathname() != f.path(rest) || request.turn.is_some() || !f.serves() { return .None }
+    let method = request.method()
+    if method != "POST" && method != "PUT" {
+        return .Some(artery.http.HttpResponse.new().status(405).header("allow", "POST, PUT").json_raw("{\"message\":\"send POST or PUT\"}"))
+    }
+    let done: Result<str, artery.Failure> = try {
+        let who = f.admit(request)?
+        // Only now, for who may ask, is the body read at all.
+        let body = request.raw() ?? ""
+        if body.len() > MAX_QUESTION || too_deep(body) { fail artery.Failure.Unprocessable { message: "the question is too large" } }
+        let read: Option<Q> = try std.json.decode<Q>(body)
+        let .Some(question) = move read else {
+            fail artery.Failure.Unprocessable { message: "this app does not know that question: do both run the same Artery?" }
+        }
+        match decide(who, question) {
+            .Ok(answered) => std.json.encode(answered)
+            .Err(failure) => fail failure.clone()
+        }
+    }
+    .Some(reply(done))
+}
+
+/// The JSON of an answer, or a failure as its status and `{"message": ".."}`.
+pub fn reply(done: Result<str, artery.Failure>) -> artery.http.HttpResponse {
+    let made = match done {
+        .Ok(json) => artery.http.HttpResponse.new().json_raw(json)
+        .Err(failure) => {
+            let (status, message) = said(failure)
+            let out = artery.http.HttpResponse.new().status(status).json_raw("{\"message\":${std.json.encode(message)}}")
+            if status == 401 { out.header("www-authenticate", "Bearer") } else { out }
+        }
+    }
+    made.header("cache-control", "no-store").header("x-content-type-options", "nosniff")
+}
+
+fn said(failure: artery.Failure) -> (u16, str) {
+    match failure {
+        .NotFound { message } => (404, message.clone())
+        .Forbidden { message, .. } => (403, message.clone())
+        .Unauthorized { message, .. } => (401, message.clone())
+        .Conflict { message } => (409, message.clone())
+        .Unprocessable { message } => (422, message.clone())
+        .TooMany { message, .. } => (429, message.clone())
+        .Broken => (500, "something broke there")
+        .Unavailable { message, .. } => (503, message.clone())
+    }
+}
+
+/// Ask the central app (`app` is `""`) or a peer. `twice` says that asking twice is the same as
+/// once: it goes as a PUT, which `artery.client` sends again when the answer is lost.
+pub fn Fleet.ask<Q: std.Json, A: std.Json>(f: Fleet, app: str, question: Q, twice: bool) -> A
+    needs { artery.client.Calls } fails { artery.Failure } {
+    f.ask_at<Q, A>(app, "ask", question, twice)?
+}
+
+/// `ask`, at `path(rest)`.
+pub fn Fleet.ask_at<Q: std.Json, A: std.Json>(f: Fleet, app: str, rest: str, question: Q, twice: bool) -> A
+    needs { artery.client.Calls } fails { artery.Failure } {
+    let (api, path) = (f.api_of(app), f.path(rest))
+    let call = if twice { artery.client.put(api, path) } else { artery.client.post(api, path) }
+    let sent: Result<artery.client.Response, artery.client.CallError> = try call.json(question).send()
+    match sent {
+        .Ok(response) => {
+            heard(response)?
+            let read: Option<A> = try response.json<A>()
+            let .Some(answered) = move read else { fail artery.Failure.Unavailable { message: "the other app answered something else: do both run the same Artery?" } }
+            answered
+        }
+        .Err(_) => fail not_answering()
+    }
+}
+
+pub fn not_answering() -> artery.Failure { artery.Failure.Unavailable { message: "the app that keeps this is not answering, try again in a moment" } }
+
+@derive(std.Json)
+struct Said { message: str }
+
+/// Pass a refusal of the other app on as this one's: what was asked for is not there, clashes or
+/// cannot be done. A token it does not take is this app's own trouble, and its caller's not.
+pub fn heard(response: artery.client.Response) -> () fails { artery.Failure } {
+    if response.ok() { return }
+    let read: Option<Said> = try std.json.decode<Said>(std.text.from_utf8_lossy(response.body.view_of()))
+    let message: str = match read {
+        .Some(s) => if s.message.len() <= 300 { s.message.clone() } else { "refused" }
+        .None => "refused"
+    }
+    match response.status {
+        404 => fail artery.Failure.NotFound { message }
+        409 => fail artery.Failure.Conflict { message }
+        413 => fail artery.Failure.Unprocessable { message: "too large for the app that keeps it" }
+        422 => fail artery.Failure.Unprocessable { message }
+        429 | 502 | 503 | 504 => fail not_answering()
+        _ => fail artery.Failure.Broken
+    }
+}
+
+/// Whether the braces and brackets of a text go deeper than `MAX_DEPTH`.
+fn too_deep(text: str) -> bool {
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if quoted {
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+        } else if c == '{' || c == '[' {
+            depth += 1
+            if depth > MAX_DEPTH { return true }
+        } else if (c == '}' || c == ']') && depth > 0 {
+            depth -= 1
+        }
+    }
+    false
+}

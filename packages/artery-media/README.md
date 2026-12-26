@@ -276,7 +276,7 @@ are the ones `Media` uses, which gained one field: `public`.
 
 | File | Purpose |
 | --- | --- |
-| `package.blood` | Package manifest (`artery.media`, `0.21.1`). |
+| `package.blood` | Package manifest (`artery.media`, `0.22.0`). |
 | `disk.blood`, `service.blood`, `records.blood`, `live.blood` | `Disk`, `Media`, `MediaRecords` and `MediaLive`. |
 | `clean.blood` | `strip_metadata` and `orientation_of`. |
 | `fakes.blood` | `MemoryFiles` and `MemoryRecords`, for the tests of an app. |
@@ -734,7 +734,7 @@ The following parts of `@adonis-agora/media` are intentionally left out of this
 Blood port:
 
 - Google Drive, Lucid and HLS. (S3, tus and uploads over HTTP are above.)
-- Dashboard, federation, Telescope integration and the Adonis provider.
+- Telescope integration and the Adonis provider. The dashboard is `artery.media.ui`, and several apps `artery.media.fleet`.
 - `sharp` / native image processing, transforms, metadata stripping, `prefix`
   and multi-artifact (`files`) conversion outputs.
 - Access control and tenancy.

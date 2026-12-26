@@ -1,0 +1,116 @@
+namespace artery.media.sql
+
+/// `artery.media.MediaIndex` over the table of `SqlRecords`: the ready files of one app, newest
+/// first. It only reads, and needs nothing but the database.
+pub layer SqlIndex: artery.media.MediaIndex needs { sql.Db } {
+    fn page(app: str, wanted: artery.media.FilesWanted) -> artery.media.FilesPage fails { artery.media.RecordError } {
+        listed(app, wanted)?
+    }
+}
+
+/// The columns a list shows, and no key of any object.
+@derive(sql.Row)
+priv struct Listed {
+    id: str
+    owner_type: str
+    owner_id: i64
+    collection: str
+    name: str
+    mime_type: str
+    size: i64
+    public: i64
+    created_ms: i64
+}
+
+@derive(Copy, sql.Row)
+priv struct Totals {
+    files: i64
+    bytes: i64
+}
+
+/// The ready files of one app. Every query of this file starts with it, so no filter or cursor
+/// can widen what is read.
+///
+/// A range and not LIKE: `_` in the name of an app would match any character. `/` is the byte
+/// after `.`, and the column compares byte by byte on every database. A collection with a `:`
+/// holds a size made of a picture.
+priv fn of_app(app: str) -> sql.Query {
+    if app.is_empty() {
+        return sql"state = 2 AND owner_type NOT LIKE '%.%' AND collection NOT LIKE '%:%'"
+    }
+    let first = "$app."
+    let past = "$app/"
+    sql"state = 2 AND owner_type >= $first AND owner_type < $past AND collection NOT LIKE '%:%'"
+}
+
+/// `of_app`, narrowed by what was asked. `None` when nothing can be what was asked.
+priv fn narrowed(app: str, wanted: artery.media.FilesWanted) -> Option<sql.Query> {
+    let out = of_app(app)
+    if !wanted.owner_type.is_empty() {
+        // A name with a dot would be another app's.
+        if !artery.media.is_name(wanted.owner_type) { return .None }
+        let stored = artery.media.stored_owner(app, wanted.owner_type)
+        out = sql"$out AND owner_type = $stored"
+    }
+    if wanted.owner_id is .Some(id) {
+        if id > std.i64.MAX.to_u64() { return .None }
+        let owner = id.to_i64()
+        out = sql"$out AND owner_id = $owner"
+    }
+    if !wanted.collection.is_empty() {
+        if !artery.media.is_name(wanted.collection) { return .None }
+        out = sql"$out AND collection = ${wanted.collection}"
+    }
+    if !wanted.after.is_empty() {
+        let .Some((at, id)) = position(wanted.after) else { return .None }
+        out = sql"$out AND (created_ms < $at OR (created_ms = $at AND id < $id))"
+    }
+    .Some(out)
+}
+
+/// Where a page ended: `created_ms`, a `~` and the id of its last file.
+priv fn cursor(file: artery.media.FileLine) -> str { "${file.created_ms}~${file.id}" }
+
+priv fn position(after: str) -> Option<(i64, str)> {
+    if after.len() > 96 { return .None }
+    let parts = after.split("~")
+    if parts.len() != 2 { return .None }
+    let at: Option<u64> = try std.num.parse_u64(parts[0])
+    let .Some(at) = at else { return .None }
+    let id: str = parts[1].clone()
+    if at > std.i64.MAX.to_u64() || id.is_empty() || id.len() > 64 { return .None }
+    for i in 0..id.len() {
+        let c: u8 = id.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !plain { return .None }
+    }
+    .Some((at.to_i64(), id))
+}
+
+priv fn listed(app: str, wanted: artery.media.FilesWanted) -> artery.media.FilesPage
+    needs { sql.Db } fails { artery.media.RecordError }
+{
+    let page = artery.media.FilesPage { files: [], next: "", count: 0, bytes: 0 }
+    if !app.is_empty() && !artery.media.is_name(app) { return page }
+    // A sum of whole numbers is a decimal on PostgreSQL and MySQL, and each casts its own way.
+    let whole: str = if sql.Db.dialect() is .Mysql { "SIGNED" } else { "BIGINT" }
+    let totals = done(try sql"SELECT count(*) AS files, CAST(coalesce(sum(size), 0) AS ${sql.unsafe_raw(whole)}) AS bytes FROM artery_media WHERE ${of_app(app)}".query_one<Totals>())?
+    page.count = totals.files.to_u64()
+    page.bytes = totals.bytes.to_u64()
+    let .Some(filter) = narrowed(app, wanted) else { return page }
+    let limit: u64 = if wanted.limit == 0 || wanted.limit > artery.media.PAGE_LIMIT { artery.media.PAGE_LIMIT } else { wanted.limit }
+    let one_more = limit.to_i64() + 1
+    let found = done(try sql"SELECT id, owner_type, owner_id, collection, name, mime_type, size, public, created_ms FROM artery_media WHERE $filter ORDER BY created_ms DESC, id DESC LIMIT $one_more".query_as<Listed>())?
+    for f in found {
+        if page.files.len() == limit {
+            page.next = cursor(page.files[page.files.len() - 1])
+            break
+        }
+        page.files.push(artery.media.FileLine {
+            id: f.id.clone(), owner_type: artery.media.owner_of(f.owner_type).1, owner_id: f.owner_id.to_u64()
+            collection: f.collection.clone(), name: f.name.clone(), mime_type: f.mime_type.clone()
+            size: f.size.to_u64(), public: f.public != 0, created_ms: f.created_ms.to_u64()
+        })
+    }
+    page
+}

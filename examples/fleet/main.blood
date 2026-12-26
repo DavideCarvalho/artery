@@ -1,0 +1,186 @@
+/// One program in the three modes: an app on its own, an app that keeps the runs and files of
+/// others, and an app without a database. See README.md.
+namespace artery.examples.fleet
+
+struct Settings {
+	port: u16
+	database: str
+	files: str
+	secret: str
+	worker: str
+	durable: artery.fleet.Fleet
+	media: artery.fleet.Fleet
+}
+
+fn settings() -> Settings needs { std.sys.Env } {
+	Settings {
+		port: (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3333") ?? 3333).to_u16()
+		database: std.sys.Env.var("DATABASE") ?? "fleet.db"
+		files: std.sys.Env.var("FILES") ?? "storage"
+		secret: std.sys.Env.var("MEDIA_SECRET") ?? ""
+		worker: std.sys.Env.var("WORKER") ?? "worker-1"
+		durable: artery.durable.fleet.from_env()
+		media: artery.media.fleet.from_env()
+	}
+}
+
+/// A central app keeps both: then there is no database here.
+fn Settings.elsewhere(s: Settings) -> bool { s.durable.has_central() && s.media.has_central() }
+
+/// `fleet` serves; `fleet work` executes runs.
+pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
+	provide { std.sys.Host, std.tasks.PoolTasks } {
+		let config = settings()
+		let problems = config.durable.problems()
+		for problem in artery.media.fleet.problems(config.media) { problems.push(problem.clone()) }
+		for problem in problems { std.sys.Stdio.eprintln(problem) }
+		if !problems.is_empty() { return 1 }
+		let apis = artery.client.Apis.new(called(config))
+		defer apis.release()
+		if !config.elsewhere() {
+			provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { migrate()? }
+		}
+		if std.sys.Env.arg(0) == .Some("work") { execute_runs(config, apis)? } else { serve(config, apis) }
+		0
+	}
+}
+
+fn called(config: Settings) -> Vec<artery.client.Settings> {
+	let all = config.durable.apis()
+	for api in config.media.apis() { all.push(api.clone()) }
+	all
+}
+
+fn migrate() needs { sql.Db } fails { sql.Error } {
+	let all = artery.durable.sql.migrations(1, .Sqlite)
+	for one in artery.media.sql.migrations(3, .Sqlite) { all.push(one.clone()) }
+	let _ = sql.migrate(all)?
+}
+
+// ---- the server ----
+
+fn serve(config: Settings, apis: artery.client.Apis) needs { std.sys.Host, std.tasks.Tasks } {
+	let app = artery.app.AppState.new(artery.app.AppConfig {})
+	defer app.release()
+	// Files go through both apps: see `max_body` in the README of artery.media.fleet.
+	let options = artery.server.Options { max_body: 10_000_000 }
+	let served: Option<()> = try artery.server.serve_many(config.port, options, artery.server.Crew { threads: 4 }, { port => std.sys.Stdio.eprintln("listening on $port") }, { seat => work(seat, app, config, apis) })
+	if served.is_none() { std.sys.Stdio.eprintln("cannot listen on ${config.port}") }
+}
+
+/// One thread of the server.
+fn work(seat: artery.server.Seat, app: artery.app.AppState, config: Settings, apis: artery.client.Apis)
+	needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.ClientFetch(apis.transport()) } {
+		provide { artery.app.App.Over(app) } {
+			provide { artery.client.Calls.Live(apis.share()) } {
+				if config.elsewhere() {
+					provide { artery.durable.fleet.CentralRuns(config.durable.clone()), artery.media.fleet.CentralMedia(config.media.clone()), artery.media.fleet.CentralIndex(config.media.clone()) } {
+						provide { MonthsController } {
+							provide { Asking(config) } { seat.attend() }
+						}
+					}
+				} else {
+					let ended: Option<()> = try with_database(seat, config)
+					if ended.is_none() { std.sys.Stdio.eprintln("a thread has no database") }
+				}
+			}
+		}
+	}
+}
+
+fn folder(config: Settings) -> artery.media.folder.Config {
+	// Its whole address: the apps whose files are here give it to their own visitors.
+	artery.media.folder.Config { root: config.files.clone(), secret: config.secret.clone(), url: "http://localhost:${config.port}/files" }
+}
+
+fn collections() -> artery.media.MediaSettings {
+	artery.media.MediaSettings { collections: [artery.media.MediaCollection { name: "receipts" }] }
+}
+
+fn with_database(seat: artery.server.Seat, config: Settings)
+	needs { artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+	provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } {
+		provide { artery.media.folder.FolderDisk(folder(config)), artery.media.sql.SqlRecords, artery.media.sql.SqlIndex, artery.durable.sql.SqlRuns(artery.durable.sql.SqlStore.new()) } {
+			provide { artery.media.MediaLive(collections()) } {
+				provide { MonthsController } {
+					provide { Keeping(config) } { seat.attend() }
+				}
+			}
+		}
+	}
+}
+
+/// The app that has a database. It answers the apps whose runs and files it keeps, and the
+/// dashboards that may look into it.
+layer Keeping(config: Settings): artery.server.Site
+	needs { sql.Db, Months, artery.media.Media, artery.media.MediaIndex, artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Fs, std.sys.Clock } {
+	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		let store = artery.durable.sql.SqlStore.new()
+		let asked = artery.durable.fleet.answer(config.durable, request, { app, question => try store.answer_for(app, question) }, { app, question => try store.work_for(app, question) })
+		if asked is .Some(response) { return response }
+		if artery.media.fleet.answer(config.media, request) is .Some(response) { return response }
+		if artery.media.folder.answer(folder(config), request) is .Some(file) { return file }
+		pages(config, request, { app, question => try store.answer_for(app, question) })
+	}
+}
+
+/// The app that has none.
+layer Asking(config: Settings): artery.server.Site
+	needs { Months, artery.durable.Runs, artery.media.Media, artery.media.MediaIndex, artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Clock } {
+	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		pages(config, request, { _, question => try artery.durable.Runs.ask(question) })
+	}
+}
+
+/// The dashboards, then the app's own routes.
+fn pages(config: Settings, request: artery.http.HttpRequest, runs: (str, artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure>) -> artery.http.HttpResponse
+	needs { Months, artery.media.Media, artery.media.MediaIndex, artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Clock } {
+	let dashboard = artery.telescope.ui.Config {
+		access: .Local
+		pages: [
+			artery.telescope.ui.Page { path: artery.durable.ui.PATH, label: "Durable" }
+			artery.telescope.ui.Page { path: artery.media.ui.PATH, label: "Media" }
+		]
+	}
+	let durable = artery.durable.ui.answer(request, dashboard, config.durable.others(), { app, question => try artery.durable.fleet.board(config.durable, app, question, runs) })
+	if durable is .Some(page) { return page }
+	let media = artery.media.ui.answer(request, dashboard, config.media.others(), { app, question => try artery.media.fleet.board(config.media, app, question) })
+	if media is .Some(page) { return page }
+	let context = artery.server.context_of(request, std.sys.Clock.now())
+	artery.telescope.ui.watch(request, context.trace_id, dashboard) { =>
+		routes().dispatch_with(request) { ctx => Months.handle(ctx) ?? artery.not_found() }.into_response()
+	}
+}
+
+fn routes() -> artery.http.RouteTable {
+	let made: Option<artery.http.RouteTable> = try artery.table([Months.endpoints()])
+	assert made.is_some()
+	made ?? artery.http.RouteTable.new()
+}
+
+// ---- the workers ----
+
+fn execute_runs(config: Settings, apis: artery.client.Apis) needs { std.sys.Host } fails { std.sys.IoError, sql.Error } {
+	provide { artery.diagnostics.Events.Silent, artery.durable.sql.Stop.OnSignals } {
+		std.sys.Stdio.eprintln("working as ${config.worker}")
+		if config.durable.has_central() {
+			provide { artery.client.Names, http.ClientFetch(apis.transport()) } {
+				provide { artery.client.Calls.Live(apis.share()) } {
+					provide { artery.durable.fleet.CentralWork(config.durable.clone()) } { without_database(config) }
+				}
+			}
+		} else {
+			provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+				let store = artery.durable.sql.SqlStore.new()
+				let _ = store.work(artery.durable.sql.Worker { name: config.worker.clone(), workflows: [], poll_ms: 100 }, { claim => try store.work_claim<Month, str>(claim, { mut ctx, input => try close_month(mut ctx, input) }) })
+			}
+		}
+	}
+}
+
+fn without_database(config: Settings)
+	needs { artery.durable.WorkDesk, artery.durable.sql.Stop, artery.diagnostics.Events, std.sys.Clock, std.sys.Stdio } {
+	let worker = artery.durable.fleet.Worker { name: config.worker.clone(), workflows: ["close_month"], lease_ms: 3_000, poll_ms: 100 }
+	let _ = artery.durable.fleet.work(worker, { job => try artery.durable.fleet.execute<Month, str>(worker, job, { mut ctx, input => try close_month(mut ctx, input) }) })
+}

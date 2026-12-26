@@ -1,0 +1,83 @@
+namespace artery.durable.fleet
+
+fn token(c: str) -> str { std.text.repeat(c, 40) }
+
+fn central() -> artery.fleet.Fleet {
+    artery.fleet.Fleet.new("durable", artery.fleet.Config {
+        apps: artery.apps.parse_callers("billing=${token("b")}", [])
+        read_token: token("r"), act_token: token("a")
+        peers: artery.apps.parse_peers("crm|CRM|https://crm.example.com|${token("c")};erp||https://erp.example.com|${token("e")}")
+        acts: ["erp"]
+    })
+}
+
+/// Says whose runs were asked about.
+fn echo(app: str, _question: artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure> { .Ok(.Started { run_id: "of:$app" }) }
+
+fn no_work(app: str, _question: artery.durable.WorkQuestion) -> Result<artery.durable.WorkAnswer, artery.Failure> {
+    if app == "billing" { .Ok(.Nothing) } else { .Err(.Broken) }
+}
+
+fn asks(token: str, path: str, body: str) -> (u16, str) fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.post("/_durable/v1/$path")?.with_header("authorization", "Bearer $token").with_raw_body(body)
+    let .Some(response) = answer(central(), request, { app, q => echo(app, q) }, { app, q => no_work(app, q) }) else { return (0, "") }
+    (response.get_status(), response.body_text())
+}
+
+test "an app asks about its own runs, a dashboard about this app's, and only one that may act changes any" {
+    let look = std.json.encode(artery.durable.Question.Schedules)
+    let stop = std.json.encode(artery.durable.Question.Cancel { run_id: "run-1" })
+    let next = std.json.encode(artery.durable.WorkQuestion.Next { worker: "w", workflows: ["a"], lease_ms: 1000 })
+    for question in [look.clone(), stop.clone()] {
+        assert asks(token("b"), "ask", question)? == (200, "{\"Started\":{\"run_id\":\"of:billing\"}}")
+        assert asks(token("a"), "ask", question)? == (200, "{\"Started\":{\"run_id\":\"of:\"}}")
+        assert asks(token("x"), "ask", question)?.0 == 401
+    }
+    assert asks(token("r"), "ask", look)?.0 == 200
+    assert asks(token("r"), "ask", stop)?.0 == 403
+    assert asks(token("b"), "work", next)? == (200, "\"Nothing\"")
+    for other in ["r", "a"] { assert asks(token(other), "work", next)?.0 == 403 }
+    assert asks(token("b"), "work", look)?.0 == 422
+    assert asks(token("b"), "other", look)?.0 == 0
+}
+
+fn boards(app: str, question: artery.durable.Question) -> str needs { artery.client.Calls } {
+    let asked: Result<artery.durable.Answer, artery.Failure> = try board(central(), app, question, { app, q => echo(app, q) })
+    match asked {
+        .Ok(.Started { run_id }) => run_id.clone()
+        .Ok(_) => "else"
+        .Err(.Forbidden { .. }) => "forbidden"
+        .Err(.NotFound { .. }) => "nobody"
+        .Err(_) => "failed"
+    }
+}
+
+test "the dashboard asks here for the runs that are here, and the app for its own" {
+    provide { artery.client.Calls.Fake } {
+        let stop: artery.durable.Question = .Cancel { run_id: "run-1" }
+        for (api, method) in [("durable-of-crm", "PUT"), ("durable-of-erp", "PUT")] {
+            artery.client.fake(api, method, "/_durable/v1/ask", artery.durable.Answer.Started { run_id: api.clone() })
+        }
+        assert boards("", stop) == "of:"
+        assert boards("billing", stop) == "of:billing"
+        assert boards("crm", stop) == "forbidden"
+        assert boards("crm", .Schedules) == "durable-of-crm"
+        assert boards("erp", stop) == "durable-of-erp"
+        assert boards("shop", .Schedules) == "nobody"
+        assert artery.client.Faked.sent().len() == 2
+    }
+}
+
+test "a controller starts a run at the central app once, whatever is lost" {
+    provide { artery.client.Calls.Fake, std.sys.Random.Fixed } {
+        let fleet = artery.fleet.Fleet.new("durable", artery.fleet.Config { central: "https://central.example.com", token: token("t") })
+        artery.client.fake("durable-central", "PUT", "/_durable/v1/ask", artery.durable.Answer.Started { run_id: "run-9" })
+        provide { CentralRuns(fleet) } {
+            assert artery.durable.start<str>("close_month", "2026-12")? == "run-9"
+            // It was given a key, which makes asking again the same as asking once.
+            assert artery.client.Faked.sent()[0].body.contains("\"key\":\"once-")
+            assert artery.durable.start_once<str>("close_month", "2026-12", "mine")? == "run-9"
+            assert artery.client.Faked.sent()[1].body.contains("\"key\":\"mine\"")
+        }
+    }
+}

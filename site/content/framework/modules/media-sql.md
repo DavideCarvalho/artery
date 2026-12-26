@@ -54,6 +54,26 @@ The number it answers counts records, the sizes of pictures among them.
 The files disappear from the app with the commit, or not at all. Their objects are removed by
 the next `sweep`.
 
+## The list of files
+
+`SqlIndex` answers `artery.media.MediaIndex` from the same table: the files of one app, newest
+first, for [the dashboard](../artery-media-ui) and for other apps. It needs only `sql.Db` and no
+migration.
+
+```blood
+provide { artery.media.sql.SqlRecords, artery.media.sql.SqlIndex } { .. }
+```
+
+- Only ready files. The sizes made of a picture are not in the list.
+- Filters by owner type, owner id and collection combine. A name that cannot be one gives no files.
+- At most 100 files a page. `after` takes `next` of the page before; anything else gives an empty
+  page.
+- `count` and `bytes` are of all the app's ready files, whatever the filters say.
+
+Each page reads every ready file of the app, to count them and to sort, so its time grows with
+the number of files. With 50,000 rows in SQLite (40,000 of this app) a page of 50 took 13 to
+48 ms in a release build, and 62 to 225 ms in a test build.
+
 ## Guarantees
 
 Any number of threads and processes may share the table, each with its own connection. A
@@ -74,4 +94,4 @@ since the tests run at once.
 
 ## Module layout
 
-Package `artery-media-sql` (implementation in `records.blood`, `schema.blood`, `uploads.blood`; tests in `records_tests.blood`, `uploads_tests.blood`).
+Package `artery-media-sql` (implementation in `index.blood`, `records.blood`, `schema.blood`, `uploads.blood`; tests in `index_tests.blood`, `records_tests.blood`, `uploads_tests.blood`).

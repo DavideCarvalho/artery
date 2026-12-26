@@ -1,0 +1,171 @@
+namespace artery.durable.fleet
+
+// A worker without a database: the central app keeps the runs.
+
+/// Gets runs of the central app, and tells it what was done.
+pub layer CentralWork(fleet: artery.fleet.Fleet): artery.durable.WorkDesk needs { artery.client.Calls } {
+    fn ask(question: artery.durable.WorkQuestion) -> artery.durable.WorkAnswer fails { artery.Failure } {
+        // A report says which version of the run it goes on from, so a second one is known. A
+        // question for the next run is not repeated: the first may have been handed out.
+        let twice = !(question is .Next { .. })
+        fleet.ask_at<artery.durable.WorkQuestion, artery.durable.WorkAnswer>("", "work", question, twice)?
+    }
+}
+
+/// How `work` works.
+pub struct Worker {
+    /// Shown on the runs it holds. Two workers never share one.
+    pub name: str
+    /// The workflows it executes. The central app hands out no other.
+    pub workflows: Vec<str>
+    /// How long a run is held, counted again at each report. It must exceed the longest step,
+    /// and the time to report it.
+    pub lease_ms: i64 = 30_000
+    /// How long to wait when nothing is due.
+    pub poll_ms: u64 = 1_000
+    /// New steps for each report. With more there are fewer calls, and a crash repeats every
+    /// step since the last one.
+    pub step_budget: u64 = 1
+    /// Return once nothing is due, or when the central app does not answer, in place of waiting.
+    pub until_idle: bool = false
+}
+
+/// What a worker did before it returned.
+@derive(Copy, Eq, Show)
+pub struct Worked {
+    /// Runs handed to it.
+    pub taken: u64 = 0
+    /// Those executed until they ended or wait for something.
+    pub executed: u64 = 0
+    /// Those left as they were at the last report. They are handed out again.
+    pub failed: u64 = 0
+    /// Times the central app did not answer.
+    pub errors: u64 = 0
+}
+
+const MAX_BACKOFF_MS: u64 = 10_000
+
+/// Execute runs, one after another, until `Stop` is requested. `handle` chooses by
+/// `job.run.workflow` and executes with `execute`:
+///
+/// ```blood
+/// artery.durable.fleet.work(worker, { job => try dispatch(worker, job) })
+///
+/// fn dispatch(worker: Worker, job: Assignment) -> RunResult needs { .. } fails { artery.Failure } {
+///     match job.run.workflow {
+///         "close_month" => artery.durable.fleet.execute<CloseMonth, Report>(worker, job, { mut ctx, input => try close_month(mut ctx, input) })?
+///         _ => fail artery.Failure.Broken
+///     }
+/// }
+/// ```
+///
+/// A central app that does not answer is asked again, after longer waits up to 10 seconds.
+pub fn work(worker: Worker, handle: artery.durable.Assignment -> Result<artery.durable.RunResult, artery.Failure>) -> Worked
+    needs { artery.durable.WorkDesk, artery.durable.sql.Stop, artery.diagnostics.Events, std.sys.Clock } {
+    let done = Worked {}
+    let wait = worker.poll_ms
+    while !artery.durable.sql.Stop.requested() {
+        let asked: Result<artery.durable.WorkAnswer, artery.Failure> = try artery.durable.WorkDesk.ask(.Next { worker: worker.name.clone(), workflows: worker.workflows.clone(), lease_ms: worker.lease_ms })
+        match asked {
+            .Ok(.Work { assignment }) => {
+                wait = worker.poll_ms
+                done.taken += 1
+                if handle(assignment).is_ok() {
+                    done.executed += 1
+                } else {
+                    trouble(worker, "run", assignment.run.id)
+                    done.failed += 1
+                }
+            }
+            .Ok(_) => {
+                wait = worker.poll_ms
+                if worker.until_idle { break }
+                rest(worker.poll_ms)
+            }
+            .Err(_) => {
+                trouble(worker, "next", "")
+                done.errors += 1
+                if worker.until_idle { break }
+                rest(wait)
+                wait = std.num.min<u64>(wait * 2 + 1, MAX_BACKOFF_MS)
+            }
+        }
+    }
+    done
+}
+
+/// Wait, and look every so often whether to stop.
+fn rest(ms: u64) needs { artery.durable.sql.Stop, std.sys.Clock } {
+    let left = ms
+    while left > 0 && !artery.durable.sql.Stop.requested() {
+        let part = std.num.min<u64>(left, 200)
+        std.sys.Clock.sleep(std.time.millis(part.to_i64()))
+        left -= part
+    }
+}
+
+fn trouble(worker: Worker, operation: str, subject: str) needs { artery.diagnostics.Events } {
+    artery.diagnostics.emit("durable", "worker_error", .None) { =>
+        [artery.diagnostics.text("worker", worker.name), artery.diagnostics.text("operation", operation), artery.diagnostics.text("subject", subject)]
+    }
+}
+
+/// Execute a run until it ends, waits or the worker stops, telling the central app after each
+/// `step_budget` steps. A step whose report never arrives happens again somewhere else: give
+/// `ctx.step_key()` to what it calls.
+///
+/// A report that is not answered is sent again until the run is nobody's any more.
+pub fn execute<In: std.Json, Out: std.Json>(
+    worker: Worker,
+    job: artery.durable.Assignment,
+    body: (mut artery.durable.WorkflowCtx, In) -> Result<Out, artery.durable.WorkflowError>,
+) -> artery.durable.RunResult
+    needs { artery.durable.WorkDesk, artery.durable.sql.Stop, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    let given = job.clone()
+    let budget = std.num.max<u64>(worker.step_budget, 1)
+    let at = std.sys.Clock.now()
+    loop {
+        if artery.durable.sql.Stop.requested() {
+            let back: Option<artery.durable.WorkAnswer> = try artery.durable.WorkDesk.ask(.GiveBack { run_id: given.run.id.clone(), worker: given.worker.clone(), fence: given.fence })
+            // It then comes back when its lease ends.
+            if back.is_none() { trouble(worker, "release", given.run.id) }
+            return artery.durable.RunResult.from_run(given.run)
+        }
+        // The clocks of two machines differ: only the time that passed is this one's.
+        let now = given.now_ms + passed_ms(at)
+        let turn = artery.durable.run_turn_with<In, Out>(given.run, given.signals, now, .Some(budget), body)
+        let progress = artery.durable.Progress.of(given, turn, artery.durable.sql.Stop.requested())
+        match report(worker, given, progress, at)? {
+            .Work { assignment } => {
+                given = assignment.clone()
+                at = std.sys.Clock.now()
+            }
+            .Over { run } => return run.clone()
+            _ => fail artery.Failure.Broken
+        }
+    }
+}
+
+fn passed_ms(since: u64) -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > since { ((now - since) / 1_000_000).to_i64() } else { 0 }
+}
+
+fn report(worker: Worker, given: artery.durable.Assignment, progress: artery.durable.Progress, since: u64) -> artery.durable.WorkAnswer
+    needs { artery.durable.WorkDesk, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+    let wait: u64 = 100
+    loop {
+        let told: Result<artery.durable.WorkAnswer, artery.Failure> = try artery.durable.WorkDesk.ask(.Report { progress: progress.clone() })
+        match told {
+            .Ok(answered) => return answered.clone()
+            .Err(failure) => {
+                // The step happened, so it is worth asking for as long as the run is held.
+                let again = failure is .Unavailable { .. } && passed_ms(since) + wait.to_i64() < given.lease_ms
+                if !again { fail failure.clone() }
+                trouble(worker, "report", given.run.id)
+                std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+                wait = std.num.min<u64>(wait * 2, 5_000)
+            }
+        }
+    }
+}

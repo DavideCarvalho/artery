@@ -1,0 +1,106 @@
+namespace artery.media.fleet
+
+fn token(c: str) -> str { std.text.repeat(c, 40) }
+
+fn central() -> artery.fleet.Fleet {
+    artery.fleet.Fleet.new("media", artery.fleet.Config {
+        apps: artery.apps.parse_callers("billing=${token("b")},shop=${token("s")},Big.App=${token("g")}", [])
+        read_token: token("r"), act_token: token("a")
+        peers: artery.apps.parse_peers("crm|CRM|https://crm.example.com|${token("c")}")
+    })
+}
+
+layer Index: artery.media.MediaIndex {
+    fn page(app: str, _wanted: artery.media.FilesWanted) -> artery.media.FilesPage fails { artery.media.RecordError } {
+        artery.media.FilesPage { files: [], next: "of:$app", count: 0, bytes: 0 }
+    }
+}
+
+fn settings() -> artery.media.MediaSettings {
+    artery.media.MediaSettings { collections: [artery.media.MediaCollection { name: "papers" }] }
+}
+
+fn asks(token: str, question: artery.media.Question) -> artery.http.HttpResponse needs { artery.media.Media, artery.media.MediaIndex } fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.post("/_media/v1/ask")?.with_header("authorization", "Bearer $token").with_raw_body(std.json.encode(question))
+    let .Some(response) = answer(central(), request) else { return artery.http.HttpResponse.new().status(404) }
+    response
+}
+
+fn sends(token: str, query: str, text: str) -> artery.http.HttpResponse needs { artery.media.Media, artery.media.MediaIndex } fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.post("/_media/v1/files?$query")?.with_header("authorization", "Bearer $token").with_header("content-type", "text/plain").with_body_bytes(std.bytes.of_str(text))
+    let .Some(response) = answer(central(), request) else { return artery.http.HttpResponse.new().status(404) }
+    response
+}
+
+fn gets(token: str, id: str) -> artery.http.HttpResponse needs { artery.media.Media, artery.media.MediaIndex } fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.get("/_media/v1/files?id=$id")?.with_header("authorization", "Bearer $token")
+    let .Some(response) = answer(central(), request) else { return artery.http.HttpResponse.new().status(404) }
+    response
+}
+
+test "an app keeps, reads and deletes its own files, and no token reaches further" {
+    provide { artery.diagnostics.Events.Silent, artery.media.MemoryFiles, artery.media.MemoryRecords, Index } {
+        provide { artery.media.MediaLive(settings()) } {
+            let place = "owner_type=users&owner_id=7&collection=papers&name=a%2F..%2Fb.txt"
+            let kept = sends(token("b"), place, "hello")?
+            assert kept.get_status() == 200
+            let read: Option<artery.media.Stored> = try std.json.decode<artery.media.Stored>(kept.body_text())
+            let .Some(file) = read else { assert false; return }
+            assert file.owner_type == "users" && file.owner_id == 7 && file.name == "b.txt" && file.size == 5
+            assert gets(token("b"), file.id)?.body_bytes() == std.bytes.of_str("hello")
+            for other in ["s"] { assert gets(token(other), file.id)?.get_status() == 404 }
+            for dashboard in ["r", "a"] {
+                assert gets(token(dashboard), file.id)?.get_status() == 403
+                assert sends(token(dashboard), place, "x")?.get_status() == 403
+            }
+            for nobody in ["x", "c"] {
+                assert gets(token(nobody), file.id)?.get_status() == 401
+                assert sends(token(nobody), place, "x")?.get_status() == 401
+                assert asks(token(nobody), .Find { id: file.id.clone() })?.get_status() == 401
+            }
+            // The dashboard of another app sees what is this app's own, which this file is not.
+            assert asks(token("a"), .Find { id: file.id.clone() })?.body_text() == "{\"File\":{\"found\":null}}"
+            assert asks(token("a"), .Delete { id: file.id.clone() })?.body_text() == "{\"Deleted\":{\"count\":0}}"
+            assert asks(token("r"), .Delete { id: file.id.clone() })?.get_status() == 403
+            assert asks(token("a"), .DeleteOwner { owner_type: "users", owner_id: 7 })?.get_status() == 403
+            assert asks(token("s"), .Delete { id: file.id.clone() })?.body_text() == "{\"Deleted\":{\"count\":0}}"
+            assert asks(token("b"), .Files { wanted: artery.media.FilesWanted {} })?.body_text().contains("of:billing")
+            assert asks(token("r"), .Files { wanted: artery.media.FilesWanted {} })?.body_text().contains("\"of:\"")
+            for bad in ["owner_type=shop.users&owner_id=7&collection=papers", "owner_type=users&owner_id=-1&collection=papers", "owner_type=users&collection=papers"] {
+                assert sends(token("b"), bad, "x")?.get_status() == 422
+            }
+            assert asks(token("b"), .Delete { id: file.id.clone() })?.body_text() == "{\"Deleted\":{\"count\":1}}"
+            assert gets(token("b"), file.id)?.get_status() == 404
+        }
+    }
+}
+
+test "an app whose name cannot be an owner type is told, and keeps nothing" {
+    assert problems(central()).len() == 1
+    provide { artery.diagnostics.Events.Silent, artery.media.MemoryFiles, artery.media.MemoryRecords, Index } {
+        provide { artery.media.MediaLive(settings()) } {
+            assert sends(token("g"), "owner_type=users&owner_id=7&collection=papers&name=a", "x")?.get_status() != 200
+        }
+    }
+}
+
+test "a controller's calls go to the central app, and its refusals come back" {
+    provide { artery.client.Calls.Fake } {
+        let fleet = artery.fleet.Fleet.new("media", artery.fleet.Config { central: "https://central.example.com", token: token("t") })
+        let file = artery.http.Upload { field: "f", name: "é b&c.txt", claimed_type: "text/plain", data: std.bytes.of_str("hi") }
+        provide { CentralMedia(fleet) } {
+            artery.client.fake_status("media-central", "POST", "/_media/v1/files", 422, "{\"message\":\"the file is empty\"}")
+            let refused: Result<artery.media.Stored, artery.Failure> = try artery.media.Media.attach("users", 1, "papers", file)
+            assert refused is .Err(.Unprocessable { message }) && message == "the file is empty"
+            let sent = artery.client.Faked.sent()
+            assert sent.len() == 1 && sent[0].body == "hi"
+            assert sent[0].path == "/_media/v1/files?owner_type=users&owner_id=1&collection=papers&name=%C3%A9%20b%26c.txt"
+            // Nothing answers this one: the file may have been kept, so it is not sent again.
+            artery.client.fake_down("media-central", "POST", "/_media/v1/ask")
+            let gone: Result<bool, artery.Failure> = try artery.media.Media.delete("x")
+            assert gone is .Err(.Unavailable { .. })
+            let swept: Result<artery.media.Swept, artery.Failure> = try artery.media.Media.sweep(artery.media.Sweep {})
+            assert swept is .Err(.Conflict { .. })
+        }
+    }
+}
