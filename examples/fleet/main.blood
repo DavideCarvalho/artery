@@ -1,5 +1,5 @@
-/// One program in the three modes: an app on its own, an app that keeps the runs and files of
-/// others, and an app without a database. See README.md.
+/// One program in the three modes: an app on its own, an app that keeps the runs, files and
+/// keys of others, and an app without a database. See README.md.
 namespace artery.examples.fleet
 
 struct Settings {
@@ -10,6 +10,8 @@ struct Settings {
 	worker: str
 	durable: artery.fleet.Fleet
 	media: artery.fleet.Fleet
+	crypto: artery.fleet.Fleet
+	master_key: str
 }
 
 fn settings() -> Settings needs { std.sys.Env } {
@@ -21,11 +23,13 @@ fn settings() -> Settings needs { std.sys.Env } {
 		worker: std.sys.Env.var("WORKER") ?? "worker-1"
 		durable: artery.durable.fleet.from_env()
 		media: artery.media.fleet.from_env()
+		crypto: artery.crypto.fleet.from_env()
+		master_key: std.sys.Env.var("CRYPTO_MASTER_KEY") ?? ""
 	}
 }
 
-/// A central app keeps both: then there is no database here.
-fn Settings.elsewhere(s: Settings) -> bool { s.durable.has_central() && s.media.has_central() }
+/// A central app keeps all of it: then there is no database here, and no master key.
+fn Settings.elsewhere(s: Settings) -> bool { s.durable.has_central() && s.media.has_central() && s.crypto.has_central() }
 
 /// `fleet` serves; `fleet work` executes runs.
 pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
@@ -33,12 +37,23 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
 		let config = settings()
 		let problems = config.durable.problems()
 		for problem in artery.media.fleet.problems(config.media) { problems.push(problem.clone()) }
+		for problem in config.crypto.problems() { problems.push(problem.clone()) }
 		for problem in problems { std.sys.Stdio.eprintln(problem) }
 		if !problems.is_empty() { return 1 }
 		let apis = artery.client.Apis.new(called(config))
 		defer apis.release()
 		if !config.elsewhere() {
 			provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { migrate()? }
+			let master: Option<artery.crypto.sql.MasterKey> = try artery.crypto.sql.MasterKey.parse(config.master_key)
+			let .Some(key) = move master else {
+				std.sys.Stdio.eprintln("CRYPTO_MASTER_KEY is at least 32 bytes")
+				return 1
+			}
+			let right: Option<()> = provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { try artery.crypto.sql.SqlStore.new(move key).check() }
+			if right.is_none() {
+				std.sys.Stdio.eprintln("CRYPTO_MASTER_KEY is not the one of this database")
+				return 1
+			}
 		}
 		if std.sys.Env.arg(0) == .Some("work") { execute_runs(config, apis)? } else { serve(config, apis) }
 		0
@@ -48,12 +63,14 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
 fn called(config: Settings) -> Vec<artery.client.Settings> {
 	let all = config.durable.apis()
 	for api in config.media.apis() { all.push(api.clone()) }
+	for api in config.crypto.apis() { all.push(api.clone()) }
 	all
 }
 
 fn migrate() needs { sql.Db } fails { sql.Error } {
 	let all = artery.durable.sql.migrations(1, .Sqlite)
 	for one in artery.media.sql.migrations(3, .Sqlite) { all.push(one.clone()) }
+	for one in artery.crypto.sql.migrations(3 + artery.media.sql.MIGRATION_COUNT, .Sqlite) { all.push(one.clone()) }
 	let _ = sql.migrate(all)?
 }
 
@@ -75,8 +92,8 @@ fn work(seat: artery.server.Seat, app: artery.app.AppState, config: Settings, ap
 		provide { artery.app.App.Over(app) } {
 			provide { artery.client.Calls.Live(apis.share()) } {
 				if config.elsewhere() {
-					provide { artery.durable.fleet.CentralRuns(config.durable.clone()), artery.media.fleet.CentralMedia(config.media.clone()), artery.media.fleet.CentralIndex(config.media.clone()) } {
-						provide { MonthsController } {
+					provide { artery.durable.fleet.CentralRuns(config.durable.clone()), artery.media.fleet.CentralMedia(config.media.clone()), artery.media.fleet.CentralIndex(config.media.clone()), artery.crypto.fleet.CentralCrypto(config.crypto.clone()), artery.crypto.fleet.CentralKeys(config.crypto.clone()) } {
+						provide { MonthsController, NotesController } {
 							provide { Asking(config) } { seat.attend() }
 						}
 					}
@@ -100,61 +117,73 @@ fn collections() -> artery.media.MediaSettings {
 
 fn with_database(seat: artery.server.Seat, config: Settings)
 	needs { artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+	let master: Option<artery.crypto.sql.MasterKey> = try artery.crypto.sql.MasterKey.parse(config.master_key)
+	let .Some(key) = move master else { fail sql.Error.Constraint }
+	let keys = artery.crypto.sql.SqlStore.new(move key)
 	provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } {
-		provide { artery.media.folder.FolderDisk(folder(config)), artery.media.sql.SqlRecords, artery.media.sql.SqlIndex, artery.durable.sql.SqlRuns(artery.durable.sql.SqlStore.new()) } {
+		provide { artery.media.folder.FolderDisk(folder(config)), artery.media.sql.SqlRecords, artery.media.sql.SqlIndex, artery.durable.sql.SqlRuns(artery.durable.sql.SqlStore.new()), artery.crypto.sql.SqlCrypto(keys), artery.crypto.sql.SqlKeys(keys) } {
 			provide { artery.media.MediaLive(collections()) } {
-				provide { MonthsController } {
-					provide { Keeping(config) } { seat.attend() }
+				provide { MonthsController, NotesController } {
+					provide { Keeping(config, keys) } { seat.attend() }
 				}
 			}
 		}
 	}
 }
 
-/// The app that has a database. It answers the apps whose runs and files it keeps, and the
+/// The app that has a database. It answers the apps whose runs, files and keys it keeps, and the
 /// dashboards that may look into it.
-layer Keeping(config: Settings): artery.server.Site
-	needs { sql.Db, Months, artery.media.Media, artery.media.MediaIndex, artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Fs, std.sys.Clock } {
+layer Keeping(config: Settings, keys: artery.crypto.sql.SqlStore): artery.server.Site
+	needs { sql.Db, Months, Notes, artery.media.Media, artery.media.MediaIndex, artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Fs, std.sys.Clock, std.sys.Random } {
 	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
 		let store = artery.durable.sql.SqlStore.new()
 		let asked = artery.durable.fleet.answer(config.durable, request, { app, question => try store.answer_for(app, question) }, { app, question => try store.work_for(app, question) })
 		if asked is .Some(response) { return response }
 		if artery.media.fleet.answer(config.media, request) is .Some(response) { return response }
+		if artery.crypto.fleet.answer(config.crypto, request, { app, question => try keys.answer_for(app, question) }) is .Some(response) { return response }
 		if artery.media.folder.answer(folder(config), request) is .Some(file) { return file }
-		pages(config, request, { app, question => try store.answer_for(app, question) })
+		pages(config, request, { app, question => try store.answer_for(app, question) }, { app, question => try keys.answer_for(app, question) })
 	}
 }
 
 /// The app that has none.
 layer Asking(config: Settings): artery.server.Site
-	needs { Months, artery.durable.Runs, artery.media.Media, artery.media.MediaIndex, artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Clock } {
+	needs { Months, Notes, artery.durable.Runs, artery.crypto.Keys, artery.media.Media, artery.media.MediaIndex, artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Clock } {
 	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
-		pages(config, request, { _, question => try artery.durable.Runs.ask(question) })
+		pages(config, request, { _, question => try artery.durable.Runs.ask(question) }, { _, question => try artery.crypto.Keys.ask(question) })
 	}
 }
 
 /// The dashboards, then the app's own routes.
-fn pages(config: Settings, request: artery.http.HttpRequest, runs: (str, artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure>) -> artery.http.HttpResponse
-	needs { Months, artery.media.Media, artery.media.MediaIndex, artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Clock } {
+fn pages(
+	config: Settings
+	request: artery.http.HttpRequest
+	runs: (str, artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure>
+	keys: (str, artery.crypto.Question) -> Result<artery.crypto.Answer, artery.Failure>
+) -> artery.http.HttpResponse
+	needs { Months, Notes, artery.media.Media, artery.media.MediaIndex, artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Clock } {
 	let dashboard = artery.telescope.ui.Config {
 		access: .Local
 		pages: [
 			artery.telescope.ui.Page { path: artery.durable.ui.PATH, label: "Durable" }
 			artery.telescope.ui.Page { path: artery.media.ui.PATH, label: "Media" }
+			artery.telescope.ui.Page { path: artery.crypto.ui.PATH, label: "Crypto" }
 		]
 	}
 	let durable = artery.durable.ui.answer(request, dashboard, config.durable.others(), { app, question => try artery.durable.fleet.board(config.durable, app, question, runs) })
 	if durable is .Some(page) { return page }
 	let media = artery.media.ui.answer(request, dashboard, config.media.others(), { app, question => try artery.media.fleet.board(config.media, app, question) })
 	if media is .Some(page) { return page }
+	let crypto = artery.crypto.ui.answer(request, dashboard, config.crypto.others(), { app, question => try artery.crypto.fleet.board(config.crypto, app, question, keys) })
+	if crypto is .Some(page) { return page }
 	let context = artery.server.context_of(request, std.sys.Clock.now())
 	artery.telescope.ui.watch(request, context.trace_id, dashboard) { =>
-		routes().dispatch_with(request) { ctx => Months.handle(ctx) ?? artery.not_found() }.into_response()
+		routes().dispatch_with(request) { ctx => Months.handle(ctx) ?? Notes.handle(ctx) ?? artery.not_found() }.into_response()
 	}
 }
 
 fn routes() -> artery.http.RouteTable {
-	let made: Option<artery.http.RouteTable> = try artery.table([Months.endpoints()])
+	let made: Option<artery.http.RouteTable> = try artery.table([Months.endpoints(), Notes.endpoints()])
 	assert made.is_some()
 	made ?? artery.http.RouteTable.new()
 }
