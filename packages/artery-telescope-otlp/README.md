@@ -158,7 +158,7 @@ A job starts a trace of its own: the queue does not carry the one that pushed it
 ## Never in the way
 
 Requests only put what they saw in a queue; one thread sends it. At most `max_queue` spans and
-as many logs wait, and the oldest go first. A call is retried on 429, 502, 503, 504 and when
+as many logs wait, and what comes then is dropped. A call is retried on 429, 502, 503, 504 and when
 the collector cannot be reached, after `Retry-After` or twice the wait before; any other status
 drops the batch. A batch is dropped after `give_up_ms`. When the program stops, a call under
 way may take `timeout_ms` (5 s) more and the rest `flush_ms` (3 s); what is left is counted
