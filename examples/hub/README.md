@@ -20,9 +20,10 @@ Open <http://localhost:3333/telescope/config?app=billing>, add the key `mail.fro
 curl localhost:3334
 ```
 
+Now the flags, at <http://localhost:3333/telescope/flags?app=billing>: ask, make the flag `new_checkout`,
+turn it on, and ask again.
+
 ```sh
-curl 'localhost:3334/checkout?user=7'
-curl -X POST 'localhost:3333/turn?app=billing&flag=new_checkout&on=true' -d ''
 curl 'localhost:3334/checkout?user=7'
 ```
 
@@ -38,5 +39,4 @@ curl localhost:3334/ask-shop                                                    
 Each second answer has the new value, and the app was not started again. Stop the first program: the
 app goes on. Keep `CONFIG_KEY`: without it the secrets do not open.
 
-The page opens for this machine alone. `/turn` and `/seal` have no password: they are for
-trying it.
+The pages open for this machine alone. `/seal` has no password: it is for trying it.

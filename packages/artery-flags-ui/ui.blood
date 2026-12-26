@@ -1,0 +1,385 @@
+/// The feature flags of an app, on a page at `/telescope/flags`. See README.md.
+namespace artery.flags.ui
+
+/// Where the page is.
+pub const PATH: str = "/telescope/flags"
+
+/// Who a change is recorded as made by: the dashboard does not say who it let in.
+const BY: str = "dashboard"
+/// The largest body of a `POST`, in bytes.
+const MAX_BODY: u64 = 262_144
+/// How deep a body may nest: a parser that recurses must not be led on.
+const MAX_DEPTH: u64 = 64
+const MAX_KEY: u64 = 191
+const MAX_USER: u64 = 1_024
+const MAX_ATTRIBUTES: u64 = 64
+const MAX_ATTRIBUTE_NAME: u64 = 200
+
+/// The page and its API, for a request under `/telescope/flags`; `None` for any other. It
+/// answers only the callers the dashboard lets in, so ask it before
+/// `artery.telescope.ui.watch`.
+///
+/// `ask` answers a question about the flags of an app, `""` being this one:
+/// `{ app, question => try store.answer_for(app, question, now_ms) }`. `apps` are the other apps
+/// it takes, and an app that is not one of them never reaches it.
+pub fn answer(
+    request: artery.http.HttpRequest,
+    dashboard: artery.telescope.ui.Config,
+    apps: Vec<artery.apps.Shown>,
+    ask: (str, artery.flags.Question) -> Result<artery.flags.Answer, artery.Failure>,
+) -> Option<artery.http.HttpResponse> {
+    let path = request.pathname()
+    if path != PATH && !path.starts_with("/telescope/flags/") { return .None }
+    if artery.telescope.ui.turned_away(request, dashboard) is .Some(refused) { return .Some(refused.clone()) }
+    .Some(routed(request, dashboard, apps, ask))
+}
+
+fn routed(
+    request: artery.http.HttpRequest,
+    dashboard: artery.telescope.ui.Config,
+    apps: Vec<artery.apps.Shown>,
+    ask: (str, artery.flags.Question) -> Result<artery.flags.Answer, artery.Failure>,
+) -> artery.http.HttpResponse {
+    let path = request.pathname()
+    let method = request.intended_method.clone()
+    let reading = method == "GET" || method == "HEAD"
+    if path == PATH || path == "/telescope/flags/" {
+        if !reading { return only("GET, HEAD") }
+        return page(dashboard)
+    }
+    let query = request.qs()
+    let .Some(app) = param(query, "app", 64) else { return refuse(404, "no such app") }
+    // What may be done there: everything here, and in another app only what `acts` says.
+    let known = app.is_empty()
+    let acts = app.is_empty()
+    for one in apps {
+        if !app.is_empty() && one.key == app {
+            known = true
+            acts = one.acts
+        }
+    }
+    if !known { return refuse(404, "no such app") }
+    let trying = path == "/telescope/flags/api/try"
+    if trying || is_change(path) {
+        if method != "POST" { return only("POST") }
+        if !artery.telescope.ui.sent_by_page(request) { return refuse(403, "only the page itself may send this") }
+        // Trying a flag changes nothing, so an app that can only be looked at takes it.
+        if !trying && !acts { return refuse(403, "that app can only be looked at") }
+        let body = match body_of(request) {
+            .Ok(found) => found.clone()
+            .Err(why) => return refuse(why.status, why.message)
+        }
+        if trying { return tried(app, body, ask) }
+        let question = match change_of(path, body) {
+            .Ok(found) => found
+            .Err(why) => return refuse(why.status, why.message)
+        }
+        return match ask(app, question) {
+            .Ok(.Changed { number }) => json(std.json.encode(VersionOut { version: number }))
+            .Ok(_) => broken()
+            .Err(failure) => failed(failure)
+        }
+    }
+    if !reading { return only("GET, HEAD") }
+    if path == "/telescope/flags/api/apps" { return json(std.json.encode(apps_of(apps))) }
+    if path == "/telescope/flags/api/environments" {
+        return match ask(app, .Environments) {
+            .Ok(.Environments { names }) => json(std.json.encode(EnvironmentsOut { environments: names.clone() }))
+            .Ok(_) => broken()
+            .Err(failure) => failed(failure)
+        }
+    }
+    let flags = path == "/telescope/flags/api/flags"
+    if !flags && path != "/telescope/flags/api/history" { return refuse(404, "not found") }
+    let .Some(named) = param(query, "environment", 64) else { return refuse(400, ENVIRONMENT) }
+    let .Some(environment) = environment_of(named) else { return refuse(400, ENVIRONMENT) }
+    if flags {
+        return match rules_of(app, environment, ask) {
+            .Ok(found) => json(std.json.encode(found))
+            .Err(response) => response
+        }
+    }
+    match ask(app, .History { environment }) {
+        .Ok(.History { versions }) => json(std.json.encode(HistoryOut { versions: versions.clone() }))
+        .Ok(_) => broken()
+        .Err(failure) => failed(failure)
+    }
+}
+
+/// The rules there are now, or the response that says why they cannot be had.
+fn rules_of(
+    app: str,
+    environment: str,
+    ask: (str, artery.flags.Question) -> Result<artery.flags.Answer, artery.Failure>,
+) -> Result<FlagsOut, artery.http.HttpResponse> {
+    match ask(app, .Rules { environment: environment.clone(), have: 0 }) {
+        .Ok(.Rules { number, ruleset }) => .Ok(FlagsOut { version: number, ruleset: ruleset.clone() })
+        // Nothing was ever stored: there is no version to differ from.
+        .Ok(.Same) => .Ok(FlagsOut { version: 0, ruleset: artery.flags.empty_ruleset() })
+        .Ok(_) => .Err(broken())
+        .Err(failure) => .Err(failed(failure))
+    }
+}
+
+/// What a flag answers for somebody, by the rules just read.
+fn tried(
+    app: str,
+    body: str,
+    ask: (str, artery.flags.Question) -> Result<artery.flags.Answer, artery.Failure>,
+) -> artery.http.HttpResponse {
+    let read: Option<Try> = try std.json.decode<Try>(body)
+    let .Some(wanted) = read else { return refuse(400, "the body is not the JSON of a try") }
+    let .Some(environment) = environment_of(wanted.environment) else { return refuse(400, ENVIRONMENT) }
+    let key = wanted.key.clone()
+    if !is_key(key) { return refuse(400, KEY) }
+    if wanted.user.len() > MAX_USER { return refuse(400, "a user id is 1,024 bytes at most") }
+    if wanted.attributes.len() > MAX_ATTRIBUTES { return refuse(400, "64 attributes at most") }
+    let who = artery.flags.EvaluationContext.new()
+    for name in wanted.attributes.keys_view() {
+        if name.is_empty() || name.len() > MAX_ATTRIBUTE_NAME { return refuse(400, "the name of an attribute is 1 to 200 bytes") }
+        who.set(name, wanted.attributes.lookup(name) ?? artery.flags.Value.from_null())
+    }
+    if !wanted.user.is_empty() { who.set_targeting_key(wanted.user) }
+    let found = match rules_of(app, environment, ask) {
+        .Ok(out) => out.ruleset.clone()
+        .Err(response) => return response
+    }
+    // Nobody was served, so nothing is told: the dashboard's own count of decisions stays true.
+    provide { artery.diagnostics.Events.Silent } {
+        json(std.json.encode(artery.flags.evaluate_with(found, key, artery.flags.Value.from_null(), who)))
+    }
+}
+
+fn is_change(path: str) -> bool {
+    path == "/telescope/flags/api/set" || path == "/telescope/flags/api/enable" || path == "/telescope/flags/api/remove"
+        || path == "/telescope/flags/api/rollback"
+}
+
+// ---- what comes from outside ----
+
+const ENVIRONMENT: str = "an environment is up to 64 letters, digits, '.', '_' and '-'"
+const KEY: str = "the name of a flag is one line of 1 to 191 bytes"
+
+/// A parameter given once, `""` when it is not there. `None` for one given twice, as a map,
+/// or longer than `most`.
+fn param(query: artery.http.QueryParams, key: str, most: u64) -> Option<str> {
+    let .Some(value) = query.get(key) else { return .Some("") }
+    match value {
+        .Str(text) => if text.len() > most { .None } else { .Some(text.clone()) }
+        _ => .None
+    }
+}
+
+/// The environment named, or `production`.
+fn environment_of(named: str) -> Option<str> {
+    let environment: str = if named.is_empty() { "production" } else { named.clone() }
+    // An environment is spelled as an app is.
+    if artery.apps.is_key(environment) { .Some(environment) } else { .None }
+}
+
+fn is_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_KEY { return false }
+    for i in 0..key.len() { if key.byte(i) < 32 || key.byte(i) == 127 { return false } }
+    true
+}
+
+/// The body of a change. What it says besides these, such as who made it, is not read.
+@derive(std.Json)
+struct Change {
+    pub environment: str = ""
+    pub key: str = ""
+    pub flag: Option<artery.flags.FlagDefinition> = .None
+    pub enabled: Option<bool> = .None
+    /// The version the person was looking at. Has no default: 0 is the version of nothing.
+    pub seen: Option<u64> = .None
+    pub number: Option<u64> = .None
+}
+
+/// Read apart from `Change`: a definition without `enabled` decodes as one that is on.
+@derive(Copy, std.Json)
+struct Said { pub flag: Option<SaidEnabled> = .None }
+
+@derive(Copy, std.Json)
+struct SaidEnabled { pub enabled: Option<bool> = .None }
+
+@derive(std.Json)
+struct Try {
+    pub environment: str = ""
+    pub key: str = ""
+    pub user: str = ""
+    pub attributes: Map<str, artery.flags.Value> = Map.new()
+}
+
+struct Refusal { status: u16, message: str }
+
+fn bad(message: str) -> Refusal { Refusal { status: 400, message: message.clone() } }
+
+/// The body as text, small and shallow enough to parse.
+fn body_of(request: artery.http.HttpRequest) -> Result<str, Refusal> {
+    let bytes = request.body_bytes()
+    if bytes.len() > MAX_BODY { return .Err(Refusal { status: 413, message: "that is too large: 256 KB at most" }) }
+    let text: Option<str> = try { std.bytes.to_str(bytes[0..bytes.len()])? }
+    let .Some(body) = text else { return .Err(bad("the body is not text")) }
+    if !shallow(body) { return .Err(bad("that nests too deep")) }
+    .Ok(body.clone())
+}
+
+/// The question a change asks. No message says what was sent.
+fn change_of(path: str, body: str) -> Result<artery.flags.Question, Refusal> {
+    let read: Option<Change> = try std.json.decode<Change>(body)
+    let .Some(change) = read else { return .Err(bad("the body is not the JSON of a change")) }
+    let .Some(environment) = environment_of(change.environment) else { return .Err(bad(ENVIRONMENT)) }
+    let .Some(seen) = change.seen else { return .Err(bad("which version did you see?")) }
+    let by: str = BY.clone()
+    if path == "/telescope/flags/api/rollback" {
+        let .Some(number) = change.number else { return .Err(bad("which version?")) }
+        if number == 0 { return .Err(bad("a version is at least 1")) }
+        return .Ok(.Rollback { environment, number, seen, by })
+    }
+    let key = change.key.clone()
+    if !is_key(key) { return .Err(bad(KEY)) }
+    if path == "/telescope/flags/api/remove" { return .Ok(.Remove { environment, key, seen, by }) }
+    if path == "/telescope/flags/api/enable" {
+        let .Some(enabled) = change.enabled else { return .Err(bad("on or off?")) }
+        return .Ok(.Enable { environment, key, enabled, seen, by })
+    }
+    let .Some(flag) = change.flag else { return .Err(bad("the definition of the flag is missing")) }
+    let said: Option<Said> = try std.json.decode<Said>(body)
+    let told = match said {
+        .Some(found) => match found.flag {
+            .Some(inner) => inner.enabled.is_some()
+            .None => false
+        }
+        .None => false
+    }
+    if !told { return .Err(bad("say whether the flag is on")) }
+    if unknown_part(body, flag) is .Some(part) { return .Err(bad("a flag has no part called $part")) }
+    .Ok(.Set { environment, key, flag: flag.clone(), seen, by })
+}
+
+@derive(std.Json)
+struct Whole { pub flag: Option<std.json.Value> = .None }
+
+/// A part of the definition that would be lost, such as `rules.0.conditons`: without the conditions
+/// it was meant to have, a rule is for everyone.
+fn unknown_part(body: str, flag: artery.flags.FlagDefinition) -> Option<str> {
+    let sent: Option<Whole> = try std.json.decode<Whole>(body)
+    let kept: Option<std.json.Value> = try std.json.decode<std.json.Value>(std.json.encode(flag))
+    let (.Some(whole), .Some(after)) = (sent, kept) else { return .Some("that") }
+    let .Some(before) = whole.flag else { return .None }
+    lost(before, after, "")
+}
+
+fn lost(before: std.json.Value, after: std.json.Value, at: str) -> Option<str> {
+    match before {
+        .Object { keys, values } => {
+            let .Object { keys: had, values: found } = after else { return .Some(at.clone()) }
+            for i in 0..keys.len() {
+                let here: str = if at.is_empty() { keys[i].clone() } else { "$at.${keys[i]}" }
+                let there = false
+                for j in 0..had.len() {
+                    if had[j] != keys[i] { continue }
+                    there = true
+                    if lost(values[i], found[j], here) is .Some(part) { return .Some(part.clone()) }
+                }
+                // One that says nothing may be left out.
+                if !there && !says_nothing(values[i]) { return .Some(here) }
+            }
+            .None
+        }
+        .List { items } => {
+            let .List { items: found } = after else { return .Some(at.clone()) }
+            if items.len() != found.len() { return .Some(at.clone()) }
+            for i in 0..items.len() { if lost(items[i], found[i], "$at.$i") is .Some(part) { return .Some(part.clone()) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn says_nothing(value: std.json.Value) -> bool {
+    match value {
+        .Null => true
+        .Str { value: text } => text.is_empty()
+        .List { items } => items.len() == 0
+        .Object { keys, .. } => keys.len() == 0
+        _ => false
+    }
+}
+
+/// Whether nothing nests deeper than `MAX_DEPTH`. Brackets inside a string are not counted.
+fn shallow(text: str) -> bool {
+    let depth: u64 = 0
+    let quoted = false
+    let skipped = false
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if skipped {
+            skipped = false
+        } else if quoted {
+            if c == '\\' { skipped = true }
+            if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+        } else if c == '[' || c == '{' {
+            depth += 1
+            if depth > MAX_DEPTH { return false }
+        } else if c == ']' || c == '}' {
+            if depth > 0 { depth -= 1 }
+        }
+    }
+    true
+}
+
+// ---- answers ----
+
+@derive(std.Json)
+struct AppOut { pub key: str, pub label: str, pub act: bool }
+
+@derive(std.Json)
+struct AppsOut { pub here: str, pub apps: Vec<AppOut> }
+
+@derive(std.Json)
+struct EnvironmentsOut { pub environments: Vec<str> }
+
+@derive(std.Json)
+struct FlagsOut { pub version: u64, pub ruleset: artery.flags.Ruleset }
+
+@derive(std.Json)
+struct HistoryOut { pub versions: Vec<artery.flags.HistoryLine> }
+
+@derive(Copy, std.Json)
+struct VersionOut { pub version: u64 }
+
+fn apps_of(apps: Vec<artery.apps.Shown>) -> AppsOut {
+    let out: Vec<AppOut> = []
+    for one in apps { out.push(AppOut { key: one.key.clone(), label: one.label.clone(), act: one.acts }) }
+    AppsOut { here: "This app", apps: out }
+}
+
+fn json(text: str) -> artery.http.HttpResponse { artery.telescope.ui.answer_json(text) }
+
+fn refuse(status: u16, message: str) -> artery.http.HttpResponse { artery.telescope.ui.answer_problem(status, message) }
+
+fn only(methods: str) -> artery.http.HttpResponse { refuse(405, "send $methods").header("allow", methods) }
+
+fn broken() -> artery.http.HttpResponse { refuse(500, "something went wrong") }
+
+/// The status and the message of a failure. A challenge of `ask` is not passed on: it would
+/// have the browser ask for the dashboard's password again.
+fn failed(failure: artery.Failure) -> artery.http.HttpResponse {
+    match failure {
+        .NotFound { message } => refuse(404, message)
+        .Forbidden { message, .. } => refuse(403, message)
+        .Unauthorized { message, .. } => refuse(401, message)
+        .Conflict { message } => refuse(409, message)
+        .Unprocessable { message } => refuse(422, message)
+        .TooMany { message, retry_after } => later(refuse(429, message), retry_after)
+        .Broken => broken()
+        .Unavailable { message, retry_after } => later(refuse(503, message), retry_after)
+    }
+}
+
+fn later(move response: artery.http.HttpResponse, seconds: u64) -> artery.http.HttpResponse {
+    if seconds == 0 { response } else { response.header("retry-after", "$seconds") }
+}
