@@ -22,12 +22,18 @@ const modules = [
   { id: 'mysql', folder: 'artery-mysql', title: 'MySQL and MariaDB', ns: 'artery.mysql', blurb: 'The driver, with a pool, for the ORM and the modules that keep data.' },
   { id: 'server',    folder: 'artery-server',          title: 'Server',           ns: 'artery.server',          blurb: 'Serve the router over HTTP, until asked to stop.' },
   { id: 'config-sql', folder: 'artery-config-sql',     title: 'Config in the database',    ns: 'artery.config.sql',      blurb: 'Config versions in a database, with secrets encrypted.' },
+  { id: 'config-fleet', folder: 'artery-config-fleet', title: 'Config of several apps', ns: 'artery.config.fleet', blurb: 'Change a value in one app, and the others have it without a deploy.' },
+  { id: 'config-ui', folder: 'artery-config-ui', title: 'Config dashboard', ns: 'artery.config.ui', blurb: 'Every value, who changed it, and the way back, at /telescope/config.' },
+  { id: 'swap', folder: 'artery-swap', title: 'Move to another database', ns: 'artery.swap', blurb: 'Another database or Redis while the app runs, tried before it is used.' },
+  { id: 'follow', folder: 'artery-follow', title: 'Following a central app', ns: 'artery.follow', blurb: 'How an app hears of a change, and catches up when it missed one.' },
   { id: 'durable-sql', folder: 'artery-durable-sql',   title: 'Durable in the database',   ns: 'artery.durable.sql',     blurb: 'Workflows that survive a crash, with API and workers apart.' },
   { id: 'durable-ui', folder: 'artery-durable-ui', title: 'Durable dashboard', ns: 'artery.durable.ui', blurb: 'Runs, their steps and schedules, on a page under Telescope.' },
   { id: 'durable-fleet', folder: 'artery-durable-fleet', title: 'Workflows of several apps', ns: 'artery.durable.fleet', blurb: 'Apps and workers without a database, and one dashboard for all.' },
   { id: 'payments-sql', folder: 'artery-payments-sql', title: 'Payments in the database',  ns: 'artery.payments.sql',    blurb: 'Charges and refunds that a crash neither repeats nor forgets.' },
   { id: 'authz-sql', folder: 'artery-authz-sql',       title: 'Authz in the database', ns: 'artery.authz.sql',       blurb: 'Roles and permissions in a database, checked with one query.' },
   { id: 'flags-sql', folder: 'artery-flags-sql',       title: 'Flags in the database',     ns: 'artery.flags.sql',       blurb: 'Every version of your flags, and who changed what.' },
+  { id: 'flags-fleet', folder: 'artery-flags-fleet', title: 'Flags of several apps', ns: 'artery.flags.fleet', blurb: 'Turn a flag in one app, and it turns in the others.' },
+  { id: 'flags-ui', folder: 'artery-flags-ui', title: 'Flags dashboard', ns: 'artery.flags.ui', blurb: 'Turn flags on and off and try a rule, at /telescope/flags.' },
   // Core
   { id: 'cli',       folder: 'artery-cli',             title: 'Command line',     ns: 'artery.cli',             blurb: 'Starts an app, runs it while you write, and changes its database.' },
   { id: 'testing', folder: 'artery-testing', title: 'Testing', ns: 'artery.testing', blurb: 'Ask a route and check the answer, in one line.' },
@@ -57,6 +63,7 @@ const modules = [
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             ns: 'artery.http',            blurb: 'Controllers, routes, requests and responses, and the server that answers.' },
   { id: 'client', folder: 'artery-client', title: 'HTTP client', ns: 'artery.client', blurb: 'Another service\'s API, declared like a controller.' },
   { id: 'client-sealed', folder: 'artery-client-sealed', title: 'Encrypted calls', ns: 'artery.client.sealed', blurb: 'What your apps say to each other, encrypted and signed.' },
+  { id: 'client-sealed-fleet', folder: 'artery-client-sealed-fleet', title: 'Keys for sealed calls', ns: 'artery.client.sealed.fleet', blurb: 'A central app makes the keys and gives them out.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          ns: 'artery.inertia',         blurb: 'Pages in React, Vue or Svelte, answered by a controller.' },
   { id: 'controller', folder: 'artery', title: 'Controller', ns: 'artery', blurb: 'Routes from a service, with inputs checked and docs written for you.' },
   { id: 'web', folder: 'artery-web', title: 'CORS and CSRF', ns: 'artery.web', blurb: 'Which other sites may read yours, and which may not touch it.' },
@@ -147,7 +154,7 @@ const FRAMEWORK = {
 // The rest are parts of one of those: where it keeps its data, a provider it speaks to, or what it
 // is made of. Each has its page, under the whole.
 const PART_OF = {
-  mysql: 'orm', 'config-sql': 'config', 'durable-sql': 'durable', 'durable-ui': 'durable', 'durable-fleet': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
+  mysql: 'orm', swap: 'orm', 'config-sql': 'config', 'config-fleet': 'config', 'config-ui': 'config', follow: 'config', 'flags-fleet': 'flags', 'flags-ui': 'flags', 'client-sealed-fleet': 'client', 'durable-sql': 'durable', 'durable-ui': 'durable', 'durable-fleet': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
   'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', notify: 'notify-sql',
   controller: 'http', server: 'http', web: 'http', api: 'http',
   'login-passkeys': 'login', 'login-oauth': 'login', teams: 'login', 'teams-sql': 'login', 'login-sql': 'login', authkit: 'login',

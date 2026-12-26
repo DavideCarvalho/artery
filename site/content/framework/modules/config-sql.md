@@ -36,8 +36,8 @@ Provide [`artery.mysql`](../artery-mysql) in place of `sql.sqlite.Open`, and mak
 with `artery.orm.migrate` (`sql.migrate` refuses MySQL). To the `package.blood` of [Server](/docs/modules/server/#install), add:
 
 ```blood
-Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.23.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.23.0", path: "packages/artery-orm" }, caps: [.Clock] }
+Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.24.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.24.0", path: "packages/artery-orm" }, caps: [.Clock] }
 ```
 
 `artery.mysql` needs `tls` with `.Fs` and
@@ -121,4 +121,4 @@ test's own, whose tables it drops.
 
 ## Module layout
 
-Package `artery-config-sql` (implementation in `codec.blood`, `store.blood`; tests in `race_tests.blood`, `store_tests.blood`).
+Package `artery-config-sql` (implementation in `codec.blood`, `shared.blood`, `store.blood`; tests in `race_tests.blood`, `shared_tests.blood`, `store_tests.blood`).

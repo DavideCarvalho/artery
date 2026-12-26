@@ -1,8 +1,10 @@
 # artery.client.sealed.fleet
 
-Makes the keys of [artery.client.sealed](../artery-client-sealed/README.md) in a central app, gives them
-to each app through its [configuration](../artery-config-fleet/README.md), and changes them later. The
-apps are not started again, and no call between them fails on the way.
+Makes the keys for [encrypted calls](../artery-client-sealed/README.md) in a central app, gives them out
+and changes them later. No app is started again.
+
+Each app gets its keys in its [configuration](../artery-config-fleet/README.md), in steps, so that no
+call between two apps fails on the way.
 
 ```blood
 Dep { name: "artery.client.sealed.fleet", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

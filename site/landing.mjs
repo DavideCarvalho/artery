@@ -294,6 +294,18 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
   </div>
 </section>
 
+<section class="docs-shot" id="live" aria-labelledby="live-title">
+  <div class="wrap">
+    <div class="lead-in">
+      <h2 id="live-title">Change it live, <em>without a deploy.</em></h2>
+      <p>Turn a flag on, change a value, a key or the address of another service on a page of one app. The apps that follow it hear at once and use it in the next request. If that app is down, they go on with what they had.</p>
+    </div>
+    <img src="assets/img/flags.webp" alt="The flags dashboard of an app called billing: a list of flags with switches, and one of them open, on for two groups and for 20% of everyone else" width="1440" height="820" loading="lazy">
+    <div class="lead-in"><p>Even the database. The app tries the new one first, and moves to it between two requests. When something is wrong with it, the app stays where it was. The data does not move by itself: you copy it before.</p></div>
+    <a class="more" href="docs/modules/config-fleet/">Config of several apps</a>
+  </div>
+</section>
+
 ${film}
 
 <section class="reader" id="together" aria-labelledby="together-title">

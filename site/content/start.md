@@ -87,7 +87,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.23.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.24.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -121,7 +121,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.23.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.24.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -142,7 +142,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.23.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> **What 0.24.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite, PostgreSQL, MySQL or MariaDB. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
@@ -334,6 +334,15 @@ these for you.
 [Config in the database](/docs/modules/config-sql/) keeps configuration in a database. They are
 separate packages, so that a project without a network or a database does not have to
 allow either. `examples/config-server` in the repository puts both together.
+
+## Change it while it runs
+
+[Config of several apps](/docs/modules/config-fleet/) and [Flags of several apps](/docs/modules/flags-fleet/)
+have one app keep the configuration and the flags of the others. A change on its page, at
+`/telescope/config` or `/telescope/flags`, reaches the apps that follow it at once, and none of them
+is started again. The addresses of the services they call, the keys to
+[encrypt those calls](/docs/modules/client-sealed-fleet/) and [the database](/docs/modules/swap/) can
+change in the same way. `examples/hub` in the repository has all of it.
 
 ## Answer many at once
 

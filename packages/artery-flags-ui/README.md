@@ -1,9 +1,10 @@
 # artery.flags.ui
 
-The feature flags of an app on a page at `/telescope/flags`, and of the other apps it takes,
-turned on and off and changed while they run. It lists the flags, turns one on or off, changes
-who gets what, creates and removes one, tries one for a made-up person, shows the history and
-goes back to an older version. It looks like the Telescope dashboard and lets in the same callers.
+The feature flags of an app on a page at `/telescope/flags`, turned on and off while it runs, and those
+of the other apps it takes.
+
+It changes who gets what, creates and removes a flag, tries one for a made-up person, shows the history
+and goes back to an older version. It looks like the Telescope dashboard and lets in the same callers.
 
 ```blood
 Dep { name: "artery.flags.ui", caps: [.Clock] }
