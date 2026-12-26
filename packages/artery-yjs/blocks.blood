@@ -1,0 +1,200 @@
+namespace artery.yjs
+
+// A document of Yjs is a list of blocks for each client that wrote in it. A block has the clock of
+// its first letter or value and how many it has. What is inside is kept as it came: only its length
+// and where it can be cut have to be known.
+
+@derive(Copy, Eq)
+struct Id { client: u64, clock: u64 }
+
+@derive(Copy, Eq)
+enum Kind { Item, Gone, Gap }
+
+struct Block {
+    clock: u64
+    len: u64
+    kind: Kind
+    /// The kind of content, 1 to 9, for an item.
+    content: u8 = 0
+    left: Option<Id> = .None
+    right: Option<Id> = .None
+    /// Where it belongs, as it is written: only when there is neither left nor right.
+    parent: Vec<u8> = []
+    /// Whether it is the value of a key. The key itself is in `parent`.
+    keyed: bool = false
+    body: Vec<u8> = []
+}
+
+@derive(Copy)
+struct Deleted { clock: u64, len: u64 }
+
+struct Parts { blocks: Map<u64, Vec<Block>>, deleted: Map<u64, Vec<Deleted>> }
+
+fn Reader.id(mut r: Reader) -> Id fails { Malformed } { Id { client: r.number()?, clock: r.number()? } }
+
+fn cut(r: Reader, from: u64) -> Vec<u8> { r.bytes[from..r.at].to_vec() }
+
+/// One update, taken apart.
+fn parts(update: Vec<u8>) -> Parts fails { Malformed } {
+    let r = reader(update)
+    let blocks: Map<u64, Vec<Block>> = Map.new()
+    for _ in 0..r.number()? {
+        let count = r.number()?
+        let client = r.number()?
+        let clock = r.number()?
+        let list = blocks.remove(client) ?? []
+        for _ in 0..count {
+            let one = r.block(client, clock)?
+            clock += one.len
+            if clock > MAX_NUMBER { fail Malformed { at: r.at } }
+            list.push(one)
+        }
+        blocks.insert(client, list)
+    }
+    let deleted: Map<u64, Vec<Deleted>> = Map.new()
+    for _ in 0..r.number()? {
+        let client = r.number()?
+        let list = deleted.remove(client) ?? []
+        for _ in 0..r.number()? {
+            let clock = r.number()?
+            let len = r.number()?
+            if clock + len > MAX_NUMBER { fail Malformed { at: r.at } }
+            if len > 0 { list.push(Deleted { clock, len }) }
+        }
+        if !list.is_empty() { deleted.insert(client, list) }
+    }
+    if !r.ended() { fail Malformed { at: r.at } }
+    Parts { blocks, deleted }
+}
+
+fn Reader.block(mut r: Reader, client: u64, clock: u64) -> Block fails { Malformed } {
+    let at = r.at
+    let info = r.byte()?
+    if info == 10 || info & 31 == 0 {
+        let len = r.number()?
+        if len == 0 { fail Malformed { at } }
+        return Block { clock, len, kind: if info == 10 { .Gap } else { .Gone } }
+    }
+    let out = Block { clock, len: 1, kind: .Item, content: info & 31, keyed: info & 32 != 0 }
+    if info & 128 != 0 { out.left = .Some(r.id()?) }
+    if info & 64 != 0 { out.right = .Some(r.id()?) }
+    if info & 192 == 0 {
+        let from = r.at
+        if r.number()? == 1 { let _ = r.chunk()? } else { let _ = r.id()? }
+        if out.keyed { let _ = r.chunk()? }
+        out.parent = cut(r, from)
+    }
+    let from = r.at
+    let kind = out.content
+    if kind == 1 { out.len = r.number()? }
+    else if kind == 2 || kind == 8 {
+        // Values one after the other. The count is `len`, and is written again with them.
+        out.len = r.number()?
+        from = r.at
+        for _ in 0..out.len { if kind == 2 { let _ = r.chunk()? } else { r.pass_any(0)? } }
+    } else if kind == 3 || kind == 5 { let _ = r.chunk()? }
+    else if kind == 4 {
+        let bytes = r.chunk()?
+        out.len = units(bytes)
+        out.body = bytes
+    } else if kind == 6 {
+        let _ = r.chunk()?
+        let _ = r.chunk()?
+    } else if kind == 7 {
+        let of = r.number()?
+        if of > 6 { fail Malformed { at } }
+        // An element and a hook have a name.
+        if of == 3 || of == 5 { let _ = r.chunk()? }
+    } else if kind == 9 {
+        let _ = r.chunk()?
+        r.pass_any(0)?
+    } else { fail Malformed { at } }
+    if out.len == 0 { fail Malformed { at } }
+    if kind != 1 && kind != 4 { out.body = cut(r, from) }
+    let _ = client
+    out
+}
+
+/// How many UTF-16 units a text in UTF-8 has: what JavaScript, and so Yjs, counts letters by.
+fn units(bytes: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    for one in bytes {
+        // Not the bytes that go on with a letter; and a letter of four bytes is two units.
+        if one & 192 != 128 { n += if one >= 240 { 2 } else { 1 } }
+    }
+    n
+}
+
+/// The mark JavaScript puts for half a letter.
+const HALF: [u8; 3] = [239, 191, 189]
+
+/// The text from its unit `n` on.
+fn text_from(bytes: Vec<u8>, n: u64) -> Vec<u8> {
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() && seen < n {
+        let one: u8 = bytes[at]
+        let size: u64 = if one >= 240 { 4 } else if one >= 224 { 3 } else if one >= 192 { 2 } else { 1 }
+        at += size
+        seen += if size == 4 { 2 } else { 1 }
+    }
+    let out: Vec<u8> = []
+    if seen > n { out.push_bytes(HALF[0..3]) }
+    if at < bytes.len() { out.push_bytes(bytes[at..bytes.len()]) }
+    out
+}
+
+/// The block from its `n`th letter or value on. Those that cannot be cut have one.
+fn Block.from(b: Block, client: u64, n: u64) -> Block fails { Malformed } {
+    if n == 0 { return b.clone() }
+    if n >= b.len { fail Malformed { at: 0 } }
+    let out = b.clone()
+    out.clock += n
+    out.len -= n
+    if b.kind != .Item { return out }
+    // It goes after the letter it was cut from.
+    out.left = .Some(Id { client, clock: b.clock + n - 1 })
+    out.parent = []
+    if b.content == 4 { out.body = text_from(b.body, n) }
+    else if b.content == 2 || b.content == 8 {
+        let r = reader(b.body)
+        for _ in 0..n { if b.content == 2 { let _ = r.chunk()? } else { r.pass_any(0)? } }
+        out.body = r.bytes[r.at..r.bytes.len()].to_vec()
+    }
+    out
+}
+
+/// Join `next` to `b` when it goes on with it, as letters typed one after the other do.
+fn Block.join(mut b: Block, next: Block, client: u64) -> bool {
+    if b.kind != next.kind || b.clock + b.len != next.clock { return false }
+    if b.kind == .Item {
+        if b.content != next.content || (b.content != 1 && b.content != 2 && b.content != 4 && b.content != 8) { return false }
+        if next.left != .Some(Id { client, clock: next.clock - 1 }) || b.right != next.right || b.keyed != next.keyed { return false }
+        b.body.push_bytes(next.body.view_of())
+    }
+    b.len += next.len
+    true
+}
+
+fn put_id(mut out: Vec<u8>, id: Id) {
+    put_number(mut out, id.client)
+    put_number(mut out, id.clock)
+}
+
+fn put_block(mut out: Vec<u8>, b: Block) {
+    if b.kind == .Gap || b.kind == .Gone {
+        out.push(if b.kind == .Gap { 10 } else { 0 })
+        put_number(mut out, b.len)
+        return
+    }
+    let info = b.content
+    if b.left.is_some() { info = info | 128 }
+    if b.right.is_some() { info = info | 64 }
+    if b.keyed { info = info | 32 }
+    out.push(info)
+    if b.left is .Some(id) { put_id(mut out, id) }
+    if b.right is .Some(id) { put_id(mut out, id) }
+    out.push_bytes(b.parent.view_of())
+    if b.content == 1 || b.content == 2 || b.content == 8 { put_number(mut out, b.len) }
+    if b.content == 4 { put_chunk(mut out, b.body) } else { out.push_bytes(b.body.view_of()) }
+}
