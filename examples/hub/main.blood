@@ -1,0 +1,120 @@
+/// A central app that keeps the configuration of others, and an app that follows it while it runs.
+/// See README.md.
+namespace artery.examples.hub
+
+/// `hub` keeps the configuration. `hub app` is one that follows it.
+pub fn main() -> u8 {
+	provide { std.sys.Host, std.tasks.PoolTasks } {
+		let fleet = artery.config.fleet.from_env()
+		for problem in fleet.problems() { std.sys.Stdio.eprintln(problem) }
+		let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3333") ?? 3333).to_u16()
+		let ended: Option<()> = if fleet.has_central() { try follow_hub(fleet, port) } else { try keep(fleet, port) }
+		if ended.is_none() { return 1 }
+		0
+	}
+}
+
+// ---- the central app ----
+
+fn keep(fleet: artery.fleet.Fleet, port: u16) needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.encryption.EncryptionError } {
+	let database = std.sys.Env.var("DATABASE") ?? "hub.db"
+	let store = artery.config.sql.SqlStore.new(artery.encryption.Encryption.aes_256_gcm("config", [std.sys.Env.var("CONFIG_KEY") ?? ""])?)
+	provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { let _ = sql.migrate(artery.config.sql.migrations())? }
+	let live = artery.server.Realtime.new(artery.config.fleet.rules(artery.broadcast.Rules.new()))
+	provide { artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(artery.broadcast.Config { start_id: artery.server.start_id() }), Nothing, artery.server.Sockets.Quiet } {
+		let served: Option<()> = try artery.server.serve_live_many(port, artery.server.Options {}, live, artery.server.Crew { threads: 4 }, { bound => std.sys.Stdio.eprintln("the hub is on $bound") }, { seat => keep_here(seat, fleet, store, database) })
+		if served.is_none() { std.sys.Stdio.eprintln("cannot listen on $port") }
+	}
+}
+
+/// Only sockets are answered outside the threads, and there are none.
+layer Nothing: artery.server.Site {
+	fn answer(_request: artery.http.HttpRequest) -> artery.http.HttpResponse { artery.http.HttpResponse.new().status(404).text("") }
+}
+
+fn keep_here(seat: artery.server.Seat, fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore, database: str)
+	needs { artery.broadcast.Broadcast, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+	let opened: Option<()> = provide { artery.diagnostics.Events.Silent } { try with_database(seat, fleet, store, database) }
+	let _ = opened.is_some()
+}
+
+fn with_database(seat: artery.server.Seat, fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore, database: str)
+	needs { artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+	provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } {
+		// `Publishing` has what is told reach the apps at once.
+		provide { artery.server.Publishing.At(seat) } {
+			provide { Hub(fleet, store) } { seat.attend_live() }
+		}
+	}
+}
+
+layer Hub(fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore): artery.server.Site
+	needs { sql.Db, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } {
+	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		let asked = artery.config.fleet.answer(fleet, request, { app, question => try change(store, app, question) })
+		if asked is .Some(response) { return response }
+		// `curl -X POST localhost:3333/set?app=billing&key=mail.from -d '"ana@example.com"'`: a
+		// dashboard does this. Here it is for this machine alone.
+		if request.pathname() == "/set" && request.method() == "POST" {
+			let query = request.qs()
+			let question: artery.config.Question = .Put { place: artery.config.Place {}, key: query.get_str("key") ?? "", value: request.raw() ?? "", secret: query.get_str("secret") == .Some("true"), by: "console" }
+			let done: Result<artery.config.Answer, artery.Failure> = try change(store, query.get_str("app") ?? "", question)
+			return match done {
+				.Ok(answered) => artery.http.HttpResponse.new().json_raw(std.json.encode(answered))
+				.Err(failure) => artery.fleet.reply(.Err(failure.clone()))
+			}
+		}
+		artery.http.HttpResponse.new().status(404).text("")
+	}
+}
+
+/// Answer, and when that made another version, tell the app.
+fn change(store: artery.config.sql.SqlStore, app: str, question: artery.config.Question) -> artery.config.Answer
+	needs { sql.Db, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } fails { artery.Failure } {
+	let whose: str = if app.is_empty() { "hub" } else { app.clone() }
+	let answered = store.answer_for(whose, question, "${std.sys.Clock.wall().ns / 1_000_000}")?
+	if answered is .Changed { version } { artery.config.fleet.tell(whose, version) }
+	answered
+}
+
+// ---- an app that follows it ----
+
+fn follow_hub(fleet: artery.fleet.Fleet, port: u16) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Failure } {
+	let apis = artery.client.Apis.new(fleet.apis())
+	defer apis.release()
+	let live = artery.config.fleet.Live.new()
+	defer live.release()
+	let place = artery.config.fleet.place_from_env()
+	let options = artery.config.fleet.Options { every_ms: std.num.parse_u64(std.sys.Env.var("EVERY_MS") ?? "15000") ?? 15_000, listen: std.sys.Env.var("LISTEN") != .Some("false") }
+	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.ClientFetch(apis.transport()) } {
+		provide { artery.client.Calls.Live(apis.share()) } {
+			let had: Option<bool> = try artery.config.fleet.pull(fleet, live, place)
+			if had.is_none() { std.sys.Stdio.eprintln("the hub is not answering yet: starting with what is written in the code") }
+		}
+	}
+	let served: Option<()> = try artery.server.serve_many(port, artery.server.Options {}, artery.server.Crew { threads: 3 }, { bound => std.sys.Stdio.eprintln("the app is on $bound") }, { seat => work(seat, fleet, live, apis, place, options) })
+	if served.is_none() { std.sys.Stdio.eprintln("cannot listen on $port") }
+}
+
+fn work(seat: artery.server.Seat, fleet: artery.fleet.Fleet, live: artery.config.fleet.Live, apis: artery.client.Apis, place: artery.config.Place, options: artery.config.fleet.Options)
+	needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+	if seat.number() != 0 {
+		provide { artery.config.fleet.Following(live.share()) } { provide { App } { seat.attend() } }
+		return
+	}
+	// One thread keeps up with the hub, for all of them.
+	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.Client.Reactor(artery.config.fleet.transport(fleet)) } {
+		provide { artery.client.Calls.Live(apis.share()) } {
+			artery.config.fleet.follow(fleet, live, place, options, { => seat.closing() }, { version => std.sys.Stdio.eprintln("the configuration is version $version") })
+		}
+	}
+}
+
+layer App: artery.server.Site needs { artery.config.Values } {
+	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		if request.pathname() != "/" { return artery.http.HttpResponse.new().status(404).text("") }
+		// Read where it is used: the next request may see another.
+		let from = artery.config.text("mail.from", "nobody@example.com")
+		artery.http.HttpResponse.new().text("version ${artery.config.Values.version()}, mail from $from, ${artery.config.count("mail.tries", 3)} tries")
+	}
+}
