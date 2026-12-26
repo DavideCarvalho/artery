@@ -4,7 +4,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.24.0     # that release
+sh tools/install.sh 0.25.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.
@@ -96,7 +96,7 @@ in Vue and Svelte a field cannot be named like something the form has (`data`, `
 ### An app made before 0.14
 
 While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that
-list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.24.0` and run
+list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.25.0` and run
 `blood pkg lock` first to get paging and search.
 
 The pages also need the words and the look of a new app. Make one beside yours (`artery new
@@ -189,7 +189,8 @@ in a systemd unit, `--env` or `env_file` for a container.
 `vite.config`, a `controllers/pages.blood` (home, sign in, sign up), the notes as pages, and
 `front.blood`, which connects them. It takes the place of `public/index.html` and
 `public/login/`; the pages that links in e-mails open stay in `public/`. Run `npm install`
-once (Node 22.12 or later). See [artery.inertia](../artery-inertia/README.md).
+once (Node 22.12 or later). See [artery.inertia](../artery-inertia/README.md), and
+[artery.inertia.ssr](../artery-inertia-ssr/README.md) for the first visit drawn on the server.
 
 `artery dev` runs Vite beside the app when there is a `vite.config.*`, on `127.0.0.1`, the first
 free port from 5173 (`VITE_PORT` to choose). Editing under `pages/` is Vite's hot reload: no

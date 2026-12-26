@@ -11,7 +11,8 @@ export async function providers(): Promise<Provider[]> {
 
 const known = ['cancelled', 'expired', 'link_first', 'unverified', 'refused', 'wait', 'failed']
 
-// The message key of why signing in with a provider did not work, or ''.
+// The message key of why signing in with a provider did not work, or ''. It is after the `#`,
+// which the server never sees: ask once the page is in the browser.
 export function problem(): string {
   const why = new URLSearchParams(location.hash.slice(1)).get('error') ?? ''
   return known.includes(why) ? `pages.problem.${why}` : ''

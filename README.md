@@ -53,7 +53,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.24.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.25.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -109,6 +109,7 @@ packages/
   artery-http/               artery.http                router, request/response, middleware
   artery-i18n/               artery.i18n                translations, plurals, numbers, dates and money, e-mails
   artery-inertia/            artery.inertia             Inertia.js pages from controllers, Vite, partial reloads
+  artery-inertia-ssr/        artery.inertia.ssr         the first visit of a page, drawn on the server
   artery-hash/               artery.hash                argon2id, scrypt, PHC, fake
   artery-encryption/         artery.encryption          AES-256-GCM / ChaCha20-Poly1305
   artery-context/            artery.context             request context, baggage, traceparent
@@ -219,7 +220,8 @@ which includes every test that records events.
 | Session | `artery.session` | 52 | 48, 4 refused | 0 | HTTP middleware, signed/encrypted cookies, SQL/Redis stores |
 | HTTP | `artery.http` | 60 | 50, 10 refused | 0 | kernel/server runtime, signed cookies, Lucid, IoC |
 | Translations | `artery.i18n` | 26 | 2, 24 refused | 0 | artery's own words beyond English and Portuguese |
-| Inertia | `artery.inertia` | 37 | 36, 1 refused | 0 | SSR runtime |
+| Inertia | `artery.inertia` | 37 | 36, 1 refused | 0 | Edge tags |
+| Pages drawn on the server | `artery.inertia.ssr` | 2 | 0, 2 refused | 0 | streaming, keeping what was drawn |
 | Hash | `artery.hash` | 32 | 17, 15 refused | 0 | bcrypt driver, argon2 v16 generation, IoC |
 | Encryption | `artery.encryption` | 20 | 14, 6 refused | 0 | CBC/AES-SIV, message builder expiry, IoC |
 | Context | `artery.context` | 44 | 33, 11 refused | 0 | IoC provider, config singleton, HTTP middleware |
@@ -295,7 +297,7 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 5, 22 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 4 | 0, 4 refused | 0 | pruning |
-| Command line | `artery.cli` | 60 | 20, 40 refused | 0 | other databases, removing what it wrote |
+| Command line | `artery.cli` | 61 | 20, 41 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
 | Mail | `artery.mail` | 11 | 9, 2 refused | 0 | — |
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
@@ -306,7 +308,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **99 packages** | **2,736** | **1,689, 1,047 refused** | **0** | |
+| **Total** | **100 packages** | **2,739** | **1,689, 1,050 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

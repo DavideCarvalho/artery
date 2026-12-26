@@ -31,6 +31,7 @@ systemd or Docker, as below.
 | `DATABASE_URL` | For an app made with `--postgres` |
 | `REDIS_URL`, `REDIS_PREFIX` | For an app made with `--redis`: see below |
 | `TELESCOPE_PASSWORD` | 12 bytes or more, to reach `/telescope`. Without it the dashboard is closed |
+| `SSR_URL` | For an app made with `--inertia`: the process that draws the first visit of a page, such as `http://127.0.0.1:13714`. Without it the browser draws. See [artery.inertia.ssr](../artery-inertia-ssr/README.md) |
 
 Set `PROXIES` to the number of proxies that are really there. Too many, and a visitor can write
 the address the app believes.

@@ -20,6 +20,8 @@ layer NotesController: Notes needs { sql.Db, std.sys.Clock, artery.diagnostics.E
 `artery new shop --inertia react` (or `vue`, `svelte`; with or without `--postgres`) writes an
 app set up this way, with its pages, Vite and a lock file.
 
+[artery.inertia.ssr](../artery-inertia-ssr/README.md) draws the first visit of a page on the server (SSR). A new app has it wired.
+
 ## In an app
 
 A `Front` turns what controllers answer into what the browser asked for. The `Site` gives it
@@ -129,7 +131,7 @@ the follow-up request the client makes, `audit` when a partial reload names it.
 | `Inertia.share(prop)` | Add a prop to every page. A page prop with the same key wins |
 | `Inertia.page(component, props, now_ms, resolve)` | Build the page object |
 | `Inertia.respond(page)` | JSON for Inertia visits, HTML for a first visit |
-| `Inertia.respond_ssr(page, head, body)` | The same, with markup your SSR process rendered |
+| `Inertia.respond_ssr(page, head, body)` | The same, with markup your SSR process rendered. In an app, `Front.answer_drawn` does it |
 | `Inertia.render(...)` | `page` followed by `respond` |
 | `Inertia.finish(response, now_ms)` | Apply `Vary`, 303 redirects and the stale-client reload |
 | `Inertia.errors(messages, all)` | The `errors` prop, wrapped in the requested error bag |
@@ -175,7 +177,7 @@ Prop values and query strings are never published.
 
 ## Deliberately left out
 
-Running the SSR bundle (it needs a JavaScript runtime), Edge tags, test client helpers and
+Edge tags, test client helpers and
 the browser-side `Link`, `Form` and router helpers, which are the official client's.
 
 ## Tests
