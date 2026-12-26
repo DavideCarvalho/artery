@@ -46,6 +46,26 @@ These need `artery.crypto.Crypto`. Making, rotating and deleting keys needs `art
 `ensure_key`, `create_key`, `rotate_key`, `set_oldest`, `set_deletable`, `delete_key`. A controller
 that asks only for `Crypto` cannot delete a key.
 
+## With the public half alone
+
+`X25519` and `Ed25519` keys have two halves. The private one stays in the vault; the public one may be
+given to anybody, who then needs neither the vault nor a token:
+
+```blood
+let public = artery.crypto.public_keys("invoices")?[0].jwk            // give this away
+
+let sealed = artery.crypto.seal_to(public, text, "invoice:7")?        // elsewhere; `decrypt` opens it here
+let valid = artery.crypto.verify_with(public, message, signature)     // elsewhere; `sign` made it here
+```
+
+For a key that the server must not have, such as one of a person, `new_key_pair(.X25519)` makes both
+halves. Keep `jwk`, and give `private_key` to that person: what is sealed to them opens with
+`open_with`, and nobody else opens it, the server included. An `Ed25519` pair signs with `sign_with`.
+A private half that is lost is lost.
+
+These are functions of [artery.crypto](../artery-crypto/README.md). Give a public half away over a
+channel that nobody can change: whoever swaps it receives what was meant for another.
+
 ## The tables
 
 `artery.crypto.sql.migrations(first, sql.Db.dialect())`, joined with those of your app.
@@ -102,7 +122,9 @@ Under `crypto`: one for each operation, named after it (`encrypt`, `rotate`, ..)
   To find a row by its e-mail, keep a `mac` of it in another column.
 - Every call reads the key from the database. Nothing is cached, so a rotation or a deletion counts
   from the next call.
-- Keys cannot be exported, and there are no post-quantum kinds.
+- Keys cannot be exported, and there are no RSA, P-256 or post-quantum kinds.
+- There is no code for browsers yet. A public half is a standard JWK, and the format of a sealed text is
+  in the README of `artery.crypto`.
 - The keys of `CryptoServer` of `artery.crypto`, which come from a seed, are others: neither opens
   what the other encrypted.
 
