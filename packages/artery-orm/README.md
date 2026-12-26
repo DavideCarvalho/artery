@@ -147,7 +147,7 @@ let page = artery.orm.query<User>()
 | `all`, `first`, `first_or_fail`, `exists`, `count` | Run it |
 | `sum`, `avg`, `min`, `max`, `pluck` | One column of the matching rows |
 | `paginate(page, per_page)` | Rows, totals and page links |
-| `search(typed, columns)`, `newest_page(page, per_page)` | A list a person pages and searches (below) |
+| `search(typed, columns)`, `latest_page(page, per_page)`, `newest_page(page, per_page)` | A list a person pages and searches (below) |
 | `matching(typed)` | Full-text search, best first (below) |
 | `after(key, limit)`, `for_each_chunk(size)` | Walk a large table by key, without counting |
 
@@ -161,7 +161,7 @@ struct PostsQuery {
 }
 
 fn list_posts(query: PostsQuery) -> artery.orm.Page<Post> fails { artery.Failure } {
-    Post.query().search(query.q, ["title", "body"]).newest_page(query.page, 20)?
+    Post.query().search(query.q, ["title", "body"]).latest_page(query.page, 20)?
 }
 ```
 
@@ -173,11 +173,15 @@ fn list_posts(query: PostsQuery) -> artery.orm.Page<Post> fails { artery.Failure
   keeps every row, and only the first 100 characters count. It matches in either case, but on
   SQLite only for `a` to `z`: `é` does not find `É` there. A column that is not there, or holds
   numbers, is an error.
-- `newest_page(page, per_page)` orders by `created_at` (when the model has it) and then by
+- `latest_page(page, per_page)` orders by the primary key, the highest first, which is the order the
+  rows were added in. The database reads the page and no more: with 50,000 rows on SQLite, 0.05 ms
+  where `newest_page` took 28. It is for a key that counts up, as `id` does.
+- `newest_page(page, per_page)` does the same, but orders by `created_at` (when the model has it) and then by
   primary key, so pages do not shuffle rows that were made together. `page` may be a number or
   the text of `?page=`: nothing, zero, a negative number or a word is page 1, and a page past the
   end is the last one. A literal needs its type: `newest_page(1u64, 20)`. An `order_by` already on
-  the query weighs more.
+  the query weighs more. It sorts the whole table on SQLite, with an index too; on PostgreSQL and
+  MySQL, index `created_at` and `id` together. Use it when rows come with dates of their own.
 - The count and the rows are two queries. A row added while a person reads page 1 moves the
   others down, so page 2 may show one of them again.
 
@@ -227,7 +231,7 @@ and search with `matching` where you had `search`:
 
 ```blood
 fn list_posts(query: PostsQuery) -> artery.orm.Page<Post> fails { artery.Failure } {
-    Post.query().matching(query.q).newest_page(query.page, 20)?
+    Post.query().matching(query.q).latest_page(query.page, 20)?
 }
 ```
 

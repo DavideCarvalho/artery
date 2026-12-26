@@ -217,7 +217,7 @@ It takes who is signed in too. Routes that ask with `require` never take a token
 `acao` finds `ação`, and the last word may be half typed.
 
 ```blood
-Post.query().matching(query.q).newest_page(query.page, 20)?
+Post.query().matching(query.q).latest_page(query.page, 20)?
 ```
 
 One line of a migration makes the index: `t.full_text(["title", "body"])`. See
