@@ -1,0 +1,58 @@
+# Runs and files of several apps
+
+One program that closes months: a workflow that adds up, waits for somebody to approve, and sends.
+It also keeps receipts. The environment says who keeps the runs and the files, and the controllers
+in [months.blood](months.blood) are the same each time.
+
+Build it from the root of the repository:
+
+```sh
+blood build artery.examples.fleet.main --release -o fleet
+export MEDIA_SECRET=$(head -c 24 /dev/urandom | base64)
+```
+
+## On its own
+
+```sh
+./fleet            # http://localhost:3333
+./fleet work       # in another terminal, executes the runs
+```
+
+```sh
+curl -d '{"month":"2026-12"}' -H 'content-type: application/json' localhost:3333/months
+curl localhost:3333/months/run-1
+curl -d '{"by":"Ana"}' -H 'content-type: application/json' localhost:3333/months/run-1/approve
+curl -F file=@README.md localhost:3333/receipts
+```
+
+The dashboards are at `/telescope/durable` and `/telescope/media`.
+
+## A central app, and one without a database
+
+```sh
+export TOKEN=$(head -c 32 /dev/urandom | base64)
+
+DURABLE_APPS="billing=$TOKEN" MEDIA_APPS="billing=$TOKEN" ./fleet
+
+export DURABLE_CENTRAL_URL=http://localhost:3333 DURABLE_TOKEN=$TOKEN
+export MEDIA_CENTRAL_URL=http://localhost:3333 MEDIA_TOKEN=$TOKEN
+PORT=3334 ./fleet          # each of these two in a terminal with the exports
+./fleet work
+```
+
+Send the same requests to port 3334: the runs and the files are in the database and the folder of
+the first. Stop the worker with `kill -9` in the middle of a step and start one with
+`WORKER=worker-2`: it goes on with the run after 3 seconds.
+
+## Federated
+
+An app that keeps its own lets the dashboard of another look into it:
+
+```sh
+DURABLE_READ_TOKEN=$TOKEN MEDIA_READ_TOKEN=$TOKEN PORT=3335 DATABASE=crm.db FILES=crm ./fleet
+
+DURABLE_PEERS="crm|CRM|http://localhost:3335|$TOKEN" MEDIA_PEERS="crm|CRM|http://localhost:3335|$TOKEN" ./fleet
+```
+
+Pick CRM at the top of the dashboard of the second. With `DURABLE_ACT_TOKEN` in place of
+`DURABLE_READ_TOKEN`, and `DURABLE_ACTS=crm` beside `DURABLE_PEERS`, it can also cancel and retry.
