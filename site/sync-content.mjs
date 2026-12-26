@@ -56,6 +56,7 @@ const modules = [
   // Web
   { id: 'http',      folder: 'artery-http',            title: 'HTTP',             ns: 'artery.http',            blurb: 'Controllers, routes, requests and responses, and the server that answers.' },
   { id: 'client', folder: 'artery-client', title: 'HTTP client', ns: 'artery.client', blurb: 'Another service\'s API, declared like a controller.' },
+  { id: 'client-sealed', folder: 'artery-client-sealed', title: 'Encrypted calls', ns: 'artery.client.sealed', blurb: 'What your apps say to each other, encrypted and signed.' },
   { id: 'inertia',   folder: 'artery-inertia',         title: 'Inertia',          ns: 'artery.inertia',         blurb: 'Pages in React, Vue or Svelte, answered by a controller.' },
   { id: 'controller', folder: 'artery', title: 'Controller', ns: 'artery', blurb: 'Routes from a service, with inputs checked and docs written for you.' },
   { id: 'web', folder: 'artery-web', title: 'CORS and CSRF', ns: 'artery.web', blurb: 'Which other sites may read yours, and which may not touch it.' },
@@ -150,7 +151,7 @@ const PART_OF = {
   'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', notify: 'notify-sql',
   controller: 'http', server: 'http', web: 'http', api: 'http',
   'login-passkeys': 'login', 'login-oauth': 'login', teams: 'login', 'teams-sql': 'login', 'login-sql': 'login', authkit: 'login',
-  fleet: 'client', 'telescope-fleet': 'telescope-ui', apps: 'telescope-ui', 'telescope-otlp': 'telescope-ui', telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events',
+  fleet: 'client', 'client-sealed': 'client', 'telescope-fleet': 'telescope-ui', apps: 'telescope-ui', 'telescope-otlp': 'telescope-ui', telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events',
   'media-images': 'media', 'media-ui': 'media', 'media-fleet': 'media', 'media-folder': 'media', 'media-s3': 'media', 'media-sql': 'media',
   state: 'cache', 'state-redis': 'cache', redis: 'cache', 'broadcast-redis': 'broadcast', crypto: 'encryption', 'crypto-sql': 'encryption', 'crypto-ui': 'encryption', 'crypto-fleet': 'encryption',
   'mail-smtp': 'mail', 'mail-terminal': 'mail', 'mail-preview': 'mail',

@@ -118,6 +118,7 @@ packages/
   artery-telescope-server/   artery.telescope.server    ingest, dedupe, retention, traces
   artery-telescope-ui/       artery.telescope.ui        the dashboard at /telescope
   artery-client/             artery.client              calls to other services: declared APIs, tries, tests
+  artery-client-sealed/      artery.client.sealed       what apps say to each other, encrypted and signed
   artery-telescope-otlp/     artery.telescope.otlp      traces, metrics and logs to OpenTelemetry
   artery-telescope-fleet/    artery.telescope.fleet     one dashboard for several apps
   artery-apps/               artery.apps                apps that call each other: keys, tokens, capabilities
@@ -222,6 +223,7 @@ which includes every test that records events.
 | Events & diagnostics | `artery.diagnostics` | 36 | 32, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
 | HTTP client | `artery.client` | 18 | 0, 18 refused | 0 | streaming, multipart, cookies, kept connections |
+| Encrypted calls between apps | `artery.client.sealed` | 7 | 0, 7 refused | 0 | keys given out by a central app |
 | Telescope | `artery.telescope` | 59 | 46, 13 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
 | Telescope to OpenTelemetry | `artery.telescope.otlp` | 23 | 13, 10 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
@@ -290,7 +292,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **91 packages** | **2,675** | **1,654, 1,021 refused** | **0** | |
+| **Total** | **92 packages** | **2,682** | **1,654, 1,028 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

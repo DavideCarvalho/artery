@@ -12,6 +12,7 @@ struct Settings {
 	media: artery.fleet.Fleet
 	crypto: artery.fleet.Fleet
 	master_key: str
+	sealed: artery.client.sealed.Config
 }
 
 fn settings() -> Settings needs { std.sys.Env } {
@@ -25,6 +26,7 @@ fn settings() -> Settings needs { std.sys.Env } {
 		media: artery.media.fleet.from_env()
 		crypto: artery.crypto.fleet.from_env()
 		master_key: std.sys.Env.var("CRYPTO_MASTER_KEY") ?? ""
+		sealed: artery.client.sealed.Config.from_env()
 	}
 }
 
@@ -34,10 +36,18 @@ fn Settings.elsewhere(s: Settings) -> bool { s.durable.has_central() && s.media.
 /// `fleet` serves; `fleet work` executes runs.
 pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
 	provide { std.sys.Host, std.tasks.PoolTasks } {
+		if std.sys.Env.arg(0) == .Some("identity") {
+			let made: Option<artery.client.sealed.Identity> = try artery.client.sealed.new_identity()
+			let .Some(one) = made else { return 1 }
+			std.sys.Stdio.eprintln("SEALED_KEY=${one.private_key}")
+			std.sys.Stdio.eprintln("its public half: ${one.public_key}")
+			return 0
+		}
 		let config = settings()
 		let problems = config.durable.problems()
 		for problem in artery.media.fleet.problems(config.media) { problems.push(problem.clone()) }
 		for problem in config.crypto.problems() { problems.push(problem.clone()) }
+		for problem in config.sealed.problems() { problems.push(problem.clone()) }
 		for problem in problems { std.sys.Stdio.eprintln(problem) }
 		if !problems.is_empty() { return 1 }
 		let apis = artery.client.Apis.new(called(config))
@@ -79,29 +89,31 @@ fn migrate() needs { sql.Db } fails { sql.Error } {
 fn serve(config: Settings, apis: artery.client.Apis) needs { std.sys.Host, std.tasks.Tasks } {
 	let app = artery.app.AppState.new(artery.app.AppConfig {})
 	defer app.release()
+	let seen = artery.client.sealed.Seen.new()
+	defer seen.release()
 	// Files go through both apps: see `max_body` in the README of artery.media.fleet.
 	let options = artery.server.Options { max_body: 10_000_000 }
-	let served: Option<()> = try artery.server.serve_many(config.port, options, artery.server.Crew { threads: 4 }, { port => std.sys.Stdio.eprintln("listening on $port") }, { seat => work(seat, app, config, apis) })
+	let served: Option<()> = try artery.server.serve_many(config.port, options, artery.server.Crew { threads: 4 }, { port => std.sys.Stdio.eprintln("listening on $port") }, { seat => work(seat, app, config, apis, seen) })
 	if served.is_none() { std.sys.Stdio.eprintln("cannot listen on ${config.port}") }
 }
 
 /// One thread of the server.
-fn work(seat: artery.server.Seat, app: artery.app.AppState, config: Settings, apis: artery.client.Apis)
+fn work(seat: artery.server.Seat, app: artery.app.AppState, config: Settings, apis: artery.client.Apis, seen: artery.client.sealed.Seen)
 	needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
 	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.ClientFetch(apis.transport()) } {
 		provide { artery.app.App.Over(app) } {
-			provide { artery.client.Calls.Live(apis.share()) } {
+			provide { artery.client.Calls.Live(apis.share()) } { provide { artery.client.sealed.Sealing(config.sealed) } {
 				if config.elsewhere() {
 					provide { artery.durable.fleet.CentralRuns(config.durable.clone()), artery.media.fleet.CentralMedia(config.media.clone()), artery.media.fleet.CentralIndex(config.media.clone()), artery.crypto.fleet.CentralCrypto(config.crypto.clone()), artery.crypto.fleet.CentralKeys(config.crypto.clone()) } {
 						provide { MonthsController, NotesController } {
-							provide { Asking(config) } { seat.attend() }
+							provide { Asking(config) } { provide { Opening(config, seen.share()) } { seat.attend() } }
 						}
 					}
 				} else {
-					let ended: Option<()> = try with_database(seat, config)
+					let ended: Option<()> = try with_database(seat, config, seen)
 					if ended.is_none() { std.sys.Stdio.eprintln("a thread has no database") }
 				}
-			}
+			} }
 		}
 	}
 }
@@ -115,7 +127,7 @@ fn collections() -> artery.media.MediaSettings {
 	artery.media.MediaSettings { collections: [artery.media.MediaCollection { name: "receipts" }] }
 }
 
-fn with_database(seat: artery.server.Seat, config: Settings)
+fn with_database(seat: artery.server.Seat, config: Settings, seen: artery.client.sealed.Seen)
 	needs { artery.client.Calls, artery.telescope.Recorder, artery.diagnostics.Events, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
 	let master: Option<artery.crypto.sql.MasterKey> = try artery.crypto.sql.MasterKey.parse(config.master_key)
 	let .Some(key) = move master else { fail sql.Error.Constraint }
@@ -124,10 +136,20 @@ fn with_database(seat: artery.server.Seat, config: Settings)
 		provide { artery.media.folder.FolderDisk(folder(config)), artery.media.sql.SqlRecords, artery.media.sql.SqlIndex, artery.durable.sql.SqlRuns(artery.durable.sql.SqlStore.new()), artery.crypto.sql.SqlCrypto(keys), artery.crypto.sql.SqlKeys(keys) } {
 			provide { artery.media.MediaLive(collections()) } {
 				provide { MonthsController, NotesController } {
-					provide { Keeping(config, keys) } { seat.attend() }
+					provide { Keeping(config, keys) } { provide { Opening(config, seen.share()) } { seat.attend() } }
 				}
 			}
 		}
+	}
+}
+
+/// Opens the calls that other apps sealed, before the app sees them, and seals its answers.
+layer Opening(config: Settings, move seen: artery.client.sealed.Seen): artery.server.Site
+	needs { artery.server.Site, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } {
+	defer artery.client.sealed.Seen.release(move seen)
+
+	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		artery.client.sealed.receive(config.sealed, request, { id => seen.first(id) }, { inner => artery.server.Site.answer(inner) })
 	}
 }
 
@@ -195,9 +217,9 @@ fn execute_runs(config: Settings, apis: artery.client.Apis) needs { std.sys.Host
 		std.sys.Stdio.eprintln("working as ${config.worker}")
 		if config.durable.has_central() {
 			provide { artery.client.Names, http.ClientFetch(apis.transport()) } {
-				provide { artery.client.Calls.Live(apis.share()) } {
+				provide { artery.client.Calls.Live(apis.share()) } { provide { artery.client.sealed.Sealing(config.sealed) } {
 					provide { artery.durable.fleet.CentralWork(config.durable.clone()) } { without_database(config) }
-				}
+				} }
 			}
 		} else {
 			provide { sql.sqlite.Open(config.database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {

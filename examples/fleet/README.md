@@ -47,6 +47,20 @@ Send the same requests to port 3334: the runs, the files and the keys are in the
 of the first. Stop the worker with `kill -9` in the middle of a step and start one with
 `WORKER=worker-2`: it goes on with the run after 3 seconds.
 
+## With the conversation encrypted
+
+`./fleet identity` prints a private and a public half. Make one for each app, and give each the public
+half of the other:
+
+```sh
+SEALED_KEY=$HUB_PRIVATE SEALED_PEERS=billing=$BILLING_PUBLIC SEALED_ONLY=/_durable,/_media,/_crypto ./fleet
+
+export SEALED_KEY=$BILLING_PRIVATE SEALED_PEERS=hub=$HUB_PUBLIC
+export SEALED_APIS=durable-central=hub,media-central=hub,crypto-central=hub
+```
+
+The rest is the same. The first now refuses a call to those paths that is not sealed.
+
 ## Federated
 
 An app that keeps its own lets the dashboard of another look into it:

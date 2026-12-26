@@ -181,6 +181,11 @@ Make one `Apis` for the program and give each thread a `share` of it.
 `Running` in the signatures of `database.blood`, `listen.blood`, `server.blood` and `workers.blood`,
 and `Calls` is in the `needs` of `answer`, `respond`, `run_job` and the tests' `asked`.
 
+## Between your own apps, encrypted
+
+[artery.client.sealed](../artery-client-sealed/README.md) encrypts the calls to the apps you name, and
+signs them. The declarations and the controllers do not change.
+
 ## Limits
 
 - Each call opens a connection. `Names` keeps the address of a service for 10 seconds. The first of a thread also reads the certificates of the system.
