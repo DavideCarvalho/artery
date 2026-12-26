@@ -1,0 +1,171 @@
+/// Flags that a central app keeps, followed by the others while they run. See README.md.
+namespace artery.flags.fleet
+
+/// The rules this app has now, shared by its threads. Make one, and give a `share` to each.
+pub struct Live { priv now: std.sync.Shared<std.sync.Mutex<Held>> }
+
+struct Held { number: u64, rules: std.sync.Shared<artery.flags.Ruleset>, heard_ms: u64, problem: str }
+
+/// Nothing yet: every flag is its fallback until the first `pull`.
+pub fn Live.new() -> Live {
+    Live { now: std.sync.Shared.new(std.sync.Mutex.new(Held { number: 0, rules: std.sync.Shared.new(artery.flags.empty_ruleset()), heard_ms: 0, problem: "" })) }
+}
+
+pub fn Live.share(l: Live) -> Live { Live { now: l.now.share() } }
+
+pub fn Live.release(move l: Live) {
+    let Live { now } = move l
+    std.sync.Shared.release_with<std.sync.Mutex<Held>>(move now, |move m: std.sync.Mutex<Held>| {
+        let Held { number: _, rules, heard_ms: _, problem: _ } = m.into_inner()
+        let _ = rules.release()
+    })
+}
+
+fn Live.within<R: ?Discard>(l: Live, f: |mut Held| -> R) -> R {
+    std.sync.Shared.with<std.sync.Mutex<Held>, R>(l.now, |m: std.sync.Mutex<Held>| -> R { std.sync.Mutex.with<Held, R>(m, f) })
+}
+
+pub fn Live.version(l: Live) -> u64 { l.within({ mut h => h.number }) }
+
+/// When the central app last answered, in milliseconds of the wall clock, 0 for never; and what
+/// went wrong the last time, or `""`. For a health page.
+pub fn Live.heard(l: Live) -> (u64, str) { l.within({ mut h => (h.heard_ms, h.problem.clone()) }) }
+
+/// Take newer rules. Older ones, from an answer that was late, are left.
+fn Live.take(l: Live, number: u64, ruleset: artery.flags.Ruleset, now: u64) -> bool {
+    let fresh = std.sync.Shared.new(ruleset.clone())
+    // What is not used any more is freed after the lock, and only when no decision reads it.
+    let (took, unused) = l.within({ mut h => put(mut h, number, fresh.share(), now) })
+    let _ = unused.release()
+    let _ = fresh.release()
+    took
+}
+
+fn put(mut h: Held, number: u64, move rules: std.sync.Shared<artery.flags.Ruleset>, now: u64) -> (bool, std.sync.Shared<artery.flags.Ruleset>) {
+    h.heard_ms = now
+    h.problem = ""
+    if number <= h.number { return (false, rules) }
+    let old = h.rules.share()
+    let gone = std.mem.replace(mut h.rules, rules)
+    let _ = gone.release()
+    h.number = number
+    (true, old)
+}
+
+fn Live.note(l: Live, now: u64, problem: str) { l.within({ mut h => mark(mut h, now, problem) }) }
+
+fn mark(mut h: Held, now: u64, problem: str) {
+    if problem.is_empty() { h.heard_ms = now }
+    h.problem = problem.clone()
+}
+
+/// The rules there are, held for one decision: a change meanwhile does not wait for it.
+fn Live.rules(l: Live) -> std.sync.Shared<artery.flags.Ruleset> { l.within({ mut h => h.rules.share() }) }
+
+/// `artery.flags.Flags` from what this app follows. A decision is made here, from memory.
+pub layer Following(move live: Live): artery.flags.Flags needs { artery.diagnostics.Events } {
+    defer Live.release(move live)
+
+    fn decide(key: str, fallback: artery.flags.Value, who: artery.flags.EvaluationContext) -> artery.flags.EvaluationDetails {
+        let rules = live.rules()
+        let made = std.sync.Shared.with<artery.flags.Ruleset, artery.flags.EvaluationDetails>(rules, |r: artery.flags.Ruleset| -> artery.flags.EvaluationDetails { artery.flags.evaluate_with(r, key, fallback, who) })
+        let _ = rules.release()
+        made
+    }
+    fn version() -> u64 { live.version() }
+}
+
+/// The settings named `FLAGS_..` in the environment: see `artery.fleet.Config.from_env`.
+pub fn from_env() -> artery.fleet.Fleet needs { std.sys.Env } {
+    artery.fleet.Fleet.new("flags", artery.fleet.Config.from_env("FLAGS"))
+}
+
+/// Which flags this app follows: `FLAGS_ENVIRONMENT`, or `production`.
+pub fn environment_from_env() -> str needs { std.sys.Env } { std.sys.Env.var("FLAGS_ENVIRONMENT") ?? "production" }
+
+/// Ask the central app once, and take what it has if it is newer. Whether it was. Call it when the
+/// app starts, before it answers anybody: without the central app it fails, and every flag is its
+/// fallback.
+pub fn pull(fleet: artery.fleet.Fleet, live: Live, environment: str) -> bool
+    needs { artery.client.Calls, std.sys.Clock } fails { artery.Failure } {
+    let asked: Result<artery.flags.Answer, artery.Failure> = try fleet.ask<artery.flags.Question, artery.flags.Answer>("", .Rules { environment: environment.clone(), have: live.version() }, true)
+    match asked {
+        .Ok(.Same) => { live.note(wall_ms(), ""); false }
+        .Ok(.Rules { number, ruleset }) => live.take(number, ruleset, wall_ms())
+        .Ok(_) => fail artery.Failure.Broken
+        .Err(failure) => {
+            live.note(0, "the central app is not answering")
+            fail failure.clone()
+        }
+    }
+}
+
+/// Keep `live` as the central app has it, until `stopping`: see `artery.follow.follow`. `changed` is
+/// told each version that is taken. When the central app does not answer, `live` stays as it is.
+pub fn follow(
+    fleet: artery.fleet.Fleet,
+    live: Live,
+    environment: str,
+    options: artery.follow.Options,
+    stopping: () -> bool,
+    changed: (u64) -> (),
+) -> () needs { artery.client.Calls, http.Client, std.sys.Clock } {
+    artery.follow.follow(fleet, options, stopping, { =>
+        let took: Option<bool> = try pull(fleet, live, environment)
+        if took == .Some(true) { changed(live.version()) }
+    })
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+/// Answer another app, or `None` when the request is not from one. Ask it before the site's own
+/// routes. `flags` answers a question about the flags of an app, `""` being this one.
+///
+/// An app reads and changes its own flags and no other's. Another dashboard reads this app's own with
+/// the token for that, the people named in them too, and changes them with the one for changes.
+///
+/// `GET /_flags/v1/changes` is an event stream: serve with `artery.server.serve_live_many` for it to
+/// be open, and allow it with `artery.follow.rules`. After a change that worked, call
+/// `artery.follow.tell(fleet, app, number)`.
+pub fn answer(
+    fleet: artery.fleet.Fleet,
+    request: artery.http.HttpRequest,
+    flags: (str, artery.flags.Question) -> Result<artery.flags.Answer, artery.Failure>,
+) -> Option<artery.http.HttpResponse> {
+    if artery.follow.changes(fleet, request) is .Some(stream) { return .Some(stream) }
+    fleet.answer<artery.flags.Question, artery.flags.Answer>(request, "ask", { who, question =>
+        match who {
+            .App { key } => flags(key, question)
+            .Dashboard { acts } => if question.reads() || acts { flags("", question) } else {
+                .Err(artery.Failure.Forbidden { message: "that token may not do this" })
+            }
+        }
+    })
+}
+
+/// What the dashboard asks: about this app's flags (`""`) and those it keeps, of `flags`, and about a
+/// peer's, of the peer, where the change is made.
+pub fn board(
+    fleet: artery.fleet.Fleet,
+    app: str,
+    question: artery.flags.Question,
+    flags: (str, artery.flags.Question) -> Result<artery.flags.Answer, artery.Failure>,
+) -> artery.flags.Answer needs { artery.client.Calls } fails { artery.Failure } {
+    if app.is_empty() || fleet.keeps(app) {
+        match flags(app, question) {
+            .Ok(answered) => return answered.clone()
+            .Err(failure) => fail failure.clone()
+        }
+    }
+    for one in fleet.others() {
+        if one.key != app { continue }
+        if !one.acts && !question.reads() { fail artery.Failure.Forbidden { message: "this app is only looked at from here" } }
+        // A change asked for again after its answer was lost says that somebody changed it, or that
+        // it is as asked: it is not made twice.
+        return fleet.ask<artery.flags.Question, artery.flags.Answer>(app, question, question.reads())?
+    }
+    fail artery.Failure.NotFound { message: "no such app" }
+}

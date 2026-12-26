@@ -1,14 +1,18 @@
-/// A central app that keeps the configuration of others, and an app that follows it while it runs.
+/// A central app that keeps the configuration and the flags of others, and an app that follows them
+/// while it runs.
 /// See README.md.
 namespace artery.examples.hub
 
-/// `hub` keeps the configuration. `hub app` is one that follows it.
+/// With `CONFIG_CENTRAL_URL` it is an app that follows. Without, it is the central one.
+struct Both { config: artery.fleet.Fleet, flags: artery.fleet.Fleet }
+
 pub fn main() -> u8 {
 	provide { std.sys.Host, std.tasks.PoolTasks } {
-		let fleet = artery.config.fleet.from_env()
-		for problem in fleet.problems() { std.sys.Stdio.eprintln(problem) }
+		// One token opens both here: the flags have the settings of the configuration.
+		let both = Both { config: artery.config.fleet.from_env(), flags: artery.fleet.Fleet.new("flags", artery.fleet.Config.from_env("CONFIG")) }
+		for problem in both.config.problems() { std.sys.Stdio.eprintln(problem) }
 		let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3333") ?? 3333).to_u16()
-		let ended: Option<()> = if fleet.has_central() { try follow_hub(fleet, port) } else { try keep(fleet, port) }
+		let ended: Option<()> = if both.config.has_central() { follow_hub(both, port); .Some(()) } else { try keep(both, port) }
 		if ended.is_none() { return 1 }
 		0
 	}
@@ -16,13 +20,17 @@ pub fn main() -> u8 {
 
 // ---- the central app ----
 
-fn keep(fleet: artery.fleet.Fleet, port: u16) needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.encryption.EncryptionError } {
+fn keep(both: Both, port: u16) needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.encryption.EncryptionError } {
 	let database = std.sys.Env.var("DATABASE") ?? "hub.db"
 	let store = artery.config.sql.SqlStore.new(artery.encryption.Encryption.aes_256_gcm("config", [std.sys.Env.var("CONFIG_KEY") ?? ""])?)
-	provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { let _ = sql.migrate(artery.config.sql.migrations())? }
-	let live = artery.server.Realtime.new(artery.config.fleet.rules(artery.broadcast.Rules.new()))
+	provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+		let all = artery.config.sql.migrations()
+		for one in artery.flags.sql.migrations(1 + artery.config.sql.MIGRATION_COUNT, .Sqlite) { all.push(one.clone()) }
+		let _ = sql.migrate(all)?
+	}
+	let live = artery.server.Realtime.new(artery.follow.rules(artery.broadcast.Rules.new()))
 	provide { artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(artery.broadcast.Config { start_id: artery.server.start_id() }), Nothing, artery.server.Sockets.Quiet } {
-		let served: Option<()> = try artery.server.serve_live_many(port, artery.server.Options {}, live, artery.server.Crew { threads: 4 }, { bound => std.sys.Stdio.eprintln("the hub is on $bound") }, { seat => keep_here(seat, fleet, store, database) })
+		let served: Option<()> = try artery.server.serve_live_many(port, artery.server.Options {}, live, artery.server.Crew { threads: 4 }, { bound => std.sys.Stdio.eprintln("the hub is on $bound") }, { seat => keep_here(seat, both, store, database) })
 		if served.is_none() { std.sys.Stdio.eprintln("cannot listen on $port") }
 	}
 }
@@ -32,33 +40,46 @@ layer Nothing: artery.server.Site {
 	fn answer(_request: artery.http.HttpRequest) -> artery.http.HttpResponse { artery.http.HttpResponse.new().status(404).text("") }
 }
 
-fn keep_here(seat: artery.server.Seat, fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore, database: str)
+fn keep_here(seat: artery.server.Seat, both: Both, store: artery.config.sql.SqlStore, database: str)
 	needs { artery.broadcast.Broadcast, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-	let opened: Option<()> = provide { artery.diagnostics.Events.Silent } { try with_database(seat, fleet, store, database) }
+	let opened: Option<()> = provide { artery.diagnostics.Events.Silent } { try with_database(seat, both, store, database) }
 	let _ = opened.is_some()
 }
 
-fn with_database(seat: artery.server.Seat, fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore, database: str)
+fn with_database(seat: artery.server.Seat, both: Both, store: artery.config.sql.SqlStore, database: str)
 	needs { artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
 	provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } {
 		// `Publishing` has what is told reach the apps at once.
 		provide { artery.server.Publishing.At(seat) } {
-			provide { Hub(fleet, store) } { seat.attend_live() }
+			provide { Hub(both, store) } { seat.attend_live() }
 		}
 	}
 }
 
-layer Hub(fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore): artery.server.Site
+layer Hub(both: Both, store: artery.config.sql.SqlStore): artery.server.Site
 	needs { sql.Db, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } {
 	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
-		let asked = artery.config.fleet.answer(fleet, request, { app, question => try change(store, app, question) })
+		let asked = artery.config.fleet.answer(both.config, request, { app, question => try change(both.config, store, app, question) })
 		if asked is .Some(response) { return response }
+		let flags = artery.flags.fleet.answer(both.flags, request, { app, question => try change_flags(both.flags, app, question) })
+		if flags is .Some(response) { return response }
 		// `curl -X POST localhost:3333/set?app=billing&key=mail.from -d '"ana@example.com"'`: a
 		// dashboard does this. Here it is for this machine alone.
 		if request.pathname() == "/set" && request.method() == "POST" {
 			let query = request.qs()
 			let question: artery.config.Question = .Put { place: artery.config.Place {}, key: query.get_str("key") ?? "", value: request.raw() ?? "", secret: query.get_str("secret") == .Some("true"), by: "console" }
-			let done: Result<artery.config.Answer, artery.Failure> = try change(store, query.get_str("app") ?? "", question)
+			let done: Result<artery.config.Answer, artery.Failure> = try change(both.config, store, query.get_str("app") ?? "", question)
+			return match done {
+				.Ok(answered) => artery.http.HttpResponse.new().json_raw(std.json.encode(answered))
+				.Err(failure) => artery.fleet.reply(.Err(failure.clone()))
+			}
+		}
+		// `curl -X POST 'localhost:3333/turn?app=billing&flag=new_checkout&on=true'`
+		if request.pathname() == "/turn" && request.method() == "POST" {
+			let query = request.qs()
+			let seen = artery.flags.sql.SqlStore.new().latest_version(artery.flags.sql.Scope { app: query.get_str("app") ?? "", environment: "production" }) ?? 0
+			let question: artery.flags.Question = .Set { environment: "production", key: query.get_str("flag") ?? "", flag: yes_or_no(query.get_str("on") == .Some("true")), seen, by: "console" }
+			let done: Result<artery.flags.Answer, artery.Failure> = try change_flags(both.flags, query.get_str("app") ?? "", question)
 			return match done {
 				.Ok(answered) => artery.http.HttpResponse.new().json_raw(std.json.encode(answered))
 				.Err(failure) => artery.fleet.reply(.Err(failure.clone()))
@@ -68,50 +89,80 @@ layer Hub(fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore): artery.
 	}
 }
 
+fn yes_or_no(on: bool) -> artery.flags.FlagDefinition {
+	let variants: Map<str, artery.flags.Value> = Map.new()
+	variants.insert("on", artery.flags.Value.from_bool(true))
+	variants.insert("off", artery.flags.Value.from_bool(false))
+	artery.flags.FlagDefinition { variants, enabled: on, off_variant: "off", fallthrough: artery.flags.Serve.fixed("on") }
+}
+
+fn change_flags(fleet: artery.fleet.Fleet, app: str, question: artery.flags.Question) -> artery.flags.Answer
+	needs { sql.Db, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+	let whose: str = if app.is_empty() { "hub" } else { app.clone() }
+	let answered = artery.flags.sql.SqlStore.new().answer_for(whose, question, (std.sys.Clock.wall().ns / 1_000_000).to_u64())?
+	if answered is .Changed { number } { artery.follow.tell(fleet, whose, number) }
+	answered
+}
+
 /// Answer, and when that made another version, tell the app.
-fn change(store: artery.config.sql.SqlStore, app: str, question: artery.config.Question) -> artery.config.Answer
+fn change(fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore, app: str, question: artery.config.Question) -> artery.config.Answer
 	needs { sql.Db, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } fails { artery.Failure } {
 	let whose: str = if app.is_empty() { "hub" } else { app.clone() }
 	let answered = store.answer_for(whose, question, "${std.sys.Clock.wall().ns / 1_000_000}")?
-	if answered is .Changed { version } { artery.config.fleet.tell(whose, version) }
+	if answered is .Changed { version } { artery.follow.tell(fleet, whose, version) }
 	answered
 }
 
 // ---- an app that follows it ----
 
-fn follow_hub(fleet: artery.fleet.Fleet, port: u16) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Failure } {
-	let apis = artery.client.Apis.new(fleet.apis())
+fn follow_hub(both: Both, port: u16) needs { std.sys.Host, std.tasks.Tasks } {
+	let called = both.config.apis()
+	for api in both.flags.apis() { called.push(api.clone()) }
+	let apis = artery.client.Apis.new(called)
 	defer apis.release()
 	let live = artery.config.fleet.Live.new()
 	defer live.release()
+	let flags = artery.flags.fleet.Live.new()
+	defer flags.release()
 	let place = artery.config.fleet.place_from_env()
-	let options = artery.config.fleet.Options { every_ms: std.num.parse_u64(std.sys.Env.var("EVERY_MS") ?? "15000") ?? 15_000, listen: std.sys.Env.var("LISTEN") != .Some("false") }
+	let options = artery.follow.Options { every_ms: std.num.parse_u64(std.sys.Env.var("EVERY_MS") ?? "15000") ?? 15_000, listen: std.sys.Env.var("LISTEN") != .Some("false") }
 	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.ClientFetch(apis.transport()) } {
 		provide { artery.client.Calls.Live(apis.share()) } {
-			let had: Option<bool> = try artery.config.fleet.pull(fleet, live, place)
+			let had: Option<bool> = try artery.config.fleet.pull(both.config, live, place)
+			let _ = artery.flags.fleet.pull(both.flags, flags, "production") ?? false
 			if had.is_none() { std.sys.Stdio.eprintln("the hub is not answering yet: starting with what is written in the code") }
 		}
 	}
-	let served: Option<()> = try artery.server.serve_many(port, artery.server.Options {}, artery.server.Crew { threads: 3 }, { bound => std.sys.Stdio.eprintln("the app is on $bound") }, { seat => work(seat, fleet, live, apis, place, options) })
+	let served: Option<()> = try artery.server.serve_many(port, artery.server.Options {}, artery.server.Crew { threads: 4 }, { bound => std.sys.Stdio.eprintln("the app is on $bound") }, { seat => work(seat, both, live, flags, apis, place, options) })
 	if served.is_none() { std.sys.Stdio.eprintln("cannot listen on $port") }
 }
 
-fn work(seat: artery.server.Seat, fleet: artery.fleet.Fleet, live: artery.config.fleet.Live, apis: artery.client.Apis, place: artery.config.Place, options: artery.config.fleet.Options)
-	needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-	if seat.number() != 0 {
-		provide { artery.config.fleet.Following(live.share()) } { provide { App } { seat.attend() } }
+fn work(seat: artery.server.Seat, both: Both, live: artery.config.fleet.Live, flags: artery.flags.fleet.Live, apis: artery.client.Apis, place: artery.config.Place, options: artery.follow.Options)
+	needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+	if seat.number() > 1 {
+		provide { artery.diagnostics.Events.Silent } {
+			provide { artery.config.fleet.Following(live.share()), artery.flags.fleet.Following(flags.share()) } { provide { App } { seat.attend() } }
+		}
 		return
 	}
-	// One thread keeps up with the hub, for all of them.
-	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.Client.Reactor(artery.config.fleet.transport(fleet)) } {
+	// Two threads keep up with the hub, for all of them.
+	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.Client.Reactor(artery.follow.transport(both.config)) } {
 		provide { artery.client.Calls.Live(apis.share()) } {
-			artery.config.fleet.follow(fleet, live, place, options, { => seat.closing() }, { version => std.sys.Stdio.eprintln("the configuration is version $version") })
+			if seat.number() == 0 {
+				artery.config.fleet.follow(both.config, live, place, options, { => seat.closing() }, { version => std.sys.Stdio.eprintln("the configuration is version $version") })
+			} else {
+				artery.flags.fleet.follow(both.flags, flags, "production", options, { => seat.closing() }, { version => std.sys.Stdio.eprintln("the flags are version $version") })
+			}
 		}
 	}
 }
 
-layer App: artery.server.Site needs { artery.config.Values } {
+layer App: artery.server.Site needs { artery.config.Values, artery.flags.Flags } {
 	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		if request.pathname() == "/checkout" {
+			let new = artery.flags.is_on("new_checkout", request.qs().get_str("user") ?? "", false)
+			return artery.http.HttpResponse.new().text(if new { "the new checkout" } else { "the old checkout" })
+		}
 		if request.pathname() != "/" { return artery.http.HttpResponse.new().status(404).text("") }
 		// Read where it is used: the next request may see another.
 		let from = artery.config.text("mail.from", "nobody@example.com")

@@ -1,0 +1,99 @@
+namespace artery.flags.fleet
+
+fn token(c: str) -> str { std.text.repeat(c, 40) }
+
+fn central() -> artery.fleet.Fleet {
+    artery.fleet.Fleet.new("flags", artery.fleet.Config {
+        apps: artery.apps.parse_callers("billing=${token("b")},shop=${token("s")}", [])
+        read_token: token("r"), act_token: token("a")
+        peers: artery.apps.parse_peers("crm|CRM|https://crm.example.com|${token("c")};hr|HR|https://hr.example.com|${token("h")}")
+        acts: ["hr"]
+    })
+}
+
+fn told(app: str) -> Result<artery.flags.Answer, artery.Failure> {
+    .Ok(.History { versions: [artery.flags.HistoryLine { number: 1, by: "of:$app", reason: "", at_ms: 0 }] })
+}
+
+fn whose(answer: Option<artery.flags.Answer>) -> str { match answer { .Some(.History { versions }) => versions[0].by.clone(), _ => "?" } }
+
+fn asks(token: str, question: artery.flags.Question) -> str fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.post("/_flags/v1/ask")?.with_header("authorization", "Bearer $token").with_raw_body(std.json.encode(question))
+    let .Some(response) = answer(central(), request, { app, _ => told(app) }) else { return "none" }
+    if response.get_status() != 200 { return "${response.get_status()}" }
+    whose(try std.json.decode<artery.flags.Answer>(response.body_text()))
+}
+
+fn a_flag(on: bool) -> artery.flags.FlagDefinition {
+    let variants: Map<str, artery.flags.Value> = Map.new()
+    variants.insert("on", artery.flags.Value.from_bool(true))
+    variants.insert("off", artery.flags.Value.from_bool(false))
+    artery.flags.FlagDefinition { variants, enabled: on, off_variant: "off", fallthrough: artery.flags.Serve.fixed("on") }
+}
+
+fn changing() -> Vec<artery.flags.Question> {
+    [
+        .Set { environment: "production", key: "a", flag: a_flag(true), seen: 0, by: "ana" }, .Enable { environment: "production", key: "a", enabled: true, seen: 0, by: "ana" }
+        .Remove { environment: "production", key: "a", seen: 0, by: "ana" }, .Rollback { environment: "production", number: 1, seen: 0, by: "ana" }
+    ]
+}
+
+fn reading() -> Vec<artery.flags.Question> { [.Rules { environment: "production", have: 0 }, .History { environment: "production" }] }
+
+test "each token reaches the flags it is for" {
+    for question in changing() {
+        assert asks(token("b"), question)? == "of:billing" && asks(token("s"), question)? == "of:shop"
+        assert asks(token("r"), question)? == "403" && asks(token("a"), question)? == "of:"
+    }
+    for question in reading() { assert asks(token("b"), question)? == "of:billing" && asks(token("r"), question)? == "of:" && asks(token("x"), question)? == "401" }
+}
+
+fn on_board(app: str, question: artery.flags.Question) -> str needs { artery.client.Calls } {
+    let answered: Result<artery.flags.Answer, artery.Failure> = try board(central(), app, question, { of, _ => told(of) })
+    match answered { .Ok(found) => whose(.Some(found.clone())), .Err(.Forbidden { .. }) => "403", .Err(.NotFound { .. }) => "404", _ => "other" }
+}
+
+test "the dashboard changes what is kept here, and has a peer change its own" {
+    provide { artery.client.Calls.Fake } {
+        for question in changing() { assert on_board("", question) == "of:" && on_board("billing", question) == "of:billing" && on_board("crm", question) == "403" }
+        assert on_board("nobody", .History { environment: "production" }) == "404" && artery.client.Faked.sent().is_empty()
+        for method in ["PUT", "POST"] {
+            for api in ["flags-of-hr", "flags-of-crm"] { artery.client.fake_status(api, method, "/_flags/v1/ask", 200, std.json.encode<artery.flags.Answer>(.History { versions: [artery.flags.HistoryLine { number: 1, by: method.clone(), reason: "", at_ms: 0 }] })) }
+        }
+        for question in changing() { assert on_board("hr", question) == "POST" }
+        for question in reading() { assert on_board("crm", question) == "PUT" }
+    }
+}
+
+fn rules(number: u64, on: bool) -> str {
+    let ruleset = artery.flags.empty_ruleset_versioned("$number")
+    ruleset.flags.insert("new_checkout", a_flag(on))
+    std.json.encode<artery.flags.Answer>(.Rules { number, ruleset })
+}
+
+test "an app decides by the newest rules, and by those it has when nobody answers" {
+    provide { std.sys.Host, artery.client.Calls.Fake, artery.diagnostics.Events.Silent } {
+        let fleet = artery.fleet.Fleet.new("flags", artery.fleet.Config { central: "https://hub.example.com", token: token("t") })
+        let live = Live.new()
+        defer live.release()
+        // Given in turn, one for each call.
+        artery.client.fake_down("flags-central", "PUT", "/_flags/v1/ask")
+        artery.client.fake_status("flags-central", "PUT", "/_flags/v1/ask", 200, rules(3, true))
+        artery.client.fake_status("flags-central", "PUT", "/_flags/v1/ask", 200, rules(2, false))
+        artery.client.fake_status("flags-central", "PUT", "/_flags/v1/ask", 200, "\"Same\"")
+        artery.client.fake_status("flags-central", "PUT", "/_flags/v1/ask", 200, rules(4, false))
+        artery.client.fake_down("flags-central", "PUT", "/_flags/v1/ask")
+        provide { Following(live.share()) } {
+            let first: Option<bool> = try pull(fleet, live, "production")
+            assert first.is_none() && !artery.flags.is_on("new_checkout", "7", false) && artery.flags.is_on("new_checkout", "7", true)
+            assert pull(fleet, live, "production")? && artery.flags.is_on("new_checkout", "7", false) && live.version() == 3
+            // One that was late, then no change.
+            assert !pull(fleet, live, "production")? && !pull(fleet, live, "production")? && artery.flags.is_on("new_checkout", "7", false)
+            assert pull(fleet, live, "production")? && !artery.flags.is_on("new_checkout", "7", true)
+            let gone: Option<bool> = try pull(fleet, live, "production")
+            assert gone.is_none() && live.version() == 4 && !artery.flags.is_on("new_checkout", "7", true) && live.heard().1 == "the central app is not answering"
+            // Not there, or of another kind: the fallback.
+            assert artery.flags.is_on("other", "7", true) && artery.flags.choice("new_checkout", artery.flags.person("7"), "blue") == "blue"
+        }
+    }
+}

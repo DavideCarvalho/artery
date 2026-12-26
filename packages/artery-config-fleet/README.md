@@ -39,7 +39,7 @@ Each thread that answers has `artery.config.fleet.Following(live.share())`. One 
 whole process, keeps up:
 
 ```blood
-artery.config.fleet.follow(fleet, live, place, artery.config.fleet.Options {}, { => seat.closing() }, { version => () })
+artery.config.fleet.follow(fleet, live, place, artery.follow.Options {}, { => seat.closing() }, { version => () })
 ```
 
 | How it knows | |
@@ -60,8 +60,8 @@ if asked is .Some(response) { return response }
 ```
 
 where `change` is `store.answer_for(app, question, now)` and, when that answers `Changed { version }`,
-`artery.config.fleet.tell(app, version)`. For the streams, serve with
-`artery.server.serve_live_many`, with `artery.config.fleet.rules(..)` around your rules, and publish
+`artery.follow.tell(fleet, app, version)`. For the streams, serve with
+`artery.server.serve_live_many`, with `artery.follow.rules(..)` around your rules, and publish
 through `artery.server.Publishing.At(seat)`. Without that, the apps still ask.
 
 With several processes, [artery.broadcast.redis](../artery-broadcast-redis/README.md) has what one tells

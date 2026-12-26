@@ -1,0 +1,62 @@
+namespace artery.flags.sql
+
+fn status(move done: Result<artery.flags.Answer, artery.Failure>) -> u64 {
+    match move done {
+        .Ok(_) => 200, .Err(.NotFound { .. }) => 404, .Err(.Conflict { .. }) => 409, .Err(.Unprocessable { .. }) => 422, .Err(.Unavailable { .. }) => 503, .Err(_) => 500
+    }
+}
+
+fn yes_or_no() -> artery.flags.FlagDefinition {
+    let variants: Map<str, artery.flags.Value> = Map.new()
+    variants.insert("on", artery.flags.Value.from_bool(true))
+    variants.insert("off", artery.flags.Value.from_bool(false))
+    artery.flags.FlagDefinition { variants, off_variant: "off", fallthrough: artery.flags.Serve.fixed("on") }
+}
+
+fn set(key: str, seen: u64) -> artery.flags.Question { .Set { environment: "production", key: key.clone(), flag: yes_or_no(), seen, by: "ana" } }
+
+fn seen_by(s: SqlStore, app: str, have: u64) -> str needs { sql.Db, artery.diagnostics.Events } fails { artery.Failure } {
+    match s.answer_for(app, .Rules { environment: "production", have }, 1)? {
+        .Same => "same"
+        .Rules { number, ruleset } => {
+            let keys = ruleset.flags.keys()
+            keys.sort()
+            "$number ${std.text.join(keys, " ")}"
+        }
+        _ => "?"
+    }
+}
+
+test "a central app answers each app about its own flags" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations(1, .Sqlite))?
+        let s = SqlStore.new()
+        assert seen_by(s, "billing", 0)? == "same"
+        assert s.answer_for("billing", set("new_checkout", 0), 10)? is .Changed { number } && number == 1
+        assert s.answer_for("shop", set("dark", 0), 11)? is .Changed { number } && number == 1
+        assert s.answer_for("billing", set("beta", 1), 12)? is .Changed { number } && number == 2
+        assert seen_by(s, "billing", 0)? == "2 beta new_checkout" && seen_by(s, "billing", 2)? == "same" && seen_by(s, "shop", 0)? == "1 dark"
+        // What another has is not there, and what somebody changed since is refused.
+        assert status(try s.answer_for("shop", .Enable { environment: "production", key: "beta", enabled: false, seen: 1, by: "ana" }, 13)) == 404
+        assert status(try s.answer_for("billing", .Enable { environment: "production", key: "beta", enabled: false, seen: 1, by: "ana" }, 13)) == 409
+        assert status(try s.answer_for("billing", .Enable { environment: "production", key: "beta", enabled: false, seen: 2, by: "bia" }, 13)) == 200
+        provide { SqlFlags(s, Scope { app: "billing", environment: "production" }) } {
+            assert artery.flags.is_on("new_checkout", "7", false) && !artery.flags.is_on("beta", "7", true) && artery.flags.is_on("dark", "7", true) && artery.flags.Flags.version() == 3
+        }
+        let .History { versions } = s.answer_for("billing", .History { environment: "production" }, 14)? else { assert false; return }
+        assert versions.len() == 3 && versions[0].number == 3 && versions[0].by == "bia" && versions[0].at_ms == 13
+        assert status(try s.answer_for("billing", .Rollback { environment: "production", number: 1, seen: 3, by: "bia" }, 15)) == 200 && seen_by(s, "billing", 0)? == "4 new_checkout"
+        assert status(try s.answer_for("billing", .Rollback { environment: "production", number: 9, seen: 4, by: "bia" }, 16)) == 404
+        assert status(try s.answer_for("billing", .Remove { environment: "production", key: "new_checkout", seen: 4, by: "bia" }, 17)) == 200 && seen_by(s, "billing", 0)? == "5 "
+
+        for name in ["", "a b", "a'b", "%", "a/b"] {
+            assert status(try s.answer_for(name, set("x", 0), 1)) == 422
+            assert status(try s.answer_for("shop", .Rules { environment: name.clone(), have: 9 }, 1)) == 422
+        }
+        for key in ["", "a\nb", "a".repeat(192)] { assert status(try s.answer_for("shop", set(key, 1), 1)) == 422 }
+        let broken = yes_or_no()
+        broken.off_variant = "gone"
+        assert status(try s.answer_for("shop", .Set { environment: "production", key: "x", flag: broken, seen: 1, by: "ana" }, 1)) == 422
+        assert seen_by(s, "shop", 0)? == "1 dark"
+    }
+}

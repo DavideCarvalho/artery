@@ -15,7 +15,13 @@ curl -X POST 'localhost:3333/set?app=billing&key=mail.from' -d '"ana@example.com
 curl localhost:3334
 ```
 
-The second answer has the new value, and the app was not started again. Stop the first program: the
+```sh
+curl 'localhost:3334/checkout?user=7'
+curl -X POST 'localhost:3333/turn?app=billing&flag=new_checkout&on=true' -d ''
+curl 'localhost:3334/checkout?user=7'
+```
+
+Each second answer has the new value, and the app was not started again. Stop the first program: the
 app goes on. Keep `CONFIG_KEY`: without it the secrets do not open.
 
-`/set` has no password: it is here in place of a dashboard.
+`/set` and `/turn` have no password: they are here in place of a dashboard.
