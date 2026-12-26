@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { landingBody } from './landing.mjs'
+import { SEO, seoProblems } from './seo.mjs'
 
 const ROOT = dirname(fileURLToPath(import.meta.url))
 const OUT = join(ROOT, 'dist')
@@ -39,7 +40,8 @@ const moduleById = new Map(modules.map((m) => [m.id, m]))
 const pages = []
 const sections = []
 function addPage(section, p) {
-  const page = { ...p, section }
+  const [seoTitle, description] = SEO[p.slug] ?? [p.title, p.blurb]
+  const page = { ...p, section, seoTitle, description }
   page.dirs = ['docs', ...page.slug.split('/')]
   page.urlFromRoot = page.dirs.join('/') + '/'
   pages.push(page)
@@ -48,15 +50,15 @@ function addPage(section, p) {
 
 {
   const items = [
-    { slug: 'start', title: 'Getting started', seoTitle: 'Getting started with Artery and Blood', description: 'Install Artery, start an app with login, jobs and a dashboard, add a model with its routes, change a table and put it on a server. For Blood 0.0.22.', blurb: 'Install Blood, clone Artery, and run the whole test suite.', file: 'content/start.md' },
+    { slug: 'start', title: 'Getting started', blurb: 'Install Blood, clone Artery, and run the whole test suite.', file: 'content/start.md' },
   ]
   sections.push({ name: 'Start', items: items.map((p) => addPage('Start', p)) })
 }
 {
   const items = [
-    { slug: 'framework', title: 'What is Artery?', seoTitle: 'What is Artery? The framework for Blood', description: `How Artery, the framework for the Blood programming language, is put together: what it does, its libraries and one configuration that links them.`, blurb: 'The framework for Blood: what ships built in, and the three rules it follows.', file: 'content/framework/index.md' },
-    { slug: 'events', title: 'Events', seoTitle: 'Event bus for Blood: channels, handlers and spans', description: 'The Artery event bus for Blood: event envelopes, typed handlers, subscriptions, spans, recording and replay, plus the channel catalog for every module.', blurb: 'Everything Artery does emits an event. Anyone who wants to can read them.', file: 'content/framework/events.md' },
-    { slug: 'modules', title: 'Everything in Artery', seoTitle: 'The Artery framework for Blood, and its libraries', description: `What the Artery framework does for a Blood app, and the libraries that come with it: ${LIBRARY_NAMES}.`, blurb: 'What the framework does, and the libraries that come with it.', file: 'content/framework/modules.md' },
+    { slug: 'framework', title: 'What is Artery?', blurb: 'The framework for Blood: what ships built in, and the three rules it follows.', file: 'content/framework/index.md' },
+    { slug: 'events', title: 'Events', blurb: 'Everything Artery does emits an event. Anyone who wants to can read them.', file: 'content/framework/events.md' },
+    { slug: 'modules', title: 'Everything in Artery', blurb: 'What the framework does, and the libraries that come with it.', file: 'content/framework/modules.md' },
   ]
   const modPages = modules.map((m) =>
     addPage('Framework', {
@@ -64,8 +66,6 @@ function addPage(section, p) {
       title: m.title,
       blurb: m.blurb,
       file: `content/framework/modules/${m.id}.md`,
-      seoTitle: `${m.title} for Blood (${m.ns})`,
-      description: `${m.blurb} API reference for ${m.ns}, built into Artery, the framework for the Blood programming language.`,
       kind: 'module',
       module: m,
     })
@@ -75,6 +75,10 @@ function addPage(section, p) {
   sections.push({ name: 'Libraries', items: [], modules: modPages.filter((p) => !own(p)) })
 }
 const pageBySlug = new Map(pages.map((p) => [p.slug, p]))
+{
+  const problems = seoProblems(pages.map((p) => p.slug))
+  if (problems.length) { console.error(problems.join('\n')); process.exit(1) }
+}
 const orderedPages = []
 for (const s of sections) {
   for (const it of s.items) orderedPages.push(it)
@@ -789,6 +793,7 @@ function docsTemplate(page, rendered) {
   const editUrl = isMod ? `${SITE.repo}/edit/main/packages/${m.folder}/README.md` : `${SITE.repo}/edit/main/site/${page.file}`
   const trail = [{ name: 'Docs', slug: 'start' }]
   if (isMod) trail.push({ name: 'Modules', slug: 'modules' })
+  if (isMod && m.of) trail.push({ name: moduleById.get(m.of).title, slug: `modules/${m.of}` })
   const crumbs = trail.filter((t) => t.slug !== page.slug)
   const pageUrl = SITE.url + page.urlFromRoot
   const modified = lastModified(page.file)
@@ -993,7 +998,7 @@ writeFileSync(
   join(OUT, 'llms.txt'),
   `# Artery\n\n> Artery is the framework for Blood (blood-lang.org): controllers, ORM, Inertia pages, login, mail, files, background jobs, API docs, GraphQL, a dashboard, cache, flags, authorization, durable workflows, payments, CMS, AI and more.\n\nModules publish what they do on \`artery:<module>:<event>\`, through the \`artery.diagnostics.Events\` service.\n\n## Pages\n\n${orderedPages
     .filter((p) => existsSync(join(ROOT, p.file)))
-    .map((p) => `- [${p.title}](${SITE.url}${p.urlFromRoot}): ${p.blurb || ''}`)
+    .map((p) => `- [${p.title}](${SITE.url}${p.urlFromRoot}): ${p.description}`)
     .join('\n')}\n`
 )
 writeFileSync(join(OUT, '.nojekyll'), '')
