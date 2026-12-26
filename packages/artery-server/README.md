@@ -480,6 +480,13 @@ on a thread of its own: `examples/orders` shows how to connect it to `artery.dur
 TLS and HTTP/2. Put a proxy in front to serve the internet. Bodies are not streamed: an upload
 or a file is held whole in memory. Streams and sockets are written by one thread.
 
+## Another database without a new start
+
+`seat.attend_while({ => stays })` attends until `stays` is false, and leaves between two requests. The
+thread may then attend again with something else provided. Requests that wait are taken by it or by
+another thread. `seat.call_all()` has the threads with nothing to do ask `stays` again.
+[artery.swap](../artery-swap/README.md) uses both to move an app to another database or Redis.
+
 ## Tests
 
 ```sh

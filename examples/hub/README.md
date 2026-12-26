@@ -36,6 +36,14 @@ curl -X POST 'localhost:3333/seal?one=billing&other=shop' -d ''                 
 curl localhost:3334/ask-shop                                                    # shop says: billing
 ```
 
+And the database: the app keeps its notes in `app.db`. In the page, give `billing` the key
+`database.url`, a secret, with another file or a `postgres://` address:
+
+```sh
+curl localhost:3334/notes -d 'a note'                                           # 1 notes, then 2, ..
+curl localhost:3334/notes -d 'a note'                                           # 1 notes, on the other one
+```
+
 Each second answer has the new value, and the app was not started again. Stop the first program: the
 app goes on. Keep `CONFIG_KEY`: without it the secrets do not open.
 

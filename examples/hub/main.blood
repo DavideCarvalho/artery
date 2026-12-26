@@ -140,7 +140,13 @@ fn follow_hub(both: Both, port: u16) needs { std.sys.Host, std.tasks.Tasks } {
 			take(both, live, called, apis, keys)
 		}
 	}
-	let others = Others { apis: apis.share(), called, keys: keys.share(), seen: seen.share() }
+	// Where the notes are, unless the hub says another place.
+	let first = live.text("database.url") ?? std.sys.Env.var("DATABASE") ?? "app.db"
+	let problem = wrong_with(first)
+	if !problem.is_empty() { std.sys.Stdio.eprintln("the database: $problem"); return }
+	let database = artery.swap.Place.new(first)
+	defer database.release()
+	let others = Others { database: database.share(), apis: apis.share(), called, keys: keys.share(), seen: seen.share() }
 	defer others.release()
 	let served: Option<()> = try artery.server.serve_many(port, artery.server.Options {}, artery.server.Crew { threads: 4 }, { bound => std.sys.Stdio.eprintln("the app is on $bound") }, { seat => work(seat, both, live, flags, others, place, options) })
 	if served.is_none() { std.sys.Stdio.eprintln("cannot listen on $port") }
@@ -153,23 +159,65 @@ fn take(both: Both, live: artery.config.fleet.Live, called: Vec<artery.client.Se
 	for problem in problems { std.sys.Stdio.eprintln(problem) }
 }
 
-/// What it takes to talk to other apps.
-struct Others { apis: artery.client.Apis, called: Vec<artery.client.Settings>, keys: artery.client.sealed.Keys, seen: artery.client.sealed.Seen }
+// ---- the database, which may be another ----
+
+/// What is wrong with a database, in words without its address: it can have a password. It also makes
+/// the table, so that the threads find it there.
+fn wrong_with(url: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+	let tried: Result<u64, sql.Error> = if url.starts_with("postgres") {
+		try { provide { sql.pg.Open(server(url)?) } { sql.migrate(tables())? } }
+	} else {
+		try { provide { sql.sqlite.Open(url, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { sql.migrate(tables())? } }
+	}
+	if tried.is_ok() { "" } else { "it cannot be used" }
+}
+
+fn tables() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes (text TEXT NOT NULL)" }] }
+
+fn server(url: str) -> sql.pg.PoolConfig fails { sql.Error } {
+	let parsed: Option<pg.Config> = try pg.Config.from_url(url)
+	let .Some(found) = parsed else { fail sql.Error.Usage }
+	sql.pg.PoolConfig { pg: found.clone(), max_size: 1 }
+}
+
+/// Attend on the database there is, and again on another when it moves.
+fn attend_on(seat: artery.server.Seat, others: Others)
+	needs { artery.config.Values, artery.flags.Flags, artery.client.Calls, artery.diagnostics.Events, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+	while !seat.closing() {
+		let now = others.database.now()
+		let attended: Option<()> = if now.address.starts_with("postgres") {
+			try { provide { sql.pg.Open(server(now.address)?) } { attend_while_there(seat, others, now) } }
+		} else {
+			try { provide { sql.sqlite.Open(now.address, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { attend_while_there(seat, others, now) } }
+		}
+		// It was well a moment ago: try again.
+		if attended.is_none() { std.sys.Clock.sleep(std.time.millis(200)) }
+	}
+}
+
+fn attend_while_there(seat: artery.server.Seat, others: Others, now: artery.swap.Now)
+	needs { sql.Db, artery.config.Values, artery.flags.Flags, artery.client.Calls, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } {
+	provide { App } { provide { Opening(others.keys.share(), others.seen.share()) } { seat.attend_while({ => others.database.stays(now) }) } }
+}
+
+/// What the threads share.
+struct Others { database: artery.swap.Place, apis: artery.client.Apis, called: Vec<artery.client.Settings>, keys: artery.client.sealed.Keys, seen: artery.client.sealed.Seen }
 
 fn Others.release(move o: Others) {
-	let Others { apis, called: _, keys, seen } = move o
+	let Others { database, apis, called: _, keys, seen } = move o
+	database.release()
 	apis.release()
 	keys.release()
 	seen.release()
 }
 
 fn work(seat: artery.server.Seat, both: Both, live: artery.config.fleet.Live, flags: artery.flags.fleet.Live, others: Others, place: artery.config.Place, options: artery.follow.Options)
-	needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+	needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
 	if seat.number() > 1 {
 		provide { artery.diagnostics.Events.Silent, artery.client.Names, http.ClientFetch(others.apis.transport()) } {
 			provide { artery.client.Calls.Live(others.apis.share()) } { provide { artery.client.sealed.SealingLive(others.keys.share()) } {
 				provide { artery.config.fleet.Following(live.share()), artery.flags.fleet.Following(flags.share()) } {
-					provide { App } { provide { Opening(others.keys.share(), others.seen.share()) } { seat.attend() } }
+					attend_on(seat, others)
 				}
 			} }
 		}
@@ -181,6 +229,13 @@ fn work(seat: artery.server.Seat, both: Both, live: artery.config.fleet.Live, fl
 			if seat.number() == 0 {
 				artery.config.fleet.follow(both.config, live, place, options, { => seat.closing() }, { version =>
 					take(both, live, others.called, others.apis, others.keys)
+					if live.text("database.url") is .Some(url) {
+						match others.database.change(url, { there => wrong_with(there) }) {
+							.Yes => { seat.call_all(); std.sys.Stdio.eprintln("the database is another one now") }
+							.No { why } => std.sys.Stdio.eprintln("the database stays where it was: $why")
+							.Same => ()
+						}
+					}
 					std.sys.Stdio.eprintln("the configuration is version $version")
 				})
 			} else {
@@ -201,11 +256,21 @@ layer Opening(move keys: artery.client.sealed.Keys, move seen: artery.client.sea
 	}
 }
 
-layer App: artery.server.Site needs { artery.config.Values, artery.flags.Flags, artery.client.Calls } {
+layer App: artery.server.Site needs { sql.Db, artery.config.Values, artery.flags.Flags, artery.client.Calls } {
 	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
 		if request.pathname() == "/checkout" {
 			let new = artery.flags.is_on("new_checkout", request.qs().get_str("user") ?? "", false)
 			return artery.http.HttpResponse.new().text(if new { "the new checkout" } else { "the old checkout" })
+		}
+		if request.pathname() == "/notes" {
+			let count: Option<i64> = try {
+				if request.method() == "POST" { let _ = sql"INSERT INTO notes (text) VALUES (${request.raw() ?? ""})".exec()? }
+				sql"SELECT count(*) FROM notes".scalar<i64>()?
+			}
+			return match count {
+				.Some(n) => artery.http.HttpResponse.new().text("$n notes")
+				.None => artery.http.HttpResponse.new().status(503).text("the database did not take it")
+			}
 		}
 		// Who calls: known for sure when the call was sealed.
 		if request.pathname() == "/who" { return artery.http.HttpResponse.new().text(artery.client.sealed.caller(request) ?? "somebody") }
