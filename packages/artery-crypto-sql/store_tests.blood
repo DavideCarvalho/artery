@@ -1,0 +1,368 @@
+namespace artery.crypto.sql
+
+// `everything` runs on SQLite and, where the environment names one, on PostgreSQL, MySQL and
+// MariaDB.
+
+const OLD: str = "the-old-master-key-of-these-tests-0001"
+const NEW: str = "the-new-master-key-of-these-tests-0002"
+
+fn a_store(master: str) -> SqlStore fails { MasterError } { SqlStore.new(MasterKey.parse(master)?) }
+
+fn status(failure: artery.Failure) -> u64 {
+    match failure {
+        .NotFound { .. } => 404, .Forbidden { .. } => 403, .Unauthorized { .. } => 401, .Conflict { .. } => 409
+        .Unprocessable { .. } => 422, .TooMany { .. } => 429, .Broken => 500, .Unavailable { .. } => 503
+    }
+}
+
+/// 0 when it worked.
+fn status_of<T>(move result: Result<T, artery.Failure>) -> u64 {
+    match move result { .Ok(_) => 0, .Err(failure) => status(failure) }
+}
+
+fn item(text: str, about: str) -> artery.crypto.Item { artery.crypto.Item { text: text.clone(), about: about.clone() } }
+
+fn sealed_for(s: SqlStore, app: str, key: str, text: str) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    match s.answer_for(app, .Encrypt { key: key.clone(), items: [item(text, "x")] })? {
+        .Texts { texts } => texts[0].clone()
+        _ => fail artery.Failure.Broken
+    }
+}
+
+fn opened_for(s: SqlStore, app: str, key: str, sealed: str) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    match s.answer_for(app, .Decrypt { key: key.clone(), items: [item(sealed, "x")] })? {
+        .Texts { texts } => texts[0].clone()
+        _ => fail artery.Failure.Broken
+    }
+}
+
+fn new_key(name: str, keep: bool) -> artery.crypto.Question {
+    .Create { name: name.clone(), kind: "aes256-gcm", description: "", deletable: true, keep, by: "ana" }
+}
+
+fn material_of(app: str, name: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT material FROM artery_crypto_versions WHERE app = $app AND name = $name ORDER BY version DESC LIMIT 1".scalar<str>()?
+}
+
+/// The controllers' side, over this app's own keys.
+fn as_an_app() needs { artery.crypto.Crypto, artery.crypto.Keys } fails { artery.Failure } {
+    let made = artery.crypto.ensure_key("pii", .Aes256Gcm)?
+    assert made.latest == 1 && made.oldest == 1 && !made.deletable && made.versions.len() == 1
+    assert artery.crypto.ensure_key("pii", .Aes256Gcm)?.latest == 1
+    // The same name for another kind is a mistake, and not a new key.
+    assert status_of(try artery.crypto.ensure_key("pii", .Ed25519)) == 422
+    assert status_of(try artery.crypto.create_key("pii", .Aes256Gcm, false, "ana")) == 409
+    assert status_of(try artery.crypto.create_key("Pii", .Aes256Gcm, false, "ana")) == 422
+
+    let one = artery.crypto.encrypt("pii", "ana@example.com", "users:1:email")?
+    assert one != artery.crypto.encrypt("pii", "ana@example.com", "users:1:email")?
+    assert one.starts_with("artery:ct1:pii:1:") && !one.contains("ana")
+    assert artery.crypto.decrypt("pii", one, "users:1:email")? == "ana@example.com"
+    // Moved to another row, changed, or not one at all.
+    assert status_of(try artery.crypto.decrypt("pii", one, "users:2:email")) == 422
+    assert status_of(try artery.crypto.decrypt("pii", one, "")) == 422
+    assert status_of(try artery.crypto.decrypt("pii", "${one}A", "users:1:email")) == 422
+    assert status_of(try artery.crypto.decrypt("pii", "ana@example.com", "users:1:email")) == 422
+    assert status_of(try artery.crypto.decrypt("other", one, "users:1:email")) == 404
+    assert artery.crypto.decrypt("pii", artery.crypto.encrypt("pii", "", "")?, "")? == ""
+
+    // After a rotation the old text opens, and moves to the new version unseen.
+    assert artery.crypto.rotate_key("pii", "ana")?.latest == 2
+    assert artery.crypto.decrypt("pii", one, "users:1:email")? == "ana@example.com"
+    let two = artery.crypto.rewrap("pii", one, "users:1:email")?
+    assert two.starts_with("artery:ct1:pii:2:")
+    assert status_of(try artery.crypto.set_oldest("pii", 3, "ana")) == 422
+    assert status_of(try artery.crypto.set_oldest("pii", 0, "ana")) == 422
+    assert artery.crypto.set_oldest("pii", 2, "ana")?.oldest == 2
+    assert status_of(try artery.crypto.decrypt("pii", one, "users:1:email")) == 422
+    assert artery.crypto.decrypt("pii", two, "users:1:email")? == "ana@example.com"
+
+    // Many at once keep their order; one that does not open fails them all.
+    let plain: Vec<artery.crypto.Item> = []
+    for i in 0..artery.crypto.MAX_ITEMS { plain.push(item("text $i", "row:$i")) }
+    let many = artery.crypto.encrypt_all("pii", plain)?
+    let back: Vec<artery.crypto.Item> = []
+    for i in 0..many.len() { back.push(item(many[i], "row:$i")) }
+    let read = artery.crypto.decrypt_all("pii", back)?
+    for i in 0..read.len() { assert read[i] == "text $i" }
+    back[7] = item(many[7], "row:8")
+    assert status_of(try artery.crypto.decrypt_all("pii", back)) == 422
+    plain.push(item("one more", ""))
+    assert status_of(try artery.crypto.encrypt_all("pii", plain)) == 422
+    assert status_of(try artery.crypto.encrypt_all("pii", [])) == 422
+    assert status_of(try artery.crypto.encrypt("pii", "a".repeat(65_537), "")) == 422
+
+    let data = artery.crypto.data_key("pii", "file:1")?
+    assert artery.crypto.decrypt("pii", data.wrapped, "file:1")? == data.plain && data.plain.len() == 43
+
+    let _ = artery.crypto.ensure_key("letters", .Ed25519)?
+    let signature = artery.crypto.sign("letters", "hello")?
+    let _ = artery.crypto.rotate_key("letters", "ana")?
+    assert artery.crypto.verify("letters", "hello", signature)?
+    assert artery.crypto.verify("letters", "hello", artery.crypto.sign("letters", "hello")?)?
+    assert !artery.crypto.verify("letters", "hullo", signature)?
+    assert !artery.crypto.verify("letters", "hello", "artery:sig1:x:y")?
+    let shown = artery.crypto.public_keys("letters")?
+    assert shown.len() == 2 && shown[0].version == 2 && shown[1].version == 1 && signature.contains(shown[1].kid)
+    assert status_of(try artery.crypto.public_keys("pii")) == 422
+    assert status_of(try artery.crypto.sign("pii", "hello")) == 422
+    assert status_of(try artery.crypto.encrypt("letters", "hello", "")) == 422
+
+    let _ = artery.crypto.ensure_key("codes", .HmacSha256)?
+    let code = artery.crypto.mac("codes", "hello")?
+    assert code == artery.crypto.mac("codes", "hello")?
+    let _ = artery.crypto.rotate_key("codes", "ana")?
+    assert code != artery.crypto.mac("codes", "hello")? && artery.crypto.check_mac("codes", "hello", code)?
+    assert !artery.crypto.check_mac("codes", "hullo", code)?
+    assert !artery.crypto.check_mac("codes", "hello", code.replace("mac1:1:", "mac1:2:"))?
+    let _ = artery.crypto.set_oldest("codes", 2, "ana")?
+    assert !artery.crypto.check_mac("codes", "hello", code)?
+
+    let _ = artery.crypto.ensure_key("box", .X25519)?
+    let boxed = artery.crypto.encrypt("box", "for one person", "x")?
+    let _ = artery.crypto.rotate_key("box", "ana")?
+    assert artery.crypto.decrypt("box", boxed, "x")? == "for one person"
+    assert status_of(try artery.crypto.data_key("box", "")) == 422
+
+    // A key that was not said to be deletable stays.
+    assert status_of(try artery.crypto.delete_key("box", "ana")) == 409
+    let _ = artery.crypto.set_deletable("box", true, "ana")?
+    artery.crypto.delete_key("box", "ana")?
+    assert status_of(try artery.crypto.decrypt("box", boxed, "x")) == 404
+    assert status_of(try artery.crypto.encrypt("box", "more", "x")) == 404
+    assert status_of(try artery.crypto.rotate_key("box", "ana")) == 404
+    assert status_of(try artery.crypto.ensure_key("box", .X25519)) == 409
+    assert status_of(try artery.crypto.create_key("box", .X25519, true, "ana")) == 409
+
+    // Neither service does the work of the other.
+    assert status_of(try artery.crypto.Crypto.ask(.Delete { name: "pii", by: "ana" })) == 422
+    assert status_of(try artery.crypto.Keys.ask(.Decrypt { key: "pii", items: [item(two, "users:1:email")] })) == 422
+}
+
+/// Two apps with keys of the same names, and what one of them can reach.
+fn apart(s: SqlStore) needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { sql.Error, artery.Failure } {
+    for app in ["billing", "billing-eu", "shop"] { let _ = s.answer_for(app, new_key("pii", false))? }
+    let of_billing = sealed_for(s, "billing", "pii", "secret of billing")?
+    assert opened_for(s, "billing", "pii", of_billing)? == "secret of billing"
+    for app in ["", "billing-eu", "shop"] { assert status_of(try opened_for(s, app, "pii", of_billing)) == 422 }
+    // `Billing` is another app, on every database.
+    for app in ["nobody", "Billing"] { assert status_of(try opened_for(s, app, "pii", of_billing)) == 404 }
+    for app in ["billing/pii", "%", "billing' OR '1'='1"] { assert status_of(try opened_for(s, app, "pii", of_billing)) == 422 }
+
+    let _ = s.answer_for("shop", .Delete { name: "pii", by: "ana" })?
+    assert opened_for(s, "billing", "pii", of_billing)? == "secret of billing"
+    let .Keys { page } = s.answer_for("billing", .Keys { wanted: artery.crypto.KeysWanted {} })? else { fail artery.Failure.Broken }
+    assert page.count == 1 && page.keys.len() == 1 && page.keys[0].created_by == "ana"
+    let .Records { page: records } = s.answer_for("billing-eu", .Records { wanted: artery.crypto.RecordsWanted {} })? else { fail artery.Failure.Broken }
+    // Both may be of the same millisecond, so in either order.
+    let told: Vec<str> = []
+    for r in records.records { told.push("${r.operation}:${r.problem}:${r.by}") }
+    assert told.len() == 2 && told.contains("create::ana") && told.contains("decrypt:invalid:")
+
+    // A row of one key copied over another's does not open: it is bound to its place.
+    let theirs = material_of("billing", "pii")?
+    let own = material_of("billing-eu", "pii")?
+    let _ = sql"UPDATE artery_crypto_versions SET material = $theirs WHERE app = 'billing-eu'".exec()?
+    assert status_of(try sealed_for(s, "billing-eu", "pii", "x")) == 500
+    let _ = sql"UPDATE artery_crypto_versions SET material = $own WHERE app = 'billing-eu'".exec()?
+    let _ = sealed_for(s, "billing-eu", "pii", "x")?
+}
+
+fn pages(s: SqlStore) needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    for i in 0..5 { let _ = s.answer_for("lists", new_key("person_${i + 1}", false))? }
+    let _ = s.answer_for("lists", new_key("personal", false))?
+    let names: Vec<str> = []
+    let after = ""
+    loop {
+        let .Keys { page } = s.answer_for("lists", .Keys { wanted: artery.crypto.KeysWanted { prefix: "person_", after, limit: 2 } })? else { fail artery.Failure.Broken }
+        for k in page.keys { names.push(k.name.clone()) }
+        assert page.count == 6
+        if page.next.is_empty() { break }
+        after = page.next.clone()
+    }
+    assert std.text.join(names, " ") == "person_1 person_2 person_3 person_4 person_5"
+
+    let seen: Vec<str> = []
+    after = ""
+    loop {
+        let .Records { page } = s.answer_for("lists", .Records { wanted: artery.crypto.RecordsWanted { after, limit: 4 } })? else { fail artery.Failure.Broken }
+        for r in page.records { if !seen.contains(r.key) { seen.push(r.key.clone()) } }
+        if page.next.is_empty() { break }
+        after = page.next.clone()
+    }
+    assert seen.len() == 6
+    for bad in ["x", "1~", "~a", "1~a~b", "-1~a", "1~a' OR 1=1", "99999999999999999999~a"] {
+        let .Records { page } = s.answer_for("lists", .Records { wanted: artery.crypto.RecordsWanted { after: bad.clone() } })? else { fail artery.Failure.Broken }
+        assert page.records.is_empty()
+    }
+}
+
+/// From one master key to another, with the app working meanwhile.
+fn new_master() needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { sql.Error, artery.Failure, MasterError } {
+    let sealed = sealed_for(a_store(OLD)?, "billing", "pii", "kept")?
+    let count = sql"SELECT count(*) FROM artery_crypto_versions".scalar<i64>()?.to_u64()
+    let wrong: Option<()> = try a_store(NEW)?.check()
+    assert wrong.is_none()
+    assert status_of(try opened_for(a_store(NEW)?, "billing", "pii", sealed)) == 500
+    let refused: Option<u64> = try a_store(NEW)?.reseal()
+    assert refused.is_none()
+    a_store(OLD)?.check()?
+
+    let both = a_store("$NEW|$OLD")?
+    both.check()?
+    assert opened_for(both, "billing", "pii", sealed)? == "kept"
+    assert both.reseal()? == count
+    assert both.reseal()? == 0
+    a_store(NEW)?.check()?
+    assert opened_for(a_store(NEW)?, "billing", "pii", sealed)? == "kept"
+    assert status_of(try opened_for(a_store(OLD)?, "billing", "pii", sealed)) == 500
+    assert a_store("$OLD|$NEW")?.reseal()? == count
+}
+
+/// Nothing that was encrypted, nor what it was about, is in the tables.
+fn nothing_left_behind() needs { sql.Db } fails { sql.Error } {
+    for column in ["key_name", "operation", "done_by", "problem"] {
+        for word in ["%example%", "%secret of%", "%users:%", "%row:%"] {
+            assert sql"SELECT count(*) FROM artery_crypto_records WHERE ${sql.unsafe_raw(column)} LIKE $word".scalar<i64>()? == 0
+        }
+    }
+    assert sql"SELECT count(*) FROM artery_crypto_versions WHERE app = '' AND name = 'box'".scalar<i64>()? == 0
+    assert sql"SELECT count(*) FROM artery_crypto_records WHERE app = '' AND key_name = 'box' AND operation = 'delete' AND problem = '' AND done_by = 'ana'".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM artery_crypto_records WHERE app = '' AND key_name = 'box' AND problem = 'not_deletable'".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM artery_crypto_records WHERE app = '' AND operation = 'decrypt' AND texts = 100 AND problem = ''".scalar<i64>()? == 1
+}
+
+fn quiet(s: SqlStore) needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { sql.Error, artery.Failure, MasterError } {
+    let _ = s.answer_for("quiet", new_key("pii", false))?
+    let sealed = sealed_for(s, "quiet", "pii", "x")?
+    let _ = opened_for(s, "quiet", "pii", sealed)?
+    assert status_of(try opened_for(s, "quiet", "pii", "bad")) == 422
+    let _ = s.answer_for("quiet", .Rotate { name: "pii", by: "ana" })?
+    assert sql"SELECT count(*) FROM artery_crypto_records WHERE app = 'quiet'".scalar<i64>()? == 3
+    assert s.forget_records(1)? == 0
+    assert s.forget_records(std.u64.MAX)? > 3
+    assert sql"SELECT count(*) FROM artery_crypto_records".scalar<i64>()? == 0
+}
+
+fn worker(s: SqlStore, _n: u64) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let turned: u64 = 0
+    provide { artery.diagnostics.Events.Silent } {
+        for _ in 0..5 {
+            // The first of them all makes the key, and the others find it.
+            if status_of(try s.answer_for("crowd", new_key("pii", true))) != 0 { return 1000 }
+            let sealed: Option<str> = try sealed_for(s, "crowd", "pii", "x")
+            let .Some(text) = sealed else { return 1000 }
+            match status_of(try s.answer_for("crowd", .Rotate { name: "pii", by: "ana" })) { 0 => turned += 1, 409 => {}, _ => return 1000 }
+            if status_of(try opened_for(s, "crowd", "pii", text)) != 0 { return 1000 }
+        }
+    }
+    turned
+}
+
+fn own_file(s: SqlStore, n: u64, database: str) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let ended: Option<u64> = try on_own_connection(s, n, database)
+    ended ?? 1000
+}
+
+fn on_own_connection(s: SqlStore, n: u64, database: str) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { worker(s, n) }
+}
+
+/// Eight at once make, use and rotate one key. It answers how many rotations were done.
+fn crowd(s: SqlStore, database: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for n in 0..8 { tasks.push_linear(fork { if database.is_empty() { worker(s, n) } else { own_file(s, n, database) } }) }
+        for t in move tasks { total += t.join_ok() }
+    }
+    total
+}
+
+fn everything(database: str) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sql.Error, artery.Failure, MasterError } {
+    let s = a_store(OLD)?
+    s.check()?
+    provide { artery.diagnostics.Events.Silent } {
+        provide { SqlCrypto(s), SqlKeys(s) } { as_an_app()? }
+        apart(s)?
+        pages(s)?
+        nothing_left_behind()?
+        new_master()?
+    }
+    let turned = crowd(s, database)
+    assert turned > 0 && turned <= 40
+    let latest = sql"SELECT latest FROM artery_crypto_keys WHERE app = 'crowd'".scalar<i64>()?
+    assert latest.to_u64() == turned + 1
+    assert sql"SELECT count(*) FROM artery_crypto_versions WHERE app = 'crowd'".scalar<i64>()? == latest
+    assert sql"SELECT count(*) FROM artery_crypto_records WHERE app = 'crowd' AND operation = 'rotate' AND problem = ''".scalar<i64>()? == latest - 1
+    provide { artery.diagnostics.Events.Silent } { quiet(a_store(OLD)?.without_uses())? }
+}
+
+fn on_file(path: str) -> ()
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sql.Error, artery.Failure, MasterError } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { let _ = sql.migrate(migrations(1, .Sqlite))? }
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { everything(path)? }
+}
+
+test "SQLite: keys, apps apart, a new master key and a crowd" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-crypto-sql")?
+        defer { dir.close() ?? () }
+        on_file("${dir.path()}/keys.db")?
+    }
+}
+
+fn emptied() needs { sql.Db } fails { sql.Error } {
+    for table in ["artery_crypto_keys", "artery_crypto_versions", "artery_crypto_records", "schema_migrations"] { sql.exec_script("DROP TABLE IF EXISTS $table")? }
+}
+
+test "PostgreSQL: the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                emptied()?
+                assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1
+                everything("")?
+            }
+        } else {
+            assert std.sys.Env.var("PG_URL") is .None
+        }
+    }
+}
+
+fn on_mysql(url: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.Failure, MasterError, artery.mysql.Error } {
+    let config = artery.mysql.Config.from_url(url)?
+    config.max_size = 24
+    let pool = artery.mysql.Pool.open(config)?
+    defer pool.close()
+    provide { artery.mysql.Pooled(pool) } {
+        emptied()?
+        // Twice: a schema half made is made whole by running it again.
+        for _ in 0..2 { for step in migrations(1, .Mysql) { sql.exec_script(step.up)? } }
+        everything("")?
+    }
+}
+
+/// `ARTERY_MYSQL_URL_CRYPTO`, `ARTERY_MARIADB_URL_CRYPTO`: each a database of this test's own.
+test "MySQL and MariaDB: the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["ARTERY_MYSQL_URL_CRYPTO", "ARTERY_MARIADB_URL_CRYPTO"] {
+            if std.sys.Env.var(name) is .Some(url) { on_mysql(url)? } else { assert std.sys.Env.var(name) is .None }
+        }
+    }
+}
+
+test "a master key is long, and so is each of its older ones" {
+    for good in [OLD, "$NEW|$OLD", " $NEW | $OLD "] {
+        let made: Option<MasterKey> = try MasterKey.parse(good)
+        assert made.is_some()
+    }
+    for bad in ["", "short", "$NEW|", "|$NEW", "$NEW|short", "$NEW||$OLD"] {
+        let made: Option<MasterKey> = try MasterKey.parse(bad)
+        assert made.is_none()
+    }
+}
