@@ -880,7 +880,7 @@ function landingHtml() {
     ...(film ? [{
       '@type': 'VideoObject',
       name: 'Artery launch film',
-      description: 'A request goes through an artery, and what an app needs is on the way: a short film about Artery, the framework for the Blood programming language.',
+      description: 'A drop falls into an artery and passes the ORM, the queue and the rest of what an app needs: a 3D film about Artery, the framework for Blood, made with Blood.',
       thumbnailUrl: `${SITE.url}assets/video/poster.jpg`,
       contentUrl: `${SITE.url}assets/video/artery-launch.mp4`,
       uploadDate: film.date,
