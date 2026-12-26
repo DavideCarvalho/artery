@@ -214,4 +214,4 @@ blood test packages/artery-telescope-ui
 
 ## Module layout
 
-Package `artery-telescope-ui` (implementation in `api.blood`, `fleet.blood`, `fonts.blood`, `page.blood`, `ui.blood`; tests in `fleet_tests.blood`, `ui_tests.blood`).
+Package `artery-telescope-ui` (implementation in `api.blood`, `fleet.blood`, `fonts.blood`, `page.blood`, `shell.blood`, `ui.blood`; tests in `fleet_tests.blood`, `shell_tests.blood`, `ui_tests.blood`).

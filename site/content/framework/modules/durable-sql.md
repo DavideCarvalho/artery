@@ -661,4 +661,4 @@ one process. Stopping cannot interrupt a step.
 
 ## Module layout
 
-Package `artery-durable-sql` (implementation in `execute.blood`, `mysql.blood`, `role.blood`, `rows.blood`, `schedules.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `limits_tests.blood`, `loop_tests.blood`, `schedules_tests.blood`, `server_tests.blood`, `sqlite_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).
+Package `artery-durable-sql` (implementation in `execute.blood`, `mysql.blood`, `remote.blood`, `role.blood`, `rows.blood`, `schedules.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `limits_tests.blood`, `loop_tests.blood`, `schedules_tests.blood`, `server_tests.blood`, `sqlite_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).

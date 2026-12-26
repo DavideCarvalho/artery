@@ -147,7 +147,7 @@ const PART_OF = {
   'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', notify: 'notify-sql',
   controller: 'http', server: 'http', web: 'http', api: 'http',
   'login-passkeys': 'login', 'login-oauth': 'login', teams: 'login', 'teams-sql': 'login', 'login-sql': 'login', authkit: 'login',
-  'telescope-fleet': 'telescope-ui', apps: 'telescope-ui', 'telescope-otlp': 'telescope-ui', telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events',
+  fleet: 'client', 'telescope-fleet': 'telescope-ui', apps: 'telescope-ui', 'telescope-otlp': 'telescope-ui', telescope: 'telescope-ui', 'telescope-server': 'telescope-ui', context: 'events',
   'media-images': 'media', 'media-ui': 'media', 'media-fleet': 'media', 'media-folder': 'media', 'media-s3': 'media', 'media-sql': 'media',
   state: 'cache', 'state-redis': 'cache', redis: 'cache', 'broadcast-redis': 'broadcast', crypto: 'encryption',
   'mail-smtp': 'mail', 'mail-terminal': 'mail', 'mail-preview': 'mail',
