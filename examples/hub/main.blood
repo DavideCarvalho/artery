@@ -85,6 +85,15 @@ layer Hub(both: Both, store: artery.config.sql.SqlStore): artery.server.Site
 				.Err(failure) => artery.fleet.reply(.Err(failure.clone()))
 			}
 		}
+		// `curl -X POST 'localhost:3333/seal?one=billing&other=shop' -d ''`: twice, some seconds apart.
+		if request.pathname() == "/seal" && request.method() == "POST" {
+			let query = request.qs()
+			let done: Result<bool, artery.Failure> = try artery.client.sealed.fleet.introduce([(query.get_str("one") ?? "", query.get_str("other") ?? "")], artery.config.Place {}, { app, question => try change(both.config, store, app, question) })
+			return match done {
+				.Ok(all) => artery.http.HttpResponse.new().text(if all { "they seal" } else { "one step more" })
+				.Err(failure) => artery.fleet.reply(.Err(failure.clone()))
+			}
+		}
 		artery.http.HttpResponse.new().status(404).text("")
 	}
 }
@@ -116,9 +125,15 @@ fn change(fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore, app: str
 // ---- an app that follows it ----
 
 fn follow_hub(both: Both, port: u16) needs { std.sys.Host, std.tasks.Tasks } {
-	let called = both.config.apis()
+	// Where `shop` is in the code. The hub may say another address, and give the keys to talk to it.
+	let called: Vec<artery.client.Settings> = [artery.client.Settings.new("shop", "http://localhost:3335")]
+	for api in both.config.apis() { called.push(api.clone()) }
 	for api in both.flags.apis() { called.push(api.clone()) }
-	let apis = artery.client.Apis.new(called)
+	let keys = artery.client.sealed.Keys.new(artery.client.sealed.Config {})
+	defer keys.release()
+	let seen = artery.client.sealed.Seen.new()
+	defer seen.release()
+	let apis = artery.client.Apis.new(called.clone())
 	defer apis.release()
 	let live = artery.config.fleet.Live.new()
 	defer live.release()
@@ -131,25 +146,52 @@ fn follow_hub(both: Both, port: u16) needs { std.sys.Host, std.tasks.Tasks } {
 			let had: Option<bool> = try artery.config.fleet.pull(both.config, live, place)
 			let _ = artery.flags.fleet.pull(both.flags, flags, "production") ?? false
 			if had.is_none() { std.sys.Stdio.eprintln("the hub is not answering yet: starting with what is written in the code") }
+			take(both, live, called, apis, keys)
 		}
 	}
-	let served: Option<()> = try artery.server.serve_many(port, artery.server.Options {}, artery.server.Crew { threads: 4 }, { bound => std.sys.Stdio.eprintln("the app is on $bound") }, { seat => work(seat, both, live, flags, apis, place, options) })
+	let others = Others { apis: apis.share(), called, keys: keys.share(), seen: seen.share() }
+	defer others.release()
+	let served: Option<()> = try artery.server.serve_many(port, artery.server.Options {}, artery.server.Crew { threads: 4 }, { bound => std.sys.Stdio.eprintln("the app is on $bound") }, { seat => work(seat, both, live, flags, others, place, options) })
 	if served.is_none() { std.sys.Stdio.eprintln("cannot listen on $port") }
 }
 
-fn work(seat: artery.server.Seat, both: Both, live: artery.config.fleet.Live, flags: artery.flags.fleet.Live, apis: artery.client.Apis, place: artery.config.Place, options: artery.follow.Options)
+/// Use the addresses and the keys that the hub has now.
+fn take(both: Both, live: artery.config.fleet.Live, called: Vec<artery.client.Settings>, apis: artery.client.Apis, keys: artery.client.sealed.Keys) needs { std.sys.Stdio } {
+	let problems = apis.change(live.apis(both.config, called))
+	for one in keys.change(artery.client.sealed.configured(artery.client.sealed.Config {}, { key => live.text(key) })) { problems.push(one.clone()) }
+	for problem in problems { std.sys.Stdio.eprintln(problem) }
+}
+
+/// What it takes to talk to other apps.
+struct Others { apis: artery.client.Apis, called: Vec<artery.client.Settings>, keys: artery.client.sealed.Keys, seen: artery.client.sealed.Seen }
+
+fn Others.release(move o: Others) {
+	let Others { apis, called: _, keys, seen } = move o
+	apis.release()
+	keys.release()
+	seen.release()
+}
+
+fn work(seat: artery.server.Seat, both: Both, live: artery.config.fleet.Live, flags: artery.flags.fleet.Live, others: Others, place: artery.config.Place, options: artery.follow.Options)
 	needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
 	if seat.number() > 1 {
-		provide { artery.diagnostics.Events.Silent } {
-			provide { artery.config.fleet.Following(live.share()), artery.flags.fleet.Following(flags.share()) } { provide { App } { seat.attend() } }
+		provide { artery.diagnostics.Events.Silent, artery.client.Names, http.ClientFetch(others.apis.transport()) } {
+			provide { artery.client.Calls.Live(others.apis.share()) } { provide { artery.client.sealed.SealingLive(others.keys.share()) } {
+				provide { artery.config.fleet.Following(live.share()), artery.flags.fleet.Following(flags.share()) } {
+					provide { App } { provide { Opening(others.keys.share(), others.seen.share()) } { seat.attend() } }
+				}
+			} }
 		}
 		return
 	}
 	// Two threads keep up with the hub, for all of them.
 	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.Client.Reactor(artery.follow.transport(both.config)) } {
-		provide { artery.client.Calls.Live(apis.share()) } {
+		provide { artery.client.Calls.Live(others.apis.share()) } {
 			if seat.number() == 0 {
-				artery.config.fleet.follow(both.config, live, place, options, { => seat.closing() }, { version => std.sys.Stdio.eprintln("the configuration is version $version") })
+				artery.config.fleet.follow(both.config, live, place, options, { => seat.closing() }, { version =>
+					take(both, live, others.called, others.apis, others.keys)
+					std.sys.Stdio.eprintln("the configuration is version $version")
+				})
 			} else {
 				artery.flags.fleet.follow(both.flags, flags, "production", options, { => seat.closing() }, { version => std.sys.Stdio.eprintln("the flags are version $version") })
 			}
@@ -157,11 +199,31 @@ fn work(seat: artery.server.Seat, both: Both, live: artery.config.fleet.Live, fl
 	}
 }
 
-layer App: artery.server.Site needs { artery.config.Values, artery.flags.Flags } {
+/// Opens the calls that other apps sealed, before the app sees them.
+layer Opening(move keys: artery.client.sealed.Keys, move seen: artery.client.sealed.Seen): artery.server.Site
+	needs { artery.server.Site, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } {
+	defer artery.client.sealed.Keys.release(move keys)
+	defer artery.client.sealed.Seen.release(move seen)
+
+	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		artery.client.sealed.receive(keys.current(), request, { id => seen.first(id) }, { inner => artery.server.Site.answer(inner) })
+	}
+}
+
+layer App: artery.server.Site needs { artery.config.Values, artery.flags.Flags, artery.client.Calls } {
 	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
 		if request.pathname() == "/checkout" {
 			let new = artery.flags.is_on("new_checkout", request.qs().get_str("user") ?? "", false)
 			return artery.http.HttpResponse.new().text(if new { "the new checkout" } else { "the old checkout" })
+		}
+		// Who calls: known for sure when the call was sealed.
+		if request.pathname() == "/who" { return artery.http.HttpResponse.new().text(artery.client.sealed.caller(request) ?? "somebody") }
+		if request.pathname() == "/ask-shop" {
+			let asked: Result<artery.client.Response, artery.client.CallError> = try artery.client.get("shop", "/who").send()
+			return artery.http.HttpResponse.new().text(match asked {
+				.Ok(response) => "shop says: ${std.text.from_utf8_lossy(response.body.view_of())}"
+				.Err(problem) => problem.message()
+			})
 		}
 		if request.pathname() != "/" { return artery.http.HttpResponse.new().status(404).text("") }
 		// Read where it is used: the next request may see another.

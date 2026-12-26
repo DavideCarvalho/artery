@@ -73,6 +73,20 @@ reach the apps that listen to the others.
 | `CONFIG_READ_TOKEN` | See the keys and the values of this app, but no secret |
 | `CONFIG_ACT_TOKEN` | Change them too, and still see no secret |
 
+## Addresses and keys of other apps
+
+```blood
+{ version =>
+    for problem in apis.change(live.apis(fleet, in_the_code)) { std.sys.Stdio.eprintln(problem) }
+}
+```
+
+As the last argument of `follow`, and once after `pull`: the APIs that the app calls are then where
+the configuration says, in `apis.NAME.url` and the other keys of
+[artery.client](../artery-client/README.md). The address of the central app itself is only taken from
+its own settings. [artery.client.sealed.fleet](../artery-client-sealed-fleet/README.md) gives out the
+keys to encrypt those calls.
+
 ## Limits
 
 - An app that starts while the central app is away has no values, only what is written in the code.

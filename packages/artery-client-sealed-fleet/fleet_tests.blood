@@ -1,0 +1,92 @@
+namespace artery.client.sealed.fleet
+
+fn place() -> artery.config.Place { artery.config.Place {} }
+
+/// What an app takes from its configuration.
+fn keys_of(store: artery.config.sql.SqlStore, app: str) -> artery.client.sealed.Config needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    let found: Map<str, str> = Map.new()
+    for key in [KEY, PEERS, NOT_YET] {
+        let text = text_of(app, key, place(), { name, question => try store.answer_for(name, question, "t") })?
+        if !text.is_empty() { found.insert(key.clone(), text) }
+    }
+    let config = artery.client.sealed.configured(artery.client.sealed.Config {}, { key => found.lookup(key) })
+    assert config.problems().is_empty()
+    config
+}
+
+fn step(store: artery.config.sql.SqlStore, pairs: Vec<(str, str)>) -> bool needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    introduce(pairs, place(), { app, question => try store.answer_for(app, question, "t") })?
+}
+
+fn renewed(store: artery.config.sql.SqlStore, app: str) -> bool needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    renew(app, ["shop", "billing", "crm"], place(), { name, question => try store.answer_for(name, question, "t") })?
+}
+
+/// Whether each of the two opens what the other seals and knows who signed it.
+fn agree(one: artery.client.sealed.Config, other: artery.client.sealed.Config, one_key: str, other_key: str) -> bool {
+    knows(one, other, other_key) && knows(other, one, one_key)
+}
+
+/// What `from` uses, the first of its keys, is one that `at` has for it, and what `at` would seal
+/// to, the first it has, is one that `from` opens.
+fn knows(at: artery.client.sealed.Config, from: artery.client.sealed.Config, from_key: str) -> bool {
+    let own: Vec<str> = []
+    for half in from.private_key.split("|") { own.push(artery.client.sealed.public_half(half) ?? "?") }
+    for peer in at.peers {
+        if peer.key == from_key { return peer.public_key.split("|").contains(own[0]) && own.contains(peer.public_key.split("|")[0]) }
+    }
+    false
+}
+
+fn walked(store: artery.config.sql.SqlStore) needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    let pairs: Vec<(str, str)> = [("shop", "billing"), ("crm", "billing")]
+    // Keys for all of them, and nobody seals yet.
+    assert !step(store, pairs)?
+    let (shop, billing) = (keys_of(store, "shop")?, keys_of(store, "billing")?)
+    assert agree(shop, billing, "shop", "billing") && shop.not_yet == ["billing"] && billing.not_yet == ["shop", "crm"]
+    assert shop.peers.len() == 1 && shop.private_key != billing.private_key
+    // Then they do, with the same keys, and then there is no more to do.
+    assert !step(store, pairs)?
+    assert keys_of(store, "shop")?.not_yet.is_empty() && keys_of(store, "billing")?.not_yet.is_empty() && keys_of(store, "shop")?.private_key == shop.private_key
+    assert step(store, pairs)?
+    // One more pair leaves the others as they are.
+    pairs.push(("shop", "crm"))
+    assert !step(store, pairs)? && keys_of(store, "shop")?.not_yet == ["crm"] && keys_of(store, "shop")?.private_key == shop.private_key
+    assert !step(store, pairs)? && step(store, pairs)?
+
+    // Another key for billing: at each step both ways work.
+    for last in [false, false, false, true] {
+        assert renewed(store, "billing")? == last
+        for other in ["shop", "crm"] { assert agree(keys_of(store, other)?, keys_of(store, "billing")?, other, "billing") }
+    }
+    let after = keys_of(store, "billing")?
+    assert !after.private_key.contains("|") && after.private_key != billing.private_key && !keys_of(store, "shop")?.peers[0].public_key.contains("|")
+    assert step(store, pairs)?
+}
+
+test "keys are made and given out, and changed, and at no step are two apps apart" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
+        let cipher = artery.encryption.Encryption.aes_256_gcm("config", ["0123456789abcdef0123456789abcdef"])?
+        let _ = sql.migrate(artery.config.sql.migrations())?
+        let store = artery.config.sql.SqlStore.new(cipher)
+        walked(store)?
+        // Who looks at the configuration does not see the keys.
+        let .Entries { entries, .. } = store.answer_for("billing", .Entries { place: place() }, "t")? else { assert false; return }
+        for one in entries { if one.key == KEY { assert one.secret && one.json.is_empty() } }
+    }
+}
+
+fn why(move done: Result<bool, artery.Failure>) -> str {
+    match move done { .Ok(_) => "ok", .Err(.Unprocessable { message }) => message.clone(), .Err(.NotFound { message }) => message.clone(), .Err(.Unavailable { .. }) => "unavailable", .Err(_) => "other" }
+}
+
+test "what cannot be done says so, and never the key" {
+    provide { std.sys.Host } {
+        assert why(try introduce([("a", "a")], place(), { _, _ => .Err(.Broken) })).contains("itself")
+        assert why(try introduce([("a", "b")], place(), { _, _ => .Err(.Unavailable { message: "x", retry_after: 0 }) })) == "unavailable"
+        assert why(try renew("a", ["b"], place(), { _, _ => .Ok(.Same) })).contains("no key yet")
+        let bad = artery.config.Snapshot { version: 1, values: [artery.config.Pair { key: "sealed.key", json: "\"SECRET\"" }] }
+        let said = why(try introduce([("a", "b")], place(), { _, _ => .Ok(.Values { snapshot: artery.config.Snapshot { version: 1, values: [artery.config.Pair { key: bad.values[0].key.clone(), json: bad.values[0].json.clone() }] } }) }))
+        assert said.contains("not a key") && !said.contains("SECRET")
+    }
+}

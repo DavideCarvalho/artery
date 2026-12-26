@@ -26,7 +26,17 @@ curl -X POST 'localhost:3333/turn?app=billing&flag=new_checkout&on=true' -d ''
 curl 'localhost:3334/checkout?user=7'
 ```
 
+Two apps that talk: start one more, with its own token, on port 3336, and say in the page of `billing`
+that `apis.shop.url` is `http://localhost:3336`. The code says 3335, where there is nothing.
+
+```sh
+curl localhost:3334/ask-shop                                                    # shop says: somebody
+curl -X POST 'localhost:3333/seal?one=billing&other=shop' -d ''                 # twice, some seconds apart
+curl localhost:3334/ask-shop                                                    # shop says: billing
+```
+
 Each second answer has the new value, and the app was not started again. Stop the first program: the
 app goes on. Keep `CONFIG_KEY`: without it the secrets do not open.
 
-The page opens for this machine alone. `/turn` has no password: it is here in place of a dashboard.
+The page opens for this machine alone. `/turn` and `/seal` have no password: they are for
+trying it.
