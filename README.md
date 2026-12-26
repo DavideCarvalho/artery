@@ -229,9 +229,9 @@ which includes every test that records events.
 | Filter | `artery.filter` | 64 | 59, 5 refused | 0 | Lucid/ORM integration, HTTP binding, UI |
 | Events & diagnostics | `artery.diagnostics` | 36 | 32, 4 refused | 0 | Node diagnostics_channel, OTel exporters, Redis transports |
 | Resilience | `artery.resilience` | 47 | 43, 4 refused | 0 | Redis/SQL circuit stores, async cancellation, IoC |
-| HTTP client | `artery.client` | 18 | 0, 18 refused | 0 | streaming, multipart, cookies, kept connections |
-| Encrypted calls between apps | `artery.client.sealed` | 7 | 0, 7 refused | 0 | browsers, the APIs of others |
-| Keys for those calls | `artery.client.sealed.fleet` | @client-sealed-fleet@ | 0 | knowing whether an app follows |
+| HTTP client | `artery.client` | 20 | 0, 20 refused | 0 | streaming, multipart, cookies, kept connections |
+| Encrypted calls between apps | `artery.client.sealed` | 9 | 0, 9 refused | 0 | browsers, the APIs of others |
+| Keys for those calls | `artery.client.sealed.fleet` | 2 | 0, 2 refused | 0 | knowing whether an app follows |
 | Telescope | `artery.telescope` | 59 | 46, 13 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
 | Telescope to OpenTelemetry | `artery.telescope.otlp` | 23 | 13, 10 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
@@ -239,8 +239,8 @@ which includes every test that records events.
 | Telescope for several apps | `artery.telescope.fleet` | 27 | 4, 23 refused | 0 | storage, jobs of another app, one list of all apps |
 | Apps that call each other | `artery.apps` | 11 | 11 | 0 | signed requests, expiry |
 | A library for several apps | `artery.fleet` | 5 | 4, 1 refused | 0 | brokers, apps of other Artery versions |
-| Following a central app | `artery.follow` | @follow@ | 0 | Redis or a queue between them |
-| Another database while it runs | `artery.swap` | @swap@ | 0 | copying data |
+| Following a central app | `artery.follow` | 3 | 3 | 0 | Redis or a queue between them |
+| Another database while it runs | `artery.swap` | 1 | 0, 1 refused | 0 | copying data |
 | Durable workflows | `artery.durable` | 61 | 52, 9 refused | 0 | external scheduler/queue drivers, IoC |
 | Durable dashboard | `artery.durable.ui` | 10 | 10 | 0 | live updates without asking, charts |
 | Workflows of several apps | `artery.durable.fleet` | 7 | 1, 6 refused | 0 | TLS between machines, workers in other languages |
@@ -274,15 +274,15 @@ which includes every test that records events.
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| Server | `artery.server` | 31 | 7, 24 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
+| Server | `artery.server` | 32 | 7, 25 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
 | ORM | `artery.orm` | 114 | 13, 101 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | MySQL and MariaDB | `artery.mysql` | 23 | 6, 17 refused | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
-| Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
-| Config of several apps | `artery.config.fleet` | @config-fleet@ | 0 | a queue in place of the stream |
-| Config dashboard | `artery.config.ui` | @config-ui@ | 0 | what each version changed, rules for each person |
-| Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
-| Flags of several apps | `artery.flags.fleet` | @flags-fleet@ | 0 | a queue in place of the stream |
-| Flags dashboard | `artery.flags.ui` | @flags-ui@ | 0 | editing segments, layers and metrics, renaming |
+| Config in SQL | `artery.config.sql` | 16 | 1, 15 refused | 0 | tenant keys |
+| Config of several apps | `artery.config.fleet` | 4 | 1, 3 refused | 0 | a queue in place of the stream |
+| Config dashboard | `artery.config.ui` | 15 | 14, 1 refused | 0 | what each version changed, rules for each person |
+| Flags in SQL | `artery.flags.sql` | 23 | 1, 22 refused | 0 | storing exposures |
+| Flags of several apps | `artery.flags.fleet` | 3 | 1, 2 refused | 0 | a queue in place of the stream |
+| Flags dashboard | `artery.flags.ui` | 18 | 16, 2 refused | 0 | editing segments, layers and metrics, renaming |
 | Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
 | Durable in SQL | `artery.durable.sql` | 58 | 2, 56 refused | 0 | renewing a lease during a step |
 | Controllers and inputs | `artery` | 64 | 62, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
@@ -306,7 +306,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **92 packages** | **2,682** | **1,654, 1,028 refused** | **0** | |
+| **Total** | **99 packages** | **2,736** | **1,689, 1,047 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
