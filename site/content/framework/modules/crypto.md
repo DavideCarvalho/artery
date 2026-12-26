@@ -19,9 +19,9 @@ data keys of `generate_data_key` and the one-time keys of `x25519` boxes came ba
 It concerns you if you call `encrypt`, `rewrap`, `generate_data_key` or `Envelope.seal` of this package,
 and a process has started more than once (or runs more than once) with one seed. Then:
 
-1. Update, and let the package draw random bytes: `caps: [.Random]` in its `Dep`, or, if you use `artery.all`,
-   `Grant { via: ["artery.all", "artery.crypto"], caps: [.Random] }`. The compiler asks for
-   `needs { std.sys.Random }` where those are called.
+1. Update, and let the package draw random bytes: `caps: [.Random]` in its `Dep`. If you have it
+   through `artery.all`, name `artery.crypto` as a `Dep` of its own too, with that line. The compiler asks
+   for `needs { std.sys.Random }` where those are called.
 2. Make a key under a new name, and move each stored message to it: `rewrap(old, ciphertext, .Some(new), ..)`.
    Old messages still open. Encrypt again, with a new data key, what an old data key protected.
 3. Stop accepting messages under the old key: they can be forged.
