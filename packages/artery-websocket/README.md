@@ -43,7 +43,7 @@ The server sends `event` (`topic`, `event`, `data`, `id`), `subscribed` (`topic`
 | --- | --- |
 | 1001 | The server is stopping |
 | 1002 | Unmasked, reserved or out-of-order frames |
-| 1003 | A binary message |
+| 1003 | A binary message, without `Limits.binary` |
 | 1007 | Text that is not UTF-8 |
 | 1008 | A ping flood that fills the queue |
 | 1009 | A frame, message or number of fragments over the limit |
@@ -56,7 +56,8 @@ there is no room to send one.
 
 `Limits`: `max_frame` and `max_message` (64 KiB), `max_fragments` (1024),
 `max_queue` (1 MiB), `ping_ms` (20 s), `pong_ms` (10 s), `close_ms` (2 s),
-`write_ms` (10 s). `Realtime.max_sockets` (1000) bounds the connections.
+`write_ms` (10 s), and `binary` (off): whether binary messages are taken. They go to a
+connection the app drives, as a `bytes` turn. `Realtime.max_sockets` (1000) bounds the connections.
 
 ## Origins
 
@@ -74,7 +75,7 @@ against DNS rebinding: a server on a private network should check `Host` too.
 
 ## Left out
 
-Binary messages, extensions (`permessage-deflate`), subprotocols, TLS (`wss` comes
+Extensions (`permessage-deflate`), subprotocols, TLS (`wss` comes
 from a proxy), a client, and a rate limit on incoming messages.
 
 ## Tests

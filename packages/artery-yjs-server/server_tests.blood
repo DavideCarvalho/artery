@@ -1,0 +1,132 @@
+namespace artery.yjs.server
+
+fn b(text: str) -> Vec<u8> { coded(text) }
+
+/// "H" written by client 7 in the text `t`, and "é" after it: from yjs 13.6.33.
+fn first() -> Vec<u8> { b("AQEHAAQBAXQBSAA=") }
+fn second() -> Vec<u8> { b("AQEHAYQHAALDqQA=") }
+
+fn said(address: str, kind: u64, numbers: Vec<u64>, chunk: Option<Vec<u8>>) -> str {
+    let out = message(address, kind)
+    for n in numbers { artery.yjs.put_number(mut out, n) }
+    if chunk is .Some(bytes) { artery.yjs.put_chunk(mut out, bytes) }
+    code(out)
+}
+
+fn token(address: str, text: str) -> str { said(address, AUTH, [0], .Some(std.bytes.of_str(text))) }
+
+fn rule(token: str, document: str) -> Option<Access> {
+    if token == "nobody" || document.starts_with("private") { return .None }
+    if token == "reader" { .Some(.Read) } else { .Some(.Write) }
+}
+
+/// One thing that happens on a connection, with what the app said of it last.
+fn turn(state: str, kind: str, text: str, topic: str) -> artery.websocket.Told needs { Documents, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Random } fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.get("/documents")?
+    request.turn = .Some(std.json.encode(artery.websocket.Turn { kind: kind.clone(), state: state.clone(), text: text.clone(), topic: topic.clone() }))
+    let told = artery.websocket.told(answer(request, { who, document => rule(who, document) }))
+    assert told.is_some()
+    told ?? artery.websocket.Told { state: "" }
+}
+
+fn bytes(state: str, coded: str) -> artery.websocket.Told needs { Documents, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Random } fails { artery.http.HttpError } { turn(state, "bytes", coded, "")? }
+
+/// What was published last about a document.
+fn news(name: str) -> str needs { artery.broadcast.Broadcast } {
+    let all = artery.broadcast.Broadcast.replay([topic_of(name)], 0).events
+    if all.is_empty() { "" } else { all[all.len() - 1].data.clone() }
+}
+
+test "a document is opened, read, written and heard by the others" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(.{}), Documents.Memory } {
+        let ana = bytes("", token("plan", "ana"))?
+        assert ana.join == [topic_of("plan")] && ana.send_bytes == [granted("plan", .Write)] && ana.farewell
+        let bia = bytes("", token("plan", "bia"))?
+        // Nobody wrote: there is nothing to send, and nothing it is behind of.
+        let asked = bytes(ana.state, said("plan", SYNC, [0], .Some([0])))?
+        assert asked.send_bytes == [sync("plan", 1, [0, 0]), sync("plan", 0, [0])]
+        let wrote = bytes(ana.state, said("plan", SYNC, [2], .Some(first())))?
+        assert wrote.send_bytes == [kept("plan", true)] && Documents.load("plan")? == first()
+        assert turn(bia.state, "event", news("plan"), topic_of("plan"))?.send_bytes == [sync("plan", 2, first())]
+        // Who wrote it does not hear it again.
+        assert turn(ana.state, "event", news("plan"), topic_of("plan"))?.send_bytes.is_empty()
+        // Who comes later gets what it lacks and no more.
+        let late = bytes("", token("plan", "caio"))?
+        assert bytes(late.state, said("plan", SYNC, [0], .Some([0])))?.send_bytes[0] == sync("plan", 1, first())
+        assert bytes(late.state, said("plan", SYNC, [0], .Some([1, 7, 1])))?.send_bytes[0] == sync("plan", 1, [0, 0])
+        // Another document is another.
+        assert Documents.load("other")? == artery.yjs.empty()
+    }
+}
+
+test "who may not is not let in, and who only reads changes nothing" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(.{}), Documents.Memory } {
+        for (address, who) in [("plan", "nobody"), ("private/x", "ana"), ("", "ana"), ("a".repeat(200), "ana"), ("plan", "t".repeat(9_000))] {
+            let no = bytes("", token(address, who))?
+            assert no.join.is_empty() && no.send_bytes == [refused(address, "permission-denied")]
+            // And what it says next is not heard.
+            assert bytes(no.state, said(address, SYNC, [2], .Some(first())))?.send_bytes.is_empty()
+        }
+        assert bytes("", said("plan", SYNC, [2], .Some(first())))?.send_bytes.is_empty() && Documents.load("plan")? == artery.yjs.empty()
+        let reader = bytes("", token("plan", "reader"))?
+        assert reader.send_bytes == [granted("plan", .Read)]
+        assert bytes(reader.state, said("plan", SYNC, [2], .Some(first())))?.send_bytes == [kept("plan", false)] && Documents.load("plan")? == artery.yjs.empty()
+        // What it repeats of the document is no change.
+        Documents.add("plan", first())?
+        assert bytes(reader.state, said("plan", SYNC, [1], .Some(first())))?.send_bytes == [kept("plan", true)]
+        assert bytes(reader.state, said("plan", SYNC, [1], .Some(second())))?.send_bytes == [kept("plan", false)]
+    }
+}
+
+test "who loses the right is let go at the next look" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(.{}), Documents.Memory } {
+        let open = bytes("", token("plan", "ana"))?
+        assert turn(open.state, "tick", "", "")?.send_bytes.is_empty()
+        // The same connection, now with a token that is worth less, and then nothing.
+        let less = turn(open.state.replace("\"ana\"", "\"reader\""), "tick", "", "")?
+        assert less.send_bytes == [granted("plan", .Read)]
+        let gone = turn(less.state.replace("\"reader\"", "\"nobody\""), "tick", "", "")?
+        assert gone.send_bytes == [refused("plan", "permission-denied")] && gone.leave == [topic_of("plan")]
+        assert bytes(gone.state, said("plan", SYNC, [2], .Some(first())))?.send_bytes.is_empty()
+    }
+}
+
+fn here(id: u64, clock: u64, state: str) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    artery.yjs.put_number(mut out, id)
+    artery.yjs.put_number(mut out, clock)
+    artery.yjs.put_text(mut out, state)
+    out
+}
+
+test "the others hear who is there, and that they left" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(.{}), Documents.Memory } {
+        let ana = bytes("", token("plan", "ana"))?
+        let bia = bytes("", token("plan", "bia"))?
+        let shown = bytes(ana.state, said("plan", AWARENESS, [], .Some(here(7, 3, "{\"user\":\"Ana\"}"))))?
+        assert turn(bia.state, "event", news("plan"), topic_of("plan"))?.send_bytes == [presence("plan", here(7, 3, "{\"user\":\"Ana\"}"))]
+        let _ = turn(shown.state, "closed", "", "")?
+        assert turn(bia.state, "event", news("plan"), topic_of("plan"))?.send_bytes == [presence("plan", here(7, 4, "null"))]
+        // One that said so itself is not said twice.
+        let left = bytes(shown.state, said("plan", AWARENESS, [], .Some(here(7, 5, "null"))))?
+        let before = news("plan")
+        let _ = turn(left.state, "closed", "", "")?
+        assert news("plan") == before
+    }
+}
+
+test "what is not a message closes the socket" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(.{}), Documents.Memory } {
+        let open = bytes("", token("plan", "ana"))?
+        let bad: Vec<str> = [
+            "", code([255, 255]), said("plan", SYNC, [2], .Some([1, 2, 3])), said("plan", SYNC, [9], .Some([0, 0])), said("plan", SYNC, [0], .Some([9, 9])),
+            said("plan", AWARENESS, [], .Some(here(1, 1, "not json"))), said("plan", AWARENESS, [], .Some([200])),
+        ]
+        for one in bad { assert bytes(open.state, one)?.close == 1003 }
+        // One of a kind that came later is let be.
+        assert bytes(open.state, said("plan", 77, [], .None))?.close == 0
+        assert Documents.load("plan")? == artery.yjs.empty()
+        let plain = artery.http.HttpRequest.get("/documents")?
+        assert answer(plain, { who, document => rule(who, document) }).get_status() == 426
+    }
+}

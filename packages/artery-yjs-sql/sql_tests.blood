@@ -1,0 +1,127 @@
+namespace artery.yjs.sql
+
+/// The letter `clock` of client `client`, after the one before it, as Yjs writes it.
+fn letter(client: u64, clock: u64) -> Vec<u8> {
+    let out: Vec<u8> = [1, 1]
+    artery.yjs.put_number(mut out, client)
+    artery.yjs.put_number(mut out, clock)
+    if clock == 0 {
+        out.push(4)
+        artery.yjs.put_number(mut out, 1)
+        artery.yjs.put_text(mut out, "t")
+    } else {
+        out.push(132)
+        artery.yjs.put_number(mut out, client)
+        artery.yjs.put_number(mut out, clock - 1)
+    }
+    artery.yjs.put_text(mut out, "x")
+    out.push(0)
+    out
+}
+
+fn typed(client: u64, from: u64, to: u64) -> Vec<u8> {
+    let all: Vec<Vec<u8>> = []
+    for i in from..to { all.push(letter(client, i)) }
+    artery.yjs.merge(all) ?? []
+}
+
+fn rows(name: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM artery_yjs WHERE document = $name".scalar<i64>()? }
+
+fn clean() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS artery_yjs; DROP TABLE IF EXISTS schema_migrations; DROP TABLE IF EXISTS schema_migrations_unfinished")?
+    if sql.Db.dialect() is .Mysql {
+        // `sql.migrate` refuses this dialect; an app migrates with the ORM.
+        let made: Option<Vec<str>> = try artery.orm.migrate(artery.orm.with_library(migrations(1, .Mysql), []))
+        assert made.is_some()
+    } else { assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1 }
+}
+
+fn on_database() -> () needs { sql.Db } fails { sql.Error, artery.Failure } {
+    clean()?
+    provide { SqlDocuments } {
+        assert artery.yjs.server.Documents.load("plan")? == artery.yjs.empty()
+        for i in 0u64..101 { artery.yjs.server.Documents.add("plan", letter(7, i))? }
+        // The case of a name counts, and any letter goes.
+        artery.yjs.server.Documents.add("Plan é/😀", letter(9, 0))?
+        assert rows("plan")? == 101
+        let whole = artery.yjs.server.Documents.load("plan")?
+        assert whole == typed(7, 0, 101)
+        // They are one row now, and the document is the same.
+        assert rows("plan")? == 1 && artery.yjs.server.Documents.load("plan")? == whole
+        artery.yjs.server.Documents.add("plan", letter(7, 101))?
+        assert artery.yjs.server.Documents.load("plan")? == typed(7, 0, 102) && artery.yjs.server.Documents.load("Plan é/😀")? == letter(9, 0)
+        // Bytes come back as they went.
+        let every: Vec<u8> = []
+        for i in 0..256 { every.push(i.to_u8()) }
+        let odd: Vec<u8> = [1, 1, 5, 0, 3, 1, 1, 116]
+        artery.yjs.put_chunk(mut odd, every)
+        odd.push(0)
+        artery.yjs.server.Documents.add("odd", odd)?
+        assert artery.yjs.server.Documents.load("odd")? == odd
+        delete("plan")?
+        assert artery.yjs.server.Documents.load("plan")? == artery.yjs.empty() && rows("odd")? == 1
+    }
+}
+
+test "SQLite keeps each update and makes many of them one" {
+    provide { std.sys.Host, sql.sqlite.Memory } { on_database()? }
+}
+
+/// One process that writes and reads while others do.
+fn writer(client: u64) -> bool needs { sql.Db } {
+    provide { SqlDocuments } {
+        let done: Option<()> = try {
+            for i in 0u64..120 {
+                artery.yjs.server.Documents.add("crowd", letter(client, i))?
+                if i % 20 == 19 { let _ = artery.yjs.server.Documents.load("crowd")? }
+            }
+        }
+        done.is_some()
+    }
+}
+
+/// Six write one document at once, and each makes the rows one while the others add to them.
+fn many() -> () needs { sql.Db, std.tasks.Tasks } fails { sql.Error, artery.Failure } {
+    on_database()?
+    let well = std.sync.Atomic.new<u64>(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 1u64..7 { tasks.push_linear(fork { if writer(i) { let _ = well.fetch_add(1, .SeqCst) } }) }
+        for t in move tasks { t.join_ok() }
+    }
+    assert well.load(.SeqCst) == 6
+    let parts: Vec<Vec<u8>> = []
+    for i in 1u64..7 { parts.push(typed(i, 0, 120)) }
+    let all: Option<Vec<u8>> = try artery.yjs.merge(parts)
+    provide { SqlDocuments } { assert artery.yjs.server.Documents.load("crowd")? == (all ?? []) }
+}
+
+// PostgreSQL when `PG_URL` names a scratch database, and MySQL and MariaDB with
+// `ARTERY_MYSQL_URL_YJS` and `ARTERY_MARIADB_URL_YJS`: their tables are dropped. Without them these
+// pass without doing anything.
+
+test "PostgreSQL loses nothing that six write at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("PG_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { many()? }
+        } else { assert std.sys.Env.var("PG_URL") is .None }
+    }
+}
+
+fn on_mysql(url: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.Failure } {
+    let parsed: Option<artery.mysql.Config> = try artery.mysql.Config.from_url(url)
+    let .Some(server) = parsed else { fail sql.Error.Usage }
+    let config = server.clone()
+    config.max_size = 12
+    let pool = artery.mysql.Pool.open(config)?
+    defer pool.close()
+    provide { artery.mysql.Pooled(pool) } { many()? }
+}
+
+test "MySQL and MariaDB lose nothing that six write at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["ARTERY_MYSQL_URL_YJS", "ARTERY_MARIADB_URL_YJS"] { if std.sys.Env.var(name) is .Some(url) { on_mysql(url)? } else { assert std.sys.Env.var(name) is .None } }
+    }
+}

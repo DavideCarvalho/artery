@@ -118,6 +118,9 @@ const modules = [
   { id: 'websocket', folder: 'artery-websocket',       title: 'WebSocket',        ns: 'artery.websocket',       blurb: 'Two-way sockets, checked before they open.' },
   { id: 'sse',       folder: 'artery-sse',             title: 'Server-sent events', ns: 'artery.sse',             blurb: 'One-way streams a browser reads with EventSource.' },
   { id: 'collaboration', folder: 'artery-collaboration', title: 'Collaboration',  ns: 'artery.collaboration',   blurb: 'Documents, access rules, versions, comments and presence.' },
+  { id: 'yjs-server', folder: 'artery-yjs-server', title: 'Edit together', ns: 'artery.yjs.server', blurb: 'Several people in one document at once, with the client of Hocuspocus.' },
+  { id: 'yjs-sql', folder: 'artery-yjs-sql', title: 'Those documents in the database', ns: 'artery.yjs.sql', blurb: 'Each change kept as it is made, in SQLite, PostgreSQL, MySQL or MariaDB.' },
+  { id: 'yjs', folder: 'artery-yjs', title: 'Yjs updates', ns: 'artery.yjs', blurb: 'What Yjs writes, merged and compared without JavaScript.' },
   // Agent
   { id: 'mcp',       folder: 'artery-mcp',             title: 'MCP',              ns: 'artery.mcp',             blurb: 'Tools for agents, and a server that speaks the Model Context Protocol.' },
   { id: 'ai',        folder: 'artery-ai',              title: 'AI',               ns: 'artery.ai',              blurb: 'Text and values of your own type, from Claude, OpenAI or a local model.' },
@@ -155,7 +158,7 @@ const FRAMEWORK = {
 // The rest are parts of one of those: where it keeps its data, a provider it speaks to, or what it
 // is made of. Each has its page, under the whole.
 const PART_OF = {
-  'inertia-ssr': 'inertia', mysql: 'orm', swap: 'orm', 'config-sql': 'config', 'config-fleet': 'config', 'config-ui': 'config', follow: 'config', 'flags-fleet': 'flags', 'flags-ui': 'flags', 'client-sealed-fleet': 'client', 'durable-sql': 'durable', 'durable-ui': 'durable', 'durable-fleet': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
+  'inertia-ssr': 'inertia', yjs: 'collaboration', 'yjs-server': 'collaboration', 'yjs-sql': 'collaboration', mysql: 'orm', swap: 'orm', 'config-sql': 'config', 'config-fleet': 'config', 'config-ui': 'config', follow: 'config', 'flags-fleet': 'flags', 'flags-ui': 'flags', 'client-sealed-fleet': 'client', 'durable-sql': 'durable', 'durable-ui': 'durable', 'durable-fleet': 'durable', 'payments-sql': 'payments', 'payments-stripe': 'payments',
   'authz-sql': 'authz', 'flags-sql': 'flags', 'queue-sql': 'queue', notify: 'notify-sql',
   controller: 'http', server: 'http', web: 'http', api: 'http',
   'login-passkeys': 'login', 'login-oauth': 'login', teams: 'login', 'teams-sql': 'login', 'login-sql': 'login', authkit: 'login',
