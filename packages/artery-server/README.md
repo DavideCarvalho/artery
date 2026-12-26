@@ -124,7 +124,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 ```
 
-`Crew`: `threads` (16), `waiting` (64), `stall_ms` (30 s).
+`Crew`: `threads` (16), `waiting` (512), `stall_ms` (30 s).
 
 ### Controllers
 
