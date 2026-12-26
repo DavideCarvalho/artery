@@ -10,7 +10,7 @@ IoC container or wall-clock dependency.
 
 | File | Purpose |
 | --- | --- |
-| `package.blood` | Package `artery.http` `0.21.1` |
+| `package.blood` | Package `artery.http` `0.22.0` |
 | `http.blood` | `namespace artery.http` — complete implementation |
 | `http_tests.blood` | 39 tests (event tests need the native engine) |
 | `README.md` | API map, behaviour notes and omissions |

@@ -1,0 +1,594 @@
+namespace artery.durable.sql
+
+// `artery.durable.Question` answered from the database, for one app at a time. A run of `billing`
+// is stored as `@billing/close_month`, so whose it is comes from its own row: every query of a
+// list is bounded by the name, and every change reads the name again under the lock of the run.
+
+// Bounds of what a question may carry, checked before the database sees it.
+const WORKFLOW_LETTERS: u64 = 126
+const KEY_LETTERS: u64 = 400
+const RUN_ID_BYTES: u64 = 64
+const JSON_BYTES: u64 = 1_048_576
+
+/// `artery.durable.Runs` of this app's own runs, so that controllers call
+/// `artery.durable.start(..)` and the rest:
+///
+/// ```blood
+/// provide { artery.durable.sql.SqlRuns(store) } {
+///     let id = artery.durable.start("close_month", CloseMonth { month: "2026-12" })?
+/// }
+/// ```
+pub layer SqlRuns(store: SqlStore): artery.durable.Runs
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    fn ask(question: artery.durable.Question) -> artery.durable.Answer fails { artery.Failure } {
+        store.answer_for("", question)?
+    }
+}
+
+/// Answer a question about the runs of one app: `""` for this app's own, or the key of an app
+/// this one keeps runs for. Nothing of another app is found, changed, counted or listed: its
+/// runs and schedules answer as ones that do not exist. Names are the app's own both ways.
+///
+/// The caller decides who may ask about which `app`. This function does not authenticate.
+pub fn SqlStore.answer_for(s: SqlStore, app: str, question: artery.durable.Question) -> artery.durable.Answer
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { artery.Failure } {
+    if !app.is_empty() && !artery.apps.is_key(app) { fail unprocessable("that is not the key of an app") }
+    check_question(app, question)?
+    try {
+        answer_checked(s, app, question)?
+    } catch {
+        artery.durable.WorkflowError.NotFound { .. } => fail artery.Failure.NotFound { message: "there is no such run" }
+        artery.durable.WorkflowError.Conflict { .. } => {
+            let message: str = if question is .Retry { .. } { "only a failed run can be tried again" } else { "the run does not allow this now" }
+            fail artery.Failure.Conflict { message }
+        }
+        artery.durable.WorkflowError.InvalidInput { .. } => fail unprocessable("the run cannot take this")
+        artery.durable.WorkflowError.StepFailed { .. }
+            | artery.durable.WorkflowError.Fatal { .. }
+            | artery.durable.WorkflowError.Suspended { .. }
+            | artery.durable.WorkflowError.NonDeterministic { .. }
+            | artery.durable.WorkflowError.Cancelled
+            | artery.durable.WorkflowError.InvalidDuration { .. } => fail artery.Failure.Broken
+        StoreError.Corrupt => fail artery.Failure.Broken
+        StoreError.Busy { .. } | StoreError.LeaseLost { .. } => fail artery.Failure.Conflict { message: "a worker holds the run" }
+        KeyTaken => fail artery.Failure.Conflict { message: "that key cannot be used" }
+        // What is left is the database. Its words may quote what was sent to it.
+        _ => fail artery.Failure.Unavailable { message: "the database cannot be used" }
+    }
+}
+
+/// Try a `failed` run again: it is `pending` and due at once, so a worker goes on from the step
+/// that failed. Steps that completed answer what they answered. A run in another status fails
+/// `WorkflowError.Conflict`. The count of claims without progress starts again.
+pub fn SqlStore.retry(_s: SqlStore, run_id: str, now_ms: i64) -> artery.durable.RunResult
+    needs { sql.Db, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    retried_run(.None, run_id, now_ms)?
+}
+
+/// A key already held by a run of another owner.
+@derive(Copy)
+struct KeyTaken {}
+
+fn unprocessable(message: str) -> artery.Failure {
+    artery.Failure.Unprocessable { message: message.clone() }
+}
+
+fn longer_than(text: str, most: u64) -> bool {
+    letters(text) > most
+}
+
+fn is_json(text: str) -> bool {
+    let read: Option<std.json.Value> = artery.durable.decode_json<std.json.Value>(text.clone())
+    read.is_some()
+}
+
+/// Whether a run of this id can be stored at all.
+fn may_be_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= RUN_ID_BYTES && !id.contains("\0")
+}
+
+fn may_be_name(name: str) -> bool {
+    !name.is_empty() && !longer_than(name, SCHEDULE_CHARS) && !name.contains("\0")
+}
+
+fn check_workflow(app: str, workflow: str) fails { artery.Failure } {
+    if workflow.is_empty() || workflow.starts_with("@") || workflow.contains("\0") {
+        fail unprocessable("a workflow has a name, and it does not start with @")
+    }
+    // The stored name has the app in it, and MySQL keys on at most this many characters.
+    if longer_than(workflow, WORKFLOW_LETTERS) || longer_than(artery.durable.stored_name(app, workflow), WORKFLOW_CHARS) {
+        fail unprocessable("the name of the workflow is too long")
+    }
+}
+
+fn check_json(text: str) fails { artery.Failure } {
+    if text.len() > JSON_BYTES { fail unprocessable("the JSON is larger than $JSON_BYTES bytes") }
+    if !is_json(text) { fail unprocessable("that is not JSON") }
+}
+
+fn check_question(app: str, question: artery.durable.Question) fails { artery.Failure } {
+    match question {
+        .Start { workflow, input_json, key } => {
+            check_workflow(app, workflow)?
+            check_json(input_json)?
+            if longer_than(key, KEY_LETTERS) || key.contains("\0") { fail unprocessable("the key is too long or has a NUL") }
+            // `@..` are the keys of other apps, and `schedule:..` those of schedules.
+            if key.starts_with("@") || key.starts_with("schedule:") {
+                fail unprocessable("a key does not start with @ or schedule:")
+            }
+        }
+        .Signal { name, payload_json, .. } => {
+            if name.is_empty() || longer_than(name, SIGNAL_CHARS) || name.contains("\0") {
+                fail unprocessable("a signal has a name of 1 to $SIGNAL_CHARS characters")
+            }
+            check_json(payload_json)?
+        }
+        .Runs { wanted } => {
+            if !wanted.workflow.is_empty() { check_workflow(app, wanted.workflow)? }
+        }
+        _ => {}
+    }
+}
+
+fn answer_checked(s: SqlStore, app: str, question: artery.durable.Question) -> artery.durable.Answer
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, KeyTaken, artery.durable.WorkflowError } {
+    match question {
+        .Start { workflow, input_json, key } => {
+            // Stored under names that say whose they are, as the run is read back.
+            let new_run = NewRun {
+                workflow: artery.durable.stored_name(app, workflow)
+                key: if key.is_empty() { "" } else { artery.durable.stored_name(app, key) }
+            }
+            artery.durable.Answer.Started { run_id: start_for(app, new_run, input_json)? }
+        }
+        .Signal { run_id, name, payload_json } => {
+            if !may_be_id(run_id) { fail artery.durable.WorkflowError.NotFound { what: "run" } }
+            let now = now_ms()
+            let outcome = retried<artery.durable.SignalOutcome>({ => try {
+                Result<artery.durable.SignalOutcome, sql.Error>.Ok(deliver(.Some(app.clone()), run_id, name, payload_json, now)?)
+            } catch {
+                sql.Error.Busy => .Err(.Busy)
+                sql.Error.Transaction => .Err(.Transaction)
+                _ => ?
+            } })?
+            artery.durable.Answer.Signalled { outcome }
+        }
+        .Cancel { run_id } => {
+            if !may_be_id(run_id) { fail artery.durable.WorkflowError.NotFound { what: "run" } }
+            let now = now_ms()
+            let run = retried<artery.durable.RunResult>({ => try {
+                Result<artery.durable.RunResult, sql.Error>.Ok(stop_run(.Some(app.clone()), run_id, now)?)
+            } catch {
+                sql.Error.Busy => .Err(.Busy)
+                sql.Error.Transaction => .Err(.Transaction)
+                _ => ?
+            } })?
+            artery.durable.Answer.Now { run }
+        }
+        .Retry { run_id } => {
+            if !may_be_id(run_id) { fail artery.durable.WorkflowError.NotFound { what: "run" } }
+            artery.durable.Answer.Now { run: retried_run(.Some(app.clone()), run_id, now_ms())? }
+        }
+        .Run { run_id } => artery.durable.Answer.Run { found: detail_of(app, run_id)? }
+        .Runs { wanted } => artery.durable.Answer.Runs { page: page_of_runs(app, wanted)? }
+        .Schedules => artery.durable.Answer.Schedules { list: schedules_of(s, app)? }
+        .PauseSchedule { name } => artery.durable.Answer.Done { found: pause_of(app, name)? }
+        .ResumeSchedule { name } => artery.durable.Answer.Done { found: resume_of(app, name, now_ms())? }
+        .RunSchedule { name } => match run_schedule_of(app, name, now_ms())? {
+            .Some(id) => artery.durable.Answer.Started { run_id: id.clone() }
+            .None => artery.durable.Answer.Done { found: false }
+        }
+    }
+}
+
+// ---- whose it is ----
+
+/// Whether a run or schedule of this stored workflow is `app`'s. Byte by byte, whatever the
+/// database's order of text is.
+fn belongs(app: str, stored: str) -> bool {
+    if app.is_empty() { !stored.starts_with("@") } else { stored.starts_with("@$app/") }
+}
+
+/// What `app` calls something stored as `stored`: a workflow, or an idempotency key.
+fn own_name(app: str, stored: str) -> str {
+    if app.is_empty() { return stored.clone() }
+    let prefix = "@$app/"
+    if stored.starts_with(prefix) { stored[prefix.len()..stored.len()].clone() } else { stored.clone() }
+}
+
+/// The stored workflow of a run.
+fn workflow_of(run_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT workflow AS name FROM durable_runs WHERE id = $run_id".query_opt<NameRow>()? {
+        .Some(row) => .Some(row.name.clone())
+        .None => .None
+    }
+}
+
+/// Refuse a run that is not `owner`'s as one that does not exist. `.None` is the program
+/// itself, which owns them all. Call with the run locked.
+fn check_owner(owner: Option<str>, run_id: str) needs { sql.Db } fails { sql.Error, artery.durable.WorkflowError } {
+    let .Some(app) = owner else { return }
+    let mine = match workflow_of(run_id)? {
+        .Some(stored) => belongs(app, stored)
+        .None => false
+    }
+    if !mine { fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" } }
+}
+
+/// The condition of `app`'s rows as a range of names. PostgreSQL orders text by language unless
+/// told otherwise, and would then put `@billing0` before `@billing/a`.
+fn owned(app: str) -> sql.Query needs { sql.Db } {
+    let column = if sql.Db.dialect() is .Postgres { sql.frag("workflow COLLATE \"C\"") } else { sql.frag("workflow") }
+    if app.is_empty() {
+        // Everything but what starts with `@`, which is just before `A`.
+        sql"($column < '@' OR $column >= 'A')"
+    } else {
+        let first = "@$app/"
+        // `0` is the character after `/`.
+        let past = "@${app}0"
+        sql"($column >= $first AND $column < $past)"
+    }
+}
+
+// ---- start and retry ----
+
+/// What a run is stored under.
+struct NewRun {
+    workflow: str
+    key: str
+}
+
+fn start_for(app: str, new_run: NewRun, input_json: str) -> str
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, KeyTaken } {
+    let id = start_stored(new_run.workflow, input_json, now_ms(), new_run.key)?
+    // The program's own `start_with_key` takes any key, another app's among them.
+    if !new_run.key.is_empty() {
+        let mine = match workflow_of(id)? {
+            .Some(found) => belongs(app, found)
+            .None => false
+        }
+        if !mine { fail KeyTaken {} }
+    }
+    id
+}
+
+fn retried_run(owner: Option<str>, run_id: str, now_ms: i64) -> artery.durable.RunResult
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    retried<artery.durable.RunResult>({ => try {
+        Result<artery.durable.RunResult, sql.Error>.Ok(make_due(owner, run_id, now_ms)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+fn make_due(owner: Option<str>, run_id: str, now_ms: i64) -> artery.durable.RunResult
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    provide { artery.orm.Atomic() } {
+        if !lock_run(run_id)? {
+            fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" }
+        }
+        check_owner(owner, run_id)?
+        let loaded = load(run_id)?
+        let run = loaded.engine.store.load(run_id)?
+        if run.status != .Failed { fail artery.durable.WorkflowError.Conflict { run_id: run_id.clone() } }
+        // The failed step stays failed: the replay of the body runs it again.
+        let again = run.clone()
+        again.status = .Pending
+        again.error = ""
+        again.wake_at = .None
+        again.updated_at = now_ms
+        let saved = loaded.engine.store.save(again, run.version)?
+        loaded.engine.store.push_event(artery.durable.EngineEvent {
+            run_id: run_id.clone()
+            kind: .RunResumed
+            step: saved.current_step.clone()
+            detail: "tried again"
+            at_ms: now_ms
+        })
+        let held = Held { fence: loaded.held.fence + 1, lease_owner: "", lease_until: .None, event_count: loaded.held.event_count, signal_count: loaded.held.signal_count }
+        save(mut loaded, run_id, held, true)?
+        artery.durable.RunResult.from_run(saved)
+    }
+}
+
+// ---- reading runs ----
+
+/// A run with its steps and events, all of one moment.
+fn detail_of(app: str, run_id: str) -> Option<artery.durable.RunDetail>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    if !may_be_id(run_id) { return .None }
+    // A run never changes its workflow, so this needs no lock.
+    let .Some(stored) = workflow_of(run_id)? else { return .None }
+    if !belongs(app, stored) { return .None }
+    if sql.Db.dialect() is .Sqlite {
+        // A read transaction sees one moment and leaves writers alone.
+        let tx = sql.Db.begin(.Deferred)?
+        defer end_reading(tx)
+        provide { sql.InTx(tx) } { read_detail(app, run_id)? }
+    } else {
+        // Elsewhere each statement sees its own moment: hold the writers of this run off.
+        retried<Option<artery.durable.RunDetail>>({ => try {
+            Result<Option<artery.durable.RunDetail>, sql.Error>.Ok(read_detail_locked(app, run_id)?)
+        } catch {
+            sql.Error.Busy => .Err(.Busy)
+            sql.Error.Transaction => .Err(.Transaction)
+            _ => ?
+        } })?
+    }
+}
+
+/// Nothing was written, so there is nothing a failure here could lose.
+fn end_reading(tx: u64) needs { sql.Db } {
+    let _ = (try sql.Db.rollback(tx)).ok()
+}
+
+fn read_detail_locked(app: str, run_id: str) -> Option<artery.durable.RunDetail>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    provide { artery.orm.Atomic() } {
+        if lock_run(run_id)? { read_detail(app, run_id)? } else { .None }
+    }
+}
+
+fn read_detail(app: str, run_id: str) -> Option<artery.durable.RunDetail>
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    let .Some(row) = run_row(run_id)? else { return .None }
+    let run = record_of(row, steps_of(run_id)?)?
+    run.workflow = own_name(app, run.workflow)
+    run.idempotency_key = own_name(app, run.idempotency_key)
+    let events = SqlStore.new().events(run_id)?
+    .Some(artery.durable.RunDetail { run, events })
+}
+
+@derive(sql.Row)
+struct LineRow {
+    ordinal: i64
+    id: str
+    workflow: str
+    status: str
+    current_step: str
+    error: str
+    created_at: i64
+    updated_at: i64
+    wake_at: Option<i64>
+    attempts: u32
+}
+
+@derive(sql.Row)
+struct CountRow {
+    status: str
+    total: u64
+}
+
+fn page_of_runs(app: str, wanted: artery.durable.RunsWanted) -> artery.durable.RunsPage
+    needs { sql.Db } fails { sql.Error, StoreError } {
+    let counts = counts_of(app)?
+    let limit = std.num.min<u64>(wanted.limit, artery.durable.PAGE_LIMIT)
+    let nothing = artery.durable.RunsPage { runs: [], next: "", counts }
+    if limit == 0 { return nothing }
+    let older = if wanted.before.is_empty() {
+        sql.frag("")
+    } else {
+        let .Some(ordinal) = ordinal_of(app, wanted.before)? else { return nothing }
+        sql"AND ordinal < $ordinal"
+    }
+    let by_status = match wanted.status {
+        .Some(status) => {
+            let name = status_name(status)
+            sql"AND status = $name"
+        }
+        .None => sql.frag("")
+    }
+    let more = limit + 1
+    let rows = if !wanted.workflow.is_empty() {
+        let stored = artery.durable.stored_name(app, wanted.workflow)
+        newest(sql"workflow = $stored", by_status, older, more)?
+    } else if sql.Db.dialect() is .Sqlite {
+        sqlite_newest(app, by_status, older, more)?
+    } else {
+        newest(owned(app), by_status, older, more)?
+    }
+    let runs: Vec<artery.durable.RunLine> = []
+    for row in rows {
+        if runs.len() == limit { break }
+        runs.push(artery.durable.RunLine {
+            id: row.id.clone()
+            workflow: own_name(app, row.workflow)
+            status: status_of(row.status)?
+            current_step: row.current_step.clone()
+            error: row.error.clone()
+            created_at: row.created_at
+            updated_at: row.updated_at
+            wake_at: row.wake_at
+            attempts: row.attempts
+        })
+    }
+    let next: str = if rows.len() > limit { runs[runs.len() - 1].id.clone() } else { "" }
+    artery.durable.RunsPage { runs, next, counts }
+}
+
+fn newest(of: sql.Query, by_status: sql.Query, older: sql.Query, most: u64) -> Vec<LineRow>
+    needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ordinal, id, workflow, status, current_step, error, created_at, updated_at, wake_at, attempts FROM durable_runs WHERE $of $by_status $older ORDER BY ordinal DESC LIMIT $most".query_as<LineRow>()?
+}
+
+/// Blood's SQLite has the order from an index only for one workflow at a time: over a range of
+/// names it reads and sorts every run of them. So each workflow is asked for its newest.
+fn sqlite_newest(app: str, by_status: sql.Query, older: sql.Query, most: u64) -> Vec<LineRow>
+    needs { sql.Db } fails { sql.Error } {
+    let names = if app.is_empty() { sqlite_own_workflows()? } else { sqlite_workflows("@$app/", "@${app}0")? }
+    let found: Vec<LineRow> = []
+    for name in names {
+        for row in newest(sql"workflow = $name", by_status, older, most)? { found.push(line_copy(row)) }
+    }
+    found.sort_by { a, b => b.ordinal.cmp(a.ordinal) }
+    found
+}
+
+fn line_copy(row: LineRow) -> LineRow {
+    LineRow {
+        ordinal: row.ordinal
+        id: row.id.clone()
+        workflow: row.workflow.clone()
+        status: row.status.clone()
+        current_step: row.current_step.clone()
+        error: row.error.clone()
+        created_at: row.created_at
+        updated_at: row.updated_at
+        wake_at: row.wake_at
+        attempts: row.attempts
+    }
+}
+
+@derive(sql.Row)
+struct OrdinalRow {
+    ordinal: i64
+    workflow: str
+}
+
+/// Where a run of `app` stands in the list.
+fn ordinal_of(app: str, run_id: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if !may_be_id(run_id) { return .None }
+    match sql"SELECT ordinal, workflow FROM durable_runs WHERE id = $run_id".query_opt<OrdinalRow>()? {
+        .Some(row) => if belongs(app, row.workflow) { .Some(row.ordinal) } else { .None }
+        .None => .None
+    }
+}
+
+fn counts_of(app: str) -> artery.durable.RunCounts needs { sql.Db } fails { sql.Error, StoreError } {
+    let of = owned(app)
+    let out = artery.durable.RunCounts {}
+    for row in sql"SELECT status, COUNT(*) AS total FROM durable_runs WHERE $of GROUP BY status".query_as<CountRow>()? {
+        match status_of(row.status)? {
+            .Pending => { out.pending = row.total }
+            .Running => { out.running = row.total }
+            .Waiting => { out.waiting = row.total }
+            .Completed => { out.completed = row.total }
+            .Failed => { out.failed = row.total }
+            .Cancelled => { out.cancelled = row.total }
+        }
+    }
+    out
+}
+
+// ---- schedules ----
+
+fn schedules_of(s: SqlStore, app: str) -> Vec<artery.durable.ScheduleLine>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let records: Vec<ScheduleRecord> = []
+    let started: Vec<str> = []
+    for record in listed_schedules(s)? {
+        if !belongs(app, record.workflow) { continue }
+        if !record.last_run.is_empty() { started.push(record.last_run.clone()) }
+        records.push(record.clone())
+    }
+    // A schedule whose workflow moved to this app still names a run of the one before.
+    let own_runs: Set<str> = Set.new()
+    if !started.is_empty() {
+        let ids = sql.list(started)
+        for row in sql"SELECT id, workflow FROM durable_runs WHERE id IN $ids".query_as<PlaceRow>()? {
+            if belongs(app, row.workflow) { let _ = own_runs.insert(row.id.clone()) }
+        }
+    }
+    let out: Vec<artery.durable.ScheduleLine> = []
+    for record in records {
+        let last_run: str = if own_runs.contains(record.last_run) { record.last_run.clone() } else { "" }
+        out.push(artery.durable.ScheduleLine {
+            name: record.name.clone()
+            workflow: own_name(app, record.workflow)
+            expression: record.expression.clone()
+            zone: record.zone.clone()
+            paused: record.paused
+            next_at: record.next_ms
+            last_at: record.last_ms
+            last_run
+        })
+    }
+    out
+}
+
+/// Every schedule. A program that has none need not have their table, which is made by
+/// `schedule_migrations`: it then has an empty list, and not a failure.
+fn listed_schedules(s: SqlStore) -> Vec<ScheduleRecord> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let listed: Result<Vec<ScheduleRecord>, sql.Error> = try s.list_schedules(now_ms())
+    match listed {
+        .Ok(records) => records.clone()
+        .Err(why) => {
+            let no_table = why is .Syntax { .. } || why == .Internal || why == .NotFound || why == .Usage
+            if !no_table { fail why }
+            // The database answers about the runs, so it is only that table that is not there.
+            let _ = sql"SELECT COUNT(*) FROM durable_runs WHERE 1 = 0".scalar<u64>()?
+            []
+        }
+    }
+}
+
+@derive(sql.Row)
+struct PlaceRow {
+    id: str
+    workflow: str
+}
+
+/// A schedule of `app` of this name.
+fn own_schedule(app: str, name: str) -> Option<ScheduleRow> needs { sql.Db } fails { sql.Error } {
+    if !may_be_name(name) { return .None }
+    let found = schedule_row(name)?
+    let .Some(row) = found else { return .None }
+    if !belongs(app, row.workflow) { return .None }
+    .Some(ScheduleRow {
+        name: row.name.clone()
+        workflow: row.workflow.clone()
+        expression: row.expression.clone()
+        zone: row.zone.clone()
+        input: row.input.clone()
+        stamp: row.stamp
+        next_at: row.next_at
+        last_at: row.last_at
+        last_run: row.last_run.clone()
+        paused: row.paused
+        seen_at: row.seen_at
+    })
+}
+
+// Each change names the workflow it read, so a schedule that moved to another app meanwhile
+// is left as it is.
+
+fn pause_of(app: str, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = own_schedule(app, name)?
+    let .Some(row) = found else { return false }
+    let _ = sql"UPDATE durable_schedules SET paused = 1 WHERE name = $name AND workflow = ${row.workflow}".exec()?
+    true
+}
+
+fn resume_of(app: str, name: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = own_schedule(app, name)?
+    let .Some(row) = found else { return false }
+    if row.paused != 0 {
+        let next = next_time(row.expression, row.zone, now_ms) ?? row.next_at
+        let _ = sql"UPDATE durable_schedules SET paused = 0, next_at = $next WHERE name = $name AND workflow = ${row.workflow} AND paused = 1".exec()?
+    }
+    true
+}
+
+fn run_schedule_of(app: str, name: str, now_ms: i64) -> Option<str>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    artery.orm.again_when_busy({ => try start_own_by_hand(app, name, now_ms) })?
+}
+
+fn start_own_by_hand(app: str, name: str, now_ms: i64) -> Option<str>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let found = own_schedule(app, name)?
+        match found {
+            .None => .None
+            .Some(row) => {
+                let id = insert_run(row.workflow, row.input, now_ms, "")?
+                let _ = sql"UPDATE durable_schedules SET last_run = $id, last_at = $now_ms WHERE name = $name".exec()?
+                .Some(id)
+            }
+        }
+    }
+}

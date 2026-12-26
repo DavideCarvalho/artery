@@ -53,7 +53,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.21.1 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.22.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout

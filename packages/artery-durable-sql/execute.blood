@@ -36,14 +36,16 @@ struct Taking {
 }
 
 /// Hand out up to `limit` runs that are due: pending, with a due timer, or whose
-/// lease ended. Each goes to one worker. One query, on SQLite up to three, and one for each
-/// claim.
+/// lease ended. Each goes to one worker. Runs of other apps (`@billing/..`) are left alone.
+/// One query, on SQLite up to three, and one for each claim. When a run of another app is
+/// among the oldest due, one more and those of `claim_due_for` over this app's workflows.
 pub fn SqlStore.claim_due(_s: SqlStore, worker: str, limit: u64, lease_ms: i64) -> Vec<Claim>
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
     claims_of(claim_where(worker, [], limit, lease_ms)?)
 }
 
-/// `claim_due` for runs of the named workflows only; no name, every workflow. One query
+/// `claim_due` for runs of the named workflows only, `@billing/..` ones too; no name is
+/// `claim_due`. One query
 /// for each name and one for each claim; on SQLite two more for each name, on MySQL
 /// one more when there are several.
 pub fn SqlStore.claim_due_for(_s: SqlStore, worker: str, workflows: [str], limit: u64, lease_ms: i64) -> Vec<Claim>
@@ -60,10 +62,72 @@ fn claims_of(taken: [Taking]) -> Vec<Claim> {
     out
 }
 
+@derive(sql.Row)
+struct NameRow { name: str }
+
+/// The workflows of this app that have a run. Each engine jumps from one name to the next in
+/// `durable_runs_workflow_due` or `durable_runs_workflow`, however many runs a name has.
+fn own_workflows() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Sqlite { return sqlite_own_workflows()? }
+    let rows = if sql.Db.dialect() is .Mysql {
+        // MySQL and MariaDB make the jumps for a plain DISTINCT.
+        sql"SELECT DISTINCT workflow AS name FROM durable_runs".query_as<NameRow>()?
+    } else {
+        sql"WITH RECURSIVE names(name) AS (SELECT MIN(workflow) FROM durable_runs UNION ALL SELECT (SELECT MIN(workflow) FROM durable_runs WHERE workflow > names.name) FROM names WHERE names.name IS NOT NULL) SELECT name FROM names WHERE name IS NOT NULL".query_as<NameRow>()?
+    }
+    let out: Vec<str> = []
+    for row in rows {
+        if !row.name.starts_with("@") { out.push(row.name.clone()) }
+    }
+    out
+}
+
+/// Blood's SQLite refuses a recursive query: one query for each name. Names that start with
+/// `@` sit between `@` and `A`, so the two sides of them are walked and they are never read.
+fn sqlite_own_workflows() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out = sqlite_workflows("", "@")?
+    for name in sqlite_workflows("A", "")? { out.push(name.clone()) }
+    out
+}
+
+/// The names from `low` to before `high` (no end when empty), by the bytes of the name.
+fn sqlite_workflows(low: str, high: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let after = sql"workflow >= $low"
+    let below = if high.is_empty() { sql.frag("") } else { sql"AND workflow < $high" }
+    loop {
+        let found = sql"SELECT workflow AS name FROM durable_runs WHERE $after $below ORDER BY workflow LIMIT 1".query_opt<NameRow>()?
+        let .Some(row) = found else { break }
+        let name = row.name.clone()
+        out.push(name.clone())
+        after = sql"workflow > $name"
+    }
+    out
+}
+
+/// The oldest due runs of the named workflows, locked for the transaction. With no name, of
+/// every workflow of this app: `@..` runs are kept for other apps, whose workers name them.
+///
+/// The oldest of all are asked for first. Only when one of another app is among them are the
+/// app's own workflows looked up and asked by name, so another app's backlog is never read
+/// through.
+fn due_rows_of_own(now: i64, limit: u64) -> Vec<DueRow> needs { sql.Db } fails { sql.Error } {
+    let oldest = due_rows_where([], now, limit)?
+    let foreign = oldest.any { row => row.workflow.starts_with("@") }
+    if !foreign { return oldest }
+    let own = own_workflows()?
+    if own.is_empty() { return [] }
+    due_rows_where(own.view_of(), now, limit)?
+}
+
+fn due_rows(workflows: [str], now: i64, limit: u64) -> Vec<DueRow> needs { sql.Db } fails { sql.Error } {
+    if workflows.is_empty() { due_rows_of_own(now, limit)? } else { due_rows_where(workflows, now, limit)? }
+}
+
 /// The oldest due runs, locked for the transaction. One query for each workflow name,
 /// each a range of `durable_runs_workflow_due`, so that a backlog of one workflow costs
-/// a worker of another nothing.
-fn due_rows(workflows: [str], now: i64, limit: u64) -> Vec<DueRow> needs { sql.Db } fails { sql.Error } {
+/// a worker of another nothing. No name: every run.
+fn due_rows_where(workflows: [str], now: i64, limit: u64) -> Vec<DueRow> needs { sql.Db } fails { sql.Error } {
     if sql.Db.dialect() is .Mysql {
         let names: Vec<str> = []
         for name in workflows {
