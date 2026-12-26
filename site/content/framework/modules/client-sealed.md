@@ -7,8 +7,10 @@ It is optional. The declared APIs and the controllers stay as they are.
 > with `https`, and not in place of it.
 
 ```blood
-Dep { name: "artery.client.sealed", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "artery.client.sealed", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
+
+`.Env` is for `Config.from_env`: leave it out if you fill `Config` yourself.
 
 ## The keys
 
