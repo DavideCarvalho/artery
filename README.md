@@ -275,7 +275,7 @@ which includes every test that records events.
 | Teams in SQL | `artery.teams.sql` | 6 | 2, 4 refused | 0 | a killed database server |
 | Broadcast | `artery.broadcast` | 19 | 16, 3 refused | 0 | presence, wildcard topics |
 | Server-sent events | `artery.sse` | 8 | 8 | 0 | subscribe and unsubscribe on an open stream |
-| WebSocket | `artery.websocket` | 20 | 20 | 0 | compression, subprotocols |
+| WebSocket | `artery.websocket` | 21 | 21 | 0 | compression, subprotocols |
 | GraphQL | `artery.graphql` | 105 | 90, 15 refused | 0 | interfaces and unions from derives, uploads, the single connection mode of graphql-sse |
 | Library API | `artery.api` | 18 | 17, 1 refused | 0 | writes, CORS, an OpenAPI page |
 | MCP | `artery.mcp` | 55 | 53, 2 refused | 0 | resources, prompts, sessions, streaming |
@@ -314,7 +314,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **100 packages** | **2,739** | **1,689, 1,050 refused** | **0** | |
+| **Total** | **103 packages** | **2,753** | **1,695, 1,058 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
