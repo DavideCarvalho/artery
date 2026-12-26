@@ -222,15 +222,20 @@ which includes every test that records events.
 | Telescope | `artery.telescope` | 59 | 46, 13 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
 | Telescope to OpenTelemetry | `artery.telescope.otlp` | 23 | 13, 10 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
-| Telescope dashboard | `artery.telescope.ui` | 30 | 3, 27 refused | 0 | the caller's address, charts over time |
+| Telescope dashboard | `artery.telescope.ui` | 31 | 4, 27 refused | 0 | the caller's address, charts over time |
 | Telescope for several apps | `artery.telescope.fleet` | 27 | 4, 23 refused | 0 | storage, jobs of another app, one list of all apps |
 | Apps that call each other | `artery.apps` | 11 | 11 | 0 | signed requests, expiry |
-| Durable workflows | `artery.durable` | 56 | 48, 8 refused | 0 | external scheduler/queue drivers, IoC |
+| A library for several apps | `artery.fleet` | 5 | 4, 1 refused | 0 | brokers, apps of other Artery versions |
+| Durable workflows | `artery.durable` | 61 | 52, 9 refused | 0 | external scheduler/queue drivers, IoC |
+| Durable dashboard | `artery.durable.ui` | 10 | 10 | 0 | live updates without asking, charts |
+| Workflows of several apps | `artery.durable.fleet` | 7 | 1, 6 refused | 0 | TLS between machines, workers in other languages |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
 | Background jobs | `artery.queue` | 13 | 13 | 0 | batches, chains, rate limits |
 | Crypto | `artery.crypto` | 64 | 56, 8 refused | 0 | PQ implementations, KMS, HTTP/CLI, IoC |
 | AuthKit | `artery.authkit` | 68 | 64, 4 refused | 0 | OIDC/OAuth endpoints, DB adapters, admin API |
-| Media | `artery.media` | 55 | 45, 10 refused | 0 | Drive/Lucid/TUS/HLS, streaming, dashboard |
+| Media | `artery.media` | 57 | 46, 11 refused | 0 | Drive/Lucid/HLS, streaming |
+| Media dashboard | `artery.media.ui` | 11 | 10, 1 refused | 0 | a run against S3, folders, moving files |
+| Files of several apps | `artery.media.fleet` | 3 | 0, 3 refused | 0 | a run against S3, uploads that resume |
 | Media on a folder | `artery.media.folder` | 8 | 0, 8 refused | 0 | streaming |
 | Media on S3 | `artery.media.s3` | 10 | 6, 4 refused | 0 | a run against AWS, R2 or MinIO, streaming, temporary AWS credentials |
 | Media records | `artery.media.sql` | 7 | 1, 6 refused | 0 | other databases |
@@ -257,7 +262,7 @@ which includes every test that records events.
 | Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
 | Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
 | Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
-| Durable in SQL | `artery.durable.sql` | 46 | 2, 44 refused | 0 | renewing a lease during a step |
+| Durable in SQL | `artery.durable.sql` | 58 | 2, 56 refused | 0 | renewing a lease during a step |
 | Controllers and inputs | `artery` | 64 | 62, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 10 | 10 | 0 | per-path CORS, tokens tied to a session |
@@ -279,7 +284,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **83 packages** | **2,595** | **1,608, 987 refused** | **0** | |
+| **Total** | **88 packages** | **2,651** | **1,639, 1,012 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
