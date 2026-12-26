@@ -1,0 +1,192 @@
+namespace artery.client.sealed
+
+/// The header with the name of the app that made a sealed call. `receive` removes one that comes
+/// from outside.
+pub const CALLER: str = "x-artery-caller"
+
+/// The app that made this call, or `None` when it was not sealed. Only for a request that went
+/// through `receive`.
+pub fn caller(request: artery.http.HttpRequest) -> Option<str> { request.header(CALLER) }
+
+/// The calls that were taken in the last minutes, so that one that may not be done twice is not
+/// when somebody sends it again. Make one, and give a `share` to each thread.
+pub struct Seen { priv held: std.sync.Shared<std.sync.Mutex<Map<str, u64>>> }
+
+/// The most calls remembered. Past it one that may not be done twice is refused, as if repeated.
+const MAX_SEEN: u64 = 200_000
+
+pub fn Seen.new() -> Seen {
+    let empty: Map<str, u64> = Map.new()
+    Seen { held: std.sync.Shared.new(std.sync.Mutex.new(empty)) }
+}
+
+pub fn Seen.share(s: Seen) -> Seen { Seen { held: s.held.share() } }
+
+pub fn Seen.release(move s: Seen) {
+    let Seen { held } = move s
+    std.sync.Shared.release_with<std.sync.Mutex<Map<str, u64>>>(move held, |move m: std.sync.Mutex<Map<str, u64>>| { let _ = m.into_inner() })
+}
+
+/// Whether this is the first time that `id` comes.
+pub fn Seen.first(s: Seen, id: str) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    s.within({ mut ids => remember(mut ids, id, now) })
+}
+
+fn Seen.within<R: ?Discard>(s: Seen, f: |mut Map<str, u64>| -> R) -> R {
+    std.sync.Shared.with<std.sync.Mutex<Map<str, u64>>, R>(s.held, |m: std.sync.Mutex<Map<str, u64>>| -> R { std.sync.Mutex.with<Map<str, u64>, R>(m, f) })
+}
+
+fn remember(mut ids: Map<str, u64>, id: str, now: u64) -> bool {
+    if ids.contains(id) { return false }
+    if ids.len() >= MAX_SEEN {
+        let old: Vec<str> = []
+        for one in ids.keys() { if (ids.lookup(one) ?? 0) < now { old.push(one.clone()) } }
+        for one in old { let _ = ids.remove(one) }
+        if ids.len() >= MAX_SEEN { return false }
+    }
+    // A call dated ahead of this clock is good for longer: twice the window covers it.
+    ids.insert(id.clone(), now + 2 * WINDOW_MS)
+    true
+}
+
+/// Give the app's routes each request, opened when it was sealed, and seal what they answer. It
+/// goes around everything the app answers:
+///
+/// ```blood
+/// artery.client.sealed.receive(config, request, { id => seen.first(id) }, { inner => site(inner) })
+/// ```
+///
+/// `first` says whether a call is new. It is asked only about those that may not be done twice.
+/// With more than one process behind an address, keep the ids where all of them look.
+pub fn receive(
+    config: Config,
+    request: artery.http.HttpRequest,
+    first: (str) -> bool,
+    site: (artery.http.HttpRequest) -> artery.http.HttpResponse,
+) -> artery.http.HttpResponse needs { std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    let plain = request.clone()
+    // Nobody says who they are but with a signature.
+    let _ = plain.headers.remove(CALLER)
+    if request.pathname() != PATH || config.private_key.is_empty() || request.turn.is_some() {
+        if closed(config, plain.pathname()) { return refused(403, "this takes sealed calls only") }
+        return site(plain)
+    }
+    let method = request.method()
+    if method != "PUT" && method != "POST" { return refused(405, "send PUT or POST").header("allow", "PUT, POST") }
+    let call = match opened_call(config, method, request.body_bytes().view_of(), now_ms()) {
+        .Ok(found) => found
+        .Err(why) => {
+            artery.diagnostics.emit("sealed", "refused", .None) { => [artery.diagnostics.text("why", why)] }
+            return refused(401, "the sealed call is not accepted")
+        }
+    }
+    let twice = call.inside.method == "GET" || call.inside.method == "HEAD" || call.inside.method == "PUT" || call.inside.method == "DELETE" || call.inside.method == "OPTIONS"
+    // A PUT carries what may be done again: by its method, or by an `Idempotency-Key`, which the
+    // app looks at. The method is signed, so nobody turns one into the other.
+    if method == "POST" || (!twice && !has_line(call.inside, "idempotency-key") && request.header("idempotency-key").is_none()) {
+        if !first(call.id) {
+            artery.diagnostics.emit("sealed", "refused", .None) { => [artery.diagnostics.text("why", "repeated"), artery.diagnostics.text("caller", call.from)] }
+            return refused(409, "this call was already made")
+        }
+    }
+    let made: Option<artery.http.HttpRequest> = try inner(plain, call)
+    let answered = match made {
+        .Some(asked) => site(asked)
+        .None => artery.http.HttpResponse.new().status(400).json_raw("{\"message\":\"not a request\"}")
+    }
+    let said = Inside { status: answered.get_status() }
+    let headers = answered.get_headers()
+    for name in headers.names() { for value in headers.get_all(name) { said.headers.push(Line { name: name.clone(), value: value.clone() }) } }
+    let sealed: Option<Vec<u8>> = try sealed_answer(call.key, call.id, said, answered.body_bytes())
+    let .Some(bytes) = sealed else { return refused(500, "it cannot be sealed") }
+    // What is between the two sees whether to try again, and no more. A 204 could not have a body.
+    let outer: u16 = if said.status >= 400 { said.status } else { 200 }
+    let out = artery.http.HttpResponse.new().status(outer).header("content-type", CONTENT).header("cache-control", "no-store").bytes(bytes)
+    match answered.get_header("retry-after") { .Some(wait) => out.header("retry-after", wait), .None => out }
+}
+
+fn has_line(inside: Inside, name: str) -> bool {
+    for line in inside.headers { if line.name.eq_ignore_ascii_case(name) { return true } }
+    false
+}
+
+/// The request that was sealed, with the headers that came outside it and are not of the envelope.
+fn inner(outside: artery.http.HttpRequest, call: Opened) -> artery.http.HttpRequest fails { artery.http.HttpError } {
+    let out = artery.http.HttpRequest.create(call.inside.method, call.inside.target)?
+    for name in outside.headers.names() {
+        let kept = lower(name)
+        if kept == "content-type" || kept == "content-length" || kept == "content-encoding" || kept == "transfer-encoding" || kept == "cookie" { continue }
+        for value in outside.headers.get_all(name) { out.headers.add(name, value) }
+    }
+    // What was signed wins over what was not.
+    for line in call.inside.headers { out.headers.set(line.name, line.value) }
+    let _ = out.headers.remove("content-length")
+    out.headers.set(CALLER, call.from)
+    out.ip_addr = outside.ip_addr.clone()
+    out.ip_chain = outside.ip_chain.clone()
+    out.protocol_name = outside.protocol_name.clone()
+    out.host_name = outside.host_name.clone()
+    if !call.body.is_empty() { out.set_body(call.body.view_of()) }
+    out
+}
+
+/// Whether `path` is one that takes sealed calls only. `//internal`, `/%69nternal` and
+/// `/x/../internal` are `/internal` here, whatever they are to the routes.
+fn closed(config: Config, path: str) -> bool {
+    if config.only.is_empty() { return false }
+    let asked = tidy(path)
+    for one in config.only {
+        let kept = tidy(one)
+        if asked == kept || kept == "/" || asked.starts_with("$kept/") { return true }
+    }
+    false
+}
+
+fn tidy(path: str) -> str {
+    let text = path.clone()
+    // Twice, for what is encoded twice.
+    for _ in 0..2 { text = decoded(text) }
+    let parts: Vec<str> = []
+    for part in text.replace("\\", "/").split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = parts.pop() ?? "" } else { parts.push(lower(part)) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+fn decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() {
+            if digit(text.byte(i + 1)) is .Some(a) {
+                if digit(text.byte(i + 2)) is .Some(b) {
+                    out.push_byte(a * 16 + b)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+
+fn refused(status: u16, message: str) -> artery.http.HttpResponse {
+    artery.http.HttpResponse.new().status(status).header("cache-control", "no-store").json_raw("{\"message\":\"$message\"}")
+}
+
+fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

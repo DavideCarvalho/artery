@@ -1,0 +1,124 @@
+namespace artery.crypto
+
+// What is done with half a key: sealing to somebody and checking a signature need the public half
+// alone, and no `Crypto`. The formats are those of the vault, so each opens what the other made.
+
+/// A pair whose private half the vault never has, for a person or an app that keeps its own. It is
+/// not `Show` nor `std.Json`, so it is not printed or sent by mistake.
+pub struct KeyPair {
+    /// Whoever has this opens what was sealed to the pair, or signs as it.
+    pub private_key: str
+    /// The public half, as a JWK. It may be given to anybody.
+    pub jwk: str
+}
+
+/// A new pair: `X25519` to be sent sealed texts, `Ed25519` to sign.
+pub fn new_key_pair(kind: KeyType) -> KeyPair needs { std.sys.Random } fails { artery.Failure } {
+    let name = kind.as_str()
+    if !is_asymmetric_key_type(name) { fail failure_of(.KeyTypeMismatch) }
+    let made: Result<Fresh, CryptoError> = try fresh_material(name)
+    match made {
+        .Ok(fresh) => KeyPair { private_key: "artery:private:$name:${b64(fresh.secret.view_of())}", jwk: jwk_of(name, fresh.public_key, fresh.kid) }
+        .Err(why) => fail failure_of(why)
+    }
+}
+
+/// `text` sealed to the holder of an `X25519` key, given its public half: one of `public_keys`, or
+/// of a `KeyPair`. Only the holder opens it: with `decrypt` when the vault has the key, with
+/// `open_with` when it is a pair. Whoever sealed it cannot.
+///
+/// It says nothing of who sealed it. When that matters, sign it too.
+pub fn seal_to(jwk: str, text: str, about: str) -> str needs { std.sys.Random } fails { artery.Failure } {
+    let sealed: Result<str, CryptoError> = try sealed_to(jwk, text, about)
+    said(sealed)?
+}
+
+/// What was sealed to a pair, with its private half and the same `about`.
+pub fn open_with(private_key: str, sealed: str, about: str) -> str fails { artery.Failure } {
+    let text: Result<str, CryptoError> = try opened_with(private_key, sealed, about)
+    said(text)?
+}
+
+/// Whether the holder of an `Ed25519` key signed `message`, given its public half.
+pub fn verify_with(jwk: str, message: str, signature: str) -> bool {
+    let valid: Option<bool> = try signed_by(jwk, message, signature)
+    valid ?? false
+}
+
+/// The signature of `message` by an `Ed25519` pair.
+pub fn sign_with(private_key: str, message: str) -> str fails { artery.Failure } {
+    let signature: Result<str, CryptoError> = try signature_of(private_key, message)
+    said(signature)?
+}
+
+fn said(done: Result<str, CryptoError>) -> str fails { artery.Failure } {
+    match done { .Ok(text) => text.clone(), .Err(why) => fail failure_of(why) }
+}
+
+@derive(std.Json)
+struct Jwk { kty: str, crv: str, x: str }
+
+/// The 32 bytes of a public half, and its text. The `kid` it says is not looked at: it is made again
+/// from the key, so nobody passes one key for another.
+fn public_half(jwk: str, crv: str) -> ([u8; 32], str) fails { CryptoError } {
+    if jwk.len() > 2_048 { fail CryptoError.Invalid }
+    let read: Option<Jwk> = try std.json.decode<Jwk>(jwk)
+    let .Some(found) = read else { fail CryptoError.Malformed }
+    if found.kty != "OKP" || found.crv != crv { fail CryptoError.KeyTypeMismatch }
+    (exactly32(found.x)?, found.x.clone())
+}
+
+/// 32 bytes and one way to write them, or it is refused.
+fn exactly32(text: str) -> [u8; 32] fails { CryptoError } {
+    let bytes = b64_decode(text)?
+    if bytes.len() != 32 || b64(bytes.view_of()) != text { fail CryptoError.Invalid }
+    bytes32(bytes.view_of())
+}
+
+fn private_half(private_key: str, kind: str) -> [u8; 32] fails { CryptoError } {
+    let start = "artery:private:$kind:"
+    if !private_key.starts_with("artery:private:") { fail CryptoError.Invalid }
+    if !private_key.starts_with(start) { fail CryptoError.KeyTypeMismatch }
+    exactly32(private_key[start.len()..private_key.len()].clone())?
+}
+
+fn sealed_to(jwk: str, text: str, about: str) -> str needs { std.sys.Random } fails { CryptoError } {
+    validate_plaintext(text)?
+    let aad = about_of(about)?
+    let (public, x) = public_half(jwk, "X25519")?
+    let once = bytes32(fresh_bytes(32)?.view_of())
+    let nonce = bytes12(fresh_bytes(12)?.view_of())
+    pk1_seal(public, x, jwk_thumbprint("X25519", x), text, aad, once, nonce)?
+}
+
+fn pair_store(private_key: str, kind: str) -> CryptoServer fails { CryptoError } {
+    let secret = private_half(private_key, kind)?.to_vec()
+    let (kid, public_key) = key_public_parts(secret.view_of(), kind)
+    let meta = KeyMeta {
+        partition: "", name: "pair", key_type: kind.clone(), description: .None, latest_version: 1, min_decryption_version: 1
+        deletion_allowed: false, exportable: false, created_at_ms: 0, created_by: "", updated_at_ms: .None, updated_by: .None, deleted_at_ms: .None
+    }
+    let versions: Vec<VersionRec> = [VersionRec { version: 1, created_at_ms: 0, secret, kid, public_key }]
+    CryptoServer { partition: "", actor: "", capabilities: [], store: MemoryStore.holding(meta, versions), seed: [0u8; 32] }
+}
+
+fn opened_with(private_key: str, sealed: str, about: str) -> str fails { CryptoError } {
+    pair_store(private_key, "x25519")?.decrypt_inner("pair", sealed, about_of(about)?)?.plaintext.clone()
+}
+
+fn signature_of(private_key: str, message: str) -> str fails { CryptoError } {
+    validate_plaintext(message)?
+    let secret = private_half(private_key, "ed25519")?
+    let x = b64(std.crypto.ed25519_public(secret))
+    let sig: [u8; 64] = std.crypto.ed25519_sign_slice(secret, std.bytes.of_str(message).view_of())
+    "artery:sig1:${jwk_thumbprint("Ed25519", x)}:${b64(sig)}"
+}
+
+fn signed_by(jwk: str, message: str, signature: str) -> bool fails { CryptoError } {
+    let (public, x) = public_half(jwk, "Ed25519")?
+    let start = "artery:sig1:${jwk_thumbprint("Ed25519", x)}:"
+    if signature.len() > 256 || !signature.starts_with(start) { return false }
+    let sig = b64_decode(signature[start.len()..signature.len()].clone())?
+    if sig.len() != 64 { return false }
+    std.crypto.ed25519_verify_bytes(public, std.bytes.of_str(message).view_of(), sig.view_of()) is .Valid
+}

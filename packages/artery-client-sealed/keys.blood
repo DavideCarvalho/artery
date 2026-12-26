@@ -1,0 +1,163 @@
+/// Calls between apps, encrypted for the app that is called and signed by the one that calls. See
+/// README.md.
+namespace artery.client.sealed
+
+/// What an app is known by. The private half stays in it, and the public one is given to the apps
+/// it talks to.
+pub struct Identity { pub private_key: str, pub public_key: str }
+
+/// A new one. Make it once, and keep the private half where the app's other secrets are.
+pub fn new_identity() -> Identity needs { std.sys.Random } fails { artery.Failure } {
+    let boxes = artery.crypto.new_key_pair(.X25519)?
+    let signs = artery.crypto.new_key_pair(.Ed25519)?
+    let (box_public, sign_public) = (x_of(boxes.jwk), x_of(signs.jwk))
+    Identity {
+        private_key: "${last_part(boxes.private_key)}.${last_part(signs.private_key)}"
+        public_key: "$box_public.$sign_public"
+    }
+}
+
+fn last_part(text: str) -> str {
+    let parts = text.split(":")
+    parts[parts.len() - 1].clone()
+}
+
+@derive(std.Json)
+struct Half { x: str }
+
+fn x_of(jwk: str) -> str {
+    let read: Option<Half> = try std.json.decode<Half>(jwk)
+    match read { .Some(half) => half.x.clone(), .None => "" }
+}
+
+/// Another app: what this one calls it, and its public half, or `new|old` while it changes.
+@derive(Eq, Show)
+pub struct Peer { pub key: str, pub public_key: str }
+
+/// What an app seals and opens with. It is not `Show`: it has the private half.
+pub struct Config {
+    /// This app's private half, or `new|old` while it changes.
+    pub private_key: str = ""
+    pub peers: Vec<Peer> = []
+    /// Which peer is behind an API whose name is not the peer's: `("billing-reports", "billing")`.
+    pub apis: Vec<(str, str)> = []
+    /// Paths that take sealed calls only, with all that is under them.
+    pub only: Vec<str> = []
+}
+
+/// The settings of the environment. Without them nothing is sealed.
+///
+/// - `SEALED_KEY`: this app's private half.
+/// - `SEALED_PEERS`: `billing=PUBLIC,shop=PUBLIC`.
+/// - `SEALED_APIS`: `billing-reports=billing`, when an API and its app have different names.
+/// - `SEALED_ONLY`: `/internal,/_crypto`, paths that refuse a call that is not sealed.
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    let out = Config { private_key: std.sys.Env.var("SEALED_KEY") ?? "" }
+    for (key, value) in named(std.sys.Env.var("SEALED_PEERS") ?? "") { out.peers.push(Peer { key: key.clone(), public_key: value.clone() }) }
+    out.apis = named(std.sys.Env.var("SEALED_APIS") ?? "")
+    for part in (std.sys.Env.var("SEALED_ONLY") ?? "").split(",") {
+        let path = part.trim()
+        if !path.is_empty() { out.only.push(path.clone()) }
+    }
+    out
+}
+
+fn named(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in text.split(",") {
+        let one = part.trim()
+        if one.is_empty() { continue }
+        let at: u64 = one.find("=") ?? one.len()
+        let value: str = if at < one.len() { one[at + 1..one.len()].clone() } else { "" }
+        out.push((one[0..at].clone(), value))
+    }
+    out
+}
+
+/// What is wrong with the settings, without the keys. Print it when the app starts and stop: a call
+/// to an app whose key cannot be used fails, and is never sent in the clear.
+pub fn Config.problems(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.private_key.is_empty() {
+        if !c.peers.is_empty() { out.push("sealed: there are peers and no private key") }
+        if !c.only.is_empty() { out.push("sealed: a path takes sealed calls only, and there is no private key") }
+    } else {
+        for one in c.private_key.split("|") { if halves(one).is_none() { out.push("sealed: the private key is not one of `new_identity`"); break } }
+    }
+    let seen: Vec<str> = []
+    for p in c.peers {
+        if !artery.apps.is_key(p.key) { out.push("sealed: a peer has a name that is not the key of an app"); continue }
+        if seen.contains(p.key) { out.push("sealed: peer ${p.key} is there twice") }
+        seen.push(p.key.clone())
+        for one in p.public_key.split("|") { if halves(one).is_none() { out.push("sealed: the public key of ${p.key} is not one of `new_identity`"); break } }
+    }
+    for (api, peer) in c.apis { if !seen.contains(peer) { out.push("sealed: API $api is of a peer that is not there") } }
+    for path in c.only { if !path.starts_with("/") { out.push("sealed: a path begins with `/`") } }
+    out
+}
+
+/// The two parts of a half: for sealing and for signing.
+fn halves(text: str) -> Option<(str, str)> {
+    let parts = text.trim().split(".")
+    if parts.len() != 2 { return .None }
+    for part in parts {
+        let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(part, .UrlNoPad)
+        let .Some(found) = bytes else { return .None }
+        if found.len() != 32 || std.enc.base64_str(found.view_of(), .UrlNoPad) != part { return .None }
+    }
+    .Some((parts[0].clone(), parts[1].clone()))
+}
+
+fn box_jwk(x: str) -> str { "{\"kty\":\"OKP\",\"crv\":\"X25519\",\"x\":\"$x\"}" }
+fn sign_jwk(x: str) -> str { "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"$x\"}" }
+
+/// The name of a public half on the wire. It tells nothing to who does not have it.
+fn name_of(public_part: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str("artery:sealed:$public_part").view_of())
+    std.enc.base64_str(digest[0..12], .UrlNoPad)
+}
+
+/// One of this app's own keys, with what the others call it.
+struct Own { box_private: str, sign_private: str, box_name: str, sign_name: str }
+
+fn Config.own(c: Config) -> Vec<Own> {
+    let out: Vec<Own> = []
+    for one in c.private_key.split("|") {
+        let .Some((boxed, signed)) = halves(one) else { continue }
+        let secret_box: Option<Vec<u8>> = try std.enc.base64_decode_vec(boxed, .UrlNoPad)
+        let secret_sign: Option<Vec<u8>> = try std.enc.base64_decode_vec(signed, .UrlNoPad)
+        let (.Some(b), .Some(s)) = (secret_box, secret_sign) else { continue }
+        let (box_public, sign_public): ([u8; 32], [u8; 32]) = (std.crypto.x25519_public(whole(b)), std.crypto.ed25519_public(whole(s)))
+        out.push(Own {
+            box_private: "artery:private:x25519:$boxed", sign_private: "artery:private:ed25519:$signed"
+            box_name: name_of(std.enc.base64_str(box_public, .UrlNoPad)), sign_name: name_of(std.enc.base64_str(sign_public, .UrlNoPad))
+        })
+    }
+    out
+}
+
+fn whole(bytes: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+/// The peer behind an API, if there is one.
+fn Config.peer_of(c: Config, api: str) -> Option<Peer> {
+    let key = api.clone()
+    for (name, peer) in c.apis { if name == api { key = peer.clone() } }
+    for p in c.peers { if p.key == key { return .Some(p.clone()) } }
+    // Said to be of a peer that is not there: it must not go in the clear.
+    if key != api { return .Some(Peer { key, public_key: "" }) }
+    .None
+}
+
+/// The peer that signs as `name`, and its key for signatures.
+fn Config.signer(c: Config, name: str) -> Option<(str, str)> {
+    for p in c.peers {
+        for one in p.public_key.split("|") {
+            if halves(one) is .Some((_, signed)) { if name_of(signed) == name { return .Some((p.key.clone(), signed.clone())) } }
+        }
+    }
+    .None
+}

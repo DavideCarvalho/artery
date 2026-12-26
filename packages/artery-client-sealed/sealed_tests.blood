@@ -1,0 +1,229 @@
+namespace artery.client.sealed
+
+struct Two { hub: Config, billing: Config }
+
+fn two() -> Two needs { std.sys.Random } fails { artery.Failure } {
+    let hub = new_identity()?
+    let billing = new_identity()?
+    Two {
+        hub: Config { private_key: hub.private_key.clone(), peers: [Peer { key: "billing", public_key: billing.public_key.clone() }], only: ["/internal"] }
+        billing: Config { private_key: billing.private_key.clone(), peers: [Peer { key: "hub", public_key: hub.public_key.clone() }], apis: [("hub-files", "hub")] }
+    }
+}
+
+/// What the hub answers: what it was asked.
+fn hub_site(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+    let path = request.pathname()
+    if path == "/empty" { return artery.http.HttpResponse.new().status(204).header("x-kept", "yes") }
+    if path == "/missing" { return artery.http.HttpResponse.new().status(404).json_raw("{\"message\":\"no\"}") }
+    if path == "/bytes" { return artery.http.HttpResponse.new().header("content-type", "image/png").bytes(request.body_bytes()) }
+    artery.http.HttpResponse.new().header("x-page", "2").json_raw("{\"who\":\"${caller(request) ?? "nobody"}\",\"asked\":\"${request.method()} ${request.url_with(true)}\",\"type\":\"${request.header("content-type") ?? ""}\",\"mine\":\"${request.header("x-mine") ?? ""}\",\"body\":${std.json.encode(request.raw() ?? "")}}")
+}
+
+/// A network whose other end is the hub, and which keeps what went through it.
+service Passed { fn all() -> Vec<Vec<u8>> }
+
+layer Network(hub: Config, spoil: str): artery.client.Calls, Passed needs { std.sys.Clock, std.sys.Random } {
+    let went: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new([])
+
+    fn send(call: artery.client.Call) -> artery.client.Response fails { artery.client.CallError } {
+        let wire = call.wire()?
+        let made: Option<artery.http.HttpRequest> = try artery.http.HttpRequest.create(wire.method, wire.target)
+        let .Some(request) = made else { fail artery.client.CallError.TimedOut { api: call.api.clone() } }
+        for (name, value) in wire.headers { request.headers.add(name, value) }
+        if !wire.content_type.is_empty() { request.headers.set("content-type", wire.content_type) }
+        request.set_body(wire.body.view_of())
+        if spoil == "plain" { return artery.client.Response.of(call.api, 200, [("content-type", "application/json")], std.bytes.of_str("{}")) }
+        if spoil == "down" { return artery.client.Response.of(call.api, 503, [], std.bytes.of_str("a page of the proxy")) }
+        let answered = provide { artery.diagnostics.Events.Silent } { receive(hub, request, { _ => true }, { inner => hub_site(inner) }) }
+        let bytes = answered.body_bytes()
+        went.with { mut w => w.push(wire.body.clone()); w.push(bytes.clone()) }
+        if spoil == "changed" { bytes[bytes.len() - 1] = bytes[bytes.len() - 1] ^ 1 }
+        artery.client.Response.of(call.api, answered.get_status(), [("content-type", answered.get_header("content-type") ?? "")], bytes)
+    }
+    fn all() -> Vec<Vec<u8>> { went.with { mut w => w.clone() } }
+}
+
+@derive(std.Json)
+struct Page { page: u64, name: str }
+
+@derive(std.Json)
+struct Heard { who: str, asked: str, r#type: str, mine: str, body: str }
+
+fn has(bytes: Vec<u8>, text: str) -> bool { std.text.from_utf8_lossy(bytes.view_of()).contains(text) }
+
+test "a call to a peer arrives whole, and nothing of it is read on the way" {
+    provide { std.sys.Host } {
+        let apps = two()?
+        provide { Network(apps.hub, "") } {
+            provide { Sealing(apps.billing) } {
+                let heard = artery.client.get("hub", "/people/list").query(Page { page: 2, name: "ana maria" }).header("x-mine", "in-secret").send()?
+                assert heard.status == 200 && heard.header("x-page") == .Some("2") && heard.header("content-type") == .Some("application/json; charset=utf-8")
+                let said = heard.json<Heard>()?
+                assert said.who == "billing" && said.asked == "GET /people/list?page=2&name=ana%20maria" && said.mine == "in-secret"
+                let posted = artery.client.post("hub-files", "/people").json(Page { page: 1, name: "a-secret-name" }).send()?.json<Heard>()?
+                assert posted.asked == "POST /people" && posted.body.contains("a-secret-name") && posted.r#type == "application/json"
+                let picture: Vec<u8> = []
+                for i in 0..70_000 { picture.push((i % 256).to_u8()) }
+                let back = artery.client.put("hub", "/bytes").bytes(picture.clone(), "image/png").send()?
+                assert back.body == picture && back.header("content-type") == .Some("image/png")
+                let empty = artery.client.delete("hub", "/empty").send()?
+                assert empty.status == 204 && empty.body.is_empty() && empty.header("x-kept") == .Some("yes")
+                assert artery.client.get("hub", "/missing").send()?.status == 404
+                // Long words: three letters are found by chance in this many random bytes.
+                for went in Passed.all() {
+                    for word in ["people/list", "ana%20maria", "in-secret", "a-secret-name", "image/png", "x-kept"] { assert !has(went, word) }
+                }
+                // Not a peer, so as it was.
+                let plain = artery.client.get("github", "/people/list").send()?.json<Heard>()?
+                assert plain.who == "nobody" && plain.asked == "GET /people/list"
+            }
+        }
+    }
+}
+
+fn why(config: Config, hub: Config, api: str, spoil: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    provide { Network(hub, spoil) } {
+        provide { Sealing(config) } {
+            let ended: Result<artery.client.Response, artery.client.CallError> = try artery.client.post(api, "/people").json(Page { page: 1, name: "x" }).send()
+            match ended {
+                .Ok(response) => "${response.status}:${response.body.len()}"
+                .Err(.Unreadable { why, .. }) => why.clone()
+                .Err(.Invalid { .. }) => "invalid"
+                .Err(_) => "other"
+            }
+        }
+    }
+}
+
+test "a call to a peer fails sooner than it goes, or is answered, in the clear" {
+    provide { std.sys.Host } {
+        let apps = two()?
+        let others = two()?
+        assert why(apps.billing, apps.hub, "hub", "").starts_with("200:")
+        assert why(apps.billing, apps.hub, "hub", "plain").contains("not sealed")
+        assert why(apps.billing, apps.hub, "hub", "changed").contains("changed on the way")
+        assert why(apps.billing, apps.hub, "hub", "down") == "503:0"
+        // The hub does not know who this is, or it is another hub.
+        assert why(others.billing, apps.hub, "hub", "").contains("not sealed")
+        assert why(Config { private_key: apps.billing.private_key.clone(), peers: others.billing.peers.clone() }, apps.hub, "hub", "").contains("not sealed")
+        assert why(Config { peers: apps.billing.peers.clone() }, apps.hub, "hub", "") == "invalid"
+        assert why(Config { private_key: apps.billing.private_key.clone(), peers: [Peer { key: "hub", public_key: "nonsense" }] }, apps.hub, "hub", "") == "invalid"
+        assert why(Config { private_key: apps.billing.private_key.clone(), apis: [("hub", "gone")] }, apps.hub, "hub", "") == "invalid"
+    }
+}
+
+fn tried(config: Config, method: str, bytes: Vec<u8>, now: u64) -> str {
+    match opened_call(config, method, bytes.view_of(), now) { .Ok(call) => "ok:${call.from}", .Err(reason) => reason.clone() }
+}
+
+test "a call that was changed, kept too long or turned into another is not opened" {
+    provide { std.sys.Host } {
+        let apps = two()?
+        let hub_public = apps.billing.peers[0].public_key.clone()
+        let own = apps.billing.own()
+        let inside = Inside { method: "POST", target: "/pay" }
+        let call = sealed_call(own[0], hub_public, "POST", inside, std.bytes.of_str("10"), 1_000_000)?
+        assert tried(apps.hub, "POST", call.bytes, 1_000_000) == "ok:billing"
+        assert tried(apps.hub, "PUT", call.bytes, 1_000_000) == "signature"
+        for apart in [WINDOW_MS, WINDOW_MS + 1] {
+            let wanted: str = if apart == WINDOW_MS { "ok:billing" } else { "clock" }
+            assert tried(apps.hub, "POST", call.bytes, 1_000_000 + apart) == wanted && tried(apps.hub, "POST", call.bytes, 1_000_000 - apart) == wanted
+        }
+        // Every byte counts.
+        for i in 0..call.bytes.len() {
+            let other = call.bytes.clone()
+            other[i] = other[i] ^ 1
+            assert !tried(apps.hub, "POST", other, 1_000_000).starts_with("ok")
+        }
+        for len in [0u64, 3, 4, 10, call.bytes.len() - 1] { assert !tried(apps.hub, "POST", call.bytes[0..len].to_vec(), 1_000_000).starts_with("ok") }
+        assert tried(apps.hub, "POST", [255, 255, 255, 255, 1], 1_000_000) == "malformed"
+        // For another app, which has this one as a peer too.
+        let third = new_identity()?
+        let elsewhere = Config { private_key: third.private_key.clone(), peers: apps.hub.peers.clone() }
+        assert tried(elsewhere, "POST", call.bytes, 1_000_000) == "another_key"
+        // The answer of one call is not that of another.
+        let again = sealed_call(own[0], hub_public, "POST", inside, [], 1_000_000)?
+        let answer = sealed_answer(call.key, call.id, Inside { status: 200 }, [])?
+        assert opened_answer(call, answer.view_of()).is_some() && opened_answer(again, answer.view_of()).is_none()
+    }
+}
+
+fn got(config: Config, seen: Seen, request: artery.http.HttpRequest) -> str needs { std.sys.Clock, std.sys.Random } {
+    let answered = provide { artery.diagnostics.Events.Silent } { receive(config, request, { id => seen.first(id) }, { inner => hub_site(inner) }) }
+    "${answered.get_status()}:${if (answered.get_header("content-type") ?? "") == CONTENT { "sealed" } else { answered.body_text() }}"
+}
+
+fn envelope(method: str, bytes: Vec<u8>) -> artery.http.HttpRequest fails { artery.http.HttpError } {
+    artery.http.HttpRequest.create(method, PATH)?.with_body_bytes(bytes.clone())
+}
+
+test "a POST is taken once, and what may be done twice is taken again" {
+    provide { std.sys.Host } {
+        let apps = two()?
+        let seen = Seen.new()
+        defer seen.release()
+        let own = apps.billing.own()
+        let hub_public = apps.billing.peers[0].public_key.clone()
+        let once = sealed_call(own[0], hub_public, "POST", Inside { method: "POST", target: "/pay" }, [], now_ms())?
+        assert got(apps.hub, seen, envelope("POST", once.bytes)?) == "200:sealed"
+        assert got(apps.hub, seen, envelope("POST", once.bytes)?).starts_with("409:")
+        let twice = sealed_call(own[0], hub_public, "PUT", Inside { method: "GET", target: "/list" }, [], now_ms())?
+        for _ in 0..2 { assert got(apps.hub, seen, envelope("PUT", twice.bytes)?) == "200:sealed" }
+        // A caller that says a payment may be repeated, without the key for that.
+        let sly = sealed_call(own[0], hub_public, "PUT", Inside { method: "POST", target: "/pay" }, [], now_ms())?
+        assert got(apps.hub, seen, envelope("PUT", sly.bytes)?) == "200:sealed"
+        assert got(apps.hub, seen, envelope("PUT", sly.bytes)?).starts_with("409:")
+        assert got(apps.hub, seen, envelope("GET", [])?).starts_with("405:")
+        assert got(apps.hub, seen, envelope("POST", [])?) == "401:{\"message\":\"the sealed call is not accepted\"}"
+    }
+}
+
+test "nobody says who they are without a signature, and closed paths stay closed" {
+    provide { std.sys.Host } {
+        let apps = two()?
+        let seen = Seen.new()
+        defer seen.release()
+        let forged = artery.http.HttpRequest.get("/people")?.with_header("X-Artery-Caller", "billing")
+        assert got(apps.hub, seen, forged).contains("\"who\":\"nobody\"")
+        for path in ["/internal", "/internal/", "/internal/a", "//internal/a", "/%69nternal", "/%2569nternal", "/Internal/a", "/x/../internal", "/./internal", "/x/%2e%2e/internal/a", "/%2finternal"] {
+            assert got(apps.hub, seen, artery.http.HttpRequest.get(path)?).starts_with("403:")
+        }
+        for path in ["/", "/internals", "/a/internal"] { assert got(apps.hub, seen, artery.http.HttpRequest.get(path)?).starts_with("200:") }
+        let own = apps.billing.own()
+        let call = sealed_call(own[0], apps.billing.peers[0].public_key, "PUT", Inside { method: "GET", target: "/internal/a", headers: [Line { name: CALLER, value: "admin" }] }, [], now_ms())?
+        let answered = provide { artery.diagnostics.Events.Silent } { receive(apps.hub, envelope("PUT", call.bytes)?, { _ => true }, { inner => hub_site(inner) }) }
+        let .Some((_, body)) = opened_answer(call, answered.body_bytes().view_of()) else { assert false; return }
+        assert has(body, "\"who\":\"billing\"") && !has(body, "admin")
+        // Without a key there is no such path.
+        assert got(Config {}, seen, envelope("POST", call.bytes)?).starts_with("200:")
+    }
+}
+
+test "an app changes its key while the others go on" {
+    provide { std.sys.Host } {
+        let apps = two()?
+        let next = new_identity()?
+        let old_public = apps.billing.peers[0].public_key.clone()
+        let moving = Config { private_key: "${next.private_key}|${apps.hub.private_key}", peers: apps.hub.peers.clone() }
+        assert why(apps.billing, moving, "hub", "").starts_with("200:")
+        let told = Config { private_key: apps.billing.private_key.clone(), peers: [Peer { key: "hub", public_key: "${next.public_key}|$old_public" }] }
+        assert why(told, moving, "hub", "").starts_with("200:")
+        assert why(told, Config { private_key: next.private_key.clone(), peers: apps.hub.peers.clone() }, "hub", "").starts_with("200:")
+        assert why(apps.billing, Config { private_key: next.private_key.clone(), peers: apps.hub.peers.clone() }, "hub", "").contains("not sealed")
+    }
+}
+
+test "the settings say what is wrong, and never the key" {
+    provide { std.sys.Host } {
+        let one = new_identity()?
+        assert one.private_key != one.public_key
+        assert Config {}.problems().is_empty()
+        assert Config { private_key: one.private_key.clone(), peers: [Peer { key: "hub", public_key: one.public_key.clone() }], apis: [("x", "hub")], only: ["/a"] }.problems().is_empty()
+        let bad = Config { private_key: "${one.private_key}x", peers: [Peer { key: "h b", public_key: "" }, Peer { key: "a", public_key: one.private_key.repeat(2) }, Peer { key: "a", public_key: one.public_key.clone() }], apis: [("x", "gone")], only: ["a"] }.problems()
+        assert bad.len() == 6
+        for line in bad { assert !line.contains(one.private_key) }
+        assert Config { peers: [Peer { key: "hub", public_key: one.public_key.clone() }], only: ["/a"] }.problems().len() == 2
+        assert named(" a=1, b=2=3 ,,c") == [("a", "1"), ("b", "2=3"), ("c", "")]
+    }
+}

@@ -1,0 +1,110 @@
+namespace artery.crypto.fleet
+
+fn token(c: str) -> str { std.text.repeat(c, 40) }
+
+fn central() -> artery.fleet.Fleet {
+    artery.fleet.Fleet.new("crypto", artery.fleet.Config {
+        apps: artery.apps.parse_callers("billing=${token("b")},shop=${token("s")}", [])
+        read_token: token("r"), act_token: token("a")
+        peers: artery.apps.parse_peers("crm|CRM|https://crm.example.com|${token("c")};hr|HR|https://hr.example.com|${token("h")}")
+        acts: ["hr"]
+    })
+}
+
+/// Tells whose keys it was asked about.
+fn told(app: str, _question: artery.crypto.Question) -> Result<artery.crypto.Answer, artery.Failure> {
+    .Ok(.Made { text: "of:$app" })
+}
+
+/// The status, and whose keys were reached.
+fn asks(token: str, question: artery.crypto.Question) -> str fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.post("/_crypto/v1/ask")?.with_header("authorization", "Bearer $token").with_raw_body(std.json.encode(question))
+    let .Some(response) = answer(central(), request, { app, asked => told(app, asked) }) else { return "none" }
+    if response.get_status() != 200 { return "${response.get_status()}" }
+    let read: Option<artery.crypto.Answer> = try std.json.decode<artery.crypto.Answer>(response.body_text())
+    match read { .Some(.Made { text }) => text.clone(), _ => "?" }
+}
+
+fn using() -> Vec<artery.crypto.Question> {
+    let items: Vec<artery.crypto.Item> = [artery.crypto.Item { text: "x" }]
+    [
+        .Encrypt { key: "pii", items: items.clone() }, .Decrypt { key: "pii", items: items.clone() }, .Rewrap { key: "pii", items }
+        .DataKey { key: "pii", about: "" }, .Sign { key: "pii", message: "m" }, .Verify { key: "pii", message: "m", signature: "s" }
+        .Mac { key: "pii", message: "m" }, .CheckMac { key: "pii", message: "m", mac: "s" }, .PublicKeys { key: "pii" }
+    ]
+}
+
+fn changing() -> Vec<artery.crypto.Question> {
+    [
+        .Create { name: "pii", kind: "aes256-gcm", description: "", deletable: true, keep: false, by: "ana" }
+        .Rotate { name: "pii", by: "ana" }, .SetOldest { name: "pii", oldest: 1, by: "ana" }
+        .SetDeletable { name: "pii", deletable: false, by: "ana" }, .Delete { name: "pii", by: "ana" }
+    ]
+}
+
+fn reading() -> Vec<artery.crypto.Question> {
+    [.Key { name: "pii" }, .Keys { wanted: artery.crypto.KeysWanted {} }, .Records { wanted: artery.crypto.RecordsWanted {} }]
+}
+
+test "each token reaches its own keys, and does only what it is for" {
+    for question in using() {
+        assert asks(token("b"), question)? == "of:billing" && asks(token("s"), question)? == "of:shop"
+        // No dashboard opens anything.
+        assert asks(token("r"), question)? == "403" && asks(token("a"), question)? == "403"
+    }
+    for question in changing() {
+        assert asks(token("b"), question)? == "of:billing"
+        assert asks(token("r"), question)? == "403" && asks(token("a"), question)? == "of:"
+    }
+    for question in reading() {
+        assert asks(token("b"), question)? == "of:billing"
+        assert asks(token("r"), question)? == "of:" && asks(token("a"), question)? == "of:"
+    }
+    let unlock: artery.crypto.Question = .SetDeletable { name: "pii", deletable: true, by: "ana" }
+    assert asks(token("b"), unlock)? == "409" && asks(token("a"), unlock)? == "of:"
+    for nobody in ["x", "c", "h"] { assert asks(token(nobody), .Key { name: "pii" })? == "401" }
+}
+
+fn on_board(app: str, question: artery.crypto.Question) -> str needs { artery.client.Calls } {
+    let answered: Result<artery.crypto.Answer, artery.Failure> = try board(central(), app, question, { of, asked => told(of, asked) })
+    match answered {
+        .Ok(.Made { text }) => text.clone()
+        .Err(.Forbidden { .. }) => "403"
+        .Err(.NotFound { .. }) => "404"
+        _ => "other"
+    }
+}
+
+test "the dashboard changes what is kept here, and asks a peer to change its own" {
+    provide { artery.client.Calls.Fake } {
+        for question in using() { for app in ["", "billing", "hr", "crm"] { assert on_board(app, question) == "403" } }
+        assert artery.client.Faked.sent().is_empty()
+        for question in changing() { assert on_board("", question) == "of:" && on_board("billing", question) == "of:billing" && on_board("crm", question) == "403" }
+        assert on_board("nobody", .Key { name: "pii" }) == "404"
+        assert artery.client.Faked.sent().is_empty()
+        for method in ["POST", "PUT"] {
+            for api in ["crypto-of-hr", "crypto-of-crm"] { artery.client.fake_status(api, method, "/_crypto/v1/ask", 200, std.json.encode<artery.crypto.Answer>(.Made { text: "$api $method" })) }
+        }
+        assert on_board("hr", .Rotate { name: "pii", by: "ana" }) == "crypto-of-hr POST"
+        assert on_board("hr", .Key { name: "pii" }) == "crypto-of-hr PUT"
+        assert on_board("crm", .Key { name: "pii" }) == "crypto-of-crm PUT"
+    }
+}
+
+test "a controller's calls go to the central app, and a lost one is told" {
+    provide { artery.client.Calls.Fake } {
+        let fleet = artery.fleet.Fleet.new("crypto", artery.fleet.Config { central: "https://central.example.com", token: token("t") })
+        provide { CentralCrypto(fleet), CentralKeys(fleet) } {
+            artery.client.fake_status("crypto-central", "PUT", "/_crypto/v1/ask", 200, "{\"Texts\":{\"texts\":[\"sealed\"]}}")
+            assert artery.crypto.encrypt("pii", "ana@example.com", "users:1")? == "sealed"
+            // One text for two that were sent would give a row the text of another.
+            let short: Result<Vec<str>, artery.Failure> = try artery.crypto.encrypt_all("pii", [artery.crypto.Item { text: "a" }, artery.crypto.Item { text: "b" }])
+            assert short is .Err(.Broken)
+            artery.client.fake_down("crypto-central", "POST", "/_crypto/v1/ask")
+            let lost: Result<artery.crypto.KeyLine, artery.Failure> = try artery.crypto.rotate_key("pii", "ana")
+            assert lost is .Err(.Unavailable { .. })
+            let wrong: Result<artery.crypto.Answer, artery.Failure> = try artery.crypto.Crypto.ask(.Delete { name: "pii", by: "ana" })
+            assert wrong is .Err(.Unprocessable { .. })
+        }
+    }
+}

@@ -1,0 +1,165 @@
+namespace artery.client.sealed
+
+// What goes over the network: a length of four bytes, a head as JSON, and what was encrypted. The
+// head says who sealed it and for whom, by the names of their keys, and is signed with the rest.
+
+/// Where sealed calls are sent.
+pub const PATH: str = "/_sealed/v1"
+const CONTENT: str = "application/vnd.artery.sealed"
+/// How far the clocks of two apps may be apart, and how long a call may take to arrive.
+pub const WINDOW_MS: u64 = 120_000
+const MAX_HEAD: u64 = 4_096
+const MAX_INSIDE: u64 = 65_536
+
+@derive(std.Json)
+struct Head {
+    from: str
+    to: str
+    id: str
+    at: u64
+    /// The key of this call alone, sealed to who is called.
+    key: str
+    nonce: str
+    sig: str
+}
+
+/// What is encrypted before the body: of a call, or of its answer.
+@derive(std.Json)
+struct Inside {
+    method: str = ""
+    target: str = ""
+    status: u16 = 0
+    headers: Vec<Line> = []
+}
+
+@derive(std.Json)
+struct Line { name: str, value: str }
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { artery.Failure } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(n)
+    let .Some(found) = bytes else { fail artery.Failure.Broken }
+    if found.len() != n { fail artery.Failure.Broken }
+    found
+}
+
+fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+fn unb64(text: str, len: u64) -> Option<Vec<u8>> {
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(text, .UrlNoPad)
+    let .Some(found) = bytes else { return .None }
+    if found.len() == len { .Some(found) } else { .None }
+}
+
+/// `head`, then `rest`, with the length of the head before them.
+fn joined(head: str, rest: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 + head.len() + rest.len())
+    let n = head.len()
+    for shift in [24u64, 16, 8, 0] { out.push_byte(((n >> shift) & 255).to_u8()) }
+    out.push_str(head)
+    out.push_bytes(rest)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn parted(all: [u8], most: u64) -> Option<(str, Vec<u8>)> {
+    if all.len < 4 { return .None }
+    let n: u64 = (all[0].to_u64() << 24) | (all[1].to_u64() << 16) | (all[2].to_u64() << 8) | all[3].to_u64()
+    if n > most || n > all.len - 4 { return .None }
+    let head: Option<str> = try std.bytes.to_str(all[4..4 + n])
+    let .Some(text) = head else { return .None }
+    .Some((text.clone(), all[4 + n..all.len].to_vec()))
+}
+
+fn locked(key: [u8], nonce: [u8], about: str, plain: [u8]) -> Vec<u8> fails { artery.Failure } {
+    let out = std.bytes.Bytes.new()
+    let done: Option<()> = try std.crypto.aes_gcm_seal(key, nonce, std.bytes.of_str(about).view_of(), plain, mut out)
+    if done.is_none() { fail artery.Failure.Broken }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn unlocked(key: [u8], nonce: [u8], about: str, sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len < 16 { return .None }
+    let out = std.bytes.Bytes.new()
+    let done: Option<()> = try std.crypto.aes_gcm_open(key, nonce, std.bytes.of_str(about).view_of(), sealed, mut out)
+    if done.is_none() { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// What is signed: all of the head but the signature, the method, and what was encrypted.
+fn signed_text(head: Head, method: str, sealed: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(sealed)
+    "artery:call1:$method:${head.from}:${head.to}:${head.id}:${head.at}:${head.key}:${head.nonce}:${b64(digest)}"
+}
+
+fn about_key(id: str) -> str { "artery:call1:key:$id" }
+fn about_call(id: str) -> str { "artery:call1:call:$id" }
+fn about_answer(id: str) -> str { "artery:call1:answer:$id" }
+
+/// A call as it is sent, and what opens its answer.
+struct Sealed { bytes: Vec<u8>, id: str, key: Vec<u8> }
+
+fn sealed_call(own: Own, peer: str, method: str, inside: Inside, body: Vec<u8>, now_ms: u64) -> Sealed
+    needs { std.sys.Random } fails { artery.Failure } {
+    let .Some((boxed, _)) = halves(peer) else { fail artery.Failure.Broken }
+    let key = random(32)?
+    let nonce = random(12)?
+    let id = b64(random(16)?.view_of())
+    let sealed = locked(key.view_of(), nonce.view_of(), about_call(id), joined(std.json.encode(inside), body.view_of()).view_of())?
+    let head = Head {
+        from: own.sign_name.clone(), to: name_of(boxed), id: id.clone(), at: now_ms
+        key: artery.crypto.seal_to(box_jwk(boxed), b64(key.view_of()), about_key(id))?
+        nonce: b64(nonce.view_of()), sig: ""
+    }
+    head.sig = artery.crypto.sign_with(own.sign_private, signed_text(head, method, sealed.view_of()))?
+    Sealed { bytes: joined(std.json.encode(head), sealed.view_of()), id, key }
+}
+
+/// A call that was opened.
+struct Opened { from: str, id: str, key: Vec<u8>, inside: Inside, body: Vec<u8> }
+
+/// The call, or why it is not taken. The words are for this app's events, never for the caller.
+fn opened_call(config: Config, method: str, bytes: [u8], now_ms: u64) -> Result<Opened, str> {
+    let .Some((text, sealed)) = parted(bytes, MAX_HEAD) else { return .Err("malformed") }
+    let read: Option<Head> = try std.json.decode<Head>(text)
+    let .Some(head) = read else { return .Err("malformed") }
+    let .Some((from, signs)) = config.signer(head.from) else { return .Err("unknown_caller") }
+    // Before anything of it is used.
+    if !artery.crypto.verify_with(sign_jwk(signs), signed_text(head, method, sealed.view_of()), head.sig) { return .Err("signature") }
+    let apart: u64 = if head.at > now_ms { head.at - now_ms } else { now_ms - head.at }
+    if apart > WINDOW_MS { return .Err("clock") }
+    if unb64(head.id, 16).is_none() { return .Err("malformed") }
+    let .Some(nonce) = unb64(head.nonce, 12) else { return .Err("malformed") }
+    for own in config.own() {
+        if own.box_name != head.to { continue }
+        let key_text: Option<str> = try artery.crypto.open_with(own.box_private, head.key, about_key(head.id))
+        let .Some(found) = key_text else { return .Err("unreadable") }
+        let .Some(key) = unb64(found, 32) else { return .Err("unreadable") }
+        let .Some(plain) = unlocked(key.view_of(), nonce.view_of(), about_call(head.id), sealed.view_of()) else { return .Err("unreadable") }
+        let .Some((inner, body)) = parted(plain.view_of(), MAX_INSIDE) else { return .Err("malformed") }
+        let inside: Option<Inside> = try std.json.decode<Inside>(inner)
+        let .Some(call) = inside else { return .Err("malformed") }
+        return .Ok(Opened { from, id: head.id.clone(), key, inside: call, body })
+    }
+    .Err("another_key")
+}
+
+/// The answer: the nonce, then what was encrypted with the key of the call.
+fn sealed_answer(key: Vec<u8>, id: str, inside: Inside, body: Vec<u8>) -> Vec<u8> needs { std.sys.Random } fails { artery.Failure } {
+    let nonce = random(12)?
+    let out = nonce.clone()
+    out.push_bytes(locked(key.view_of(), nonce.view_of(), about_answer(id), joined(std.json.encode(inside), body.view_of()).view_of())?.view_of())
+    out
+}
+
+fn opened_answer(call: Sealed, bytes: [u8]) -> Option<(Inside, Vec<u8>)> {
+    if bytes.len < 28 { return .None }
+    let .Some(plain) = unlocked(call.key.view_of(), bytes[0..12], about_answer(call.id), bytes[12..bytes.len]) else { return .None }
+    let .Some((text, body)) = parted(plain.view_of(), MAX_INSIDE) else { return .None }
+    let read: Option<Inside> = try std.json.decode<Inside>(text)
+    let .Some(inside) = read else { return .None }
+    .Some((inside, body))
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}

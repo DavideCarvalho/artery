@@ -1,0 +1,531 @@
+/// Keys in a database, each encrypted under a master key that is not in it. See README.md.
+namespace artery.crypto.sql
+
+/// Why a master key, or the check of one, did not work.
+@derive(Copy, Eq, Show)
+pub enum MasterError {
+    /// It is shorter than 32 bytes, or empty.
+    TooShort
+    /// It opens none of what the database has: it is another one, or the old one was left out.
+    Wrong
+    /// The database cannot be read, or has no tables.
+    Database
+}
+
+/// The secret that encrypts the keys. Keep it outside the database and its backups: with both,
+/// all that the keys encrypted can be read; without it, nothing can, ever.
+pub struct MasterKey {
+    /// Of the first secret alone.
+    newest: artery.encryption.Encryption
+    all: artery.encryption.Encryption
+}
+
+/// From text such as `CRYPTO_MASTER_KEY`: at least 32 bytes, made with
+/// `head -c 32 /dev/urandom | base64`. To change it, give `new|old`, call `reseal`, and then
+/// give `new` alone.
+pub fn MasterKey.parse(text: str) -> MasterKey fails { MasterError } {
+    let secrets: Vec<str> = []
+    for part in text.split("|") {
+        let secret = part.trim()
+        if secret.len() < 32 { fail MasterError.TooShort }
+        secrets.push(secret.clone())
+    }
+    let first: Vec<str> = [secrets[0].clone()]
+    try {
+        MasterKey {
+            newest: artery.encryption.Encryption.aes_256_gcm("vault", first)?
+            all: artery.encryption.Encryption.aes_256_gcm("vault", secrets)?
+        }
+    } catch { _ => fail MasterError.TooShort }
+}
+
+/// The keys of this app, and of those it keeps keys for, each app apart.
+pub struct SqlStore {
+    master: MasterKey
+    /// Write a record each time a key is used, and not only when one is changed or an attempt
+    /// fails.
+    record_uses: bool
+}
+
+pub fn SqlStore.new(move master: MasterKey) -> SqlStore { SqlStore { master: move master, record_uses: true } }
+
+/// Leave out the records of keys used with success, which cost a write each. What changes a key
+/// and what fails are recorded still.
+pub fn SqlStore.without_uses(move s: SqlStore) -> SqlStore {
+    s.record_uses = false
+    s
+}
+
+/// `artery.crypto.Crypto` with this app's own keys:
+///
+/// ```blood
+/// provide { artery.crypto.sql.SqlCrypto(store.clone()) } {
+///     let sealed = artery.crypto.encrypt("pii", user.email, "users:${user.id}:email")?
+/// }
+/// ```
+pub layer SqlCrypto(store: SqlStore): artery.crypto.Crypto
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    fn ask(question: artery.crypto.Question) -> artery.crypto.Answer fails { artery.Failure } {
+        if !question.uses() { fail unprocessable("artery.crypto.Keys answers this") }
+        store.answer_for("", question)?
+    }
+}
+
+/// `artery.crypto.Keys` over this app's own keys.
+pub layer SqlKeys(store: SqlStore): artery.crypto.Keys
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } {
+    fn ask(question: artery.crypto.Question) -> artery.crypto.Answer fails { artery.Failure } {
+        if question.uses() { fail unprocessable("artery.crypto.Crypto answers this") }
+        store.answer_for("", question)?
+    }
+}
+
+/// Answer a question about the keys of one app: `""` for this app's own, or the key of an app
+/// this one keeps keys for. Every query is bounded by it, so a key of another app is not used,
+/// changed, counted or listed: it answers as one that is not there.
+///
+/// The caller decides who may ask about which `app`. This function does not authenticate.
+pub fn SqlStore.answer_for(s: SqlStore, app: str, question: artery.crypto.Question) -> artery.crypto.Answer
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    if !app.is_empty() && !artery.apps.is_key(app) { fail unprocessable("that is not the key of an app") }
+    match question {
+        .Key { name } => {
+            named(name)?
+            return .Key { key: reached(try line_of(app, name))? }
+        }
+        .Keys { wanted } => return .Keys { page: reached(try keys_page(app, wanted))? }
+        .Records { wanted } => return .Records { page: reached(try records_page(app, wanted))? }
+        _ => {}
+    }
+    let about = about_question(question)
+    named(about.key)?
+    if letters(about.by) > MAX_BY || !printable(about.by) { fail unprocessable("up to $MAX_BY letters say who did it") }
+    let done: Result<Done, Problem> = try carried_out(s, app, question)
+    match done {
+        .Ok(what) => {
+            // The answer waits for its record: nothing is read that left none.
+            if s.record_uses && question.uses() {
+                reached(try add_record(app, about, what.version, ""))?
+            }
+            artery.diagnostics.emit("crypto", about.operation, .None) { => [
+                artery.diagnostics.text("partition", app)
+                artery.diagnostics.text("key", about.key)
+                artery.diagnostics.text("algorithm", what.kind)
+                artery.diagnostics.uint("version", what.version)
+                artery.diagnostics.uint("texts", about.texts)
+            ] }
+            what.answer.clone()
+        }
+        .Err(.Database) => fail failure_of(.Database)
+        .Err(why) => {
+            let code = code_of(why)
+            let _ = add_record(app, about, 0, code) ?? ()
+            artery.diagnostics.emit("crypto", "refused", .None) { => [
+                artery.diagnostics.text("partition", app)
+                artery.diagnostics.text("key", about.key)
+                artery.diagnostics.text("operation", about.operation)
+                artery.diagnostics.text("reason", code)
+            ] }
+            fail failure_of(why)
+        }
+    }
+}
+
+/// Encrypt again, under the first secret of the master key, each key that an older one of it
+/// encrypted, for every app. It answers how many. What the keys encrypted does not change. It
+/// may run again, and beside the app.
+pub fn SqlStore.reseal(s: SqlStore) -> u64 needs { sql.Db, std.sys.Random } fails { MasterError } {
+    let count: u64 = 0
+    let app = ""
+    let name = ""
+    let version: i64 = 0
+    loop {
+        let rows: Vec<Sealed> = stored(try sql"SELECT app, name, version, material, created_ms FROM artery_crypto_versions WHERE app > $app OR (app = $app AND (name > $name OR (name = $name AND version > $version))) ORDER BY app, name, version LIMIT 200".query_as<Sealed>())?
+        if rows.is_empty() { return count }
+        for row in rows {
+            app = row.app.clone()
+            name = row.name.clone()
+            version = row.version
+            if open_material(s.master.newest, row).is_some() { continue }
+            let .Some(secret) = open_material(s.master.all, row) else { fail MasterError.Wrong }
+            let again: Option<str> = seal_material(s.master, row.app, row.name, row.version, secret)
+            let .Some(material) = again else { fail MasterError.Database }
+            // A key deleted meanwhile stays so.
+            count += stored(try sql"UPDATE artery_crypto_versions SET material = $material WHERE app = ${row.app} AND name = ${row.name} AND version = ${row.version} AND material = ${row.material}".exec())?.to_u64()
+        }
+    }
+}
+
+/// Whether the master key opens what the database has. Call it when the app starts, so that a
+/// wrong one is known before somebody needs a key.
+pub fn SqlStore.check(s: SqlStore) needs { sql.Db } fails { MasterError } {
+    // The oldest and the newest: after a change left half done, one of them is of the old secret.
+    let first = stored(try sql"SELECT app, name, version, material, created_ms FROM artery_crypto_versions ORDER BY created_ms, app, name, version LIMIT 1".query_opt<Sealed>())?
+    let last = stored(try sql"SELECT app, name, version, material, created_ms FROM artery_crypto_versions ORDER BY created_ms DESC, app DESC, name DESC, version DESC LIMIT 1".query_opt<Sealed>())?
+    for one in [first, last] {
+        if one is .Some(row) {
+            if open_material(s.master.all, row).is_none() { fail MasterError.Wrong }
+        }
+    }
+}
+
+/// Delete the records from before `before_ms`, of every app. It answers how many.
+pub fn SqlStore.forget_records(_s: SqlStore, before_ms: u64) -> u64 needs { sql.Db } fails { MasterError } {
+    let before = std.num.min<u64>(before_ms, std.i64.MAX.to_u64()).to_i64()
+    stored(try sql"DELETE FROM artery_crypto_records WHERE at_ms < $before".exec())?.to_u64()
+}
+
+fn stored<T>(move result: Result<T, sql.Error>) -> T fails { MasterError } {
+    match move result { .Ok(value) => value, .Err(_) => fail MasterError.Database }
+}
+
+// ---- what was asked ----
+
+const MAX_BY: u64 = 191
+const MAX_DESCRIPTION: u64 = 500
+
+/// What a record says of a question.
+struct About { operation: str, key: str, texts: u64, by: str }
+
+fn of(operation: str, key: str, texts: u64, by: str) -> About { About { operation: operation.clone(), key: key.clone(), texts, by: by.clone() } }
+
+fn about_question(question: artery.crypto.Question) -> About {
+    match question {
+        .Encrypt { key, items } => of("encrypt", key, items.len(), "")
+        .Decrypt { key, items } => of("decrypt", key, items.len(), "")
+        .Rewrap { key, items } => of("rewrap", key, items.len(), "")
+        .DataKey { key, .. } => of("data_key", key, 1, "")
+        .Sign { key, .. } => of("sign", key, 1, "")
+        .Verify { key, .. } => of("verify", key, 1, "")
+        .Mac { key, .. } => of("mac", key, 1, "")
+        .CheckMac { key, .. } => of("check_mac", key, 1, "")
+        .PublicKeys { key } => of("public_keys", key, 0, "")
+        .Create { name, by, .. } => of("create", name, 0, by)
+        .Rotate { name, by } => of("rotate", name, 0, by)
+        .SetOldest { name, by, .. } => of("set_oldest", name, 0, by)
+        .SetDeletable { name, by, .. } => of("set_deletable", name, 0, by)
+        .Delete { name, by } => of("delete", name, 0, by)
+        .Key { name } => of("key", name, 0, "")
+        .Keys { .. } => of("keys", "", 0, "")
+        .Records { .. } => of("records", "", 0, "")
+    }
+}
+
+fn named(name: str) fails { artery.Failure } {
+    if !artery.crypto.is_valid_key_name(name) {
+        fail unprocessable("the name of a key is up to 63 of a-z, 0-9, '_' and '-', and begins with a letter")
+    }
+}
+
+fn letters(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+fn printable(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    true
+}
+
+fn unprocessable(message: str) -> artery.Failure { .Unprocessable { message: message.clone() } }
+
+/// Drops the words of the database, which may quote what was sent to it.
+fn reached<T>(move result: Result<T, Problem>) -> T fails { artery.Failure } {
+    match move result {
+        .Ok(value) => value
+        .Err(why) => fail failure_of(why)
+    }
+}
+
+// ---- the work ----
+
+/// Why it was not done. `Database` has no record: there is nowhere to write one.
+@derive(Copy)
+enum Problem {
+    Refused { why: artery.crypto.CryptoError }
+    NotDeletable
+    Database
+}
+
+fn code_of(problem: Problem) -> str {
+    match problem { .Refused { why } => why.code(), .NotDeletable => "not_deletable", .Database => "unavailable" }
+}
+
+fn failure_of(problem: Problem) -> artery.Failure {
+    match problem {
+        .Refused { why } => artery.crypto.failure_of(why)
+        .NotDeletable => .Conflict { message: "this key is not deletable: allow it first" }
+        .Database => .Unavailable { message: "the keys cannot be reached now" }
+    }
+}
+
+fn refused(why: artery.crypto.CryptoError) -> Problem { .Refused { why } }
+
+/// A failure of the database, without its words.
+fn db<T>(move result: Result<T, sql.Error>) -> T fails { Problem } {
+    match move result { .Ok(value) => value, .Err(_) => fail Problem.Database }
+}
+
+struct Done { answer: artery.crypto.Answer, version: u64, kind: str }
+
+@derive(sql.Row)
+struct KeyRow {
+    name: str
+    kind: str
+    description: str
+    latest: i64
+    oldest: i64
+    deletable: i64
+    created_ms: i64
+    created_by: str
+    changed_ms: i64
+    changed_by: str
+    deleted_ms: i64
+}
+
+const KEY_COLUMNS: str = "name, kind, description, latest, oldest, deletable, created_ms, created_by, changed_ms, changed_by, deleted_ms"
+
+@derive(sql.Row)
+struct Sealed { app: str, name: str, version: i64, material: str, created_ms: i64 }
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+fn key_row(app: str, name: str) -> Option<KeyRow> needs { sql.Db } fails { Problem } {
+    db(try sql"SELECT ${sql.unsafe_raw(KEY_COLUMNS)} FROM artery_crypto_keys WHERE app = $app AND name = $name".query_opt<KeyRow>())?
+}
+
+/// The key, unless it is not there or was deleted.
+fn live_key(app: str, name: str) -> KeyRow needs { sql.Db } fails { Problem } {
+    let .Some(row) = key_row(app, name)? else { fail refused(.KeyNotFound) }
+    if row.deleted_ms != 0 { fail refused(.Deleted) }
+    row
+}
+
+fn carried_out(s: SqlStore, app: str, question: artery.crypto.Question) -> Done
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Problem } {
+    match question {
+        .Create { name, kind, description, deletable, keep, by } =>
+            return created(s, app, NewKey { name: name.clone(), kind: kind.clone(), description: description.clone(), deletable, keep, by: by.clone() })?
+        .Rotate { name, by } => return rotated(s, app, name, by)?
+        .SetOldest { name, oldest, by } => {
+            let row = live_key(app, name)?
+            if oldest == 0 || oldest > row.latest.to_u64() { fail refused(.VersionNotFound) }
+            let at = now_ms()
+            let first = oldest.to_i64()
+            return changed(app, name, db(again_when_busy({ => try change(app, name, by, at, "set_oldest", sql"oldest = $first", sql"latest >= $first") }))?)?
+        }
+        .SetDeletable { name, deletable, by } => {
+            let _ = live_key(app, name)?
+            let at = now_ms()
+            let flag: i64 = if deletable { 1 } else { 0 }
+            return changed(app, name, db(again_when_busy({ => try change(app, name, by, at, "set_deletable", sql"deletable = $flag", sql"1 = 1") }))?)?
+        }
+        .Delete { name, by } => {
+            let row = live_key(app, name)?
+            if row.deletable == 0 { fail Problem.NotDeletable }
+            let at = now_ms()
+            let gone = db(again_when_busy({ => try destroy(app, name, by, at) }))?
+            if !gone { fail refused(.Conflict) }
+            return Done { answer: .Deleted, version: 0, kind: row.kind.clone() }
+        }
+        _ => {}
+    }
+    let name = about_question(question).key
+    let row = live_key(app, name)?
+    // What encrypts needs the newest version alone.
+    let newest_only = match question { .Encrypt { .. } | .DataKey { .. } | .Sign { .. } | .Mac { .. } => true, _ => false }
+    let from: i64 = if newest_only { row.latest } else { 1 }
+    let latest = row.latest
+    let kept = db(try sql"SELECT app, name, version, material, created_ms FROM artery_crypto_versions WHERE app = $app AND name = $name AND version >= $from AND version <= $latest ORDER BY version".query_as<Sealed>())?
+    let material: Vec<artery.crypto.Material> = []
+    for one in kept {
+        // The wrong master key, or a row that somebody changed or moved.
+        let .Some(secret) = open_material(s.master.all, one) else { fail refused(.Unreadable) }
+        material.push(artery.crypto.Material { version: one.version.to_u64(), created_ms: one.created_ms.to_u64(), secret })
+    }
+    // A key deleted between the two reads.
+    if material.is_empty() { fail refused(.KeyNotFound) }
+    let used: Result<artery.crypto.Used, artery.crypto.CryptoError> = try artery.crypto.use_key(meta_of(app, row), material, question)
+    match used {
+        .Ok(what) => Done { answer: what.answer.clone(), version: what.version, kind: row.kind.clone() }
+        .Err(why) => fail refused(why)
+    }
+}
+
+fn meta_of(app: str, row: KeyRow) -> artery.crypto.KeyMeta {
+    artery.crypto.KeyMeta {
+        partition: app.clone(), name: row.name.clone(), key_type: row.kind.clone(), description: .Some(row.description.clone())
+        latest_version: row.latest.to_u64(), min_decryption_version: row.oldest.to_u64()
+        deletion_allowed: row.deletable != 0, exportable: false
+        created_at_ms: row.created_ms.to_u64(), created_by: row.created_by.clone()
+        updated_at_ms: .Some(row.changed_ms.to_u64()), updated_by: .Some(row.changed_by.clone()), deleted_at_ms: .None
+    }
+}
+
+// ---- the master key ----
+
+/// What a material is bound to, so that a row copied to another key does not open. None of the
+/// three can have a `/`.
+fn place_of(app: str, name: str, version: i64) -> str { "$app/$name/$version" }
+
+fn seal_material(master: MasterKey, app: str, name: str, version: i64, secret: Vec<u8>) -> Option<str> needs { std.sys.Random } {
+    let text = std.enc.base64_str(secret.view_of(), .UrlNoPad)
+    // Its events would tell of each key opened.
+    let sealed: Option<str> = provide { artery.diagnostics.Events.Silent } {
+        try master.newest.encrypt(text, .Some(place_of(app, name, version)))
+    }
+    sealed
+}
+
+fn open_material(keys: artery.encryption.Encryption, row: Sealed) -> Option<Vec<u8>> {
+    let text: Option<str> = provide { artery.diagnostics.Events.Silent } {
+        try keys.decrypt(row.material, .Some(place_of(row.app, row.name, row.version)))
+    }
+    let .Some(found) = text else { return .None }
+    let secret: Option<Vec<u8>> = try std.enc.base64_decode_vec(found, .UrlNoPad)
+    secret
+}
+
+// ---- changes ----
+
+struct NewKey { name: str, kind: str, description: str, deletable: bool, keep: bool, by: str }
+
+struct NewVersion { version: i64, material: str, kid: str }
+
+fn new_version(s: SqlStore, app: str, name: str, version: i64, kind: str) -> NewVersion needs { std.sys.Random } fails { Problem } {
+    let made: Result<artery.crypto.Fresh, artery.crypto.CryptoError> = try artery.crypto.fresh_material(kind)
+    let fresh = match move made { .Ok(value) => value, .Err(why) => fail refused(why) }
+    let .Some(material) = seal_material(s.master, app, name, version, fresh.secret) else { fail refused(.RandomUnavailable) }
+    NewVersion { version, material, kid: fresh.kid.clone() }
+}
+
+fn created(s: SqlStore, app: str, wanted: NewKey) -> Done needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Problem } {
+    if letters(wanted.description) > MAX_DESCRIPTION || !printable(wanted.description) { fail refused(.TooLarge) }
+    if wanted.keep {
+        if key_row(app, wanted.name)? is .Some(row) { return kept_key(app, row, wanted)? }
+    }
+    let version = new_version(s, app, wanted.name, 1, wanted.kind)?
+    let at = now_ms()
+    match again_when_busy({ => try insert_key(app, wanted, version, at) }) {
+        .Ok(_) => {}
+        .Err(.UniqueViolation) => {
+            // Somebody made it first.
+            let .Some(row) = key_row(app, wanted.name)? else { fail refused(.Conflict) }
+            if !wanted.keep { fail refused(.KeyExists) }
+            return kept_key(app, row, wanted)?
+        }
+        .Err(_) => fail Problem.Database
+    }
+    Done { answer: .Key { key: line_of(app, wanted.name)? }, version: 1, kind: wanted.kind.clone() }
+}
+
+/// The key that is there already, if it is what was asked for.
+fn kept_key(app: str, row: KeyRow, wanted: NewKey) -> Done needs { sql.Db } fails { Problem } {
+    if row.deleted_ms != 0 { fail refused(.KeyExists) }
+    if row.kind != wanted.kind { fail refused(.KeyTypeMismatch) }
+    Done { answer: .Key { key: line_of(app, row.name)? }, version: row.latest.to_u64(), kind: row.kind.clone() }
+}
+
+fn insert_key(app: str, wanted: NewKey, version: NewVersion, at: i64) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let deletable: i64 = if wanted.deletable { 1 } else { 0 }
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"INSERT INTO artery_crypto_keys (app, name, kind, description, latest, oldest, deletable, created_ms, created_by, changed_ms, changed_by, deleted_ms) VALUES ($app, ${wanted.name}, ${wanted.kind}, ${wanted.description}, 1, 1, $deletable, $at, ${wanted.by}, $at, ${wanted.by}, 0)")?
+        insert_version(tx, app, wanted.name, wanted.by, at, version)?
+        note(tx, app, wanted.name, wanted.by, at, 1, "create")?
+    })?
+}
+
+fn insert_version(tx: sql.Tx, app: str, name: str, by: str, at: i64, version: NewVersion) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO artery_crypto_versions (app, name, version, material, kid, created_ms, created_by) VALUES ($app, $name, ${version.version}, ${version.material}, ${version.kid}, $at, $by)")?
+}
+
+fn rotated(s: SqlStore, app: str, name: str, by: str) -> Done needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let row = live_key(app, name)?
+    let version = new_version(s, app, name, row.latest + 1, row.kind)?
+    let at = now_ms()
+    let turned = db(again_when_busy({ => try insert_rotation(app, name, by, at, version) }))?
+    // Two people at once get one new version, and one of them is told.
+    if !turned { fail refused(.Conflict) }
+    Done { answer: .Key { key: line_of(app, name)? }, version: version.version.to_u64(), kind: row.kind.clone() }
+}
+
+fn insert_rotation(app: str, name: str, by: str, at: i64, version: NewVersion) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let seen = version.version - 1
+    sql.tx_write({ mut tx =>
+        let turned = tx.exec(sql"UPDATE artery_crypto_keys SET latest = ${version.version}, changed_ms = $at, changed_by = $by WHERE app = $app AND name = $name AND latest = $seen AND deleted_ms = 0")?
+        if turned == 1 {
+            insert_version(tx, app, name, by, at, version)?
+            note(tx, app, name, by, at, version.version, "rotate")?
+        }
+        turned == 1
+    })?
+}
+
+fn change(app: str, name: str, by: str, at: i64, operation: str, set: sql.Query, only: sql.Query) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let done = tx.exec(sql"UPDATE artery_crypto_keys SET $set, changed_ms = $at, changed_by = $by WHERE app = $app AND name = $name AND deleted_ms = 0 AND $only")?
+        if done == 1 { note(tx, app, name, by, at, 0, operation)? }
+        done == 1
+    })?
+}
+
+fn changed(app: str, name: str, done: bool) -> Done needs { sql.Db } fails { Problem } {
+    if !done { fail refused(.Conflict) }
+    let line = line_of(app, name)?
+    let kind = line.kind.clone()
+    Done { answer: .Key { key: line }, version: 0, kind }
+}
+
+/// The secrets go with the key; its name stays taken.
+fn destroy(app: str, name: str, by: str, at: i64) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let done = tx.exec(sql"UPDATE artery_crypto_keys SET deleted_ms = $at, changed_ms = $at, changed_by = $by WHERE app = $app AND name = $name AND deleted_ms = 0 AND deletable = 1")?
+        if done == 1 {
+            let _ = tx.exec(sql"DELETE FROM artery_crypto_versions WHERE app = $app AND name = $name")?
+            note(tx, app, name, by, at, 0, "delete")?
+        }
+        done == 1
+    })?
+}
+
+/// A transaction MySQL ended to break a deadlock runs again, as in `artery.config.sql`.
+const BUSY_TRIES: u64 = 25
+
+fn again_when_busy<T>(body: () -> Result<T, sql.Error> from {}) -> Result<T, sql.Error> needs { sql.Db } {
+    let mysql = sql.Db.dialect() is .Mysql
+    let tries: u64 = 1
+    loop {
+        match move body() {
+            .Ok(value) => return .Ok(value)
+            .Err(problem) => {
+                // The caller's transaction is gone, so no other could begin inside it.
+                if tries > 1 && problem == .Transaction { return .Err(.Busy) }
+                if !mysql || problem != .Busy || tries == BUSY_TRIES { return .Err(problem) }
+                tries += 1
+            }
+        }
+    }
+}
+
+// ---- records ----
+
+fn random_id() -> str needs { std.sys.Random } fails { sql.Error } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+    let .Some(found) = bytes else { fail sql.Error.Busy }
+    std.enc.base64_str(found.view_of(), .UrlNoPad)
+}
+
+/// The record of a change, in its transaction: neither is there without the other.
+fn note(tx: sql.Tx, app: str, name: str, by: str, at: i64, version: i64, operation: str) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let id = random_id()?
+    let _ = tx.exec(sql"INSERT INTO artery_crypto_records (id, app, at_ms, operation, key_name, version, texts, done_by, problem) VALUES ($id, $app, $at, $operation, $name, $version, 0, $by, '')")?
+}
+
+fn add_record(app: str, about: About, version: u64, problem: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let id = db(try random_id())?
+    let at = now_ms()
+    let used = version.to_i64()
+    let texts = about.texts.to_i64()
+    let _ = db(try sql"INSERT INTO artery_crypto_records (id, app, at_ms, operation, key_name, version, texts, done_by, problem) VALUES ($id, $app, $at, ${about.operation}, ${about.key}, $used, $texts, ${about.by}, $problem)".exec())?
+}
