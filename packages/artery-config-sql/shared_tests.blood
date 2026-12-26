@@ -1,0 +1,122 @@
+namespace artery.config.sql
+
+fn status(move done: Result<artery.config.Answer, artery.Failure>) -> u64 {
+    match move done {
+        .Ok(_) => 200, .Err(.NotFound { .. }) => 404, .Err(.Conflict { .. }) => 409, .Err(.Unprocessable { .. }) => 422, .Err(.Unavailable { .. }) => 503, .Err(_) => 500
+    }
+}
+
+fn here() -> artery.config.Place { artery.config.Place {} }
+
+fn put(key: str, value: str, secret: bool) -> artery.config.Question { .Put { place: here(), key: key.clone(), value: value.clone(), secret, description: .None, by: "ana" } }
+
+fn values(s: SqlStore, app: str, have: u64) -> str needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    match s.answer_for(app, .Values { place: here(), have }, "t")? {
+        .Same => "same"
+        .Values { snapshot } => {
+            let out: Vec<str> = ["${snapshot.version}"]
+            for one in snapshot.values { out.push("${one.key}=${one.json}") }
+            std.text.join(out, " ")
+        }
+        _ => "?"
+    }
+}
+
+fn each_app_has_its_own(s: SqlStore) needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    assert values(s, "billing", 0)? == "same" && values(s, "billing", 9)? == "0"
+    let .Changed { version } = s.answer_for("billing", put("mail.from", "\"a@example.com\"", false), "t1")? else { assert false; return }
+    assert version == 1
+    let _ = s.answer_for("billing", put("mail.password", "\"hunter-two\"", true), "t2")?
+    let _ = s.answer_for("shop", put("mail.from", "\"shop@example.com\"", false), "t3")?
+    assert values(s, "billing", 0)? == "2 mail.from=\"a@example.com\" mail.password=\"hunter-two\""
+    assert values(s, "billing", 2)? == "same" && values(s, "billing", 1)?.starts_with("2 ")
+    assert values(s, "shop", 0)? == "1 mail.from=\"shop@example.com\"" && values(s, "bill", 0)? == "same"
+    // The same again is no new version.
+    let .Changed { version: again } = s.answer_for("billing", put("mail.from", "\"a@example.com\"", false), "t4")? else { assert false; return }
+    assert again == 2
+
+    // Who looks sees that there is a secret, and not what it is.
+    let .Entries { version: seen, entries } = s.answer_for("billing", .Entries { place: here() }, "t")? else { assert false; return }
+    assert seen == 2 && entries.len() == 2 && entries[0].key == "mail.from" && entries[0].json == "\"a@example.com\"" && entries[0].updated_by == "ana"
+    assert entries[1].secret && entries[1].json == ""
+    let .History { versions } = s.answer_for("billing", .History { place: here() }, "t")? else { assert false; return }
+    assert versions.len() == 2 && versions[0].version == 2 && versions[0].created_at == "t2" && versions[0].created_by == "ana"
+    let .Places { places } = s.answer_for("shop", .Places, "t")? else { assert false; return }
+    assert places == [here()]
+
+    // Back to the first version: a third, without the secret.
+    let .Changed { version: back } = s.answer_for("billing", .Rollback { place: here(), version: 1, by: "bia" }, "t5")? else { assert false; return }
+    assert back == 3 && values(s, "billing", 2)? == "3 mail.from=\"a@example.com\""
+    let _ = s.answer_for("billing", .Unset { place: here(), key: "mail.from", by: "bia" }, "t6")?
+    assert values(s, "billing", 3)? == "4"
+    assert status(try s.answer_for("shop", .Rollback { place: here(), version: 2, by: "bia" }, "t")) == 404
+}
+
+fn bad_questions_are_refused(s: SqlStore) needs { sql.Db, std.sys.Random, artery.diagnostics.Events } {
+    for value in ["", "text", "{", "\"open", "1 2", "\"${"a".repeat(70_000)}\""] { assert status(try s.answer_for("shop", put("a.b", value, false), "t")) == 422 }
+    for key in ["", ".", "a..b", " a", "__proto__.x", "a".repeat(1_000)] { assert status(try s.answer_for("shop", put(key, "1", false), "t")) == 422 }
+    for name in ["", "a b", "a'b", "%"] {
+        assert status(try s.answer_for(name, .Places, "t")) == 422
+        assert status(try s.answer_for("shop", .Values { place: artery.config.Place { environment: name.clone() }, have: 0 }, "t")) == 422
+    }
+    // Without a key a secret is refused, and never kept as it is.
+    let plain = SqlStore.without_secrets()
+    assert status(try plain.answer_for("shop", put("db.password", "\"x\"", true), "t")) == 422
+}
+
+fn described(s: SqlStore, key: str) -> str needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    let .Entries { entries, .. } = s.answer_for("cart", .Entries { place: here() }, "t")? else { return "?" }
+    for one in entries { if one.key == key { return one.description.clone() } }
+    "none"
+}
+
+fn why(move done: Result<artery.config.Answer, artery.Failure>) -> str {
+    match move done { .Err(.Unprocessable { message }) => message.clone(), _ => "" }
+}
+
+fn a_key_is_a_value_or_a_group(s: SqlStore) needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    let _ = s.answer_for("cart", put("mail.from", "1", false), "t")?
+    assert why(try s.answer_for("cart", put("mail", "1", false), "t")).contains("group of values")
+    assert why(try s.answer_for("cart", put("mail.from.name", "1", false), "t")).contains("group of values")
+    // Only the words count: this one is another key.
+    let _ = s.answer_for("cart", put("mail.from_name", "1", false), "t")?
+    let _ = s.answer_for("cart", put("mail.from", "2", false), "t")?
+}
+
+fn a_description_stays_until_told(s: SqlStore) needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    let _ = s.answer_for("cart", .Put { place: here(), key: "tries", value: "3", secret: false, description: .Some("How often to try."), by: "ana" }, "t")?
+    let _ = s.answer_for("cart", put("tries", "4", false), "t")?
+    assert described(s, "tries")? == "How often to try."
+    let _ = s.answer_for("cart", .Put { place: here(), key: "tries", value: "4", secret: false, description: .Some(""), by: "ana" }, "t")?
+    assert described(s, "tries")? == ""
+    assert status(try s.answer_for("cart", .Put { place: here(), key: "tries", value: "4", secret: false, description: .Some("a".repeat(3_000)), by: "ana" }, "t")) == 422
+}
+
+test "a key is a value or a group, and has a description" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        let s = vault_store()?
+        a_key_is_a_value_or_a_group(s)?
+        a_description_stays_until_told(s)?
+        // What browsers are given cannot become a secret, and the answer says so.
+        let scope = artery.config.ConfigScope { app: "cart", environment: "production", label: "main" }
+        let _ = s.write(scope, [artery.config.ConfigEntryInput { key: "site", value: .Some(.Str("x")), browser: .Some(true) }], artery.config.WriteContext { actor: "ana", now: "t" })?
+        assert why(try s.answer_for("cart", put("site", "\"y\"", true), "t")).contains("browsers")
+    }
+}
+
+test "a central app answers each app about its own configuration" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        let s = vault_store()?
+        each_app_has_its_own(s)?
+        bad_questions_are_refused(s)
+        let scope = artery.config.ConfigScope { app: "shop", environment: "production", label: "main" }
+        provide { SqlValues(s, scope) } {
+            assert artery.config.text("mail.from", "") == "shop@example.com" && artery.config.Values.version() == 1
+            let _ = s.answer_for("shop", put("mail.from", "\"new@example.com\"", false), "t")?
+            assert artery.config.text("mail.from", "") == "new@example.com" && artery.config.text("mail.to", "none") == "none"
+        }
+        assert sql"SELECT count(*) FROM config_versions WHERE entries LIKE '%hunter-two%'".scalar<i64>()? == 0
+    }
+}

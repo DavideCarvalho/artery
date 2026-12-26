@@ -1,0 +1,135 @@
+namespace artery.config.sql
+
+// `artery.config.Question` answered from the database, for one app at a time: its name is the
+// `app` of every scope that is read or written here, whatever the question says.
+
+/// The most versions of one answer about the history.
+const HISTORY: u64 = 100
+/// The longest value taken, as JSON.
+const MAX_VALUE: u64 = 65_536
+const MAX_BY: u64 = 191
+const MAX_DESCRIPTION: u64 = 2_000
+
+/// Answer a question about the configuration of `app`. Another app's is not found, changed or
+/// listed. `now` is the time to write down, such as `2026-12-26T12:00:00Z`.
+///
+/// The caller decides who may ask about which `app`. This function does not authenticate.
+pub fn SqlStore.answer_for(s: SqlStore, app: str, question: artery.config.Question, now: str) -> artery.config.Answer
+    needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { artery.Failure } {
+    if !artery.config.is_valid_scope_name(app) { fail unprocessable("that is not the name of an app") }
+    try {
+        answered(s, app, question, now)?
+    } catch {
+        StoreError.KeyRequired { .. } => fail unprocessable("this app cannot keep secrets: it has no key to encrypt them")
+        StoreError.Conflict => fail artery.Failure.Conflict { message: "somebody else keeps changing this: try again" }
+        StoreError.TooLong { .. } => fail unprocessable("the name of the environment or of the label is too long")
+        StoreError.Undecryptable { .. } | StoreError.Corrupt | StoreError.NoRandomness => fail artery.Failure.Broken
+        artery.config.ConfigError.VersionNotFound => fail artery.Failure.NotFound { message: "there is no such version" }
+        artery.config.ConfigError.InvalidScopeName => fail unprocessable("an environment and a label are letters, digits, '.', '_' and '-'")
+        artery.config.ConfigError.KeyConflict => fail unprocessable("a key cannot be both a value and a group of values")
+        artery.config.ConfigError.BrowserConflict => fail unprocessable("browsers are given that value, so it cannot be a secret")
+        artery.config.ConfigError.InvalidValue => fail unprocessable("a value is JSON, such as \"text\", 12 or true")
+        artery.config.ConfigError.MissingKey | artery.config.ConfigError.KeyTooLong | artery.config.ConfigError.InvalidKey
+            | artery.config.ConfigError.ReservedSegment | artery.config.ConfigError.InvalidVaultReference | artery.config.ConfigError.InvalidVaultParts
+            | artery.config.ConfigError.InvalidEntry | artery.config.ConfigError.InvalidEnvName | artery.config.ConfigError.NotFound => fail unprocessable("a key is words apart by dots, such as mail.from")
+        // What is left is the database. Its words may quote what was sent to it.
+        _ => fail artery.Failure.Unavailable { message: "the configuration cannot be reached now" }
+    }
+}
+
+fn unprocessable(message: str) -> artery.Failure { .Unprocessable { message: message.clone() } }
+
+fn scope_at(app: str, place: artery.config.Place) -> artery.config.ConfigScope fails { artery.config.ConfigError } {
+    artery.config.assert_scope_name(place.environment)?
+    artery.config.assert_scope_name(place.label)?
+    artery.config.ConfigScope { app: app.clone(), environment: place.environment.clone(), label: place.label.clone() }
+}
+
+fn written(by: str, now: str, message: str) -> artery.config.WriteContext {
+    artery.config.WriteContext { actor: if by.is_empty() { "unknown" } else { by.clone() }, now: now.clone(), message: if message.is_empty() { .None } else { .Some(message.clone()) } }
+}
+
+fn answered(s: SqlStore, app: str, question: artery.config.Question, now: str) -> artery.config.Answer
+    needs { sql.Db, std.sys.Random, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.config.ConfigError } {
+    match question {
+        .Values { place, have } => {
+            let scope = scope_at(app, place)?
+            // Asked again and again: only the number is read while nothing changed.
+            if s.latest_version(scope)? == have { return .Same }
+            let .Some(document) = s.read(scope)? else { return .Values { snapshot: artery.config.Snapshot {} } }
+            .Values { snapshot: artery.config.snapshot_of(document) }
+        }
+        .Entries { place } => {
+            let .Some(document) = s.load(scope_at(app, place)?, .None)? else { return .Entries { version: 0, entries: [] } }
+            .Entries { version: document.version, entries: artery.config.lines_of(document) }
+        }
+        .History { place } => {
+            let out: Vec<artery.config.VersionLine> = []
+            for one in s.list_versions(scope_at(app, place)?)? {
+                if out.len() == HISTORY { break }
+                out.push(artery.config.VersionLine { version: one.version, created_at: one.created_at.clone(), created_by: one.created_by.clone(), message: one.message.clone() ?? "" })
+            }
+            .History { versions: out }
+        }
+        .Places => {
+            let out: Vec<artery.config.Place> = []
+            for one in s.list_scopes()? { if one.app == app { out.push(artery.config.Place { environment: one.environment.clone(), label: one.label.clone() }) } }
+            .Places { places: out }
+        }
+        .Put { place, key, value, secret, description, by } => {
+            let scope = scope_at(app, place)?
+            artery.config.assert_config_key(key)?
+            if value.len() > MAX_VALUE || by.len() > MAX_BY || (description ?? "").len() > MAX_DESCRIPTION { fail artery.config.ConfigError.InvalidValue }
+            let read: Option<artery.config.ConfigValue> = try artery.config.config_value_from_json_text(value)
+            let .Some(found) = read else { fail artery.config.ConfigError.InvalidValue }
+            if splits(s.load(scope, .None)?, key) { fail artery.config.ConfigError.KeyConflict }
+            let change = artery.config.ConfigEntryInput {
+                key: key.clone(), value: .Some(found), secret: .Some(secret), reloadable: .Some(true)
+                description: if description == .Some("") { .None } else { description.clone() }
+                clear_description: description == .Some("")
+            }
+            let done = s.write(scope, [change], written(by, now, ""))?
+            .Changed { version: done.document.version }
+        }
+        .Unset { place, key, by } => {
+            let scope = scope_at(app, place)?
+            artery.config.assert_config_key(key)?
+            if by.len() > MAX_BY { fail artery.config.ConfigError.InvalidValue }
+            let done = s.delete(scope, key, written(by, now, ""))?
+            .Changed { version: done.document.version }
+        }
+        .Rollback { place, version, by } => {
+            let scope = scope_at(app, place)?
+            if by.len() > MAX_BY { fail artery.config.ConfigError.InvalidValue }
+            let done = s.rollback(scope, version, written(by, now, "back to version $version"))?
+            .Changed { version: done.document.version }
+        }
+    }
+}
+
+/// Whether a new `key` would be a value where there is a group, or a group where there is a
+/// value: `mail` next to `mail.from`. One that is there already may still be changed.
+fn splits(document: Option<artery.config.ConfigDocument>, key: str) -> bool {
+    let .Some(found) = document else { return false }
+    if found.entries.contains(key) { return false }
+    for other in found.entries.keys_view() {
+        if other.starts_with("$key.") || key.starts_with("$other.") { return true }
+    }
+    false
+}
+
+/// `artery.config.Values` straight from the database: each `json` is a query, and always what
+/// there is now. For an app that keeps its own; one that follows a hub has
+/// `artery.config.fleet.Following`.
+pub layer SqlValues(store: SqlStore, scope: artery.config.ConfigScope): artery.config.Values needs { sql.Db, artery.diagnostics.Events } {
+    fn json(key: str) -> Option<str> {
+        let read: Option<Option<artery.config.ConfigDocument>> = try store.load(scope, .None)
+        let .Some(.Some(document)) = read else { return .None }
+        let .Some(entry) = document.entries.get_view(key) else { return .None }
+        match entry.value { .Some(value) => .Some(artery.config.canonical_json(value)), .None => .None }
+    }
+    fn version() -> u64 {
+        let read: Option<u64> = try store.latest_version(scope)
+        read ?? 0
+    }
+}

@@ -99,7 +99,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
 
   const film = video
     ? `<section class="film" id="film" aria-labelledby="film-title">
-  <h2 id="film-title">Follow <em>one request.</em></h2>
+  <h2 id="film-title">Follow <em>one drop.</em></h2>
   <video controls playsinline preload="none" width="1920" height="1080" poster="assets/video/poster.jpg" aria-label="Artery launch film, ${video.seconds} seconds">
     <source src="assets/video/artery-launch.mp4" type="video/mp4">
     <a href="assets/video/artery-launch.mp4">Download the film</a>
@@ -291,6 +291,18 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
     <img src="assets/img/durable.webp" alt="The Durable dashboard: the runs of an app called billing, and one of them open with its steps: add up, wait for the approval, send" width="1440" height="820" loading="lazy">
     <div class="lead-in"><p>It works for one app and for many. <strong>Standalone</strong>: each app keeps its own. <strong>Control plane</strong>: one app keeps the runs and files of the others, which then need no database for them. <strong>Federated</strong>: each keeps its own, and one dashboard shows them all. Your controllers are the same in the three.</p></div>
     <a class="more" href="docs/modules/durable-fleet/">Workflows of several apps</a>
+  </div>
+</section>
+
+<section class="docs-shot" id="live" aria-labelledby="live-title">
+  <div class="wrap">
+    <div class="lead-in">
+      <h2 id="live-title">Change it live, <em>without a deploy.</em></h2>
+      <p>Turn a flag on, change a value, a key or the address of another service on a page of one app. The apps that follow it hear at once and use it in the next request. If that app is down, they go on with what they had.</p>
+    </div>
+    <img src="assets/img/flags.webp" alt="The flags dashboard of an app called billing: a list of flags with switches, and one of them open, on for two groups and for 20% of everyone else" width="1440" height="820" loading="lazy">
+    <div class="lead-in"><p>Even the database. The app tries the new one first, and moves to it between two requests. When something is wrong with it, the app stays where it was. The data does not move by itself: you copy it before.</p></div>
+    <a class="more" href="docs/modules/config-fleet/">Config of several apps</a>
   </div>
 </section>
 

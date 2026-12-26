@@ -53,6 +53,7 @@ fn Settings.limited(move s: Settings, call: Call) -> Settings {
     s
 }
 
+@derive(Eq)
 struct Header {
     name: str
     value: str
@@ -143,9 +144,14 @@ pub struct Apis {
 }
 
 struct Listed {
-    apis: Vec<Settings>
+    apis: std.sync.Mutex<Current>
     health: std.sync.Mutex<Health>
+    /// What `transport` was told to allow. It is decided once, so no change goes past it.
+    plain: bool
+    near: bool
 }
+
+struct Current { list: Vec<Settings> }
 
 struct Health {
     circuits: artery.resilience.InMemoryStore
@@ -154,7 +160,8 @@ struct Health {
 
 pub fn Apis.new(move list: Vec<Settings>) -> Apis {
     let health = std.sync.Mutex.new(Health { circuits: artery.resilience.InMemoryStore.new(), running: artery.resilience.BulkheadStore.new() })
-    Apis { list: std.sync.Shared.new(Listed { apis: list, health: move health }) }
+    let (plain, near) = reach(list)
+    Apis { list: std.sync.Shared.new(Listed { apis: std.sync.Mutex.new(Current { list: move list }), health: move health, plain, near }) }
 }
 
 /// The same ones, for another thread.
@@ -163,7 +170,8 @@ pub fn Apis.share(a: Apis) -> Apis { Apis { list: a.list.share() } }
 pub fn Apis.release(move a: Apis) {
     let Apis { list } = move a
     std.sync.Shared.release_with<Listed>(move list, |move l: Listed| {
-        let Listed { apis: _, health } = move l
+        let Listed { apis, health, .. } = move l
+        let _ = apis.into_inner()
         let _ = health.into_inner()
     })
 }
@@ -172,7 +180,99 @@ fn Apis.health<R: ?Discard>(a: Apis, f: |mut Health| -> R) -> R {
     std.sync.Shared.with<Listed, R>(a.list, |l: Listed| -> R { std.sync.Mutex.with<Health, R>(l.health, f) })
 }
 
-fn Apis.settings(a: Apis) -> Vec<Settings> { std.sync.Shared.with<Listed, Vec<Settings>>(a.list, |l: Listed| -> Vec<Settings> { l.apis.clone() }) }
+fn Apis.current<R: ?Discard>(a: Apis, f: |mut Current| -> R) -> R {
+    std.sync.Shared.with<Listed, R>(a.list, |l: Listed| -> R { std.sync.Mutex.with<Current, R>(l.apis, f) })
+}
+
+fn Apis.settings(a: Apis) -> Vec<Settings> { a.current(|mut c: Current| -> Vec<Settings> { c.list.clone() }) }
+
+/// Use `list` from the next call on, in every thread: a new address, a new token, other limits. A
+/// call that has begun ends as it began. An API that is not in `list` is no more.
+///
+/// Answers what is wrong, as `problems` does. An API with a problem stays as it was. So does one
+/// that would need what `transport` did not allow when the app started: plain `http`, or an address
+/// of this machine.
+pub fn Apis.change(a: Apis, list: Vec<Settings>) -> Vec<str> {
+    let (plain, near) = std.sync.Shared.with<Listed, (bool, bool)>(a.list, |l: Listed| -> (bool, bool) { (l.plain, l.near) })
+    let problems: Vec<str> = []
+    let (moved, said) = a.current(|mut c: Current| -> (bool, Vec<str>) { replace(mut c, list, plain, near) })
+    for one in said { problems.push(one.clone()) }
+    // What was counted against the old address says nothing about the new one.
+    if moved { a.health(|mut h: Health| { h.circuits = artery.resilience.InMemoryStore.new() }) }
+    problems
+}
+
+/// Whether an API is somewhere else now, and what is wrong.
+priv fn replace(mut c: Current, list: Vec<Settings>, plain: bool, near: bool) -> (bool, Vec<str>) {
+    let problems: Vec<str> = []
+    let next: Vec<Settings> = []
+    let moved = false
+    for s in list {
+        let had: Option<Settings> = .None
+        for one in c.list { if one.name == s.name { had = .Some(one.clone()); break } }
+        let problem = s.problem()
+        if problem.is_empty() && ((s.base.starts_with("http://") && !plain) || (s.local() && !near)) {
+            problem = "the address of `${s.name}` is one this app was not started to call"
+        }
+        if next.any({ one => one.name == s.name }) { problem = "two APIs are called `${s.name}`" }
+        if problem.is_empty() {
+            if had is .Some(old) { if old.base != s.base || old.headers != s.headers { moved = true } }
+            next.push(s.clone())
+        } else {
+            problems.push(problem)
+            if had is .Some(old) { if !next.any({ one => one.name == s.name }) { next.push(old.clone()) } }
+        }
+    }
+    c.list = next
+    (moved, problems)
+}
+
+/// Whether one of these is on plain `http`, and whether one is near.
+fn reach(list: Vec<Settings>) -> (bool, bool) {
+    let plain = false
+    let near = false
+    for s in list {
+        if s.base.starts_with("http://") { plain = true }
+        if s.inside || s.local() { near = true }
+    }
+    (plain, near)
+}
+
+/// These settings, with what `read` has in place of what is written in the code. Of an API called
+/// `billing` it asks for:
+///
+/// | Key | What it is |
+/// | --- | --- |
+/// | `apis.billing.url` | where its paths start |
+/// | `apis.billing.token` | sent as `Authorization: Bearer` |
+/// | `apis.billing.timeout_ms`, `apis.billing.retries`, `apis.billing.at_most` | as in `Settings` |
+///
+/// Whether it may be inside your network is said in the code alone.
+pub fn configured(list: Vec<Settings>, read: (str) -> Option<str>) -> Vec<Settings> {
+    let out: Vec<Settings> = []
+    for s in list {
+        let one = s.clone()
+        let at = "apis.${s.name}"
+        if read("$at.url") is .Some(url) { one.base = Settings.new(s.name, url).base }
+        if read("$at.token") is .Some(token) {
+            let kept: Vec<Header> = []
+            for h in one.headers { if !h.name.eq_ignore_ascii_case("authorization") { kept.push(h.clone()) } }
+            one.headers = kept
+            one = one.bearer(token)
+        }
+        if whole(read("$at.timeout_ms")) is .Some(ms) { if ms > 0 { one = one.timeout(ms) } }
+        if whole(read("$at.retries")) is .Some(times) { one = one.retry(times) }
+        if whole(read("$at.at_most")) is .Some(calls) { one = one.at_most(calls) }
+        out.push(one)
+    }
+    out
+}
+
+fn whole(text: Option<str>) -> Option<u64> {
+    let .Some(found) = text else { return .None }
+    let read: Option<u64> = try std.num.parse_u64(found)
+    read
+}
 
 /// What is wrong with the settings, to print when the app starts. Such an API fails every call
 /// with `CallError.Invalid`.
@@ -191,18 +291,14 @@ pub fn Apis.problems(a: Apis) -> Vec<str> {
 /// What the `http.ClientFetch` under `Calls.Live` has to allow: plain `http` and private addresses
 /// only when one of the APIs is on this machine or `.private()`.
 pub fn Apis.transport(a: Apis) -> http.ClientFetchConfig {
-    let plain = false
-    let near = false
-    for s in a.settings() {
-        if s.base.starts_with("http://") { plain = true }
-        if s.inside || s.local() { near = true }
-    }
+    // As it was when they were made: see `Apis.change`.
+    let (plain, near) = std.sync.Shared.with<Listed, (bool, bool)>(a.list, |l: Listed| -> (bool, bool) { (l.plain, l.near) })
     http.ClientFetchConfig { allow_http: plain, allow_private_ips: near }
 }
 
 fn Apis.find(a: Apis, name: str) -> Option<Settings> {
-    std.sync.Shared.with<Listed, Option<Settings>>(a.list, |l: Listed| -> Option<Settings> {
-        for s in l.apis { if s.name == name { return .Some(s.clone()) } }
+    a.current(|mut c: Current| -> Option<Settings> {
+        for s in c.list { if s.name == name { return .Some(s.clone()) } }
         .None
     })
 }

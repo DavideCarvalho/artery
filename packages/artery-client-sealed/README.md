@@ -78,9 +78,25 @@ another app. One that may not be done twice, such as a POST, is taken once.
 
 ## Change a key
 
-1. On the app that changes: `SEALED_KEY=new|old`.
+1. On the app that changes: `SEALED_KEY=old|new`. It uses the old one, and opens what comes for either.
 2. On each of the others: the peer is `new|old`. The first is the one they use.
-3. When all have it, leave only `new` on both sides.
+3. On the app: `SEALED_KEY=new`. Then leave only `new` on the others.
+
+Wait at each step until all of them have it. In this order calls go both ways the whole time. (The
+README of 0.23.0 had `new|old` in the first step: with it, the calls that app makes fail until the
+others have the new key.)
+
+[artery.client.sealed.fleet](../artery-client-sealed-fleet/README.md) does this from a central app.
+
+## Keys that change while the app runs
+
+`Keys` holds the settings for all the threads. `SealingLive(keys.share())` takes the place of
+`Sealing(sealed)`, and `receive(keys.current(), ..)` that of `receive(sealed, ..)`:
+
+```blood
+let keys = artery.client.sealed.Keys.new(artery.client.sealed.Config.from_env())
+for problem in keys.change(other) { std.sys.Stdio.eprintln(problem) }        // from the next call on
+```
 
 ## With the central app
 
@@ -100,7 +116,7 @@ SEALED_APIS=durable-central=hub,media-central=hub,crypto-central=hub
 - `Seen` starts empty: the same is true after a restart.
 - Whoever takes an app's private half opens the calls to it that were recorded before, too.
 - Both apps need Artery. It is not for browsers, nor for the APIs of others.
-- The keys are given to each app by hand.
+- Without a central app the keys are given to each app by hand.
 
 ## Tests
 

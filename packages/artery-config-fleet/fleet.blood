@@ -1,0 +1,108 @@
+namespace artery.config.fleet
+
+/// The settings named `CONFIG_..` in the environment: see `artery.fleet.Config.from_env`.
+pub fn from_env() -> artery.fleet.Fleet needs { std.sys.Env } {
+    artery.fleet.Fleet.new("config", artery.fleet.Config.from_env("CONFIG"))
+}
+
+/// Which configuration this app follows: `CONFIG_ENVIRONMENT`, or `production`, and
+/// `CONFIG_LABEL`, or `main`.
+pub fn place_from_env() -> artery.config.Place needs { std.sys.Env } {
+    artery.config.Place { environment: std.sys.Env.var("CONFIG_ENVIRONMENT") ?? "production", label: std.sys.Env.var("CONFIG_LABEL") ?? "main" }
+}
+
+/// Ask the central app once, and take what it has if it is newer. Whether it was. Call it when the
+/// app starts, before it answers anybody: without the central app it fails, and there are no values.
+pub fn pull(fleet: artery.fleet.Fleet, live: Live, place: artery.config.Place) -> bool
+    needs { artery.client.Calls, std.sys.Clock } fails { artery.Failure } {
+    let asked: Result<artery.config.Answer, artery.Failure> = try fleet.ask<artery.config.Question, artery.config.Answer>("", .Values { place: place.clone(), have: live.version() }, true)
+    match asked {
+        .Ok(.Same) => { live.note(wall_ms(), ""); false }
+        .Ok(.Values { snapshot }) => live.take(snapshot, wall_ms())
+        .Ok(_) => fail artery.Failure.Broken
+        .Err(failure) => {
+            live.note(0, "the central app is not answering")
+            fail failure.clone()
+        }
+    }
+}
+
+/// Keep `live` as the central app has it, until `stopping`: see `artery.follow.follow`. `changed` is
+/// told each version that is taken. When the central app does not answer, `live` stays as it is.
+///
+/// ```blood
+/// provide { artery.client.Names, http.Client.Reactor(artery.follow.transport(fleet)) } {
+///     artery.config.fleet.follow(fleet, live, place, artery.follow.Options {}, { => seat.closing() }, { version => () })
+/// }
+/// ```
+pub fn follow(
+    fleet: artery.fleet.Fleet,
+    live: Live,
+    place: artery.config.Place,
+    options: artery.follow.Options,
+    stopping: () -> bool,
+    changed: (u64) -> (),
+) -> () needs { artery.client.Calls, http.Client, std.sys.Clock } {
+    artery.follow.follow(fleet, options, stopping, { =>
+        let took: Option<bool> = try pull(fleet, live, place)
+        if took == .Some(true) { changed(live.version()) }
+    })
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+// ---- the central app ----
+
+/// Answer another app, or `None` when the request is not from one. Ask it before the site's own
+/// routes. `config` answers a question about the configuration of an app, `""` being this one, and
+/// says by whom a change was made.
+///
+/// An app reads and changes its own configuration and no other's. Another dashboard looks at this
+/// app's own with the token for reading, never seeing a secret, and changes it with the one for
+/// that.
+///
+/// `GET /_config/v1/changes` is an event stream: serve with `artery.server.serve_live_many` for it
+/// to be open, and allow it with `artery.follow.rules`. After a change that worked, call
+/// `artery.follow.tell(fleet, app, version)`.
+pub fn answer(
+    fleet: artery.fleet.Fleet,
+    request: artery.http.HttpRequest,
+    config: (str, artery.config.Question) -> Result<artery.config.Answer, artery.Failure>,
+) -> Option<artery.http.HttpResponse> {
+    if artery.follow.changes(fleet, request) is .Some(stream) { return .Some(stream) }
+    fleet.answer<artery.config.Question, artery.config.Answer>(request, "ask", { who, question =>
+        match who {
+            .App { key } => config(key, question)
+            .Dashboard { acts } => if question.looks() || (acts && !(question is .Values { .. })) { config("", question) } else {
+                .Err(artery.Failure.Forbidden { message: "that token may not do this" })
+            }
+        }
+    })
+}
+
+/// What the dashboard asks: about this app's configuration (`""`) and those it keeps, of `config`,
+/// and about a peer's, of the peer, where the change is made. It never gets a secret.
+pub fn board(
+    fleet: artery.fleet.Fleet,
+    app: str,
+    question: artery.config.Question,
+    config: (str, artery.config.Question) -> Result<artery.config.Answer, artery.Failure>,
+) -> artery.config.Answer needs { artery.client.Calls } fails { artery.Failure } {
+    if question is .Values { .. } { fail artery.Failure.Forbidden { message: "a dashboard does not read secrets" } }
+    if app.is_empty() || fleet.keeps(app) {
+        match config(app, question) {
+            .Ok(answered) => return answered.clone()
+            .Err(failure) => fail failure.clone()
+        }
+    }
+    for one in fleet.others() {
+        if one.key != app { continue }
+        if !one.acts && !question.looks() { fail artery.Failure.Forbidden { message: "this app is only looked at from here" } }
+        // Writing the same value twice is one version, and so is going back twice.
+        return fleet.ask<artery.config.Question, artery.config.Answer>(app, question, true)?
+    }
+    fail artery.Failure.NotFound { message: "no such app" }
+}

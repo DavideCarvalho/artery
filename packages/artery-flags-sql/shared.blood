@@ -1,0 +1,110 @@
+namespace artery.flags.sql
+
+// `artery.flags.Question` answered from the database, for one app at a time: its name is the `app`
+// of every scope that is read or written here, whatever the question says.
+
+const HISTORY: u64 = 100
+const MAX_BY: u64 = 191
+const MAX_KEY: u64 = 191
+
+/// Answer a question about the flags of `app`. Another app's are not found, changed or listed.
+///
+/// The caller decides who may ask about which `app`. This function does not authenticate.
+pub fn SqlStore.answer_for(s: SqlStore, app: str, question: artery.flags.Question, now_ms: u64) -> artery.flags.Answer
+    needs { sql.Db, artery.diagnostics.Events } fails { artery.Failure } {
+    if !artery.apps.is_key(app) { fail unprocessable("that is not the key of an app") }
+    try {
+        answered(s, app, question, now_ms)?
+    } catch {
+        StoreError.Invalid { issues } => fail unprocessable(if issues.is_empty() { "the flag is not valid" } else { "${issues[0].path}: ${issues[0].message}" })
+        StoreError.Conflict { .. } => fail artery.Failure.Conflict { message: "somebody changed this after you opened it: look again" }
+        StoreError.FlagNotFound { .. } => fail artery.Failure.NotFound { message: "there is no such flag" }
+        StoreError.VersionNotFound { .. } => fail artery.Failure.NotFound { message: "there is no such version" }
+        StoreError.NotJson | StoreError.Unreadable => fail unprocessable("the flag is not valid")
+        StoreError.TooLong { .. } => fail unprocessable("up to $MAX_NAME_CHARS letters in a name")
+        StoreError.Corrupt => fail artery.Failure.Broken
+        Bad { message } => fail unprocessable(message)
+        // What is left is the database. Its words may quote what was sent to it.
+        _ => fail artery.Failure.Unavailable { message: "the flags cannot be reached now" }
+    }
+}
+
+fn unprocessable(message: str) -> artery.Failure { .Unprocessable { message: message.clone() } }
+
+/// A question that no store should see.
+struct Bad { message: str }
+
+fn scope_at(app: str, environment: str) -> Scope fails { Bad } {
+    // An environment is spelled as an app is.
+    if !artery.apps.is_key(environment) { fail Bad { message: "an environment is up to 64 letters, digits, '.', '_' and '-'" } }
+    Scope { app: app.clone(), environment: environment.clone() }
+}
+
+/// `what` was done, for the history.
+fn author(by: str, what: str, now_ms: u64) -> Author fails { Bad } {
+    if by.len() > MAX_BY { fail Bad { message: "up to $MAX_BY bytes say who did it" } }
+    Author { actor: if by.is_empty() { "unknown" } else { by.clone() }, reason: .Some(what.clone()), now_ms }
+}
+
+fn flag_key(key: str) fails { Bad } {
+    if key.is_empty() || key.len() > MAX_KEY { fail Bad { message: "the name of a flag has 1 to $MAX_KEY bytes" } }
+    for i in 0..key.len() { if key.byte(i) < 32 || key.byte(i) == 127 { fail Bad { message: "the name of a flag is one line" } } }
+}
+
+@derive(sql.Row)
+struct EnvironmentRow { environment: str }
+
+fn answered(s: SqlStore, app: str, question: artery.flags.Question, now_ms: u64) -> artery.flags.Answer
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, Bad } {
+    match question {
+        .Rules { environment, have } => {
+            let scope = scope_at(app, environment)?
+            // Asked again and again: only the number is read while nothing changed.
+            if s.latest_version(scope)? == have { return .Same }
+            let .Some(stored) = s.read(scope)? else { return .Rules { number: 0, ruleset: artery.flags.empty_ruleset() } }
+            .Rules { number: stored.number, ruleset: stored.ruleset.clone() }
+        }
+        .History { environment } => {
+            let out: Vec<artery.flags.HistoryLine> = []
+            for one in s.list_versions(scope_at(app, environment)?, .None, HISTORY)? {
+                out.push(artery.flags.HistoryLine { number: one.number, by: one.actor.clone(), reason: one.reason.clone() ?? "", at_ms: one.at_ms })
+            }
+            .History { versions: out }
+        }
+        .Environments => {
+            let names: Vec<str> = []
+            for one in sql"SELECT environment FROM flags_heads WHERE app = $app ORDER BY environment".query_as<EnvironmentRow>()? { names.push(one.environment.clone()) }
+            .Environments { names }
+        }
+        .Set { environment, key, flag, seen, by } => {
+            flag_key(key)?
+            .Changed { number: s.set_flag(scope_at(app, environment)?, key, flag, seen, author(by, "changed $key", now_ms)?)?.number }
+        }
+        .Enable { environment, key, enabled, seen, by } => {
+            flag_key(key)?
+            .Changed { number: s.set_enabled(scope_at(app, environment)?, key, enabled, seen, author(by, if enabled { "turned on $key" } else { "turned off $key" }, now_ms)?)?.number }
+        }
+        .Remove { environment, key, seen, by } => {
+            flag_key(key)?
+            .Changed { number: s.delete_flag(scope_at(app, environment)?, key, seen, author(by, "removed $key", now_ms)?)?.number }
+        }
+        .Rollback { environment, number, seen, by } =>
+            .Changed { number: s.rollback(scope_at(app, environment)?, number, seen, author(by, "back to version $number", now_ms)?)?.number }
+    }
+}
+
+/// `artery.flags.Flags` straight from the database: each decision is a query, and always by the
+/// rules there are now. An app that follows a hub has `artery.flags.fleet.Following`.
+pub layer SqlFlags(store: SqlStore, scope: Scope): artery.flags.Flags needs { sql.Db, artery.diagnostics.Events } {
+    fn decide(key: str, fallback: artery.flags.Value, who: artery.flags.EvaluationContext) -> artery.flags.EvaluationDetails {
+        let read: Option<Option<Stored>> = try store.read(scope)
+        match read {
+            .Some(.Some(stored)) => artery.flags.evaluate_with(stored.ruleset, key, fallback, who)
+            _ => artery.flags.evaluate_with(artery.flags.empty_ruleset(), key, fallback, who)
+        }
+    }
+    fn version() -> u64 {
+        let read: Option<u64> = try store.latest_version(scope)
+        read ?? 0
+    }
+}

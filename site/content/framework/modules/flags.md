@@ -287,4 +287,4 @@ and serialize it/its results with plain `std.json` is included.
 
 ## Module layout
 
-Package `artery-flags` (implementation in `bucket.blood`, `evaluate.blood`, `regex.blood`, `ruleset.blood`, `tools.blood`, `validate.blood`, `value.blood`; tests in `bucket_tests.blood`, `evaluate_tests.blood`, `events_tests.blood`, `json_tests.blood`, `regex_tests.blood`, `tools_tests.blood`, `validate_tests.blood`).
+Package `artery-flags` (implementation in `bucket.blood`, `evaluate.blood`, `regex.blood`, `ruleset.blood`, `shared.blood`, `tools.blood`, `validate.blood`, `value.blood`; tests in `bucket_tests.blood`, `evaluate_tests.blood`, `events_tests.blood`, `json_tests.blood`, `regex_tests.blood`, `tools_tests.blood`, `validate_tests.blood`).

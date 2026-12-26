@@ -1,0 +1,289 @@
+/// A central app that keeps the configuration and the flags of others, and an app that follows them
+/// while it runs.
+/// See README.md.
+namespace artery.examples.hub
+
+/// With `CONFIG_CENTRAL_URL` it is an app that follows. Without, it is the central one.
+struct Both { config: artery.fleet.Fleet, flags: artery.fleet.Fleet }
+
+pub fn main() -> u8 {
+	provide { std.sys.Host, std.tasks.PoolTasks } {
+		// One token opens both here: the flags have the settings of the configuration.
+		let both = Both { config: artery.config.fleet.from_env(), flags: artery.fleet.Fleet.new("flags", artery.fleet.Config.from_env("CONFIG")) }
+		for problem in both.config.problems() { std.sys.Stdio.eprintln(problem) }
+		let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3333") ?? 3333).to_u16()
+		let ended: Option<()> = if both.config.has_central() { follow_hub(both, port); .Some(()) } else { try keep(both, port) }
+		if ended.is_none() { return 1 }
+		0
+	}
+}
+
+// ---- the central app ----
+
+fn keep(both: Both, port: u16) needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.encryption.EncryptionError } {
+	let database = std.sys.Env.var("DATABASE") ?? "hub.db"
+	let store = artery.config.sql.SqlStore.new(artery.encryption.Encryption.aes_256_gcm("config", [std.sys.Env.var("CONFIG_KEY") ?? ""])?)
+	provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+		let all = artery.config.sql.migrations()
+		for one in artery.flags.sql.migrations(1 + artery.config.sql.MIGRATION_COUNT, .Sqlite) { all.push(one.clone()) }
+		let _ = sql.migrate(all)?
+	}
+	// For the apps that keep their own and are only looked at, or changed, from here.
+	let looked_at = both.config.apis()
+	for api in both.flags.apis() { looked_at.push(api.clone()) }
+	let apis = artery.client.Apis.new(looked_at)
+	defer apis.release()
+	let live = artery.server.Realtime.new(artery.follow.rules(artery.broadcast.Rules.new()))
+	provide { artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(artery.broadcast.Config { start_id: artery.server.start_id() }), Nothing, artery.server.Sockets.Quiet } {
+		let served: Option<()> = try artery.server.serve_live_many(port, artery.server.Options {}, live, artery.server.Crew { threads: 4 }, { bound => std.sys.Stdio.eprintln("the hub is on $bound") }, { seat => keep_here(seat, both, store, database, apis) })
+		if served.is_none() { std.sys.Stdio.eprintln("cannot listen on $port") }
+	}
+}
+
+/// Only sockets are answered outside the threads, and there are none.
+layer Nothing: artery.server.Site {
+	fn answer(_request: artery.http.HttpRequest) -> artery.http.HttpResponse { artery.http.HttpResponse.new().status(404).text("") }
+}
+
+fn keep_here(seat: artery.server.Seat, both: Both, store: artery.config.sql.SqlStore, database: str, apis: artery.client.Apis)
+	needs { artery.broadcast.Broadcast, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+	let opened: Option<()> = provide { artery.diagnostics.Events.Silent, artery.client.Names, http.ClientFetch(apis.transport()) } {
+		provide { artery.client.Calls.Live(apis.share()) } { try with_database(seat, both, store, database) }
+	}
+	let _ = opened.is_some()
+}
+
+fn with_database(seat: artery.server.Seat, both: Both, store: artery.config.sql.SqlStore, database: str)
+	needs { artery.broadcast.Broadcast, artery.client.Calls, artery.diagnostics.Events, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+	provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } {
+		// `Publishing` has what is told reach the apps at once.
+		provide { artery.server.Publishing.At(seat) } {
+			provide { Hub(both, store) } { seat.attend_live() }
+		}
+	}
+}
+
+layer Hub(both: Both, store: artery.config.sql.SqlStore): artery.server.Site
+	needs { sql.Db, artery.broadcast.Broadcast, artery.client.Calls, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } {
+	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		let asked = artery.config.fleet.answer(both.config, request, { app, question => try change(both.config, store, app, question) })
+		if asked is .Some(response) { return response }
+		let flags = artery.flags.fleet.answer(both.flags, request, { app, question => try change_flags(both.flags, app, question) })
+		if flags is .Some(response) { return response }
+		// The pages of it, for this machine alone: see `artery.telescope.ui.Access` for a password.
+		let dashboard = artery.telescope.ui.Config { access: .Local, pages: [
+			artery.telescope.ui.Page { path: artery.config.ui.PATH, label: "Config" }
+			artery.telescope.ui.Page { path: artery.flags.ui.PATH, label: "Flags" }
+		] }
+		let page = artery.config.ui.answer(request, dashboard, both.config.others(), { app, question =>
+			try artery.config.fleet.board(both.config, app, question, { key, asked => try change(both.config, store, key, asked) })
+		})
+		if page is .Some(response) { return response }
+		let toggles = artery.flags.ui.answer(request, dashboard, both.flags.others(), { app, question =>
+			try artery.flags.fleet.board(both.flags, app, question, { key, asked => try change_flags(both.flags, key, asked) })
+		})
+		if toggles is .Some(response) { return response }
+		// `curl -X POST 'localhost:3333/seal?one=billing&other=shop' -d ''`: twice, some seconds apart.
+		if request.pathname() == "/seal" && request.method() == "POST" {
+			let query = request.qs()
+			let done: Result<bool, artery.Failure> = try artery.client.sealed.fleet.introduce([(query.get_str("one") ?? "", query.get_str("other") ?? "")], artery.config.Place {}, { app, question => try change(both.config, store, app, question) })
+			return match done {
+				.Ok(all) => artery.http.HttpResponse.new().text(if all { "they seal" } else { "one step more" })
+				.Err(failure) => artery.fleet.reply(.Err(failure.clone()))
+			}
+		}
+		artery.http.HttpResponse.new().status(404).text("")
+	}
+}
+
+fn change_flags(fleet: artery.fleet.Fleet, app: str, question: artery.flags.Question) -> artery.flags.Answer
+	needs { sql.Db, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Clock } fails { artery.Failure } {
+	let whose: str = if app.is_empty() { "hub" } else { app.clone() }
+	let answered = artery.flags.sql.SqlStore.new().answer_for(whose, question, (std.sys.Clock.wall().ns / 1_000_000).to_u64())?
+	if answered is .Changed { number } { artery.follow.tell(fleet, whose, number) }
+	answered
+}
+
+/// Answer, and when that made another version, tell the app.
+fn change(fleet: artery.fleet.Fleet, store: artery.config.sql.SqlStore, app: str, question: artery.config.Question) -> artery.config.Answer
+	needs { sql.Db, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } fails { artery.Failure } {
+	let whose: str = if app.is_empty() { "hub" } else { app.clone() }
+	let answered = store.answer_for(whose, question, std.time.format_rfc3339(std.sys.Clock.wall()))?
+	if answered is .Changed { version } { artery.follow.tell(fleet, whose, version) }
+	answered
+}
+
+// ---- an app that follows it ----
+
+fn follow_hub(both: Both, port: u16) needs { std.sys.Host, std.tasks.Tasks } {
+	// Where `shop` is in the code. The hub may say another address, and give the keys to talk to it.
+	let called: Vec<artery.client.Settings> = [artery.client.Settings.new("shop", "http://localhost:3335")]
+	for api in both.config.apis() { called.push(api.clone()) }
+	for api in both.flags.apis() { called.push(api.clone()) }
+	let keys = artery.client.sealed.Keys.new(artery.client.sealed.Config {})
+	defer keys.release()
+	let seen = artery.client.sealed.Seen.new()
+	defer seen.release()
+	let apis = artery.client.Apis.new(called.clone())
+	defer apis.release()
+	let live = artery.config.fleet.Live.new()
+	defer live.release()
+	let flags = artery.flags.fleet.Live.new()
+	defer flags.release()
+	let place = artery.config.fleet.place_from_env()
+	let options = artery.follow.Options { every_ms: std.num.parse_u64(std.sys.Env.var("EVERY_MS") ?? "15000") ?? 15_000, listen: std.sys.Env.var("LISTEN") != .Some("false") }
+	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.ClientFetch(apis.transport()) } {
+		provide { artery.client.Calls.Live(apis.share()) } {
+			let had: Option<bool> = try artery.config.fleet.pull(both.config, live, place)
+			let _ = artery.flags.fleet.pull(both.flags, flags, "production") ?? false
+			if had.is_none() { std.sys.Stdio.eprintln("the hub is not answering yet: starting with what is written in the code") }
+			take(both, live, called, apis, keys)
+		}
+	}
+	// Where the notes are, unless the hub says another place.
+	let first = live.text("database.url") ?? std.sys.Env.var("DATABASE") ?? "app.db"
+	let problem = wrong_with(first)
+	if !problem.is_empty() { std.sys.Stdio.eprintln("the database: $problem"); return }
+	let database = artery.swap.Place.new(first)
+	defer database.release()
+	let others = Others { database: database.share(), apis: apis.share(), called, keys: keys.share(), seen: seen.share() }
+	defer others.release()
+	let served: Option<()> = try artery.server.serve_many(port, artery.server.Options {}, artery.server.Crew { threads: 4 }, { bound => std.sys.Stdio.eprintln("the app is on $bound") }, { seat => work(seat, both, live, flags, others, place, options) })
+	if served.is_none() { std.sys.Stdio.eprintln("cannot listen on $port") }
+}
+
+/// Use the addresses and the keys that the hub has now.
+fn take(both: Both, live: artery.config.fleet.Live, called: Vec<artery.client.Settings>, apis: artery.client.Apis, keys: artery.client.sealed.Keys) needs { std.sys.Stdio } {
+	let problems = apis.change(live.apis(both.config, called))
+	for one in keys.change(artery.client.sealed.configured(artery.client.sealed.Config {}, { key => live.text(key) })) { problems.push(one.clone()) }
+	for problem in problems { std.sys.Stdio.eprintln(problem) }
+}
+
+// ---- the database, which may be another ----
+
+/// What is wrong with a database, in words without its address: it can have a password. It also makes
+/// the table, so that the threads find it there.
+fn wrong_with(url: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+	let tried: Result<u64, sql.Error> = if url.starts_with("postgres") {
+		try { provide { sql.pg.Open(server(url)?) } { sql.migrate(tables())? } }
+	} else {
+		try { provide { sql.sqlite.Open(url, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { sql.migrate(tables())? } }
+	}
+	if tried.is_ok() { "" } else { "it cannot be used" }
+}
+
+fn tables() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes (text TEXT NOT NULL)" }] }
+
+fn server(url: str) -> sql.pg.PoolConfig fails { sql.Error } {
+	let parsed: Option<pg.Config> = try pg.Config.from_url(url)
+	let .Some(found) = parsed else { fail sql.Error.Usage }
+	sql.pg.PoolConfig { pg: found.clone(), max_size: 1 }
+}
+
+/// Attend on the database there is, and again on another when it moves.
+fn attend_on(seat: artery.server.Seat, others: Others)
+	needs { artery.config.Values, artery.flags.Flags, artery.client.Calls, artery.diagnostics.Events, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+	while !seat.closing() {
+		let now = others.database.now()
+		let attended: Option<()> = if now.address.starts_with("postgres") {
+			try { provide { sql.pg.Open(server(now.address)?) } { attend_while_there(seat, others, now) } }
+		} else {
+			try { provide { sql.sqlite.Open(now.address, sql.sqlite.OpenOptions { trusted: true, busy_ms: 20_000 }) } { attend_while_there(seat, others, now) } }
+		}
+		// It was well a moment ago: try again.
+		if attended.is_none() { std.sys.Clock.sleep(std.time.millis(200)) }
+	}
+}
+
+fn attend_while_there(seat: artery.server.Seat, others: Others, now: artery.swap.Now)
+	needs { sql.Db, artery.config.Values, artery.flags.Flags, artery.client.Calls, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } {
+	provide { App } { provide { Opening(others.keys.share(), others.seen.share()) } { seat.attend_while({ => others.database.stays(now) }) } }
+}
+
+/// What the threads share.
+struct Others { database: artery.swap.Place, apis: artery.client.Apis, called: Vec<artery.client.Settings>, keys: artery.client.sealed.Keys, seen: artery.client.sealed.Seen }
+
+fn Others.release(move o: Others) {
+	let Others { database, apis, called: _, keys, seen } = move o
+	database.release()
+	apis.release()
+	keys.release()
+	seen.release()
+}
+
+fn work(seat: artery.server.Seat, both: Both, live: artery.config.fleet.Live, flags: artery.flags.fleet.Live, others: Others, place: artery.config.Place, options: artery.follow.Options)
+	needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+	if seat.number() > 1 {
+		provide { artery.diagnostics.Events.Silent, artery.client.Names, http.ClientFetch(others.apis.transport()) } {
+			provide { artery.client.Calls.Live(others.apis.share()) } { provide { artery.client.sealed.SealingLive(others.keys.share()) } {
+				provide { artery.config.fleet.Following(live.share()), artery.flags.fleet.Following(flags.share()) } {
+					attend_on(seat, others)
+				}
+			} }
+		}
+		return
+	}
+	// Two threads keep up with the hub, for all of them.
+	provide { artery.diagnostics.Events.Silent, artery.client.Names, http.Client.Reactor(artery.follow.transport(both.config)) } {
+		provide { artery.client.Calls.Live(others.apis.share()) } {
+			if seat.number() == 0 {
+				artery.config.fleet.follow(both.config, live, place, options, { => seat.closing() }, { version =>
+					take(both, live, others.called, others.apis, others.keys)
+					if live.text("database.url") is .Some(url) {
+						match others.database.change(url, { there => wrong_with(there) }) {
+							.Yes => { seat.call_all(); std.sys.Stdio.eprintln("the database is another one now") }
+							.No { why } => std.sys.Stdio.eprintln("the database stays where it was: $why")
+							.Same => ()
+						}
+					}
+					std.sys.Stdio.eprintln("the configuration is version $version")
+				})
+			} else {
+				artery.flags.fleet.follow(both.flags, flags, "production", options, { => seat.closing() }, { version => std.sys.Stdio.eprintln("the flags are version $version") })
+			}
+		}
+	}
+}
+
+/// Opens the calls that other apps sealed, before the app sees them.
+layer Opening(move keys: artery.client.sealed.Keys, move seen: artery.client.sealed.Seen): artery.server.Site
+	needs { artery.server.Site, artery.diagnostics.Events, std.sys.Clock, std.sys.Random } {
+	defer artery.client.sealed.Keys.release(move keys)
+	defer artery.client.sealed.Seen.release(move seen)
+
+	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		artery.client.sealed.receive(keys.current(), request, { id => seen.first(id) }, { inner => artery.server.Site.answer(inner) })
+	}
+}
+
+layer App: artery.server.Site needs { sql.Db, artery.config.Values, artery.flags.Flags, artery.client.Calls } {
+	fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+		if request.pathname() == "/checkout" {
+			let new = artery.flags.is_on("new_checkout", request.qs().get_str("user") ?? "", false)
+			return artery.http.HttpResponse.new().text(if new { "the new checkout" } else { "the old checkout" })
+		}
+		if request.pathname() == "/notes" {
+			let count: Option<i64> = try {
+				if request.method() == "POST" { let _ = sql"INSERT INTO notes (text) VALUES (${request.raw() ?? ""})".exec()? }
+				sql"SELECT count(*) FROM notes".scalar<i64>()?
+			}
+			return match count {
+				.Some(n) => artery.http.HttpResponse.new().text("$n notes")
+				.None => artery.http.HttpResponse.new().status(503).text("the database did not take it")
+			}
+		}
+		// Who calls: known for sure when the call was sealed.
+		if request.pathname() == "/who" { return artery.http.HttpResponse.new().text(artery.client.sealed.caller(request) ?? "somebody") }
+		if request.pathname() == "/ask-shop" {
+			let asked: Result<artery.client.Response, artery.client.CallError> = try artery.client.get("shop", "/who").send()
+			return artery.http.HttpResponse.new().text(match asked {
+				.Ok(response) => "shop says: ${std.text.from_utf8_lossy(response.body.view_of())}"
+				.Err(problem) => problem.message()
+			})
+		}
+		if request.pathname() != "/" { return artery.http.HttpResponse.new().status(404).text("") }
+		// Read where it is used: the next request may see another.
+		let from = artery.config.text("mail.from", "nobody@example.com")
+		artery.http.HttpResponse.new().text("version ${artery.config.Values.version()}, mail from $from, ${artery.config.count("mail.tries", 3)} tries")
+	}
+}

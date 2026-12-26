@@ -1,0 +1,77 @@
+namespace artery.flags.ui
+
+// The page over the real store: SQLite and `answer_for`, wired as the README says.
+
+fn served(store: artery.flags.sql.SqlStore, move request: artery.http.HttpRequest) -> artery.http.HttpResponse
+    needs { sql.Db, artery.diagnostics.Events } {
+    let dashboard = artery.telescope.ui.Config { access: .Allowed }
+    let apps: Vec<artery.apps.Shown> = [artery.apps.Shown { key: "billing", label: "Billing", acts: true }]
+    let found = answer(request, dashboard, apps, { app, question =>
+        let name: str = if app.is_empty() { "shop" } else { app.clone() }
+        try store.answer_for(name, question, 1_000)
+    })
+    found ?? artery.http.HttpResponse.new().status(599)
+}
+
+fn read_at(store: artery.flags.sql.SqlStore, url: str) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { artery.http.HttpError } {
+    let response = served(store, artery.http.HttpRequest.get("/telescope/flags$url")?)
+    "${response.get_status()} ${response.body_text()}"
+}
+
+fn post_at(store: artery.flags.sql.SqlStore, url: str, body: str) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { artery.http.HttpError } {
+    let request = artery.http.HttpRequest.post("/telescope/flags$url")?.with_header("x-telescope", "1").with_raw_body(body)
+    let response = served(store, request)
+    "${response.get_status()} ${response.body_text()}"
+}
+
+fn flag(fallthrough: str) -> str {
+    "{\"variants\":{\"on\":true,\"off\":false,\"big\":12345678901234567890},\"enabled\":false,\"offVariant\":\"off\",\"rules\":[{\"id\":\"rule-1\",\"conditions\":[{\"attribute\":\"plan\",\"op\":\"in\",\"values\":[\"pro\"],\"negate\":false}],\"serve\":{\"split\":[{\"variant\":\"on\",\"weight\":20.0},{\"variant\":\"off\",\"weight\":80.0}],\"bucketBy\":\"org\"}}],\"fallthrough\":{\"variant\":\"$fallthrough\"},\"salt\":\"s1\",\"tags\":[\"checkout\"],\"declaration\":{\"type\":\"json\",\"default\":null,\"description\":\"The new checkout\"}}"
+}
+
+fn set_body(seen: u64, fallthrough: str) -> str { "{\"seen\":$seen,\"key\":\"new_checkout\",\"flag\":${flag(fallthrough)}}" }
+
+fn walked(store: artery.flags.sql.SqlStore)
+    needs { sql.Db, artery.diagnostics.Events } fails { artery.http.HttpError } {
+    assert read_at(store, "/api/flags")?.starts_with("200 {\"version\":0,")
+    assert read_at(store, "/api/environments")? == "200 {\"environments\":[]}"
+    assert post_at(store, "/api/set", set_body(0, "on"))? == "200 {\"version\":1}"
+    let read = read_at(store, "/api/flags")?
+    // The whole definition comes back, the number too large for a browser as well.
+    for piece in ["\"version\":1,", "12345678901234567890", "\"bucketBy\":\"org\"", "\"salt\":\"s1\"", "\"tags\":[\"checkout\"]", "\"description\":\"The new checkout\""] {
+        assert read.contains(piece)
+    }
+    assert post_at(store, "/api/try", "{\"key\":\"new_checkout\",\"user\":\"7\",\"attributes\":{\"plan\":\"pro\",\"org\":\"acme\"}}")?.contains("\"reason\":\"DISABLED\"")
+    assert post_at(store, "/api/enable", "{\"seen\":1,\"key\":\"new_checkout\",\"enabled\":true}")? == "200 {\"version\":2}"
+    let split = post_at(store, "/api/try", "{\"key\":\"new_checkout\",\"user\":\"7\",\"attributes\":{\"plan\":\"pro\",\"org\":\"acme\"}}")?
+    assert split.contains("\"reason\":\"SPLIT\"") && split.contains("\"ruleId\":\"rule-1\"")
+    // Somebody who saw version 1 is told, and nothing is written.
+    assert post_at(store, "/api/set", set_body(1, "off"))?.starts_with("409 ")
+    assert post_at(store, "/api/enable", "{\"seen\":1,\"key\":\"new_checkout\",\"enabled\":false}")?.starts_with("409 ")
+    assert read_at(store, "/api/flags")?.starts_with("200 {\"version\":2,")
+    assert post_at(store, "/api/set", set_body(2, "off"))? == "200 {\"version\":3}"
+    // The same again is no new version.
+    assert post_at(store, "/api/set", set_body(3, "off"))? == "200 {\"version\":3}"
+    assert post_at(store, "/api/set", "{\"seen\":3,\"key\":\"x\",\"flag\":{\"variants\":{},\"enabled\":true,\"offVariant\":\"off\",\"fallthrough\":{\"variant\":\"on\"}}}")?.starts_with("422 ")
+    assert post_at(store, "/api/set", "{\"environment\":\"staging\",\"seen\":0,\"key\":\"new_checkout\",\"flag\":${flag("on")}}")? == "200 {\"version\":1}"
+    assert read_at(store, "/api/environments")? == "200 {\"environments\":[\"production\",\"staging\"]}"
+    // Another app sees none of it.
+    assert read_at(store, "/api/flags?app=billing")?.starts_with("200 {\"version\":0,")
+    assert post_at(store, "/api/remove?app=billing", "{\"seen\":0,\"key\":\"new_checkout\"}")?.starts_with("404 ")
+
+    assert post_at(store, "/api/remove", "{\"seen\":3,\"key\":\"new_checkout\"}")? == "200 {\"version\":4}"
+    assert read_at(store, "/api/flags")?.contains("\"flags\":{}")
+    assert post_at(store, "/api/rollback", "{\"seen\":3,\"number\":2}")?.starts_with("409 ")
+    assert post_at(store, "/api/rollback", "{\"seen\":4,\"number\":2}")? == "200 {\"version\":5}"
+    assert post_at(store, "/api/rollback", "{\"seen\":5,\"number\":99}")?.starts_with("404 ")
+    let history = read_at(store, "/api/history")?
+    assert history.contains("\"number\":5,\"by\":\"dashboard\"") && read_at(store, "/api/flags")?.contains("new_checkout")
+}
+
+test "with the store: flags are set, turned, tried, removed and gone back to" {
+    provide { std.sys.Host, artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
+        let _ = sql.migrate(artery.flags.sql.migrations(1, .Sqlite))?
+        walked(artery.flags.sql.SqlStore.new())?
+    }
+}

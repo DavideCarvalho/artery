@@ -186,6 +186,21 @@ and `Calls` is in the `needs` of `answer`, `respond`, `run_job` and the tests' `
 [artery.client.sealed](../artery-client-sealed/README.md) encrypts the calls to the apps you name, and
 signs them. The declarations and the controllers do not change.
 
+## Change an address while the app runs
+
+```blood
+for problem in apis.change(list) { std.sys.Stdio.eprintln(problem) }
+```
+
+From the next call on, all the threads use `list`: another address, another token, other limits. A call
+that has begun ends as it began. An API with something wrong stays as it was, and so does one that
+would need plain `http` or an address of this machine when none did as the app started.
+
+`artery.client.configured(in_the_code, { key => .. })` makes that list from what is written in the code
+and values kept elsewhere: `apis.NAME.url`, `.token`, `.timeout_ms`, `.retries` and `.at_most`. With a
+central app, [artery.config.fleet](../artery-config-fleet/README.md) reads them: `live.apis(fleet, in_the_code)`.
+A token goes to the address there is, so who can change the address can have the token.
+
 ## Limits
 
 - Each call opens a connection. `Names` keeps the address of a service for 10 seconds. The first of a thread also reads the certificates of the system.

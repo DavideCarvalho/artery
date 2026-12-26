@@ -247,3 +247,59 @@ test "turns take half the threads, and alternate with requests" {
     let done = desk.room(|mut r: Room| -> Vec<Turned> { std.mem.replace(mut r.turned, []) })
     assert done.len() == 1 && done[0].id == 1 && done[0].told.is_none()
 }
+
+/// A site for one turn. `/move` begins the next one and calls the threads that wait.
+layer TurnSite(seat: Seat, mine: u64, turn: std.sync.Atomic<u64>): Site needs { std.sys.Clock } {
+    fn answer(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+        if request.pathname() == "/move" {
+            let _ = turn.fetch_add(1, std.sync.Ordering.SeqCst)
+            seat.call_all()
+        }
+        if request.pathname() == "/slow" { pause(80) }
+        artery.http.HttpResponse.new().text("turn $mine")
+    }
+}
+
+fn turn_attend(seat: Seat, turn: std.sync.Atomic<u64>, entered: std.sync.Atomic<u64>) needs { std.sys.Clock } {
+    while !seat.closing() {
+        let mine = turn.load(std.sync.Ordering.SeqCst)
+        let _ = entered.fetch_add(1, std.sync.Ordering.SeqCst)
+        provide { TurnSite(seat, mine, turn) } { seat.attend_while({ => turn.load(std.sync.Ordering.SeqCst) == mine }) }
+    }
+}
+
+fn turn_serve(port: std.sync.Atomic<u64>, done: std.sync.Atomic<bool>, turn: std.sync.Atomic<u64>, entered: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let served: Option<()> = try serve_many_until(0, Options { drain_ms: 200 }, Crew { threads: 3 }, { p => port.store(p.to_u64(), std.sync.Ordering.SeqCst) }, { seat => turn_attend(seat, turn, entered) }, { => done.load(std.sync.Ordering.SeqCst) })
+    if served.is_none() { port.store(1, std.sync.Ordering.SeqCst) }
+}
+
+test "threads leave between two requests and come back with another site, and no request is lost" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let port = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(false)
+        let turn = std.sync.Atomic.new(1u64)
+        let entered = std.sync.Atomic.new(0u64)
+        scope {
+            let server = fork { turn_serve(port, done, turn, entered) }
+            let at = crew_port(port)
+            assert at > 1 && crew_ask(at, "/a").ends_with("turn 1")
+            pause(30)
+            assert entered.load(std.sync.Ordering.SeqCst) == 3
+            // One that began before ends as it began.
+            let slow = crew_open(at, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close")
+            pause(20)
+            assert crew_ask(at, "/move").ends_with("turn 1") && crew_ask(at, "/a").ends_with("turn 2")
+            assert crew_read(move slow).ends_with("turn 1")
+            // The others came back by themselves, with nothing to do.
+            pause(50)
+            assert entered.load(std.sync.Ordering.SeqCst) == 6
+            for i in 2..40 {
+                assert crew_ask(at, "/move").ends_with("turn $i")
+                assert crew_ask(at, "/a").ends_with("turn ${i + 1}")
+            }
+            done.store(true, std.sync.Ordering.SeqCst)
+            server.join_ok()
+        }
+    }
+}

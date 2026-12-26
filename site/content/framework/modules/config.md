@@ -226,4 +226,4 @@ blood lint packages/artery-config
 
 ## Module layout
 
-Package `artery-config` (implementation in `config.blood`, `tools.blood`; tests in `config_tests.blood`, `events_tests.blood`, `tools_tests.blood`).
+Package `artery-config` (implementation in `config.blood`, `shared.blood`, `tools.blood`; tests in `config_tests.blood`, `events_tests.blood`, `tools_tests.blood`).
