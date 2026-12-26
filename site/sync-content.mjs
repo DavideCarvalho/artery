@@ -74,9 +74,9 @@ const modules = [
   { id: 'hash',      folder: 'artery-hash',            title: 'Hash',             ns: 'artery.hash',            blurb: 'Password hashing, verification and rehash checks.' },
   { id: 'encryption',folder: 'artery-encryption',      title: 'Encryption',       ns: 'artery.encryption',      blurb: 'Authenticated encryption with key rotation.' },
   { id: 'crypto',    folder: 'artery-crypto',          title: 'Crypto',           ns: 'artery.crypto',          blurb: 'Versioned keys, encrypt/sign/HMAC, public keys and sealed envelopes.' },
-  { id: 'crypto-sql', folder: 'artery-crypto-sql', title: 'Keys in the database', ns: 'artery.crypto.sql', blurb: 'Encryption keys under a master key, in SQLite, PostgreSQL, MySQL or MariaDB.' },
-  { id: 'crypto-ui', folder: 'artery-crypto-ui', title: 'Crypto dashboard', ns: 'artery.crypto.ui', blurb: 'Keys, their versions and what was done with them, at /telescope/crypto.' },
-  { id: 'crypto-fleet', folder: 'artery-crypto-fleet', title: 'Keys of several apps', ns: 'artery.crypto.fleet', blurb: 'A central app keeps the keys, or one dashboard looks after them all.' },
+  { id: 'crypto-sql', folder: 'artery-crypto-sql', title: 'Keys in the database', ns: 'artery.crypto.sql', blurb: 'Keys under a master key, in SQLite, PostgreSQL, MySQL or MariaDB.' },
+  { id: 'crypto-ui', folder: 'artery-crypto-ui', title: 'Crypto dashboard', ns: 'artery.crypto.ui', blurb: 'Keys, versions and what was done, at /telescope/crypto.' },
+  { id: 'crypto-fleet', folder: 'artery-crypto-fleet', title: 'Keys of several apps', ns: 'artery.crypto.fleet', blurb: 'A central app keeps the keys, or one dashboard shows them all.' },
   { id: 'authkit',   folder: 'artery-authkit',         title: 'Tokens and PKCE',  ns: 'artery.authkit',         blurb: 'Personal access tokens, PKCE, password policy and lockout.' },
   // Observability
   { id: 'events',    folder: 'artery-diagnostics',     title: 'Events & diagnostics', ns: 'artery.diagnostics',     blurb: 'The built-in event bus every module publishes to.' },
