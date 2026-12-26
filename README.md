@@ -216,7 +216,7 @@ which includes every test that records events.
 | HTTP client | `artery.client` | 18 | 0, 18 refused | 0 | streaming, multipart, cookies, kept connections |
 | Telescope | `artery.telescope` | 59 | 46, 13 refused | 0 | HTTP/SSE server, watchers, non-memory stores |
 | Telescope server | `artery.telescope.server` | 22 | 19, 3 refused | 0 | network transports, SQL/Redis persistence, UI |
-| Telescope to OpenTelemetry | `artery.telescope.otlp` | 23 | 14, 9 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
+| Telescope to OpenTelemetry | `artery.telescope.otlp` | 23 | 13, 10 refused | 0 | gRPC, protobuf, compression, a job in the trace of its request |
 | Telescope dashboard | `artery.telescope.ui` | 30 | 3, 27 refused | 0 | the caller's address, charts over time |
 | Telescope for several apps | `artery.telescope.fleet` | 27 | 4, 23 refused | 0 | storage, jobs of another app, one list of all apps |
 | Apps that call each other | `artery.apps` | 11 | 11 | 0 | signed requests, expiry |
@@ -247,7 +247,7 @@ which includes every test that records events.
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
 | Server | `artery.server` | 31 | 7, 24 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
-| ORM | `artery.orm` | 113 | 13, 100 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
+| ORM | `artery.orm` | 114 | 13, 101 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | MySQL and MariaDB | `artery.mysql` | 23 | 6, 17 refused | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
 | Config in SQL | `artery.config.sql` | 14 | 1, 13 refused | 0 | tenant keys |
 | Flags in SQL | `artery.flags.sql` | 22 | 1, 21 refused | 0 | storing exposures |
@@ -263,7 +263,7 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 5, 22 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 4 | 0, 4 refused | 0 | pruning |
-| Command line | `artery.cli` | 58 | 20, 38 refused | 0 | other databases, removing what it wrote |
+| Command line | `artery.cli` | 60 | 20, 40 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
 | Mail | `artery.mail` | 11 | 9, 2 refused | 0 | — |
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
@@ -274,7 +274,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **80 packages** | **2,534** | **1,592, 942 refused** | **0** | |
+| **Total** | **83 packages** | **2,593** | **1,609, 984 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
