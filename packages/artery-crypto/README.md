@@ -9,6 +9,12 @@ Blood port of the Agora crypto server/client core from
 > until both the language runtime's cryptography and this package have been independently
 > reviewed.
 
+**In an app, start at [artery.crypto.sql](../artery-crypto-sql/README.md)**: keys in the database, made at
+random and encrypted under a master key, used with `artery.crypto.encrypt("pii", email, "users:7")?`.
+[artery.crypto.fleet](../artery-crypto-fleet/README.md) shares them between apps, and
+[artery.crypto.ui](../artery-crypto-ui/README.md) is their page. `vault.blood` has what those have in common.
+The rest of this document is about `CryptoServer`, whose keys come from a seed and live in memory.
+
 ```blood
 Dep { name: "artery.crypto", caps: [.Random] }
 ```

@@ -1,0 +1,121 @@
+# artery.crypto.sql
+
+Encryption keys with names and versions, kept in the app's database. Each one is encrypted under a
+master key that is not in the database.
+
+> **Warning:** Blood's `std.crypto` is **unaudited pre-alpha** software, and so is this package. Do
+> not protect production secrets with it until both have been independently reviewed.
+
+```blood
+Dep { name: "artery.crypto.sql", caps: [.Random] }
+```
+
+It works on SQLite, PostgreSQL, MySQL and MariaDB.
+
+## Use
+
+```blood
+let store = artery.crypto.sql.SqlStore.new(artery.crypto.sql.MasterKey.parse(master)?)
+store.check()?                                       // the master key opens what the database has
+
+provide { artery.crypto.sql.SqlKeys(store) } {
+    let _ = artery.crypto.ensure_key("pii", .Aes256Gcm)?    // made the first time only
+}
+provide { artery.crypto.sql.SqlCrypto(store) } { .. }       // around the controllers
+```
+
+In a controller:
+
+```blood
+let sealed = artery.crypto.encrypt("pii", form.email, "users:${user.id}:email")?
+let email = artery.crypto.decrypt("pii", user.email, "users:${user.id}:email")?
+```
+
+The third argument says what the text is. It is not secret, and a text only opens with the same one:
+copied to the row of another user, it does not open.
+
+| Function | Kind of key | What it does |
+| --- | --- | --- |
+| `encrypt`, `decrypt`, `encrypt_all`, `decrypt_all` | `Aes256Gcm`, `X25519` | One text, or up to 100 at once |
+| `rewrap` | the same | Moves a text to the newest version of its key without showing it |
+| `data_key` | `Aes256Gcm` | A new key for something large, such as a file |
+| `sign`, `verify`, `public_keys` | `Ed25519` | A signature that anybody can check |
+| `mac`, `check_mac` | `HmacSha256` | A code that only the holder of the key makes and checks |
+
+These need `artery.crypto.Crypto`. Making, rotating and deleting keys needs `artery.crypto.Keys`:
+`ensure_key`, `create_key`, `rotate_key`, `set_oldest`, `set_deletable`, `delete_key`. A controller
+that asks only for `Crypto` cannot delete a key.
+
+## The tables
+
+`artery.crypto.sql.migrations(first, sql.Db.dialect())`, joined with those of your app.
+
+| Table | What it has |
+| --- | --- |
+| `artery_crypto_keys` | Names, kinds, versions and who changed them |
+| `artery_crypto_versions` | The keys, encrypted under the master key |
+| `artery_crypto_records` | What was done, when, with which key, and what was refused |
+
+## The master key
+
+`head -c 32 /dev/urandom | base64`, in the environment of the app, and in a safe place that is not
+the backup of the database.
+
+- **Lost, everything the keys encrypted is lost.** Nothing recovers it.
+- Somebody with the master key and the database reads everything.
+
+To change it, start the app with `new|old`, call `store.reseal()`, and then give `new` alone. The
+data does not change: only the keys are encrypted again.
+
+## Rotate a key
+
+1. `rotate_key("pii", who)`: from now on the new version encrypts. Older versions still open.
+2. `rewrap` each stored text, when you want to stop needing the old version.
+3. `set_oldest("pii", 2, who)`: what version 1 encrypted no longer opens. It may be undone.
+
+## Delete a key
+
+`delete_key` is for good: whatever the key encrypted never opens again, in backups of the data too.
+With one key for each customer, it erases that customer's data everywhere. A backup of the keys' own
+table from before still has the key: keep those for a short time.
+
+A key must be `deletable`, said when it is made or with `set_deletable`. Its name is not used again.
+
+## Records
+
+Each use of a key writes a record, and the answer waits for it. That is one more write for each
+`encrypt` and `decrypt`, or one for a whole `decrypt_all`. `SqlStore.without_uses()` leaves out the
+uses that worked; changes to keys and refusals are recorded still. `forget_records(before_ms)`
+deletes the old ones: call it from a scheduled job.
+
+A record never has the text, or what it was about. It says which app used the key, and not which user.
+
+## Events
+
+Under `crypto`: one for each operation, named after it (`encrypt`, `rotate`, ..), with `partition`,
+`key`, `algorithm`, `version` and `texts`; and `refused`, with `operation` and `reason`.
+
+## Limits
+
+- Up to 65,536 bytes in a text, and 512 KB in all of one call. For more, use `data_key`.
+- Encrypted columns cannot be searched or sorted: the same text is encrypted differently each time.
+  To find a row by its e-mail, keep a `mac` of it in another column.
+- Every call reads the key from the database. Nothing is cached, so a rotation or a deletion counts
+  from the next call.
+- Keys cannot be exported, and there are no post-quantum kinds.
+- The keys of `CryptoServer` of `artery.crypto`, which come from a seed, are others: neither opens
+  what the other encrypted.
+
+## Several apps, and a page
+
+[artery.crypto.fleet](../artery-crypto-fleet/README.md) has one app keep the keys of the others.
+[artery.crypto.ui](../artery-crypto-ui/README.md) shows them at `/telescope/crypto`.
+
+## Tests
+
+```bash
+blood test packages/artery-crypto-sql
+```
+
+With `PG_URL`, `ARTERY_MYSQL_URL_CRYPTO` and `ARTERY_MARIADB_URL_CRYPTO`, each an empty database, the
+same tests run there.
