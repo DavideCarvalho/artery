@@ -1,0 +1,305 @@
+/// Workflow runs and their schedules, on a page at `/telescope/durable`. See README.md.
+namespace artery.durable.ui
+
+/// Where the page is.
+pub const PATH: str = "/telescope/durable"
+
+/// Ids, names and workflows longer than this, in characters, are refused.
+priv const MAX_NAME: u64 = 200
+/// The largest signal payload, in bytes.
+priv const MAX_PAYLOAD: u64 = 65536
+/// How deep a payload may nest: a parser that recurses must not be led on.
+priv const MAX_DEPTH: u64 = 64
+/// The most of one input or result the detail sends, and of all of them together.
+priv const MAX_SHOWN: u64 = 65536
+priv const MAX_SHOWN_ALL: u64 = 1048576
+
+@derive(std.Json)
+struct AppLine { pub key: str, pub label: str, pub down: bool, pub act: bool }
+
+@derive(std.Json)
+struct AppList { pub here: str, pub apps: Vec<AppLine> }
+
+@derive(Copy, std.Json)
+struct RunSaid { pub status: artery.durable.RunStatus }
+
+@derive(Copy, std.Json)
+struct SignalSaid { pub outcome: artery.durable.SignalOutcome }
+
+@derive(std.Json)
+struct Started { pub run_id: str }
+
+@derive(Copy, std.Json)
+struct Done { pub done: bool }
+
+/// The page and its API, or `None` for a request that is not for it. Ask it before Telescope.
+///
+/// `ask` answers a question about the runs of an app: `""` is this one, anything else is the key
+/// of one of `apps`. It is only called for a caller `dashboard.access` lets in.
+///
+/// ```blood
+/// if artery.durable.ui.answer(request, dashboard, [], { app, question => try store.answer_for(app, question) })
+///     is .Some(page) { return page }
+/// ```
+pub fn answer(
+    request: artery.http.HttpRequest,
+    dashboard: artery.telescope.ui.Config,
+    apps: Vec<artery.apps.Shown>,
+    ask: (str, artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure>,
+) -> Option<artery.http.HttpResponse> {
+    let path = request.pathname()
+    if path != PATH && !path.starts_with("/telescope/durable/") { return .None }
+    if artery.telescope.ui.turned_away(request, dashboard) is .Some(refused) { return .Some(refused.clone()) }
+    let method = request.intended_method.clone()
+    let reading = method == "GET" || method == "HEAD"
+    if path == PATH || path == "/telescope/durable/" {
+        return .Some(if reading { page(dashboard) } else { wrong_method("GET, HEAD") })
+    }
+    if !path.starts_with("/telescope/durable/api/") { return .Some(missing()) }
+    let what: str = path["/telescope/durable/api/".len()..path.len()].clone()
+    let app: str = request.qs().get_str("app") ?? ""
+    match what {
+        "apps" => .Some(if reading { app_list(apps) } else { wrong_method("GET, HEAD") })
+        "runs" | "run" | "schedules" => {
+            if !reading { return .Some(wrong_method("GET, HEAD")) }
+            if !app.is_empty() && found(apps, app).is_none() { return .Some(no_app()) }
+            .Some(read(request, what, app, ask))
+        }
+        "cancel" | "retry" | "signal" | "schedule" => {
+            if method != "POST" { return .Some(wrong_method("POST")) }
+            if !artery.telescope.ui.sent_by_page(request) {
+                return .Some(artery.telescope.ui.answer_problem(403, "Only the dashboard itself may change a run."))
+            }
+            if !app.is_empty() {
+                let .Some(may) = found(apps, app) else { return .Some(no_app()) }
+                if !may { return .Some(artery.telescope.ui.answer_problem(403, "This dashboard only reads that app.")) }
+            }
+            .Some(change(request, what, app, ask))
+        }
+        _ => .Some(missing())
+    }
+}
+
+/// Whether the app `key` may be changed, or `None` when there is no such app.
+priv fn found(apps: Vec<artery.apps.Shown>, key: str) -> Option<bool> {
+    for app in apps {
+        if app.key == key { return .Some(app.acts) }
+    }
+    .None
+}
+
+priv fn app_list(apps: Vec<artery.apps.Shown>) -> artery.http.HttpResponse {
+    let lines: Vec<AppLine> = []
+    for app in apps {
+        lines.push(AppLine { key: app.key.clone(), label: artery.apps.name_of(app.key, app.label), down: false, act: app.acts })
+    }
+    artery.telescope.ui.answer_json(std.json.encode(AppList { here: "", apps: lines }))
+}
+
+priv fn read(
+    request: artery.http.HttpRequest,
+    what: str,
+    app: str,
+    ask: (str, artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure>,
+) -> artery.http.HttpResponse {
+    let question: artery.durable.Question = match what {
+        "runs" => {
+            let .Some(wanted) = wanted_of(request) else {
+                return bad("The filter is not one there is: status, workflow, before (up to $MAX_NAME characters) and limit (1 to ${artery.durable.PAGE_LIMIT}).")
+            }
+            .Runs { wanted }
+        }
+        "run" => {
+            let .Some(id) = named(request, "id") else { return bad("Which run? Give an id of up to $MAX_NAME characters.") }
+            .Run { run_id: id }
+        }
+        _ => .Schedules
+    }
+    match move ask(app, question) {
+        .Err(failure) => failed(failure)
+        .Ok(.Runs { page }) => artery.telescope.ui.answer_json(std.json.encode(page))
+        .Ok(.Run { found }) => match found {
+            .Some(detail) => artery.telescope.ui.answer_json(std.json.encode(shown(detail)))
+            .None => artery.telescope.ui.answer_problem(404, "There is no such run.")
+        }
+        .Ok(.Schedules { list }) => artery.telescope.ui.answer_json(std.json.encode(list))
+        .Ok(_) => broken()
+    }
+}
+
+priv fn change(
+    request: artery.http.HttpRequest,
+    what: str,
+    app: str,
+    ask: (str, artery.durable.Question) -> Result<artery.durable.Answer, artery.Failure>,
+) -> artery.http.HttpResponse {
+    let question: artery.durable.Question = match what {
+        "cancel" | "retry" => {
+            let .Some(id) = named(request, "id") else { return bad("Which run? Give an id of up to $MAX_NAME characters.") }
+            if what == "cancel" { artery.durable.Question.Cancel { run_id: id } } else { .Retry { run_id: id } }
+        }
+        "signal" => {
+            let .Some(id) = named(request, "id") else { return bad("Which run? Give an id of up to $MAX_NAME characters.") }
+            let .Some(name) = named(request, "name") else { return bad("Which signal? Give a name of up to $MAX_NAME characters.") }
+            let text: str = request.raw() ?? ""
+            if text.len() > MAX_PAYLOAD { return artery.telescope.ui.answer_problem(413, "The payload is larger than 64 KB.") }
+            if !is_json(text) { return bad("The payload is not JSON.") }
+            .Signal { run_id: id, name, payload_json: text }
+        }
+        _ => {
+            let .Some(name) = named(request, "name") else { return bad("Which schedule? Give a name of up to $MAX_NAME characters.") }
+            match request.qs().get_str("do") ?? "" {
+                "pause" => artery.durable.Question.PauseSchedule { name }
+                "resume" => .ResumeSchedule { name }
+                "run" => .RunSchedule { name }
+                _ => return bad("Do what? pause, resume or run.")
+            }
+        }
+    }
+    match move ask(app, question) {
+        .Err(failure) => failed(failure)
+        .Ok(.Now { run }) => artery.telescope.ui.answer_json(std.json.encode(RunSaid { status: run.status }))
+        .Ok(.Signalled { outcome }) => artery.telescope.ui.answer_json(std.json.encode(SignalSaid { outcome }))
+        .Ok(.Started { run_id }) => artery.telescope.ui.answer_json(std.json.encode(Started { run_id: run_id.clone() }))
+        .Ok(.Done { found }) => {
+            if found {
+                artery.telescope.ui.answer_json(std.json.encode(Done { done: true }))
+            } else {
+                artery.telescope.ui.answer_problem(404, "There is no schedule of that name.")
+            }
+        }
+        .Ok(_) => broken()
+    }
+}
+
+/// A query value that is there and not too long.
+priv fn named(request: artery.http.HttpRequest, key: str) -> Option<str> {
+    let text: str = request.qs().get_str(key) ?? ""
+    if text.is_empty() || !short(text) { return .None }
+    .Some(text)
+}
+
+priv fn short(text: str) -> bool {
+    // A character is at most 4 bytes.
+    if text.len() > MAX_NAME * 4 { return false }
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count <= MAX_NAME
+}
+
+priv fn wanted_of(request: artery.http.HttpRequest) -> Option<artery.durable.RunsWanted> {
+    let query = request.qs()
+    let status: Option<artery.durable.RunStatus> = match query.get_str("status") ?? "" {
+        "" => .None
+        "pending" => .Some(.Pending)
+        "running" => .Some(.Running)
+        "waiting" => .Some(.Waiting)
+        "completed" => .Some(.Completed)
+        "failed" => .Some(.Failed)
+        "cancelled" => .Some(.Cancelled)
+        _ => return .None
+    }
+    let workflow: str = query.get_str("workflow") ?? ""
+    let before: str = query.get_str("before") ?? ""
+    if !short(workflow) || !short(before) { return .None }
+    let asked: str = query.get_str("limit") ?? "50"
+    let number: Option<u64> = try std.num.parse_u64(asked)
+    let limit: u64 = number ?? 0
+    if limit == 0 || limit > artery.durable.PAGE_LIMIT { return .None }
+    .Some(artery.durable.RunsWanted { status, workflow, before, limit })
+}
+
+/// Whether `text` is one JSON value that does not nest too deep.
+priv fn is_json(text: str) -> bool {
+    let depth: u64 = 0
+    let quoted = false
+    let skipped = false
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if skipped {
+            skipped = false
+        } else if quoted {
+            if c == '\\' { skipped = true }
+            if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+        } else if c == '[' || c == '{' {
+            depth += 1
+            if depth > MAX_DEPTH { return false }
+        } else if c == ']' || c == '}' {
+            if depth > 0 { depth -= 1 }
+        }
+    }
+    let read: Option<std.json.Value> = try { Option.Some(std.json.decode<std.json.Value>(text)?) } catch { std.json.Bad { .. } => Option.None }
+    read.is_some()
+}
+
+/// The run as the page gets it: large data is cut, and the idempotency key, which can be a
+/// token of the caller's, is not sent.
+priv fn shown(detail: artery.durable.RunDetail) -> artery.durable.RunDetail {
+    let out = detail.clone()
+    let left: u64 = MAX_SHOWN_ALL
+    out.run.idempotency_key = ""
+    out.run.input_json = cut(out.run.input_json, mut left)
+    out.run.output_json = cut(out.run.output_json, mut left)
+    for step in mut out.run.steps {
+        step.input_json = cut(step.input_json, mut left)
+        step.output_json = cut(step.output_json, mut left)
+    }
+    out
+}
+
+/// At most `MAX_SHOWN` bytes of `text`, cut between characters and counted against `left`.
+priv fn cut(text: str, mut left: u64) -> str {
+    let most: u64 = std.num.min<u64>(MAX_SHOWN, left)
+    if text.len() <= most {
+        left -= text.len()
+        return text.clone()
+    }
+    let end = most
+    while end > 0 && (text.byte(end) & 192) == 128 { end -= 1 }
+    left -= end
+    let out: str = text[0..end].clone()
+    out.push("… (cut: too large to show here)")
+    out
+}
+
+/// What a failure of `ask` says to the page. A challenge is left out: the browser must not ask
+/// for another app's password.
+priv fn failed(failure: artery.Failure) -> artery.http.HttpResponse {
+    match failure {
+        .NotFound { message } => artery.telescope.ui.answer_problem(404, message)
+        .Forbidden { message, .. } => artery.telescope.ui.answer_problem(403, message)
+        .Unauthorized { message, .. } => artery.telescope.ui.answer_problem(401, message)
+        .Conflict { message } => artery.telescope.ui.answer_problem(409, message)
+        .Unprocessable { message } => artery.telescope.ui.answer_problem(422, message)
+        .TooMany { message, retry_after } => later(artery.telescope.ui.answer_problem(429, message), retry_after)
+        .Broken => broken()
+        .Unavailable { message, retry_after } => later(artery.telescope.ui.answer_problem(503, message), retry_after)
+    }
+}
+
+priv fn later(move response: artery.http.HttpResponse, seconds: u64) -> artery.http.HttpResponse {
+    if seconds == 0 { return response }
+    response.header("retry-after", "$seconds")
+}
+
+priv fn broken() -> artery.http.HttpResponse {
+    artery.telescope.ui.answer_problem(500, "Something went wrong.")
+}
+
+priv fn bad(message: str) -> artery.http.HttpResponse {
+    artery.telescope.ui.answer_problem(400, message)
+}
+
+priv fn missing() -> artery.http.HttpResponse {
+    artery.telescope.ui.answer_problem(404, "Not found.")
+}
+
+priv fn no_app() -> artery.http.HttpResponse {
+    artery.telescope.ui.answer_problem(404, "There is no app of that name.")
+}
+
+priv fn wrong_method(allow: str) -> artery.http.HttpResponse {
+    artery.telescope.ui.answer_problem(405, "This address takes $allow.").header("allow", allow)
+}
