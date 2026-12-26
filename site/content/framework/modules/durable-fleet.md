@@ -49,6 +49,9 @@ fn dispatch(worker: artery.durable.fleet.Worker, job: artery.durable.Assignment)
 }
 ```
 
+`Stop.OnSignals` hears Ctrl+C and SIGTERM, for which `artery.durable.sql` needs
+`caps: [.Clock, .Process]`.
+
 The workflow is the same function a worker with a database runs. Each worker needs a name of its
 own.
 
