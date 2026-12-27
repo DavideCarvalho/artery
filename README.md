@@ -266,7 +266,7 @@ which includes every test that records events.
 | Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for other gateways, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Redis, HTTP/WS routes, React client |
-| Yjs documents | `artery.yjs` | 11 | 11 | 0 | writing in a document, version 2 of the format |
+| Yjs documents | `artery.yjs` | 11 | 10, 1 refused | 0 | writing in a document, version 2 of the format |
 | Documents edited together | `artery.yjs.server` | 7 | 0, 7 refused | 0 | hooks |
 | Those documents in SQL | `artery.yjs.sql` | 3 | 0, 3 refused | 0 | |
 | Notifications | `artery.notify` | 2 | 2 | 0 | push to phones, SMS, chat apps |
@@ -314,7 +314,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **103 packages** | **2,761** | **1,701, 1,060 refused** | **0** | |
+| **Total** | **103 packages** | **2,761** | **1,700, 1,061 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
