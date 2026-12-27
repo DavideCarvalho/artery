@@ -27,16 +27,22 @@ fn typed(client: u64, from: u64, to: u64) -> Vec<u8> {
 
 fn rows(name: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM artery_yjs WHERE document = $name".scalar<i64>()? }
 
-fn clean() -> () needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("DROP TABLE IF EXISTS artery_yjs; DROP TABLE IF EXISTS schema_migrations; DROP TABLE IF EXISTS schema_migrations_unfinished")?
-    if sql.Db.dialect() is .Mysql {
-        // `sql.migrate` refuses this dialect; an app migrates with the ORM.
-        let made: Option<Vec<str>> = try artery.orm.migrate(artery.orm.with_library(migrations(1, .Mysql), []))
-        assert made.is_some()
-    } else { assert sql.migrate(migrations(1, sql.Db.dialect()))? == 1 }
+fn tables(dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let all = migrations(1, dialect)
+    for one in version_migrations(1 + MIGRATION_COUNT, dialect) { all.push(one.clone()) }
+    all
 }
 
-fn on_database() -> () needs { sql.Db } fails { sql.Error, artery.Failure } {
+fn clean() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS artery_yjs; DROP TABLE IF EXISTS artery_yjs_versions; DROP TABLE IF EXISTS artery_yjs_looked; DROP TABLE IF EXISTS schema_migrations; DROP TABLE IF EXISTS schema_migrations_unfinished")?
+    if sql.Db.dialect() is .Mysql {
+        // `sql.migrate` refuses this dialect; an app migrates with the ORM.
+        let made: Option<Vec<str>> = try artery.orm.migrate(artery.orm.with_library(tables(.Mysql), []))
+        assert made.is_some()
+    } else { assert sql.migrate(tables(sql.Db.dialect()))? == 2 }
+}
+
+fn on_database() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, artery.Failure, artery.yjs.Malformed } {
     clean()?
     provide { SqlDocuments } {
         assert artery.yjs.server.Documents.load("plan")? == artery.yjs.empty()
@@ -62,6 +68,79 @@ fn on_database() -> () needs { sql.Db } fails { sql.Error, artery.Failure } {
         assert artery.yjs.server.Documents.load("odd")? == odd
         delete("plan")?
         assert artery.yjs.server.Documents.load("plan")? == artery.yjs.empty() && rows("odd")? == 1
+        delete("odd")?
+        delete("Plan é/😀")?
+        with_versions()?
+    }
+}
+
+fn b(text: str) -> Vec<u8> {
+    let read: Option<Vec<u8>> = try std.enc.base64_decode_vec(text, .Standard)
+    read ?? []
+}
+
+/// What Yjs wrote: "The plan of Ana", and what makes it "The draft of Ana".
+fn plan() -> Vec<u8> { b("AQIJAAQBAXQPVGhlIHBsYW4gb2YgQW5hKAEBbQJieQF3A0FuYQA=") }
+fn draft() -> Vec<u8> { b("AgMMAMQJBwkIBWRyYWZ0qAkPAXcDQmlhKAEBbQNuZXcBfQEECQAEAQF0BFRoZSCBCQMEhAkHByBvZiBBbmEhAQFtAmJ5AQEJAgQEDwE=") }
+
+fn words(document: Vec<u8>) -> str {
+    let read: Option<artery.yjs.Document> = try artery.yjs.read(document)
+    match read { .Some(d) => d.text("t"), .None => "spoiled" }
+}
+
+fn now_says(name: str) -> str needs { artery.yjs.server.Documents } fails { artery.Failure } { words(artery.yjs.server.Documents.load(name)?) }
+
+/// Keep what changed, and give the names and words of it.
+fn swept() -> str needs { sql.Db, std.sys.Clock, artery.yjs.server.Documents } fails { sql.Error, artery.yjs.Malformed, artery.Failure } {
+    let said: str = ""
+    for name in keep_changed()? { said = "$said$name: ${now_says(name)?}; " }
+    said
+}
+
+const DAY_MS: i64 = 86_400_000
+
+/// Put a version somewhere else in time.
+fn dated(id: i64, at_ms: i64) -> () needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE artery_yjs_versions SET at_ms = $at_ms WHERE id = $id".exec()? }
+
+fn with_versions() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, artery.yjs.server.Documents } fails { sql.Error, artery.Failure, artery.yjs.Malformed } {
+    provide { artery.diagnostics.Events.Silent, artery.broadcast.Broadcast.Memory(.{}) } {
+        assert swept()? == "" && versions("a", 0, 10)?.is_empty() && version("a", 1)?.is_none()
+        artery.yjs.server.Documents.add("a", plan())?
+        let first = keep_version("a", "First, é😀", "Ana")?
+        assert first.title == "First, é😀" && first.author == "Ana" && first.bytes == plan().len().to_i64() && first.at_ms > 1_700_000_000_000
+        assert versions("a", 0, 10)? == [first.clone()] && version("a", first.id)? == .Some(plan()) && version("b", first.id)?.is_none()
+        // It has a version that says the same, so there is nothing to keep of it.
+        artery.yjs.server.Documents.add("b", plan())?
+        assert swept()? == "b: The plan of Ana; " && swept()? == ""
+        artery.yjs.server.Documents.add("a", draft())?
+        assert now_says("a")? == "The draft of Ana" && swept()? == "a: The draft of Ana; " && swept()? == ""
+        // Back, and what it was is not lost.
+        assert restore("a", first.id, "Bia")? && now_says("a")? == "The plan of Ana"
+        let all = versions("a", 0, 10)?
+        assert all.len() == 3 && all[0].author == "Bia" && all[0].title == "" && all[2] == first
+        assert words(version("a", all[0].id)? ?? []) == "The draft of Ana"
+        assert restore("a", all[0].id, "Bia")? && now_says("a")? == "The draft of Ana" && !restore("a", 999_999, "Bia")? && !restore("b", first.id, "Bia")?
+        // Whoever has it open was told each time.
+        assert artery.broadcast.Broadcast.replay(["yjs/YQ"], 0).events.len() == 2
+        // Page by page.
+        let top = versions("a", 0, 2)?
+        assert top.len() == 2 && versions("a", top[1].id, 10)?.len() == versions("a", 0, 10)?.len() - 2
+        // Many rows made one say what they said.
+        let _ = swept()?
+        for i in 0u64..101 { artery.yjs.server.Documents.add("c", letter(7, i))? }
+        assert swept()?.starts_with("c: xxx") && rows("c")? == 1 && swept()? == ""
+        // Of each day the last without a title stays, and all of those that are not old.
+        delete_versions("a")?
+        let ids: Vec<i64> = []
+        for (title, at) in [("", 10i64), ("", 20), ("kept", 30), ("", DAY_MS + 1), ("", DAY_MS + 2), ("", 5 * DAY_MS), ("", 5 * DAY_MS + 1)] {
+            let one = keep_version("a", title, "")?
+            dated(one.id, at)?
+            ids.push(one.id)
+        }
+        assert thin_versions(3 * DAY_MS)? == 2 && thin_versions(3 * DAY_MS)? == 0
+        let left = versions("a", 0, 10)?
+        assert left.len() == 5 && left[4].id == ids[1] && left[3].id == ids[2] && left[2].id == ids[4]
+        assert delete_version("a", ids[2])? && !delete_version("a", ids[2])? && !delete_version("b", ids[1])? && versions("b", 0, 10)?.len() == 1
     }
 }
 
@@ -83,7 +162,7 @@ fn writer(client: u64) -> bool needs { sql.Db } {
 }
 
 /// Six write one document at once, and each makes the rows one while the others add to them.
-fn many() -> () needs { sql.Db, std.tasks.Tasks } fails { sql.Error, artery.Failure } {
+fn many() -> () needs { sql.Db, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { sql.Error, artery.Failure, artery.yjs.Malformed } {
     on_database()?
     let well = std.sync.Atomic.new<u64>(0)
     scope {
@@ -112,7 +191,7 @@ test "PostgreSQL loses nothing that six write at once" {
     }
 }
 
-fn on_mysql(url: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.Failure } {
+fn on_mysql(url: str) -> () needs { std.sys.Host, std.tasks.Tasks } fails { sql.Error, artery.Failure, artery.yjs.Malformed } {
     let parsed: Option<artery.mysql.Config> = try artery.mysql.Config.from_url(url)
     let .Some(server) = parsed else { fail sql.Error.Usage }
     let config = server.clone()

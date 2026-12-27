@@ -56,6 +56,17 @@ With several servers on one database, provide [artery.broadcast.redis](../artery
 in place of the broadcast in memory. When Redis cannot be reached people go on writing, and those on
 another server see it within a minute.
 
+## From the app
+
+```blood
+let document = artery.yjs.read(artery.yjs.server.Documents.load("plan")?)?
+let words = document.text("default")
+```
+
+[artery.yjs](../artery-yjs/README.md) reads the text, the HTML and the JSON of a document.
+`artery.yjs.server.send(name, update)` changes one, and whoever has it open sees it. Versions to go back to
+are in [artery.yjs.sql](../artery-yjs-sql/README.md).
+
 ## What works
 
 | | |
@@ -64,13 +75,13 @@ another server see it within a minute.
 | Without a connection | What was written arrives when it is back, and joins what the others wrote |
 | Presence | Names and cursors, gone at once when somebody leaves or drops |
 | Readers | They see everything live, and what they write is refused |
+| Going back | To a version, while people write |
 | Many documents on one connection | Up to 32 |
 
 ## Limits
 
-- Not there: the hooks of Hocuspocus, `stateless` messages, webhooks, and changing a document from the
-  server.
-- The server does not read what is in a document. To search it, have the browser send the text.
+- Not there: the hooks of Hocuspocus, `stateless` messages and webhooks.
+- `send` takes an update of Yjs. To write a text of yours in a document, have a client of Yjs make it.
 - A change larger than the broadcast takes (64 KB in base64, `max_data`) has the others read the whole
   document again.
 - The name of a document has at most 128 bytes, and one connection speaks for at most 64 people in each.
@@ -85,7 +96,8 @@ another server see it within a minute.
 
 `blood test packages/artery-yjs-server`. The client of Hocuspocus 4.11 was run against
 `examples/documents`, from Node: two people, twelve at once, dropped connections, readers, the server killed
-while they wrote, and two servers over Redis with one of them and then Redis killed. The editor Tiptap 3.35 was tried in two browsers.
+while they wrote, and two servers over Redis with one of them and then Redis killed. The editor Tiptap 3.35 was tried in two browsers. Three people saw
+a document go back to a version while one of them wrote.
 
 ## Module layout
 

@@ -119,8 +119,8 @@ const modules = [
   { id: 'sse',       folder: 'artery-sse',             title: 'Server-sent events', ns: 'artery.sse',             blurb: 'One-way streams a browser reads with EventSource.' },
   { id: 'collaboration', folder: 'artery-collaboration', title: 'Collaboration',  ns: 'artery.collaboration',   blurb: 'Documents, access rules, versions, comments and presence.' },
   { id: 'yjs-server', folder: 'artery-yjs-server', title: 'Edit together', ns: 'artery.yjs.server', blurb: 'Several people in one document at once, with the client of Hocuspocus.' },
-  { id: 'yjs-sql', folder: 'artery-yjs-sql', title: 'Those documents in the database', ns: 'artery.yjs.sql', blurb: 'Each change kept as it is made, in SQLite, PostgreSQL, MySQL or MariaDB.' },
-  { id: 'yjs', folder: 'artery-yjs', title: 'Yjs updates', ns: 'artery.yjs', blurb: 'What Yjs writes, merged and compared without JavaScript.' },
+  { id: 'yjs-sql', folder: 'artery-yjs-sql', title: 'Those documents in the database', ns: 'artery.yjs.sql', blurb: 'Each change kept as it is made, and versions to go back to, in SQLite, PostgreSQL, MySQL or MariaDB.' },
+  { id: 'yjs', folder: 'artery-yjs', title: 'Read a document', ns: 'artery.yjs', blurb: 'The text, the HTML and the JSON of what people wrote together, and the way back to a version.' },
   // Agent
   { id: 'mcp',       folder: 'artery-mcp',             title: 'MCP',              ns: 'artery.mcp',             blurb: 'Tools for agents, and a server that speaks the Model Context Protocol.' },
   { id: 'ai',        folder: 'artery-ai',              title: 'AI',               ns: 'artery.ai',              blurb: 'Text and values of your own type, from Claude, OpenAI or a local model.' },

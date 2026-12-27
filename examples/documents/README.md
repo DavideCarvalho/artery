@@ -20,4 +20,18 @@ Run it in two terminals: each sees what the other writes. The token `reader` may
 begin with `private/` are for `ana`. The documents are in `documents.db`: stop the server and start it again,
 and they are there.
 
+What the server does with a document by itself:
+
+```sh
+curl 'localhost:3333/text?document=plan&token=ana&name=body'
+curl -X POST 'localhost:3333/versions?document=plan&token=ana&title=First'
+curl 'localhost:3333/versions?document=plan&token=ana'
+curl -X POST 'localhost:3333/restore?document=plan&token=ana&id=1'
+```
+
+`/html` gives what Tiptap wrote, as HTML. Whoever has the document open sees it go back.
+
+To take this example out of the repository, give the package a name of your own: those that begin with
+`artery.` are taken, and `blood pkg lock` refuses them.
+
 Several servers: give each the same `DATABASE` and a `REDIS_URL`, such as `redis://127.0.0.1:6379`.

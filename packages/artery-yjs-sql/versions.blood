@@ -1,0 +1,158 @@
+namespace artery.yjs.sql
+
+/// How many versions `version_migrations` takes.
+pub const VERSION_MIGRATION_COUNT: i64 = 1
+
+/// Ids that may still be on their way when a later one is seen: another process writes them now.
+const LATE: i64 = 1_000
+
+/// The tables of the versions, for `sql.migrate`, numbered from `first`. Only an app that keeps
+/// versions needs them. On MySQL and MariaDB `artery.orm.migrate` runs it.
+pub fn version_migrations(first: i64, dialect: sql.Dialect) -> Vec<sql.Migration> {
+    let up: str = match dialect {
+        .Sqlite => "CREATE TABLE artery_yjs_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, document TEXT NOT NULL, at_ms BIGINT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, seen_id BIGINT NOT NULL, seen_rows BIGINT NOT NULL, bytes BIGINT NOT NULL, content BLOB NOT NULL); CREATE INDEX artery_yjs_versions_document ON artery_yjs_versions (document, id); CREATE TABLE artery_yjs_looked (id INTEGER PRIMARY KEY, up_to BIGINT NOT NULL); INSERT INTO artery_yjs_looked (id, up_to) VALUES (1, 0)"
+        .Postgres => "CREATE TABLE artery_yjs_versions (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, document TEXT COLLATE \"C\" NOT NULL, at_ms BIGINT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, seen_id BIGINT NOT NULL, seen_rows BIGINT NOT NULL, bytes BIGINT NOT NULL, content BYTEA NOT NULL); CREATE INDEX artery_yjs_versions_document ON artery_yjs_versions (document, id); CREATE TABLE artery_yjs_looked (id BIGINT PRIMARY KEY, up_to BIGINT NOT NULL); INSERT INTO artery_yjs_looked (id, up_to) VALUES (1, 0)"
+        .Mysql => "CREATE TABLE IF NOT EXISTS artery_yjs_versions (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, document VARCHAR(191) NOT NULL, at_ms BIGINT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, seen_id BIGINT NOT NULL, seen_rows BIGINT NOT NULL, bytes BIGINT NOT NULL, content LONGBLOB NOT NULL, INDEX artery_yjs_versions_document (document, id)) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin; CREATE TABLE IF NOT EXISTS artery_yjs_looked (id BIGINT NOT NULL PRIMARY KEY, up_to BIGINT NOT NULL); INSERT IGNORE INTO artery_yjs_looked (id, up_to) VALUES (1, 0)"
+        _ => "artery.yjs.sql has SQL for SQLite, PostgreSQL, MySQL and MariaDB only"
+    }
+    [sql.Migration { version: first, name: "artery_yjs_versions", up }]
+}
+
+/// A copy of a document as it was.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct Version {
+    pub id: i64
+    pub at_ms: i64
+    /// What somebody called it. Those that are kept by themselves have none, and may be thinned.
+    pub title: str
+    pub author: str
+    /// How large it is.
+    pub bytes: i64
+}
+
+@derive(sql.Row)
+struct Content { content: Vec<u8> }
+
+@derive(Copy, sql.Row)
+struct Seen { id: i64, seen_id: i64, seen_rows: i64 }
+
+@derive(Copy, sql.Row)
+struct Rows { last_id: i64, many: i64 }
+
+/// Keep a version of a document as it is now. With a `title` it stays until you delete it.
+pub fn keep_version(document: str, title: str, author: str) -> Version needs { sql.Db, std.sys.Clock } fails { sql.Error, artery.yjs.Malformed } {
+    let rows = rows_of(document)?
+    let content = read_whole(document)?
+    write_version(document, title, author, rows, content)?
+}
+
+/// Read before the document itself: what comes between the two is looked at again, and not missed.
+fn rows_of(document: str) -> Rows needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(id), 0) AS last_id, count(*) AS many FROM artery_yjs WHERE document = $document".query_one<Rows>()?
+}
+
+fn write_version(document: str, title: str, author: str, rows: Rows, content: Vec<u8>) -> Version needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at_ms = std.sys.Clock.wall().ns / 1_000_000
+    let bytes = content.len().to_i64()
+    let insert = sql"INSERT INTO artery_yjs_versions (document, at_ms, title, author, seen_id, seen_rows, bytes, content) VALUES ($document, $at_ms, $title, $author, ${rows.last_id}, ${rows.many}, $bytes, $content)"
+    let id: i64 = if sql.Db.dialect() is .Mysql {
+        sql.tx_write({ mut tx =>
+            let _ = tx.exec(insert)?
+            tx.scalar<i64>(sql"SELECT last_insert_id()")?
+        })?
+    } else { sql"$insert RETURNING id".scalar<i64>()? }
+    Version { id, at_ms, title: title.clone(), author: author.clone(), bytes }
+}
+
+/// The versions of a document, the newest first. For the next page give the id of the last one as
+/// `before`, and 0 for the first page.
+pub fn versions(document: str, before: i64, limit: i64) -> Vec<Version> needs { sql.Db } fails { sql.Error } {
+    let under = if before > 0 { before } else { std.i64.MAX }
+    sql"SELECT id, at_ms, title, author, bytes FROM artery_yjs_versions WHERE document = $document AND id < $under ORDER BY id DESC LIMIT $limit".query_as<Version>()?
+}
+
+/// What a document was in a version of it, for `artery.yjs.read`, or for the browser to show.
+pub fn version(document: str, id: i64) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT content FROM artery_yjs_versions WHERE document = $document AND id = $id".query_opt<Content>()? { .Some(row) => .Some(row.content.clone()), .None => .None }
+}
+
+/// Take a document back to a version. Whoever has it open sees it change, and what they are writing
+/// at the moment stays. What it was until now is kept as a version too, so this can be undone. False
+/// when there is no such version.
+pub fn restore(document: str, id: i64, author: str) -> bool
+    needs { sql.Db, std.sys.Clock, std.sys.Random, artery.yjs.server.Documents, artery.broadcast.Broadcast, artery.diagnostics.Events } fails { sql.Error, artery.yjs.Malformed, artery.Failure } {
+    let .Some(then) = version(document, id)? else { return false }
+    let rows = rows_of(document)?
+    let now = artery.yjs.server.Documents.load(document)?
+    let chance: Vec<u8> = std.sys.Random.bytes(4) ?? []
+    let writer: u64 = 1
+    for one in chance { writer = (writer << 8) | one.to_u64() }
+    let update = artery.yjs.restored(now, then, writer & 0xFFFF_FFFF)?
+    if update == artery.yjs.empty() { return true }
+    let _ = write_version(document, "", author, rows, now)?
+    artery.yjs.server.send(document, update)?
+    true
+}
+
+@derive(sql.Row)
+struct Changed { document: str, last_id: i64 }
+
+/// Keep a version of each document that changed since the last time, and give their names: to put
+/// their text in a search, for one. Call it from a job that runs by the clock. How often you do is how
+/// far apart the versions are.
+pub fn keep_changed() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error, artery.yjs.Malformed } {
+    let up_to = sql"SELECT up_to FROM artery_yjs_looked WHERE id = 1".scalar<i64>()?
+    let since = up_to - LATE
+    let changed = sql"SELECT document, max(id) AS last_id FROM artery_yjs WHERE id > $since GROUP BY document ORDER BY max(id)".query_as<Changed>()?
+    let kept: Vec<str> = []
+    let seen = up_to
+    for one in changed {
+        if keep_one(one.document)? { kept.push(one.document.clone()) }
+        seen = std.num.max<i64>(seen, one.last_id)
+        // After each, so that a job that is stopped goes on from where it was.
+        if seen > up_to { let _ = sql"UPDATE artery_yjs_looked SET up_to = $seen WHERE id = 1 AND up_to < $seen".exec()? }
+    }
+    kept
+}
+
+/// A version of this one, unless the last has the same. Whether it was kept.
+fn keep_one(document: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, artery.yjs.Malformed } {
+    let rows = rows_of(document)?
+    let last = sql"SELECT id, seen_id, seen_rows FROM artery_yjs_versions WHERE document = $document ORDER BY id DESC LIMIT 1".query_opt<Seen>()?
+    if last is .Some(v) { if v.seen_id == rows.last_id && v.seen_rows == rows.many { return false } }
+    let content = read_whole(document)?
+    if last is .Some(v) {
+        // Its rows were made one, and nothing was written.
+        if (version(document, v.id)? ?? []) == content {
+            let _ = sql"UPDATE artery_yjs_versions SET seen_id = ${rows.last_id}, seen_rows = ${rows.many} WHERE id = ${v.id}".exec()?
+            return false
+        }
+    }
+    let _ = write_version(document, "", "", rows, content)?
+    true
+}
+
+/// Of the versions without a title that are older than `before_ms`, leave the last of each day. Gives
+/// how many are gone.
+pub fn thin_versions(before_ms: i64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let gone: u64 = 0
+    loop {
+        let ids = sql"SELECT id FROM artery_yjs_versions WHERE title = '' AND at_ms < $before_ms AND id NOT IN (SELECT max(id) FROM artery_yjs_versions WHERE title = '' AND at_ms < $before_ms GROUP BY document, at_ms - at_ms % 86400000) ORDER BY id LIMIT 500".query_as<IdOnly>()?
+        for one in ids { gone += sql"DELETE FROM artery_yjs_versions WHERE id = ${one.id}".exec()?.to_u64() }
+        if ids.len() < 500 { break }
+    }
+    gone
+}
+
+@derive(Copy, sql.Row)
+struct IdOnly { id: i64 }
+
+/// Delete one version. Whether it was there.
+pub fn delete_version(document: str, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM artery_yjs_versions WHERE document = $document AND id = $id".exec()? > 0
+}
+
+/// Delete all the versions of a document. `delete` leaves them.
+pub fn delete_versions(document: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM artery_yjs_versions WHERE document = $document".exec()?
+}
