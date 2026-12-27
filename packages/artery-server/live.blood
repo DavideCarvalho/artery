@@ -22,6 +22,8 @@ struct Peers {
     stream_floors: Map<u64, u64>
     /// By member id, the sockets and streams the app drives.
     talks: Map<u64, Talk>
+    /// What to ask the app about sockets that are gone, for those that wanted to know.
+    parted: Vec<(u64, artery.http.HttpRequest)> = []
 }
 
 /// The last id of a replay, 0 when it has no events.
@@ -73,7 +75,11 @@ fn shut_socket(mut reactor: http.Reactor, transport: http.SocketTransport, mut p
     std.sys.Poll.deregister(mut poller, peer.fd) ?? ()
     transport.close(peer.fd)
     artery.broadcast.forget(id)
-    let _ = peers.talks.remove(id)
+    if peers.talks.remove(id) is .Some(talk) && talk.farewell {
+        let request = talk.request.clone()
+        request.turn = .Some(std.json.encode(artery.websocket.Turn { kind: "closed", state: talk.state.clone() }))
+        peers.parted.push((id, request))
+    }
     if !why.is_empty() {
         artery.broadcast.dropped(why)
     }
@@ -121,6 +127,25 @@ fn tell(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: 
         let _ = flush_socket(transport, mut peer, now_ms)
     }
     let sent = peer.conn.send(text)
+    peers.sockets.insert(id, move peer)
+    if open && !sent {
+        shut_socket(mut reactor, transport, mut poller, mut peers, id, "slow socket")
+    }
+}
+
+/// `tell`, with a binary message in base64.
+fn tell_bytes(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, coded: str, now_ms: u64) needs { artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
+    let read: Option<Vec<u8>> = try std.enc.base64_decode_vec(coded, .Standard)
+    let .Some(bytes) = read else { return }
+    let found = peers.sockets.remove(id)
+    let .Some(peer) = move found else {
+        return
+    }
+    let open = peer.conn.state == artery.websocket.State.Open
+    if open && peer.conn.queued() + bytes.len() > peer.conn.limits.max_queue {
+        let _ = flush_socket(transport, mut peer, now_ms)
+    }
+    let sent = peer.conn.send_bytes(bytes.view_of())
     peers.sockets.insert(id, move peer)
     if open && !sent {
         shut_socket(mut reactor, transport, mut poller, mut peers, id, "slow socket")
@@ -209,6 +234,7 @@ fn obey(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: 
         return
     }
     talk.state = told.state.clone()
+    talk.farewell = told.farewell
     if told.wake_ms > 0 {
         let due = now_ms + told.wake_ms
         if talk.wake is .Some(sooner) && sooner < due {} else { talk.wake = .Some(due) }
@@ -227,6 +253,7 @@ fn obey(mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: 
             tell(mut reactor, transport, mut poller, mut peers, id, one, now_ms)
         }
     }
+    if !streaming { for one in told.send_bytes { tell_bytes(mut reactor, transport, mut poller, mut peers, id, one, now_ms) } }
     for wanted in told.join {
         join_topic(mut reactor, transport, mut poller, mut peers, id, wanted, mark)
     }
@@ -405,6 +432,11 @@ fn take_bytes(live: Realtime, mut reactor: http.Reactor, transport: http.SocketT
     for input in inputs {
         match input {
             .Message { text } => handle_message(live, mut reactor, transport, mut poller, mut peers, id, principal, text, now_ms)
+            .Bytes { bytes } => if peers.talks.contains(id) {
+                converse(mut reactor, transport, mut poller, mut peers, id, artery.websocket.Turn { kind: "bytes", state: "", text: std.enc.base64_str(bytes.view_of(), .Standard) })
+            } else {
+                tell(mut reactor, transport, mut poller, mut peers, id, artery.websocket.error_json("bad_message", ""), now_ms)
+            }
             // Nothing more is delivered to a socket that is closing.
             .Closing { code: _ } => artery.broadcast.forget(id)
         }
@@ -625,6 +657,7 @@ fn settle(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTrans
             converse(mut reactor, transport, mut poller, mut peers, id, artery.websocket.Turn { kind: "tick", state: "" })
         }
     }
+    for (id, request) in std.mem.take(mut peers.parted) { Turns.ask(id, request) }
     let ids: Vec<u64> = []
     for id in peers.sockets.keys_view() {
         ids.push(id)

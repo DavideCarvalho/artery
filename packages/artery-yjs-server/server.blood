@@ -1,0 +1,359 @@
+namespace artery.yjs.server
+
+/// What somebody may do with a document.
+@derive(Copy, Eq, Show)
+pub enum Access { Write, Read }
+
+/// The longest name of a document, in bytes.
+pub const MAX_NAME: u64 = 128
+/// Documents one connection may have open.
+const MAX_OPEN: u64 = 32
+/// People one connection may speak for in a document: its own cursor, and those of its other tabs.
+const MAX_CLIENTS: u64 = 64
+/// How often who has a document open is asked again whether they may.
+const AGAIN_MS: u64 = 60_000
+
+// The kinds of message, as Hocuspocus numbers them.
+const SYNC: u64 = 0
+const AWARENESS: u64 = 1
+const AUTH: u64 = 2
+const ASK_AWARENESS: u64 = 3
+const CLOSE: u64 = 7
+const KEPT: u64 = 8
+const PING: u64 = 9
+const PONG: u64 = 10
+
+/// What the app remembers of one connection between two messages. It stays in the server.
+@derive(std.Json)
+struct Talk { me: str = "", docs: Vec<Open> = [] }
+
+@derive(std.Json)
+struct Open {
+    /// The name as this client writes it, which may go on after a zero.
+    address: str
+    name: str
+    token: str
+    write: bool
+    /// How far the document went when it was last read for this client, and the mark it had.
+    seen: str = "AA=="
+    mark: u64 = 0
+    /// Who it told us about, to say that they left.
+    clients: Vec<Present> = []
+}
+
+@derive(Copy, std.Json)
+struct Present { id: u64, clock: u64 }
+
+/// What one connection tells the others that have the document open.
+@derive(std.Json)
+struct News {
+    from: str
+    /// `update`, `awareness`, `ask` or `reload`.
+    kind: str
+    data: str = ""
+}
+
+/// Answer the socket of a document, and all that happens on it. Call it for the path of the socket,
+/// which is in `Realtime.socket_paths`, with `Realtime.socket.binary` on.
+///
+/// `enter` says what somebody may do with a document, from the token the client gave and its name, or
+/// `None` for nothing. It is asked when a document is opened and once a minute after. The request that
+/// opened the socket has the cookies: `artery.login.current` works on it.
+pub fn answer(request: artery.http.HttpRequest, enter: (str, str) -> Option<Access>) -> artery.http.HttpResponse
+    needs { Documents, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Random } {
+    let .Some(turn) = artery.websocket.turn_of(request) else {
+        return open_socket(request)
+    }
+    let read: Option<Talk> = try std.json.decode<Talk>(turn.state)
+    let talk = read ?? Talk {}
+    if talk.me.is_empty() { talk.me = name_one() }
+    let told = artery.websocket.Told { state: "", farewell: true, wake_ms: AGAIN_MS }
+    if turn.kind == "bytes" { taken(mut talk, mut told, coded(turn.text), enter) }
+    else if turn.kind == "event" { heard(talk, mut told, turn) }
+    else if turn.kind == "tick" { judge(mut talk, mut told, enter) }
+    else if turn.kind == "closed" { for one in talk.docs { part(talk.me, one) } }
+    told.state = std.json.encode(talk)
+    told.response()
+}
+
+/// A name for a connection: no other has it, in this process or another.
+fn name_one() -> str needs { std.sys.Random } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(12) ?? []
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+/// The answer to the request that opens a socket. Under `serve_live_many` the server's own thread
+/// answers it, which has no database: give it this. `answer` does the same.
+pub fn open_socket(request: artery.http.HttpRequest) -> artery.http.HttpResponse {
+    if request.method() != "GET" || !(request.header("upgrade") ?? "").eq_ignore_ascii_case("websocket") {
+        return artery.http.HttpResponse.new().status(426).header("upgrade", "websocket").text("open a WebSocket here")
+    }
+    artery.websocket.Socket { driven: true }.response()
+}
+
+fn coded(text: str) -> Vec<u8> {
+    let read: Option<Vec<u8>> = try std.enc.base64_decode_vec(text, .Standard)
+    read ?? []
+}
+
+fn code(bytes: Vec<u8>) -> str { std.enc.base64_str(bytes.view_of(), .Standard) }
+
+/// The topic of a document. Its name may have any letter, and a topic may not.
+fn topic_of(name: str) -> str { "yjs/${std.enc.base64_str(std.bytes.of_str(name).view_of(), .UrlNoPad)}" }
+
+/// A message about a document, up to its kind.
+fn message(address: str, kind: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    artery.yjs.put_text(mut out, address)
+    artery.yjs.put_number(mut out, kind)
+    out
+}
+
+fn sync(address: str, step: u64, bytes: Vec<u8>) -> str {
+    let out = message(address, SYNC)
+    artery.yjs.put_number(mut out, step)
+    artery.yjs.put_chunk(mut out, bytes)
+    code(out)
+}
+
+/// Whether what somebody wrote was kept. Until it hears so, the client shows it as not saved.
+fn kept(address: str, yes: bool) -> str {
+    let out = message(address, KEPT)
+    out.push(if yes { 1 } else { 0 })
+    code(out)
+}
+
+fn refused(address: str, why: str) -> str {
+    let out = message(address, AUTH)
+    artery.yjs.put_number(mut out, 1)
+    artery.yjs.put_text(mut out, why)
+    code(out)
+}
+
+fn granted(address: str, access: Access) -> str {
+    let out = message(address, AUTH)
+    artery.yjs.put_number(mut out, 2)
+    artery.yjs.put_text(mut out, if access == .Write { "read-write" } else { "readonly" })
+    code(out)
+}
+
+/// One message of the client.
+fn taken(mut talk: Talk, mut told: artery.websocket.Told, bytes: Vec<u8>, enter: (str, str) -> Option<Access>)
+    needs { Documents, artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    let done: Result<(), artery.yjs.Malformed> = try read_one(mut talk, mut told, bytes, enter)
+    if done.is_err() {
+        artery.diagnostics.emit("yjs", "malformed", .None) { => [] }
+        told.close = 1003
+        told.reason = "that is not a message of Hocuspocus"
+    }
+}
+
+fn read_one(mut talk: Talk, mut told: artery.websocket.Told, bytes: Vec<u8>, enter: (str, str) -> Option<Access>)
+    needs { Documents, artery.broadcast.Broadcast, artery.diagnostics.Events } fails { artery.yjs.Malformed } {
+    let r = artery.yjs.reader(bytes)
+    let address = r.text()?
+    let kind = r.number()?
+    let at: Option<u64> = place(talk, address)
+    if kind == AUTH {
+        if r.number()? != 0 { return }
+        open(mut talk, mut told, address, r.text()?, enter)
+        return
+    }
+    if kind == PING { told.send_bytes.push(code(message(address, PONG))); return }
+    // Before it is let in, nothing else of a document is heard.
+    let .Some(i) = at else { return }
+    let name: str = talk.docs[i].name.clone()
+    if kind == SYNC { synced(talk.me, mut talk.docs[i], mut told, r.number()?, r.chunk()?)? }
+    else if kind == AWARENESS {
+        let update = r.chunk()?
+        let seen = present(update)?
+        for one in seen { note(mut talk.docs[i].clients, one) }
+        if talk.docs[i].clients.len() > MAX_CLIENTS { fail artery.yjs.Malformed { at: 0 } }
+        let _ = tell(name, News { from: talk.me.clone(), kind: "awareness", data: code(update) })
+    } else if kind == ASK_AWARENESS { let _ = tell(name, News { from: talk.me.clone(), kind: "ask" }) }
+    else if kind == CLOSE {
+        part(talk.me, talk.docs[i])
+        leave(mut talk, mut told, i)
+    }
+}
+
+fn place(talk: Talk, address: str) -> Option<u64> {
+    for i in 0..talk.docs.len() { if talk.docs[i].address == address { return .Some(i) } }
+    .None
+}
+
+fn leave(mut talk: Talk, mut told: artery.websocket.Told, i: u64) {
+    let gone: Option<Open> = try talk.docs.remove(i)
+    let .Some(one) = gone else { return }
+    // The same document may be open twice on one connection.
+    if !talk.docs.any({ d => d.name == one.name }) { told.leave.push(topic_of(one.name)) }
+}
+
+fn open(mut talk: Talk, mut told: artery.websocket.Told, address: str, token: str, enter: (str, str) -> Option<Access>)
+    needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    let name: str = address[0..address.find("\0") ?? address.len()].clone()
+    let known = place(talk, address)
+    let access: Option<Access> = if name.is_empty() || name.len() > MAX_NAME || token.len() > 8_192 || (known.is_none() && talk.docs.len() >= MAX_OPEN) { .None } else { enter(token, name) }
+    let .Some(given) = access else {
+        artery.diagnostics.emit("yjs", "refused", .None) { => [artery.diagnostics.text("document", name)] }
+        told.send_bytes.push(refused(address, "permission-denied"))
+        if known is .Some(i) { part(talk.me, talk.docs[i]); leave(mut talk, mut told, i) }
+        return
+    }
+    if known is .Some(i) {
+        talk.docs[i].token = token.clone()
+        talk.docs[i].write = given == .Write
+    } else {
+        talk.docs.push(Open { address: address.clone(), name: name.clone(), token: token.clone(), write: given == .Write })
+        told.join.push(topic_of(name))
+    }
+    told.send_bytes.push(granted(address, given))
+    // Those who are here say so to the one that came.
+    let _ = tell(name, News { from: talk.me.clone(), kind: "ask" })
+}
+
+/// Send what was written since the last look. Most of it was heard already, and comes twice for nothing;
+/// what was not, because the broadcast could not be reached, comes now.
+fn catch_up(mut doc: Open, mut told: artery.websocket.Told) needs { Documents } {
+    let done: Option<()> = try {
+        let mark = Documents.mark(doc.name)?
+        if mark != doc.mark {
+            let document = Documents.load(doc.name)?
+            let rest = artery.yjs.missing(document, coded(doc.seen))?
+            doc.seen = code(artery.yjs.state(document)?)
+            doc.mark = mark
+            told.send_bytes.push(sync(doc.address, 2, rest))
+        }
+    }
+    // Not now: at the next look.
+    if done.is_none() { return }
+}
+
+/// Ask again about each document that is open.
+fn judge(mut talk: Talk, mut told: artery.websocket.Told, enter: (str, str) -> Option<Access>) needs { Documents, artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    let i: u64 = 0
+    while i < talk.docs.len() {
+        let one = talk.docs[i].clone()
+        match enter(one.token, one.name) {
+            .Some(access) => {
+                if one.write != (access == .Write) {
+                    talk.docs[i].write = access == .Write
+                    told.send_bytes.push(granted(one.address, access))
+                }
+                catch_up(mut talk.docs[i], mut told)
+                i += 1
+            }
+            .None => {
+                told.send_bytes.push(refused(one.address, "permission-denied"))
+                part(talk.me, one)
+                leave(mut talk, mut told, i)
+            }
+        }
+    }
+}
+
+/// Step 0 tells what the client has, 1 answers what it has that we have not, and 2 is what it wrote.
+fn synced(me: str, mut doc: Open, mut told: artery.websocket.Told, step: u64, bytes: Vec<u8>)
+    needs { Documents, artery.broadcast.Broadcast, artery.diagnostics.Events } fails { artery.yjs.Malformed } {
+    if step == 0 {
+        // The mark first: what comes between the two is seen twice, and not missed.
+        let mark: Option<u64> = try Documents.mark(doc.name)
+        let all: Result<Vec<u8>, artery.Failure> = try Documents.load(doc.name)
+        let .Ok(document) = all else { return away(mut told) }
+        doc.mark = mark ?? 0
+        doc.seen = code(artery.yjs.state(document)?)
+        told.send_bytes.push(sync(doc.address, 1, artery.yjs.missing(document, bytes)?))
+        told.send_bytes.push(sync(doc.address, 0, artery.yjs.state(document)?))
+        return
+    }
+    if step != 1 && step != 2 { fail artery.yjs.Malformed { at: 0 } }
+    artery.yjs.check(bytes)?
+    if bytes == artery.yjs.empty() { told.send_bytes.push(kept(doc.address, true)); return }
+    if !doc.write {
+        // What it only repeats is no change.
+        let all: Result<Vec<u8>, artery.Failure> = try Documents.load(doc.name)
+        let .Ok(document) = all else { return away(mut told) }
+        told.send_bytes.push(kept(doc.address, artery.yjs.has(document, bytes)?))
+        return
+    }
+    let added: Result<(), artery.Failure> = try Documents.add(doc.name, bytes)
+    // Not kept, so it is not told to anybody: the client still has it, and sends it when it is back.
+    if added.is_err() { return away(mut told) }
+    told.send_bytes.push(kept(doc.address, true))
+    if !tell(doc.name, News { from: me.clone(), kind: "update", data: code(bytes) }) {
+        // Too large for the broadcast: the others read it where it was kept.
+        let _ = tell(doc.name, News { from: me.clone(), kind: "reload" })
+    }
+}
+
+/// The documents cannot be reached. The client comes back by itself, with what it wrote meanwhile.
+fn away(mut told: artery.websocket.Told) {
+    told.close = 1013
+    told.reason = "the documents cannot be reached now"
+}
+
+/// Tell the others. Whether it could be.
+fn tell(name: str, news: News) -> bool needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    artery.broadcast.publish(topic_of(name), "yjs", std.json.encode(news)) > 0
+}
+
+/// What another connection told, for each time this one has the document open.
+fn heard(talk: Talk, mut told: artery.websocket.Told, turn: artery.websocket.Turn) needs { Documents } {
+    let read: Option<News> = try std.json.decode<News>(turn.text)
+    let .Some(news) = read else { return }
+    for one in talk.docs {
+        if topic_of(one.name) != turn.topic { continue }
+        // The same document twice on one connection: each has to hear the other. An echo changes nothing.
+        if news.from == talk.me && talk.docs.count({ d => d.name == one.name }) < 2 { continue }
+        if news.kind == "update" { told.send_bytes.push(sync(one.address, 2, coded(news.data))) }
+        else if news.kind == "awareness" { told.send_bytes.push(presence(one.address, coded(news.data))) }
+        else if news.kind == "ask" { told.send_bytes.push(code(message(one.address, ASK_AWARENESS))) }
+        else if news.kind == "reload" {
+            let all: Result<Vec<u8>, artery.Failure> = try Documents.load(one.name)
+            match all { .Ok(document) => told.send_bytes.push(sync(one.address, 2, document)), .Err(_) => away(mut told) }
+        }
+    }
+}
+
+fn presence(address: str, update: Vec<u8>) -> str {
+    let out = message(address, AWARENESS)
+    artery.yjs.put_chunk(mut out, update)
+    code(out)
+}
+
+/// Who an update of presence is about. One that is gone has the text `null`.
+fn present(update: Vec<u8>) -> Vec<(Present, bool)> fails { artery.yjs.Malformed } {
+    let r = artery.yjs.reader(update)
+    let out: Vec<(Present, bool)> = []
+    for _ in 0..r.number()? {
+        let one = Present { id: r.number()?, clock: r.number()? }
+        let text = r.text()?
+        let value: Option<std.json.Value> = try std.json.Value.parse(text)
+        if value.is_none() { fail artery.yjs.Malformed { at: 0 } }
+        out.push((one, text != "null"))
+    }
+    out
+}
+
+fn note(mut clients: Vec<Present>, seen: (Present, bool)) {
+    let (one, here) = seen
+    for i in 0..clients.len() {
+        if clients[i].id != one.id { continue }
+        let _ = clients.remove(i) ?? one
+        break
+    }
+    if here { clients.push(one) }
+}
+
+/// Say that whoever this connection spoke for left the document.
+fn part(me: str, doc: Open) needs { artery.broadcast.Broadcast, artery.diagnostics.Events } {
+    if doc.clients.is_empty() { return }
+    let out: Vec<u8> = []
+    artery.yjs.put_number(mut out, doc.clients.len())
+    for one in doc.clients {
+        artery.yjs.put_number(mut out, one.id)
+        artery.yjs.put_number(mut out, one.clock + 1)
+        artery.yjs.put_text(mut out, "null")
+    }
+    let _ = tell(doc.name, News { from: "$me gone", kind: "awareness", data: code(out) })
+}

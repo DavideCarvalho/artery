@@ -1,5 +1,8 @@
 # artery.collaboration
 
+For several people typing in one document at the same time, see
+[artery.yjs.server](../artery-yjs-server/README.md), which works with the client of Hocuspocus.
+
 Blood port of the core of `@adonis-agora/collaboration` (the collaboration
 subsystem of Agora): document registry, fail-closed authorization policy,
 HMAC-signed tokens, in-memory document storage with version history, anchored
@@ -18,7 +21,7 @@ and tests need no clock provider.
 
 | File | Contents |
 | --- | --- |
-| `package.blood` | `Package { name: "artery.collaboration"  version: "0.25.0" }` |
+| `package.blood` | `Package { name: "artery.collaboration"  version: "0.26.0" }` |
 | `types.blood` | `CollabError`, `Permission`, `TokenUser`, `ConnectionContext`, `ListOrder`, `ListPage`, pagination helpers, JSON helpers, constants |
 | `documents.blood` | Document name/pattern validation, `DocumentRegistry` |
 | `auth.blood` | JWT-style HS256 tokens, `TokenClaims`, `TokenError`, `AccessRule`, `AccessPolicy` |
