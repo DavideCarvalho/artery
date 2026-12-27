@@ -53,7 +53,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.26.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.27.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -149,9 +149,9 @@ packages/
   artery-payments/           artery.payments            money, subscriptions, webhooks
   artery-cms/                artery.cms                 collections, drafts, versions
   artery-collaboration/      artery.collaboration       docs, access rules, comments, presence
-  artery-yjs/                artery.yjs                 what Yjs writes, merged and compared
+  artery-yjs/                artery.yjs                 what Yjs writes, read, merged and taken back to a version
   artery-yjs-server/         artery.yjs.server          documents edited by several at once, for the client of Hocuspocus
-  artery-yjs-sql/            artery.yjs.sql             those documents in SQLite, PostgreSQL or MySQL
+  artery-yjs-sql/            artery.yjs.sql             those documents and their versions, in SQL
   artery-mcp/                artery.mcp                 tools, schemas, MCP server
   artery-ai/                 artery.ai                  generate_text, generate_object, streams, messages
   artery-ai-anthropic/       artery.ai.anthropic        Claude models
@@ -266,9 +266,9 @@ which includes every test that records events.
 | Payments | `artery.payments` | 88 | 41, 47 refused | 0 | drivers for other gateways, IoC |
 | CMS | `artery.cms` | 43 | 39, 4 refused | 0 | admin UI, HTTP routes, SQL/Lucid persistence |
 | Collaboration | `artery.collaboration` | 51 | 45, 6 refused | 0 | Redis, HTTP/WS routes, React client |
-| Yjs updates | `artery.yjs` | 5 | 5 | 0 | reading a document, version 2 of the format |
-| Documents edited together | `artery.yjs.server` | 6 | 0, 6 refused | 0 | hooks, changes made by the server |
-| Those documents in SQL | `artery.yjs.sql` | 3 | 0, 3 refused | 0 | versions |
+| Yjs documents | `artery.yjs` | 11 | 11 | 0 | writing in a document, version 2 of the format |
+| Documents edited together | `artery.yjs.server` | 7 | 0, 7 refused | 0 | hooks |
+| Those documents in SQL | `artery.yjs.sql` | 3 | 0, 3 refused | 0 | |
 | Notifications | `artery.notify` | 2 | 2 | 0 | push to phones, SMS, chat apps |
 | Notifications in SQL | `artery.notify.sql` | 16 | 0, 16 refused | 0 | digests |
 | Teams | `artery.teams` | 14 | 3, 11 refused | 0 | a team-scoped `make:crud` |
@@ -314,7 +314,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **103 packages** | **2,754** | **1,695, 1,059 refused** | **0** | |
+| **Total** | **103 packages** | **2,761** | **1,701, 1,060 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
