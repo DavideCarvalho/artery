@@ -1,0 +1,414 @@
+namespace artery.yjs
+
+// To read a document its blocks have to be put in their order, by the rule all who use Yjs follow
+// (YATA), so that everybody ends with the same. Each block is first cut wherever another one points
+// into it, and then no block has to be cut while they are put in place.
+
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// It points to something that did not come yet.
+const LOST: u64 = 0xFFFF_FFFF_FFFF_FFFE
+/// How deep types may nest. What is deeper is left out.
+const MAX_NESTED: u64 = 200
+
+// The kinds of content, as Yjs numbers them. Zero is a place whose content was thrown away.
+const DELETED: u8 = 1
+const VALUES_JSON: u8 = 2
+const BINARY: u8 = 3
+const STRING: u8 = 4
+const EMBED: u8 = 5
+const FORMAT: u8 = 6
+const TYPE: u8 = 7
+const VALUES: u8 = 8
+
+// The kinds of type.
+const ELEMENT: u8 = 3
+const FRAGMENT: u8 = 4
+const HOOK: u8 = 5
+const XML_TEXT: u8 = 6
+const ROOT: u8 = 255
+
+/// A run of letters or values. The others are named by where they are in `Placed.items`.
+struct Item {
+    client: u64
+    clock: u64
+    len: u64
+    content: u8
+    dead: bool
+    body: Vec<u8>
+    /// The item it was written after, and the one it was written before.
+    after: u64 = NONE
+    before: u64 = NONE
+    /// Its neighbours now.
+    left: u64 = NONE
+    right: u64 = NONE
+    /// The type it is in, and the key, when it is the value of one.
+    parent: u64 = NONE
+    key: Option<str> = .None
+    /// The bytes that name the parent, until it is known.
+    named: Vec<u8> = []
+    keyed: bool = false
+    /// The type it holds.
+    holds: u64 = NONE
+    placed: bool = false
+}
+
+@derive(Copy)
+struct Ends { first: u64, last: u64 }
+
+struct Type {
+    kind: u8
+    name: str
+    start: u64 = NONE
+    keys: Map<str, Ends>
+    depth: u64
+}
+
+/// Where the items of a client are. They follow each other, by clock.
+@derive(Copy)
+struct Span { client: u64, from: u64, to: u64 }
+
+struct Placed { items: Vec<Item>, types: Vec<Type>, roots: Map<str, u64>, spans: Vec<Span> }
+
+/// Where the blocks of each client have to be cut, for all of these to have the same items.
+fn cuts_of(documents: Vec<Parts>) -> Map<u64, Vec<u64>> {
+    let found: Vec<Id> = []
+    for all in documents {
+        for client in all.blocks.keys_view() {
+            for one in all.blocks.lookup(client) ?? [] {
+                found.push(Id { client, clock: one.clock })
+                found.push(Id { client, clock: one.clock + one.len })
+                if one.left is .Some(id) { found.push(Id { client: id.client, clock: id.clock + 1 }) }
+                if one.right is .Some(id) { found.push(id) }
+            }
+        }
+        for client in all.deleted.keys_view() {
+            for one in all.deleted.lookup(client) ?? [] {
+                found.push(Id { client, clock: one.clock })
+                found.push(Id { client, clock: one.clock + one.len })
+            }
+        }
+    }
+    found.sort_by({ a, b => if a.client != b.client { a.client.cmp(b.client) } else { a.clock.cmp(b.clock) } })
+    let cuts: Map<u64, Vec<u64>> = Map.new()
+    let i: u64 = 0
+    while i < found.len() {
+        let client = found[i].client
+        let list: Vec<u64> = []
+        while i < found.len() && found[i].client == client {
+            if list.is_empty() || list[list.len() - 1] != found[i].clock { list.push(found[i].clock) }
+            i += 1
+        }
+        cuts.insert(client, list)
+    }
+    cuts
+}
+
+/// A text cut in pieces of these lengths. Half a letter is written as Yjs does.
+fn text_pieces(bytes: Vec<u8>, lens: Vec<u64>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    let half = false
+    for len in lens {
+        let piece: Vec<u8> = []
+        let want = len
+        if half && want > 0 { piece.push_bytes(HALF[0..3]); want -= 1; half = false }
+        let from = at
+        let cut_letter = false
+        while want > 0 && at < bytes.len() {
+            let one: u8 = bytes[at]
+            let size: u64 = if one >= 240 { 4 } else if one >= 224 { 3 } else if one >= 192 { 2 } else { 1 }
+            if size == 4 && want == 1 { cut_letter = true; break }
+            at = std.num.min<u64>(at + size, bytes.len())
+            want -= if size == 4 { 2 } else { 1 }
+        }
+        if at > from { piece.push_bytes(bytes[from..at]) }
+        if cut_letter {
+            piece.push_bytes(HALF[0..3])
+            at = std.num.min<u64>(at + 4, bytes.len())
+            half = true
+        }
+        out.push(piece)
+    }
+    out
+}
+
+fn value_pieces(b: Block, lens: Vec<u64>) -> Vec<Vec<u8>> fails { Malformed } {
+    let out: Vec<Vec<u8>> = []
+    let r = reader(b.body)
+    for len in lens {
+        let from = r.at
+        for _ in 0..len { if b.content == VALUES_JSON { let _ = r.chunk()? } else { r.pass_any(0)? } }
+        out.push(cut(r, from))
+    }
+    out
+}
+
+/// Put every block of an update in its place. `cuts` may have more places to cut than it needs.
+fn placed(all: Parts, cuts: Map<u64, Vec<u64>>) -> Placed fails { Malformed } {
+    let out = Placed { items: [], types: [], roots: Map.new(), spans: [] }
+    let clients = all.blocks.keys()
+    clients.sort()
+    for client in clients {
+        let from = out.items.len()
+        let next: u64 = 0
+        // `merge` left the blocks of a client in a line, each letter once.
+        for b in all.blocks.lookup(client) ?? [] {
+            if b.kind == .Gap || b.clock != next { break }
+            next = b.clock + b.len
+            cut_block(mut out.items, b, client, cuts.lookup(client) ?? [])?
+        }
+        if out.items.len() > from { out.spans.push(Span { client, from, to: out.items.len() }) }
+    }
+    for client in all.deleted.keys_view() {
+        for one in all.deleted.lookup(client) ?? [] { out.kill(client, one) }
+    }
+    out.link(all)
+    out.settle()?
+    out
+}
+
+/// The first of `cuts` that is after `clock`.
+fn cut_after(cuts: Vec<u64>, clock: u64) -> u64 {
+    let low: u64 = 0
+    let high = cuts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if cuts[middle] > clock { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+fn cut_block(mut items: Vec<Item>, b: Block, client: u64, cuts: Vec<u64>) fails { Malformed } {
+    let lens: Vec<u64> = []
+    let clock = b.clock
+    let end = b.clock + b.len
+    let c = cut_after(cuts, clock)
+    while c < cuts.len() && cuts[c] < end {
+        lens.push(cuts[c] - clock)
+        clock = cuts[c]
+        c += 1
+    }
+    lens.push(end - clock)
+    let bodies: Vec<Vec<u8>> = if lens.len() == 1 || b.kind != .Item { [] } else if b.content == STRING { text_pieces(b.body, lens) } else if b.content == VALUES || b.content == VALUES_JSON { value_pieces(b, lens)? } else { [] }
+    clock = b.clock
+    for i in 0..lens.len() {
+        let first = i == 0
+        items.push(Item {
+            client, clock, len: lens[i],
+            content: if b.kind == .Item { b.content } else { 0 },
+            dead: b.kind != .Item || b.content == DELETED,
+            body: if i < bodies.len() { bodies[i].clone() } else if first { b.body.clone() } else { [] },
+            named: if first { b.parent.clone() } else { [] },
+            keyed: b.keyed,
+            // A piece goes after the piece it was cut from.
+            after: if first { NONE } else { items.len() - 1 },
+        })
+        clock += lens[i]
+    }
+}
+
+/// The item that has this letter.
+fn Placed.find(d: Placed, id: Id) -> u64 {
+    let low: u64 = 0
+    let high = d.spans.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if d.spans[middle].client < id.client { low = middle + 1 } else { high = middle }
+    }
+    if low >= d.spans.len() || d.spans[low].client != id.client { return LOST }
+    let from = d.spans[low].from
+    let to = d.spans[low].to
+    let last = to - 1
+    if id.clock >= d.items[last].clock + d.items[last].len { return LOST }
+    while from + 1 < to {
+        let middle = (from + to) / 2
+        if d.items[middle].clock <= id.clock { from = middle } else { to = middle }
+    }
+    from
+}
+
+fn Placed.kill(mut d: Placed, client: u64, gone: Deleted) {
+    let i = d.find(Id { client, clock: gone.clock })
+    if i == LOST { return }
+    while i < d.items.len() && d.items[i].client == client && d.items[i].clock < gone.clock + gone.len {
+        d.items[i].dead = true
+        i += 1
+    }
+}
+
+/// Turn the names of the neighbours into places.
+fn Placed.link(mut d: Placed, all: Parts) {
+    for span in d.spans.clone() {
+        let i = span.from
+        for b in all.blocks.lookup(span.client) ?? [] {
+            if i >= span.to { break }
+            let end = b.clock + b.len
+            let after: u64 = if b.left is .Some(id) { d.find(id) } else { NONE }
+            let before: u64 = if b.right is .Some(id) { d.find(id) } else { NONE }
+            d.items[i].after = after
+            while i < span.to && d.items[i].clock < end {
+                d.items[i].before = before
+                i += 1
+            }
+        }
+    }
+}
+
+/// Put each item in place as soon as those it points to are. The highest client goes first: of those
+/// that wrote at one place it is the last, and the next ones stop at once beside it.
+fn Placed.settle(mut d: Placed) fails { Malformed } {
+    let next: Vec<u64> = []
+    let ready: Vec<u64> = []
+    // Who waits for an item: a list through `waits`, by client.
+    let first_waiting: Vec<u64> = []
+    let waits: Vec<u64> = []
+    let marks = Marks { seen: [], fresh: [], turn: 0 }
+    for i in 0..d.spans.len() { next.push(d.spans[i].from); waits.push(NONE); ready.push(i) }
+    for _ in 0..d.items.len() { first_waiting.push(NONE); marks.seen.push(0); marks.fresh.push(0) }
+    while !ready.is_empty() {
+        let c = ready[ready.len() - 1]
+        ready.truncate(ready.len() - 1)
+        while next[c] < d.spans[c].to {
+            let i = next[c]
+            let blocker = d.blocker(i)?
+            if blocker == LOST { break }
+            if blocker != NONE {
+                waits[c] = first_waiting[blocker]
+                first_waiting[blocker] = c
+                break
+            }
+            d.put(i, mut marks)?
+            next[c] = i + 1
+            let w = first_waiting[i]
+            while w != NONE { ready.push(w); w = waits[w] }
+        }
+    }
+}
+
+/// An item that has to be in place before this one, `LOST` when it did not come, or `NONE`.
+fn Placed.blocker(d: Placed, i: u64) -> u64 fails { Malformed } {
+    let after = d.items[i].after
+    let before = d.items[i].before
+    if after == LOST || before == LOST { return LOST }
+    if after != NONE && !d.items[after].placed { return after }
+    if before != NONE && !d.items[before].placed { return before }
+    if d.items[i].named.is_empty() { return NONE }
+    let r = reader(d.items[i].named)
+    if r.number()? == 1 { return NONE }
+    let parent = d.find(r.id()?)
+    if parent == LOST || !d.items[parent].placed { parent } else { NONE }
+}
+
+/// What was passed while looking for a place: all of it, and what is still in dispute.
+struct Marks { seen: Vec<u64>, fresh: Vec<u64>, turn: u64 }
+
+/// Find the type an item is in, and its key. False when that was thrown away.
+fn Placed.belongs(mut d: Placed, i: u64) -> bool fails { Malformed } {
+    let after = d.items[i].after
+    let before = d.items[i].before
+    if after != NONE && d.items[after].content == 0 { return false }
+    if before != NONE && d.items[before].content == 0 { return false }
+    let beside = if after != NONE { after } else { before }
+    if beside != NONE {
+        d.items[i].parent = d.items[beside].parent
+        d.items[i].key = d.items[beside].key.clone()
+        return true
+    }
+    if d.items[i].named.is_empty() { return false }
+    let r = reader(d.items[i].named)
+    if r.number()? == 1 {
+        let name = text_of(r.chunk()?)
+        d.items[i].parent = d.root(name)
+    } else {
+        let holds = d.items[d.find(r.id()?)].holds
+        if holds == NONE { return false }
+        d.items[i].parent = holds
+    }
+    if d.items[i].keyed { d.items[i].key = .Some(text_of(r.chunk()?)) }
+    true
+}
+
+fn Placed.root(mut d: Placed, name: str) -> u64 {
+    if d.roots.lookup(name) is .Some(there) { return there }
+    let at = d.types.len()
+    d.types.push(Type { kind: ROOT, name: name.clone(), keys: Map.new(), depth: 0 })
+    d.roots.insert(name.clone(), at)
+    at
+}
+
+/// Put one item in place, beside those that were written at the same place at the same time.
+fn Placed.put(mut d: Placed, i: u64, mut marks: Marks) fails { Malformed } {
+    d.items[i].placed = true
+    if d.items[i].content == 0 { return }
+    if !d.belongs(i)? {
+        d.items[i].content = 0
+        d.items[i].dead = true
+        d.items[i].body = []
+        return
+    }
+    let parent = d.items[i].parent
+    let key = d.items[i].key.clone()
+    let before = d.items[i].before
+    let after = d.items[i].after
+    let left = after
+    let head: u64 = match key { .Some(k) => match d.types[parent].keys.lookup(k) { .Some(ends) => ends.first, .None => NONE }, .None => d.types[parent].start }
+    let o = if left != NONE { d.items[left].right } else { head }
+    marks.turn += 1
+    let turn = marks.turn
+    let client = d.items[i].client
+    while o != NONE && o != before {
+        marks.seen[o] = turn
+        marks.fresh[o] = marks.turn
+        let theirs = d.items[o].after
+        if theirs == after {
+            if d.items[o].client < client { left = o; marks.turn += 1 }
+            else if d.items[o].before == before { break }
+        } else if theirs != NONE && marks.seen[theirs] >= turn {
+            if marks.fresh[theirs] != marks.turn { left = o; marks.turn += 1 }
+        } else { break }
+        o = d.items[o].right
+    }
+    let right = if left != NONE { d.items[left].right } else { head }
+    d.items[i].left = left
+    d.items[i].right = right
+    if left != NONE { d.items[left].right = i }
+    if right != NONE { d.items[right].left = i }
+    if key is .Some(k) {
+        let ends = d.types[parent].keys.lookup(k) ?? Ends { first: i, last: i }
+        if left == NONE { ends.first = i }
+        // The last one is the value, and the others were before it.
+        if right == NONE { ends.last = i; if left != NONE { d.items[left].dead = true } } else { d.items[i].dead = true }
+        d.types[parent].keys.insert(k.clone(), ends)
+    } else if left == NONE { d.types[parent].start = i }
+    if d.items[i].content == TYPE {
+        let depth = d.types[parent].depth + 1
+        if depth > MAX_NESTED { d.items[i].dead = true; return }
+        let r = reader(d.items[i].body)
+        let kind = r.number()?.to_u8()
+        let name: str = if kind == ELEMENT || kind == HOOK { text_of(r.chunk()?) } else { "" }
+        d.items[i].holds = d.types.len()
+        d.types.push(Type { kind, name, keys: Map.new(), depth })
+    }
+}
+
+/// The items of a type that are there, in order, without the values of its keys.
+fn Placed.alive(d: Placed, type_at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = d.types[type_at].start
+    while i != NONE {
+        if !d.items[i].dead { out.push(i) }
+        i = d.items[i].right
+    }
+    out
+}
+
+/// The value of a key, when it has one.
+fn Placed.value_at(d: Placed, type_at: u64, key: str) -> u64 {
+    match d.types[type_at].keys.lookup(key) { .Some(ends) => if d.items[ends.last].dead { NONE } else { ends.last }, .None => NONE }
+}
+
+fn Placed.keys_of(d: Placed, type_at: u64) -> Vec<str> {
+    let keys = d.types[type_at].keys.keys()
+    keys.sort()
+    keys
+}
