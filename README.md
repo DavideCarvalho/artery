@@ -44,7 +44,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 
 ```sh
 curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh
-artery new shop                    # --postgres or --mysql, --inertia react|vue|svelte, --redis
+artery new shop                    # --postgres or --mysql, --inertia react|vue|svelte, --redis, --documents
 cd shop && artery dev
 artery make:crud Post title:str body:str published:bool
 ```
@@ -53,7 +53,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.27.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.28.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -177,6 +177,7 @@ examples/state/              cache, limits, locks and sessions among several pro
 tools/starter-postgres/      what `artery new --postgres` writes differently
 tools/starter-mysql/         what `artery new --mysql` writes differently
 tools/starter-inertia/       what `artery new --inertia` writes differently
+tools/starter-documents/     what `artery make:documents` writes
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
   sync-content.mjs           pulls module READMEs into the docs pages

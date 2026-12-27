@@ -26,6 +26,9 @@ artery make:notification CommentAdded post_id:i64 author:str
 artery make:teams
 # teams, roles and invitations by e-mail
 
+artery make:documents
+# documents people write in together, with Tiptap
+
 artery make:graphql Post
 # /graphql, which tells open pages what changed
 

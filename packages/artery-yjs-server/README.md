@@ -8,6 +8,10 @@ has a Yjs binding: Tiptap, ProseMirror, Lexical, CodeMirror, Monaco, Quill.
 Dep { name: "artery.yjs.server", caps: [.Random] }
 ```
 
+In an app with pages in React, Vue or Svelte, `artery make:documents` writes all of this page for you, with
+Tiptap as the editor: see [artery.cli](../artery-cli/README.md#documents-that-people-edit-together). What
+follows is for another editor, or another kind of app.
+
 ## In the browser
 
 ```js
