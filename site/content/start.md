@@ -5,7 +5,7 @@ batteries included. Controllers, an ORM, pages, jobs, cache, mail and API docs, 
 [ten libraries](/docs/modules/#group-libraries) that come with it, such as AuthKit for accounts and
 Telescope for telemetry. All written in Blood, released together and made to work together.
 
-> **Early pre-alpha.** Artery works on Blood 0.0.22 and 0.0.23, and inherits its young
+> **Early pre-alpha.** Artery works on Blood 0.0.22 to 0.0.25, and inherits its young
 > cryptography: `artery.hash`, `artery.encryption` and `artery.crypto` sit on
 > `std.crypto`, which is unaudited. Do not use them to protect production
 > secrets yet.
@@ -89,7 +89,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.1", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -123,7 +123,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.28.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.28.1 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -144,7 +144,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.28.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> **What 0.28.1 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite, PostgreSQL, MySQL or MariaDB. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were

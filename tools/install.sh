@@ -57,6 +57,8 @@ install_artery() {
         fail "$version has no command line; it came after that release"
 
     say "Building (this takes a while)"
+    # The repository pins the Blood it is worked on with. Build with the one that is here.
+    export BLOOD_TOOLCHAIN=local
     # The repository's lock file names Blood packages that a new machine has not fetched yet.
     # A Blood other than the one it was locked with has its own packages: lock those instead.
     (cd "$work/artery" && { blood pkg fetch 2>/dev/null || blood pkg lock; } && blood build artery.cli.main --release -o "$work/artery-bin") ||
