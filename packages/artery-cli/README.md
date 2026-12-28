@@ -191,8 +191,8 @@ dev  built in 4.1 s, restarting
   is still there after 5 s. Between the two, for a moment, nothing answers.
 - **An app that exits or crashes** is reported, and started again after the next change.
 - Ctrl+C, `SIGTERM` and `SIGHUP` stop the compiler and the app. If `artery dev` is killed with
-  `kill -9`, a small `sh` process it keeps beside it stops both, within about 2 s. It needs
-  `/bin/sh`. Ctrl+Z suspends `artery dev` alone: the app keeps running.
+  `kill -9`, a second small process it keeps beside it stops both, within about 2 s.
+  Ctrl+Z suspends `artery dev` alone: the app keeps running.
 - The build is `blood build --dev`: faster to build and slower to run than a release, most of
   all when checking passwords. `dbg()` prints. What it builds is in `.blood/dev/`, and the
   compiler's cache makes `.blood/` some hundreds of MB.

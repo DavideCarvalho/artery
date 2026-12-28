@@ -64,9 +64,18 @@ fn since(began: u64) -> str needs { std.sys.Clock } {
     "${tenths / 10}.${tenths % 10} s"
 }
 
-/// Start `argv` in a process group of its own, with our output, and no signal held back or
-/// ignored because we hold or ignore it.
-fn launch(argv: Vec<str>, envp: Vec<str>) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+/// Where a child reads and writes. By default its input is empty and its output is ours.
+struct Streams {
+    /// A descriptor of ours to read from.
+    input: Option<i32> = .None
+    /// A file for what it writes, started anew.
+    output: Option<str> = .None
+}
+
+/// Start `argv` in a process group of its own, with no signal held back or ignored because we
+/// hold or ignore it. Its id goes to the file `noted`, where the watchdog finds it.
+fn launch(argv: Vec<str>, envp: Vec<str>, streams: Streams, noted: str) -> i32
+    needs { std.sys.ProcSys, std.sys.Fs } fails { std.os.Errno } {
     let pid = std.sys.SpawnPid { value: 0i32 }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
     let _ = std.sys.ProcSys.attrs_init(mut attrs)
@@ -79,12 +88,28 @@ fn launch(argv: Vec<str>, envp: Vec<str>) -> i32 needs { std.sys.ProcSys } fails
     let defaults = std.sys.SigSet { words: [0; 16] }
     defaults.words[0] = 1u64 | 2u64 | 4u64 | 4096u64 | 16384u64
     let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults)
-    let program = argv[0].clone()
-    let code = std.sys.ProcSys.spawn_attrs(mut pid, program, .None, .Some(attrs), argv, envp)?
-    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
-    if code != 0i32 {
-        fail std.os.Errno { code }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let _ = match streams.input {
+        .Some(from) => std.sys.ProcSys.actions_dup(mut actions, from, 0i32)
+        .None => std.sys.ProcSys.actions_open(mut actions, 0i32, "/dev/null", std.os.O_RDONLY, 0u16)
     }
+    if streams.output is .Some(path) {
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+        let _ = std.sys.ProcSys.actions_open(mut actions, 1i32, path, flags, 420u16)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, 1i32, 2i32)
+    }
+    let program = argv[0].clone()
+    let started: Result<i32, std.os.Errno> = try std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), argv, envp)
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    match started {
+        .Ok(0) => {}
+        .Ok(code) => fail std.os.Errno { code }
+        .Err(problem) => fail std.os.Errno { code: problem.code }
+    }
+    let written: Result<(), std.sys.IoError> = try std.sys.Fs.write(noted, std.bytes.of_str("${pid.value}\n"))
+    let _ = written.is_ok()
     pid.value
 }
 
@@ -162,14 +187,9 @@ fn environment(folder: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys
     child_env(own.view_of(), file.pairs.view_of())
 }
 
-/// The shell writes its own process id, which `exec` keeps, where the watchdog finds it.
 fn start_build(mut running: Running, project: Project)
     needs { std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let script = r#"echo $$ > "$1"; exec "$2" build "$3" --dev -o "$4" </dev/null > "$5" 2>&1"#
-    let argv: Vec<str> = [
-        "/bin/sh", "-c", script, "sh", project.build_pid.clone(), project.blood.clone(), project.entry.clone(),
-        "${project.work}/next", "${project.work}/build.log"
-    ]
+    let argv: Vec<str> = [project.blood.clone(), "build", project.entry.clone(), "--dev", "-o", "${project.work}/next"]
     running.built = watched()
     running.build_began = std.sys.Clock.now()
     forget("${project.work}/next")
@@ -177,7 +197,7 @@ fn start_build(mut running: Running, project: Project)
     let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(project.work)
     let _ = made.is_ok()
     let own = std.sys.Env.vars()
-    let started: Result<i32, std.os.Errno> = try launch(argv, child_env(own.view_of(), []))
+    let started: Result<i32, std.os.Errno> = try launch(argv, child_env(own.view_of(), []), Streams { output: .Some("${project.work}/build.log") }, project.build_pid)
     match started {
         .Ok(pid) => running.build = pid
         .Err(problem) => tell("the compiler could not be started (error ${problem.code})")
@@ -186,8 +206,7 @@ fn start_build(mut running: Running, project: Project)
 
 fn start_app(mut running: Running, project: Project)
     needs { std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let script = r#"echo $$ > "$1"; exec "$2" </dev/null"#
-    let argv: Vec<str> = ["/bin/sh", "-c", script, "sh", project.app_pid.clone(), "${project.work}/app"]
+    let argv: Vec<str> = ["${project.work}/app"]
     running.starts += 1
     let own: Vec<str> = []
     for entry in environment(".") {
@@ -195,7 +214,7 @@ fn start_app(mut running: Running, project: Project)
     }
     own.push("ARTERY_DEV=${project.id}-${running.starts}")
     if !running.vite_url.is_empty() { own.push("VITE_URL=${running.vite_url}") }
-    let started: Result<i32, std.os.Errno> = try launch(argv, own)
+    let started: Result<i32, std.os.Errno> = try launch(argv, own, Streams {}, project.app_pid)
     match started {
         .Ok(pid) => running.app = pid
         .Err(problem) => tell("the app could not be started (error ${problem.code})")
@@ -335,21 +354,47 @@ fn follow(project: Project, signals: std.sys.SignalWatcher)
     tell("stopped")
 }
 
+/// What `artery dev` calls itself with to be its own watchdog. Not a command for people.
+const WATCHDOG: str = "dev:watchdog"
+
 /// Should `artery dev` be killed outright, this is left to end its children: it waits on a
 /// pipe that only we hold, which closes when we are gone. It takes the ids from files because
 /// they change with each restart.
-fn watchdog(project: Project) -> std.sys.Command {
-    let script = r#"read -r _
-signal() { for f in "$1" "$2" "$4"; do if [ -f "$f" ]; then read -r g < "$f" && kill "-$3" "-$g"; fi; done 2>/dev/null; }
-signal "$1" "$2" TERM "$3"; sleep 2; signal "$1" "$2" KILL "$3"; rm -f "$1" "$2" "$3""#
-    let command = std.sys.command("/bin/sh")
-    std.sys.arg(mut command, "-c")
-    std.sys.arg(mut command, script)
-    std.sys.arg(mut command, "sh")
-    std.sys.arg(mut command, project.app_pid)
-    std.sys.arg(mut command, project.build_pid)
-    std.sys.arg(mut command, project.vite_pid)
+fn watchdog(project: Project) -> std.sys.Command needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    for word in [WATCHDOG, project.app_pid.clone(), project.build_pid.clone(), project.vite_pid.clone()] {
+        std.sys.arg(mut command, word)
+    }
     command
+}
+
+/// The process group a file names. Never `0` or `1`, which would mean our own group or everything.
+fn group_in(text: str) -> Option<i32> {
+    let number = std.num.parse_u64(text.trim()) ?? 0
+    if number > 1 && number <= 2_147_483_647 { .Some(number.to_i32()) } else { .None }
+}
+
+fn signal_groups(files: [str], number: i32) -> () needs { std.sys.ProcSys, std.sys.Fs } {
+    for file in files {
+        let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(file)
+        let .Ok(bytes) = read else { continue }
+        if group_in(std.text.from_utf8_lossy(bytes.view_of())) is .Some(group) {
+            let _ = std.sys.ProcSys.kill(0i32 - group, number)
+        }
+    }
+}
+
+/// The watchdog itself. `files` hold the ids of the children; those that ended have none.
+fn keep_watch(files: [str]) -> () needs { std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let heard = std.bytes.Bytes.new()
+    loop {
+        let read: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut heard)
+        if !(read is .Ok(count) && count > 0) { break }
+    }
+    signal_groups(files, 15i32)
+    std.sys.Clock.sleep(std.time.millis(2000))
+    signal_groups(files, std.sys.SIGKILL)
+    for file in files { forget(file) }
 }
 
 fn project() -> Project needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
@@ -379,7 +424,7 @@ fn develop() -> u8
     let found = project()?
     // Before the children: a signal that arrives from here on waits for us to read it.
     let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
-    let guard: Result<std.sys.PipeChild, std.sys.IoError> = try std.sys.spawn_stdin(watchdog(found))
+    let guard: Result<std.sys.PipeChild, std.sys.IoError> = try { std.sys.spawn_stdin(watchdog(found)?)? }
     let followed: Result<(), Refusal> = match guard {
         .Ok(child) => {
             let done: Result<(), Refusal> = try follow(found, signals)
