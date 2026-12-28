@@ -44,7 +44,7 @@ parts are listed as deliberately left out in each package's `README.md`.
 
 ```sh
 curl -fsSL https://davidecarvalho.github.io/artery/install.sh | sh
-artery new shop                    # --postgres or --mysql, --inertia react|vue|svelte, --redis
+artery new shop                    # --postgres or --mysql, --inertia react|vue|svelte, --redis, --documents
 cd shop && artery dev
 artery make:crud Post title:str body:str published:bool
 ```
@@ -53,7 +53,7 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.27.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.28.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
@@ -177,6 +177,7 @@ examples/state/              cache, limits, locks and sessions among several pro
 tools/starter-postgres/      what `artery new --postgres` writes differently
 tools/starter-mysql/         what `artery new --mysql` writes differently
 tools/starter-inertia/       what `artery new --inertia` writes differently
+tools/starter-documents/     what `artery make:documents` writes
 site/                        landing page + framework docs (zero dependencies)
   build.mjs                  renders content/ -> site/dist/
   sync-content.mjs           pulls module READMEs into the docs pages
@@ -303,7 +304,7 @@ which includes every test that records events.
 | OpenAI | `artery.ai.openai` | 36 | 32, 4 refused | 0 | images, audio, built-in tools |
 | Chat | `artery.chat` | 27 | 5, 22 refused | 0 | files in messages, resuming a stream, tools in the browser |
 | Chat in SQL | `artery.chat.sql` | 4 | 0, 4 refused | 0 | pruning |
-| Command line | `artery.cli` | 61 | 20, 41 refused | 0 | other databases, removing what it wrote |
+| Command line | `artery.cli` | 67 | 21, 46 refused | 0 | other databases, removing what it wrote |
 | Testing | `artery.testing` | 6 | 0, 6 refused | 0 | the server around the routes |
 | Mail | `artery.mail` | 11 | 9, 2 refused | 0 | — |
 | Mail in the terminal | `artery.mail.terminal` | 3 | 1, 2 refused | 0 | — |
@@ -314,7 +315,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **103 packages** | **2,761** | **1,700, 1,061 refused** | **0** | |
+| **Total** | **103 packages** | **2,767** | **1,701, 1,066 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

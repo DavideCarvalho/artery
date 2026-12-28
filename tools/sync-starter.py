@@ -34,6 +34,8 @@ GRAPHQL = ROOT / "tools" / "starter-graphql"
 GRAPHQL_OUTPUT = ROOT / "packages" / "artery-cli" / "graphql_template.blood"
 TEAMS = ROOT / "tools" / "starter-teams"
 TEAMS_OUTPUT = ROOT / "packages" / "artery-cli" / "teams_template.blood"
+DOCUMENTS = ROOT / "tools" / "starter-documents"
+DOCUMENTS_OUTPUT = ROOT / "packages" / "artery-cli" / "documents_template.blood"
 REDIS = ROOT / "tools" / "starter-redis"
 REDIS_OUTPUT = ROOT / "packages" / "artery-cli" / "redis_template.blood"
 # What an app with pages does not have: they are pages of the app instead.
@@ -541,23 +543,32 @@ def generate_graphql():
 
 
 def generate_teams():
-    """What `make:teams` writes: one function for each file of tools/starter-teams."""
+    """What `make:teams` writes."""
+    return generate_feature("teams", TEAMS, ("TeamSwitcher", "Index", "Show", "Invitation"))
+
+
+def generate_documents():
+    """What `make:documents` writes."""
+    return generate_feature("documents", DOCUMENTS, ("Index", "Show", "Editor", "Versions"))
+
+
+def generate_feature(word, folder, pages):
+    """One function for each file of tools/starter-<word>/common, and one for the pages of each framework."""
     out = [
         "namespace artery.cli",
         "",
-        "// Written by tools/sync-starter.py from tools/starter-teams. Do not edit: change those.",
+        "// Written by tools/sync-starter.py from tools/starter-%s. Do not edit: change those." % word,
         "",
     ]
-    common = dict(files(TEAMS / "common"))
+    common = dict(files(folder / "common"))
     for path in sorted(common):
-        out += ["fn teams_%s() -> str {" % re.sub(r"[^a-z0-9]", "_", path.lower()), "    " + raw(common[path]), "}", ""]
-    pages = ("TeamSwitcher", "Index", "Show", "Invitation")
+        out += ["fn %s_%s() -> str {" % (word, re.sub(r"[^a-z0-9]", "_", path.lower())), "    " + raw(common[path]), "}", ""]
     for framework, extension in (("react", "tsx"), ("vue", "vue"), ("svelte", "svelte")):
-        found = dict(files(TEAMS / framework))
-        out += ["fn teams_pages_%s() -> Vec<TemplateFile> {" % framework, "    ["]
+        found = dict(files(folder / framework))
+        out += ["fn %s_pages_%s() -> Vec<TemplateFile> {" % (word, framework), "    ["]
         for page in pages:
             path = f"{page}.{extension}"
-            out += ["        TemplateFile {", "            path: %s" % json.dumps("pages/Teams/" + path), "            text: " + raw(found[path]), "        },"]
+            out += ["        TemplateFile {", "            path: %s" % json.dumps("pages/%s/" % word.capitalize() + path), "            text: " + raw(found[path]), "        },"]
         out += ["    ]", "}", ""]
     return "\n".join(out)
 
@@ -683,7 +694,7 @@ def main(arguments):
         print("usage: sync-starter.py [--check]", file=sys.stderr)
         return 2
     try:
-        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify()), (TEAMS_OUTPUT, generate_teams()), (GRAPHQL_OUTPUT, generate_graphql()), (REDIS_OUTPUT, generate_redis())]
+        made = [(OUTPUT, generate()), (INERTIA_OUTPUT, generate_inertia()), (NOTIFY_OUTPUT, generate_notify()), (TEAMS_OUTPUT, generate_teams()), (DOCUMENTS_OUTPUT, generate_documents()), (GRAPHQL_OUTPUT, generate_graphql()), (REDIS_OUTPUT, generate_redis())]
     except (Stale, OSError, KeyError) as problem:
         print(f"sync-starter: {problem}", file=sys.stderr)
         return 1

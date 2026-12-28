@@ -9,7 +9,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.27.0     # that release
+sh tools/install.sh 0.28.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.
@@ -39,6 +39,7 @@ sees them.
 | `artery new <name> --mysql` | The same app on MySQL or MariaDB |
 | `artery new <name> --inertia react\|vue\|svelte` | An app with pages, with or without `--postgres` or `--mysql` |
 | `artery new <name> --redis` | Live messages through Redis, for several servers; goes with every option above |
+| `artery new <name> --inertia react\|vue\|svelte --documents` | The same with documents that several people edit at once: `new`, then `make:documents` |
 | `artery make:page <Folder/Name>` | `pages/<Folder/Name>.tsx`, `.vue` or `.svelte` |
 | `artery make:types` | `pages/types.ts`, from the structs of the props |
 | `artery build` | The program, `--release`, and the pages in `public/build` when there are pages |
@@ -50,6 +51,7 @@ sees them.
 | `artery make:command <name> field:type ...` | `commands/<name>.blood`, `<name>_tests.blood` and its line in `run_app_command`. `close_month` is typed `close-month`. A `bool` is a flag. No fields is allowed |
 | `artery make:notification <Name> field:type ...` | `notifications/<name>.blood` and its test; the first one wires notifications into the app, see [artery.notify.sql](../artery-notify-sql/README.md) |
 | `artery make:teams` | Teams with roles and invitations by e-mail: tables, `controllers/teams.blood`, `teams/`, messages, and with `--inertia` the pages and a switcher in the menu; see [artery.teams](../artery-teams/README.md) |
+| `artery make:documents` | Documents that several people edit at once, in an app with pages: the editor, the socket, the tables and the versions (below) |
 | `artery make:graphql <Model>` | `graphql/<names>.blood` and its test, for a model that exists; the first one wires `/graphql` into the app (below) |
 | `artery make:email <Name> field:type ...` | `emails/<name>.blood`, a function that makes the e-mail, and its test. Types: `str`, `i64`, `bool`, `f64` |
 | `artery dev` | Nothing you keep: it builds and runs the app (see below) |
@@ -101,7 +103,7 @@ in Vue and Svelte a field cannot be named like something the form has (`data`, `
 ### An app made before 0.14
 
 While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that
-list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.27.0` and run
+list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.28.0` and run
 `blood pkg lock` first to get paging and search.
 
 The pages also need the words and the look of a new app. Make one beside yours (`artery new
@@ -123,6 +125,42 @@ artery make:graphql Post
 For a model that exists: a GraphQL controller with queries, mutations and the subscription
 `postChanged` in `graphql/posts.blood`, its test, and, the first time, `/graphql` wired into
 the app. See "In an app" in the README of [artery.graphql](../artery-graphql).
+
+### Documents that people edit together
+
+```sh
+artery new shop --inertia vue --documents
+cd shop
+npm install
+artery dev                         # /documents, for who is signed in
+```
+
+In an app that exists, whose Artery is of this release: `artery make:documents`, then `npm install`.
+
+| File | What is in it |
+| --- | --- |
+| `documents/setup.blood` | `may_open`, your rule of who may open a document, and to write or only read; the socket; the job that keeps versions |
+| `controllers/documents.blood` | The pages, and the versions |
+| `models/document.blood` | The title, who started it and when. What is written is kept by [artery.yjs.sql](../artery-yjs-sql/README.md) |
+| `pages/Documents/tiptap.ts` | The editor, [Tiptap](https://tiptap.dev), the same in React, Vue and Svelte. Add its extensions here |
+| `pages/Documents/` | The list, the page of a document, the editor with its buttons, and the versions |
+
+People see each other's names and cursors, and what one writes shows for the others at once. Without a
+connection they go on writing, and it is joined when the connection is back. Anybody who may write can
+keep a version with a name, look at one and go back to it. One is kept every ten minutes of each document
+that changed; after a week, one a day stays.
+
+**Whoever is signed in edits every document** until you change `may_open`. The list shows the titles of
+all: ask for those of the reader in `list_documents` too.
+
+It writes `listen.blood`, which then keeps the connections of open pages, and does so together with
+`make:notification` and `make:graphql`, in any order. A `listen.blood` you changed is left alone, and
+the command says what to write. With `--redis`, several servers share the documents. An app without pages
+is refused: [artery.yjs.server](../artery-yjs-server/README.md) has what another kind of page needs.
+
+The editor is some 170 KB compressed, loaded only on the page of a document. The name at a cursor is
+said by the browser of that person, so somebody who may write could show another name; the author of a
+version is known by the server.
 
 ## `artery dev`
 
@@ -153,8 +191,8 @@ dev  built in 4.1 s, restarting
   is still there after 5 s. Between the two, for a moment, nothing answers.
 - **An app that exits or crashes** is reported, and started again after the next change.
 - Ctrl+C, `SIGTERM` and `SIGHUP` stop the compiler and the app. If `artery dev` is killed with
-  `kill -9`, a small `sh` process it keeps beside it stops both, within about 2 s. It needs
-  `/bin/sh`. Ctrl+Z suspends `artery dev` alone: the app keeps running.
+  `kill -9`, a second small process it keeps beside it stops both, within about 2 s.
+  Ctrl+Z suspends `artery dev` alone: the app keeps running.
 - The build is `blood build --dev`: faster to build and slower to run than a release, most of
   all when checking passwords. `dbg()` prints. What it builds is in `.blood/dev/`, and the
   compiler's cache makes `.blood/` some hundreds of MB.

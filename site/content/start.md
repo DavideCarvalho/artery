@@ -89,7 +89,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.27.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
@@ -123,7 +123,7 @@ Artery asks for nothing else: no disk and no network.
 To add a single module instead, name it. This also brings what it depends on:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.27.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.28.0 --name artery.lock --path packages/artery-lock
 ```
 
 Check that it works with a test in `app.blood`:
@@ -144,7 +144,7 @@ test "a second worker cannot take the lock" {
 blood test
 ```
 
-> **What 0.27.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
+> **What 0.28.0 is.** Young, and honest about it. The ORM, the server, login, jobs, files, shared
 > state, workflows and payments keep their data in SQLite, PostgreSQL, MySQL or MariaDB. The CMS, collaboration
 > and the central Telescope server still keep theirs in memory.
 > The drivers for Claude, OpenAI, Stripe, S3, Google and GitHub, and the one that sends mail, were
@@ -295,6 +295,25 @@ Post.query().where(sql"team_id = ${team.id}").rows()?
 ```
 
 See [Teams](/docs/modules/teams/).
+
+## Write together
+
+```sh
+artery make:documents
+npm install
+```
+
+Several people write in one document at once, as in Google Docs, with their names at their cursors and
+versions to go back to. It needs an app with pages, `--inertia react`, `vue` or `svelte`; a new one can
+have it from the start with `--documents`. Who may open a document is one function:
+
+```blood
+fn may_open(user: artery.login.User, document: Document) -> Option<artery.yjs.server.Access> {
+	if document.created_by == user.email { .Some(.Write) } else { .Some(.Read) }
+}
+```
+
+See [Documents that people edit together](/docs/modules/cli/#documents-that-people-edit-together).
 
 ## Speak their language
 
