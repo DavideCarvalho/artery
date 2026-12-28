@@ -5,7 +5,7 @@ batteries included. Controllers, an ORM, pages, jobs, cache, mail and API docs, 
 [ten libraries](/docs/modules/#group-libraries) that come with it, such as AuthKit for accounts and
 Telescope for telemetry. All written in Blood, released together and made to work together.
 
-> **Early pre-alpha.** Artery works on Blood 0.0.22 and 0.0.23, and inherits its young
+> **Early pre-alpha.** Artery works on Blood 0.0.22 to 0.0.25, and inherits its young
 > cryptography: `artery.hash`, `artery.encryption` and `artery.crypto` sit on
 > `std.crypto`, which is unaudited. Do not use them to protect production
 > secrets yet.
