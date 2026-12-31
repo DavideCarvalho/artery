@@ -200,3 +200,101 @@ test "a run that kills its workers is given up" {
         assert run.status == .Failed && run.error.contains("given up")
     }
 }
+
+// ---- families ----
+
+fn pack(mut ctx: artery.durable.WorkflowCtx, order: u64) -> str needs { Seen } fails { artery.durable.WorkflowError } {
+    let _: u64 = ctx.step<u64, artery.durable.WorkflowError>("pack", { => { Seen.did("pack $order"); order } })?
+    if order == 13 { fail artery.durable.WorkflowError.Fatal { message: "unlucky" } }
+    "box $order"
+}
+
+fn sell(mut ctx: artery.durable.WorkflowCtx, orders: Vec<u64>) -> str needs { Seen } fails { artery.durable.WorkflowError } {
+    let _: u64 = ctx.step<u64, artery.durable.WorkflowError>("charge", { => { Seen.did("charge"); 1 } })?
+    errdefer ctx.undo<(), artery.Failure>("refund", { => { Seen.did("refund"); .Ok(()) } })
+    std.text.join(ctx.all<u64, str>("pack", orders)?, ",")
+}
+
+fn go_family() -> Worked needs { artery.durable.WorkDesk, artery.durable.sql.Stop, artery.diagnostics.Events, std.sys.Clock, Seen } {
+    let worker = Worker { name: "w1", workflows: ["pack", "sell"], until_idle: true }
+    work(worker, { job =>
+        if job.run.workflow == "sell" {
+            try execute<Vec<u64>, str>(worker, job, { mut ctx, orders => try sell(mut ctx, orders) })
+        } else {
+            try execute<u64, str>(worker, job, { mut ctx, order => try pack(mut ctx, order) })
+        }
+    })
+}
+
+test "a worker with no database starts children, waits for them and undoes, whatever is lost" {
+    provide { std.sys.Random.Fixed, artery.diagnostics.Events.Silent, std.sys.Clock.Test, artery.durable.sql.Stop.Manual, Seen.Kept, sql.sqlite.Memory } {
+        let _ = sql.migrate(artery.durable.sql.migrations(1, .Sqlite))?
+        provide { LossyDesk } {
+            let calls: u64 = 0
+            for bad in [false, true] {
+                for at in 0u64..14 {
+                    for how in [Loss.Answer, Loss.Question] {
+                        let before = Seen.list().len()
+                        let orders: Vec<u64> = if bad { [4, 13] } else { [4, 5] }
+                        let id = stored().start<Vec<u64>>("@billing/sell", orders, artery.durable.sql.now_ms())?
+                        Losing.lose(at, how)
+                        let _ = go_family()
+                        calls = std.num.max(calls, Losing.calls())
+                        Losing.lose(0, .Nothing)
+                        for _ in 0..3 {
+                            std.sys.Clock.sleep(std.time.millis(31_000))
+                            let _ = go_family()
+                        }
+                        let .Some(run) = stored().get_run(id)? else { assert false; return }
+                        let .Some(child) = stored().get_run("$id.1.0")? else { assert false; return }
+                        assert child.workflow == "@billing/pack"
+                        if bad {
+                            assert run.error == "fatal: 1 of 2 runs of 'pack' did not complete: run '$id.1.1' failed: unlucky"
+                            assert Seen.list().len() == before + 4
+                            assert Seen.list()[before + 3] == "refund"
+                        } else {
+                            assert run.output_json == "\"box 4,box 5\""
+                            assert Seen.list().len() == before + 3
+                        }
+                    }
+                }
+            }
+            assert calls > 8
+        }
+    }
+}
+
+fn start_of(id: str, workflow: str) -> artery.durable.Command { .Start { id: id.clone(), workflow: workflow.clone(), input_json: "1", watch: true } }
+
+test "what a worker asks of other runs stays within its app" {
+    provide { std.sys.Random.Fixed, artery.diagnostics.Events.Silent, std.sys.Clock.Test, artery.durable.sql.Stop.Manual, Seen.Kept, sql.sqlite.Memory } {
+        let _ = sql.migrate(artery.durable.sql.migrations(1, .Sqlite))?
+        let store = stored()
+        let now = artery.durable.sql.now_ms()
+        let shop = store.start<u64>("@shop/pack", 1, now)?
+        let id = store.start<Vec<u64>>("@billing/sell", [4], now)?
+        let given = store.work_for("billing", .Next { worker: "w1", workflows: ["sell"], lease_ms: 30_000 })?
+        let .Work { assignment } = given else { assert false; return }
+        let turn = artery.durable.run_turn_with<Vec<u64>, str>(assignment.run, [], 1, .Some(5), { mut ctx, orders => try sell(mut ctx, orders) })
+        let fine = artery.durable.Progress.of(assignment, turn, false)
+        assert fine.commands.len() == 1
+        for bad in [artery.durable.Command.Cancel { run_id: shop.clone(), undo: false }, start_of("a", "@shop/pack"), start_of("run-900", "pack"), start_of("", "pack")] {
+            let p = fine.clone()
+            p.commands = [bad.clone()]
+            let taken: Option<artery.durable.WorkAnswer> = try store.work_for("billing", .Report { progress: p })
+            assert taken.is_none()
+        }
+        // A run of another app is one there is not, also under the id of a child.
+        let p = fine.clone()
+        p.commands = [start_of(shop, "pack")]
+        let counted: Option<artery.durable.WorkAnswer> = try store.work_for("billing", .Report { progress: p })
+        assert counted.is_none()
+        let q = fine.clone()
+        q.commands = [.Watch { run_id: shop.clone() }]
+        let _ = store.work_for("billing", .Report { progress: q })?
+        let .Some(untouched) = store.get_run(shop)? else { assert false; return }
+        assert untouched.status == .Pending && untouched.version == 1
+        let .Some(waits) = store.get_run(id)? else { assert false; return }
+        assert waits.status == .Waiting
+    }
+}
