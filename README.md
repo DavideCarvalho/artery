@@ -131,7 +131,7 @@ packages/
   artery-fleet/              artery.fleet               a library kept by one app for the others, or shown by one for all
   artery-follow/             artery.follow              hears of a change at a central app, and asks now and then
   artery-swap/               artery.swap                another database or Redis while the app runs
-  artery-durable/            artery.durable             replayable workflows, signals, timers
+  artery-durable/            artery.durable             replayable workflows, children, undoing, signals, timers
   artery-durable-ui/         artery.durable.ui          the dashboard of runs and schedules
   artery-durable-fleet/      artery.durable.fleet       runs kept by a central app, workers without a database
   artery-crypto/             artery.crypto              versioned keys, public keys, envelopes, audit
@@ -248,9 +248,9 @@ which includes every test that records events.
 | A library for several apps | `artery.fleet` | 5 | 4, 1 refused | 0 | brokers, apps of other Artery versions |
 | Following a central app | `artery.follow` | 3 | 3 | 0 | Redis or a queue between them |
 | Another database while it runs | `artery.swap` | 1 | 0, 1 refused | 0 | copying data |
-| Durable workflows | `artery.durable` | 67 | 57, 10 refused | 0 | external scheduler/queue drivers, IoC |
+| Durable workflows | `artery.durable` | 79 | 69, 10 refused | 0 | external scheduler/queue drivers, IoC |
 | Durable dashboard | `artery.durable.ui` | 10 | 10 | 0 | live updates without asking, charts |
-| Workflows of several apps | `artery.durable.fleet` | 7 | 1, 6 refused | 0 | TLS between machines, workers in other languages |
+| Workflows of several apps | `artery.durable.fleet` | 9 | 1, 8 refused | 0 | TLS between machines, workers in other languages |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
 | Background jobs | `artery.queue` | 13 | 13 | 0 | batches, chains, rate limits |
 | Crypto | `artery.crypto` | 67 | 56, 11 refused | 0 | post-quantum, RSA and P-256 keys, cloud KMS, browser code |
@@ -294,7 +294,7 @@ which includes every test that records events.
 | Flags of several apps | `artery.flags.fleet` | 3 | 1, 2 refused | 0 | a queue in place of the stream |
 | Flags dashboard | `artery.flags.ui` | 18 | 16, 2 refused | 0 | editing segments, layers and metrics, renaming |
 | Permissions in SQL | `artery.authz.sql` | 23 | 1, 22 refused | 0 | parallel writes |
-| Durable in SQL | `artery.durable.sql` | 63 | 2, 61 refused | 0 | renewing a lease during a step |
+| Durable in SQL | `artery.durable.sql` | 68 | 2, 66 refused | 0 | renewing a lease during a step |
 | Controllers and inputs | `artery` | 64 | 62, 2 refused | 0 | path prefix, streamed uploads, regular expressions, async rules |
 | OpenAPI | `artery.openapi` | 24 | 24 | 0 | webhooks, callbacks |
 | Web | `artery.web` | 10 | 10 | 0 | per-path CORS, tokens tied to a session |
@@ -316,7 +316,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **103 packages** | **2,779** | **1,706, 1,073 refused** | **0** | |
+| **Total** | **103 packages** | **2,798** | **1,718, 1,080 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

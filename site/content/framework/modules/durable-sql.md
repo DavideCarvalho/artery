@@ -308,6 +308,31 @@ for order in orders { runs.push(artery.durable.sql.RunToStart { workflow: "order
 let ids = store.start_all(runs, artery.durable.sql.now_ms())?
 ```
 
+### Children and remote steps
+
+A worker takes the children of a workflow as any run: name them in `handle`. A process that only
+does one kind of work names only that in `Worker.workflows`:
+
+```blood
+/// The machine that renders.
+fn attend(store: artery.durable.sql.SqlStore, claim: artery.durable.sql.Claim) -> Option<artery.durable.RunResult>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, artery.durable.sql.Stop } {
+    try store.work_claim<artery.durable.RemoteInput, std.json.Value>(claim, { mut ctx, given =>
+        try artery.durable.remote_step<Order, str, RenderError>(mut ctx, given, { order => try render(order) })
+    })
+}
+
+let worker = artery.durable.sql.Worker { name: "render-1", workflows: [artery.durable.step_workflow("render_invoice")] }
+```
+
+- A child is created in the commit of its parent, up to thousands at once.
+- When a run ends, who waits for it is told just after, in one more statement or short transaction.
+  If the process dies in between, the ended run is handed out again 5 seconds later only for that.
+- `cancel` and `cancel_undoing` go on to the children, one after another. If the process dies
+  halfway, the ones left run to their end: cancel again.
+- A child costs about half more than a run nobody waits for: with 0.31.0, one worker and
+  PostgreSQL on localhost, 5 ms a run of three steps and 7.5 ms a child, from 100 to 4,000 children.
+
 ### Progress while it runs
 
 What a workflow publishes with `ctx.set_event` is saved before its next step starts, and anyone
@@ -679,6 +704,13 @@ answers two versions.
 
 0.7.0 processes keep working on an upgraded database, so they can be replaced one at a time.
 
+## Upgrading to 0.31.0
+
+The tables are the same. **Replace every worker before you start a workflow that has children or
+undoes**: an older worker does not know what the run waits for. In a fleet, update the central app
+first. Signal names that are `@cancel` or start with `@run/` or `@waiter/` are the engine's own now, and
+refused.
+
 ## How a run executes
 
 The workflow is replayed, at most `step_budget` new steps execute (1 by default), what they did
@@ -761,7 +793,7 @@ a crash repeats up to the 10 steps since the last commit.
 | `claim_due_for(worker, workflows, limit, lease_ms)` | The same, for the named workflows |
 | `renew_claim(claim)` | Start a claim's lease again |
 | `run_claimed(claim, workflow)`, `release(claim)` | Execute a claim, or give it back |
-| `signal`, `cancel` | As in `Engine` |
+| `signal`, `cancel`, `cancel_undoing` | As in `Engine` |
 | `retry(run_id, now_ms)` | Try a `failed` run again |
 | `answer_for(app, question)`, `SqlRuns(store)` | [Runs from anywhere](#runs-from-anywhere), of one app |
 | `get_run`, `history`, `events`, `list_runs(filter)` | Read |
@@ -819,9 +851,8 @@ run made up for it), and every run completed.
 
 ## Missing
 
-Priorities, concurrency limits for a workflow and child workflows. Stopping cannot interrupt a
-step.
+Priorities and concurrency limits for a workflow. Stopping cannot interrupt a step.
 
 ## Module layout
 
-Package `artery-durable-sql` (implementation in `at_once.blood`, `execute.blood`, `mysql.blood`, `remote.blood`, `role.blood`, `rows.blood`, `runs.blood`, `schedules.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `limits_tests.blood`, `loop_tests.blood`, `many_tests.blood`, `runs_tests.blood`, `schedules_tests.blood`, `server_tests.blood`, `sqlite_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).
+Package `artery-durable-sql` (implementation in `at_once.blood`, `execute.blood`, `follow.blood`, `mysql.blood`, `remote.blood`, `role.blood`, `rows.blood`, `runs.blood`, `schedules.blood`, `schema.blood`, `stop.blood`, `store.blood`, `tools.blood`, `worker.blood`; tests in `follow_tests.blood`, `limits_tests.blood`, `loop_tests.blood`, `many_tests.blood`, `runs_tests.blood`, `schedules_tests.blood`, `server_tests.blood`, `sqlite_tests.blood`, `store_tests.blood`, `support_tests.blood`, `workers_tests.blood`).

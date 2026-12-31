@@ -130,6 +130,79 @@ fn publish(mut ctx: WorkflowCtx, post: u64) -> str fails { WorkflowError } {
 }
 ```
 
+### Workflows that use other workflows
+
+```blood
+/// Ship every parcel of an order at once, and tell the shop.
+fn fulfil(mut ctx: WorkflowCtx, order: Order) -> u64 fails { WorkflowError } {
+    let labels = ctx.all<Parcel, Label>("ship_parcel", order.parcels)?
+    let text = ctx.call<Order, str>("render_invoice", order)?
+    let invoice = ctx.child<str, u64>("file_invoice", text)?
+    let _ = ctx.start_child<Order>("thank_customer", order)?
+    invoice + labels.len()
+}
+```
+
+| You write | What happens |
+| --- | --- |
+| `ctx.child<In, Out>(workflow, input)` | Runs it and waits for its answer. Fails when it fails |
+| `ctx.start_child<In>(workflow, input)` | Starts it, answers its id and goes on |
+| `ctx.all<In, Out>(workflow, inputs)` | One run for each input, all at once; the answers in the order of the inputs. When some failed, fails and names them |
+| `ctx.all_with<In, Out>(workflow, inputs, Fan { at_once: 20 })` | The same, 20 at a time. `fail_fast: true` stops at the first failure and cancels the rest |
+| `ctx.all_settled<In, Out>(workflow, inputs)` | `all` that never fails: a `Settled.Done` or `Settled.Failed` for each |
+| `ctx.wait_for_run<Out>(run_id)` | Waits for any run, whoever started it. `wait_for_run_within` gives up after a time |
+| `ctx.call<In, Out>(step, input)` | A step that a worker somewhere else does. `call_with` takes a retry policy, `call_all` many inputs |
+
+- While it waits, a run uses no worker. It is resumed once for each part of a fan, not once for
+  each child.
+- A child is a run like any other, with an id made of its parent's: `run-7.2` is the child of step
+  2 of `run-7`. `child_named` and `start_child_named` take an id of yours, and start one run for
+  each id. An id has at most 64 bytes, which is also how deep families go.
+- The child exists if and only if its parent recorded that it waits for it, whatever dies in
+  between.
+- Cancelling a run cancels the children it waits for, not those of `start_child`.
+- Two workflows that wait for each other wait for ever: give one of them a time limit.
+
+A **remote step** is a run of the workflow `step:<name>`, so any worker can take it: another
+process, another app of the fleet, a machine with a graphics card. That worker answers it with
+`remote_step`, whose function fails in its own way and is retried as the caller said:
+
+```blood
+store.work_claim<RemoteInput, std.json.Value>(claim, { mut ctx, given =>
+    try artery.durable.remote_step<Order, str, RenderError>(mut ctx, given, { order => try render(order) })
+})?
+```
+
+It costs what a run costs. For work of the same process use `step`.
+
+### Undoing what was done
+
+Write how to undo a step right after it, with Blood's own `errdefer`:
+
+```blood
+fn book(mut ctx: WorkflowCtx, trip: Trip) -> str needs { Airline, Bank } fails { WorkflowError } {
+    let policy = StepPolicy.retrying(3, 1000)
+    let seat = ctx.attempt("reserve_seat", policy, { => try Airline.reserve(trip) })?
+    errdefer ctx.undo("release_seat", { => try Airline.release(seat) })
+    let paid = ctx.attempt("charge", policy, { => try Bank.charge(trip) })?
+    errdefer ctx.undo("refund", { => try Bank.refund(paid) })
+    ctx.child<Trip, str>("issue_ticket", trip)?
+}
+```
+
+When the ticket cannot be issued, the charge is refunded and then the seat released, and the run
+ends `failed` with the error of the ticket.
+
+- Nothing is undone while a step will still be tried again, nor when the run only waits.
+- The failure is saved before anything is undone, and each undo is saved as a step: after a crash
+  the undoing goes on where it was. As any step, one undo can happen twice.
+- An undo is tried 5 times (`undo_with` takes a policy). One that still fails does not stop the
+  others, and the run's error names it: `could not undo: refund`.
+- `cancel` stops a run and undoes nothing. `cancel_undoing` undoes first, also in the children it
+  waits for. A worker does it, so the run is `cancelled` a moment later.
+- A run that was undone cannot be retried: start another.
+- A run that is given up, because it keeps killing its workers, is not undone.
+
 Semantics:
 
 - **Positional checkpoints**: sequence numbers start at 0 per execution turn
@@ -198,6 +271,7 @@ Engine.resume<In: std.Json, Out: std.Json, W: ?Discard + Workflow<In, Out>>(
 ) -> RunResult fails { WorkflowError }
 Engine.signal<P: std.Json>(mut e, run_id, name, payload, now_ms) -> SignalOutcome fails { WorkflowError }
 Engine.cancel(mut e, run_id, now_ms) -> RunResult fails { WorkflowError }
+Engine.cancel_undoing(mut e, run_id, now_ms) -> RunResult fails { WorkflowError }
 Engine.tick(mut e, now_ms) -> Vec<TickAction>
 ```
 
@@ -240,7 +314,8 @@ delivered/buffered.
   deterministic seeded jitter instead of `Math.random`.
 - **Store**: only the in-memory run store with version CAS is provided; there
   is no transactional step wrapper (`ctx.transaction`), event triggers /
-  `publishEvent`, child workflows, saga compensation, `all`/`race`, retries on remote dispatch, or step event/log streaming.
+  `publishEvent`, `race`, or step event/log streaming.
+- **Undoing**: TypeScript gives each step its `compensate`. Here it is `errdefer ctx.undo(..)`.
 - **Step timeout**: not implemented (synchronous in-process closures cannot be
   preempted).
 - **Error messages**: step failures are surfaced as
@@ -251,7 +326,7 @@ delivered/buffered.
 
 Lucid/Postgres/Redis adapters and queues, BullMQ/transports, admission/singleton gates and queue backpressure, React UI, the Adonis
 IoC provider, OpenTelemetry/Telescope/diagnostics bridges, event triggers and
-fan-out subscribers, child workflows/entities/webhooks, the ESLint plugin and
+fan-out subscribers, entities/webhooks, the ESLint plugin and
 Python/JS SDKs.
 
 ## The other packages
@@ -270,7 +345,7 @@ let _ = artery.durable.signal(id, "approved", Approval { by: user.name })?
 let run = artery.durable.find_run(id)?
 ```
 
-`start_once` takes a key, `cancel` and `retry` an id, and `list_runs` gives a page, newest first.
+`start_once` takes a key, `cancel`, `cancel_undoing` and `retry` an id, and `list_runs` gives a page, newest first.
 
 ## Keeping runs in a database
 
@@ -313,7 +388,7 @@ not: the engine publishes a turn's steps when the workflow body returns.
 | `run_started` | A run was created, or a turn resumed it | `run`, `workflow`, `resumed` |
 | `step_completed` | A step ran and its result was recorded (not on replay) | `run`, `workflow`, `step`, `attempt` |
 | `step_failed` | A step ran and failed | `run`, `workflow`, `step`, `attempt`, `will_retry` |
-| `run_waiting` | A run parked | `run`, `workflow`, `reason` (`signal`, `timer`, `retry`), `step`, `wake_at` (absent for signals) |
+| `run_waiting` | A run parked | `run`, `workflow`, `reason` (`signal`, `runs`, `timer`, `retry`), `step`, `wake_at` (absent for signals) |
 | `signal_received` | A signal reached a run that was waiting for it | `run`, `workflow`, `signal` |
 | `run_completed` | A run finished | `run`, `workflow` |
 | `run_failed` | A run failed or was cancelled | `run`, `workflow`, `reason`, `cancelled` |
@@ -347,4 +422,4 @@ events, pruning and invalid stored input.
 
 ## Module layout
 
-Package `artery-durable` (implementation in `durable.blood`, `remote.blood`, `runs.blood`, `tools.blood`; tests in `durable_tests.blood`, `remote_tests.blood`, `runs_tests.blood`, `tools_tests.blood`, `values_tests.blood`).
+Package `artery-durable` (implementation in `durable.blood`, `links.blood`, `remote.blood`, `runs.blood`, `tools.blood`, `undo.blood`; tests in `durable_tests.blood`, `links_tests.blood`, `remote_tests.blood`, `runs_tests.blood`, `tools_tests.blood`, `values_tests.blood`).
