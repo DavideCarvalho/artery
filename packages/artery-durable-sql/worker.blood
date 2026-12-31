@@ -76,6 +76,21 @@ pub fn SqlStore.work_with_jobs(
     job: str -> Option<()>,
 ) -> Worked
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop } {
+    s.work_when(config, handle, job, { => true }, { _ => () })
+}
+
+/// The loop. When nothing was due the last time, `look` says whether to ask the database again
+/// now, and `found` is told how many runs each question gave.
+fn SqlStore.work_when(
+    s: SqlStore,
+    config: Worker,
+    handle: Claim -> Option<artery.durable.RunResult>,
+    job: str -> Option<()>,
+    look: () -> bool,
+    found: u64 -> (),
+) -> Worked
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop } {
+    let idle = false
     let done = Worked { claimed: 0, executed: 0, failed: 0, released: 0, given_up: 0, jobs: 0, errors: 0 }
     let due: Vec<i64> = []
     for _ in 0..config.jobs.len() {
@@ -95,6 +110,10 @@ pub fn SqlStore.work_with_jobs(
     while !Stop.requested() {
         run_schedules(config, mut beats, mut done)
         run_jobs(config, mut due, mut done, job)
+        if idle && !look() {
+            pause(idle_ms(config, due))
+            continue
+        }
         match take_due(s, config) {
             .None => {
                 report(config.name, "claim", "")
@@ -105,6 +124,8 @@ pub fn SqlStore.work_with_jobs(
             }
             .Some(claims) => {
                 backoff = config.poll_ms
+                found(claims.len())
+                idle = claims.is_empty()
                 if claims.is_empty() {
                     if config.until_idle { break }
                     pause(idle_ms(config, due))
@@ -163,6 +184,29 @@ pub linear struct Seat {
     /// The settings of its loop. Its name is of this thread only.
     pub worker: Worker
     over: std.sync.Shared<std.sync.Atomic<bool>>
+    /// When one of the threads last asked for due runs and there were none. 0: ask now.
+    looked: std.sync.Shared<std.sync.Atomic<i64>>
+}
+
+/// `SqlStore.work` for this thread.
+pub fn Seat.work(seat: Seat, store: SqlStore, handle: Claim -> Option<artery.durable.RunResult>) -> Worked
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop } {
+    seat.work_with_jobs(store, handle, { _ => .Some(()) })
+}
+
+/// `SqlStore.work_with_jobs` for this thread.
+pub fn Seat.work_with_jobs(seat: Seat, store: SqlStore, handle: Claim -> Option<artery.durable.RunResult>, job: str -> Option<()>) -> Worked
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events, Stop } {
+    store.work_when(seat.worker, handle, job, { =>
+        let now = now_ms()
+        let last = seat.looked.with({ at => at.load(.Acquire) })
+        // One thread takes the turn; a clock set back does not keep them waiting.
+        (last == 0 || now < last || now - last >= seat.worker.poll_ms.to_i64())
+            && seat.looked.with({ at => at.compare_exchange(last, now, .AcqRel, .Acquire).1 })
+    }, { count =>
+        let at: i64 = if count == 0 { now_ms() } else { 0 }
+        seat.looked.with({ time => time.store(at, .Release) })
+    })
 }
 
 /// Work on `threads` threads, so that many runs execute at once. A step that waits, for an API
@@ -173,7 +217,7 @@ pub linear struct Seat {
 /// ```
 /// fn attend(seat: artery.durable.sql.Seat, pool: sql.pg.Pool) -> artery.durable.sql.Worked needs { .. } {
 ///     provide { sql.pg.Pooled(pool), artery.durable.sql.Stop.At(seat) } {
-///         artery.durable.sql.SqlStore.new().work(seat.worker, { claim => try perform(claim) })
+///         seat.work(artery.durable.sql.SqlStore.new(), { claim => try perform(claim) })
 ///     }
 /// }
 ///
@@ -186,7 +230,8 @@ pub linear struct Seat {
 ///
 /// Each thread is a worker of its own, `<name>-1` and so on, and claims `config.limit` runs for
 /// itself. Jobs and schedules are looked after by the first. There are never more threads than
-/// `std.tasks.Tasks.carrier_limit()`. When `Stop` is requested each finishes the step it is in.
+/// `std.tasks.Tasks.carrier_limit()`. While nothing is due they ask the database in turns, so
+/// together as often as one worker would. When `Stop` is requested each finishes the step it is in.
 /// Answers the sum of what they did, once all returned.
 @inline
 pub fn work_many(threads: u64, config: Worker, attend: Seat -> Worked) -> Worked
@@ -195,12 +240,13 @@ pub fn work_many(threads: u64, config: Worker, attend: Seat -> Worked) -> Worked
     let count = if threads > most { most } else if threads == 0 { 1 } else { threads }
     let done = Worked { claimed: 0, executed: 0, failed: 0, released: 0, given_up: 0, jobs: 0, errors: 0 }
     let over = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let looked = std.sync.Shared.new(std.sync.Atomic.new<i64>(0))
     let working = std.sync.Atomic.new<u64>(count)
     scope {
         let crew = Vec.new_linear<std.tasks.Task<Worked, std.tasks.NoError>>()
         for number in 1..count + 1 {
             crew.push_linear(fork {
-                let seat = Seat { worker: member(config, number), over: over.share() }
+                let seat = Seat { worker: member(config, number), over: over.share(), looked: looked.share() }
                 let part = attend(seat)
                 seat.leave()
                 let _ = working.fetch_sub(1, .Release)
@@ -224,12 +270,14 @@ pub fn work_many(threads: u64, config: Worker, attend: Seat -> Worked) -> Worked
         }
     }
     over.release()
+    looked.release()
     done
 }
 
 fn Seat.leave(move seat: Seat) {
-    let Seat { worker: _, over } = move seat
+    let Seat { worker: _, over, looked } = move seat
     over.release()
+    looked.release()
 }
 
 /// The settings of one thread of `work_many`.
