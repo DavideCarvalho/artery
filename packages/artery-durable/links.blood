@@ -1,0 +1,514 @@
+namespace artery.durable
+
+// Runs that wait for other runs. A child, many at once, a step somebody else does and any run at
+// all are waited for in one way: the workflow records whom it waits for, and each of those, once
+// over, leaves how it ended as a signal of the run that waits. The names of those signals are kept
+// for this file: `@run/<id>` in the run that waits, `@waiter/<id>` in the one that is waited for.
+
+/// What a turn asks of other runs. A store does it in the same commit as the steps of the turn,
+/// but for `Cancel`, which is done after it.
+@derive(std.Json, Eq, Show)
+pub enum Command {
+    /// Create a run, unless there is one of this id. With `watch`, as `Watch` too.
+    Start { id: str, workflow: str, input_json: str, watch: bool }
+    /// Tell the run that asks how this one ends, also when it already has.
+    Watch { run_id: str }
+    /// Stop a run that is not over. With `undo`, what it did is undone first.
+    Cancel { run_id: str, undo: bool }
+}
+
+/// How a run ended.
+@derive(std.Json, Eq, Show)
+pub struct Ended {
+    pub run_id: str
+    /// `Completed`, `Failed` or `Cancelled`.
+    pub status: RunStatus
+    pub output_json: str
+    pub error: str
+    /// There is no such run.
+    pub missing: bool = false
+}
+
+pub fn Ended.of(run: RunRecord) -> Ended {
+    Ended { run_id: run.id.clone(), status: run.status, output_json: run.output_json.clone(), error: run.error.clone() }
+}
+
+pub fn Ended.of_missing(run_id: str) -> Ended {
+    Ended { run_id: run_id.clone(), status: .Failed, output_json: "", error: "there is no such run", missing: true }
+}
+
+/// One of many runs that were waited for.
+pub enum Settled<T> {
+    Done { run_id: str, value: T }
+    /// `status` is `Failed` or `Cancelled`.
+    Failed { run_id: str, status: RunStatus, error: str }
+}
+
+/// How many runs go at once, and what happens when one fails.
+@derive(Copy, Eq, Show)
+pub struct Fan {
+    /// 0 is all of them.
+    pub at_once: u64 = 0
+    /// Fail as soon as one failed, and cancel those that are not over.
+    pub fail_fast: bool = false
+}
+
+/// What a wait for runs records as its input.
+@derive(std.Json, Eq, Show)
+struct Group {
+    ids: Vec<str>
+    /// This run started them: they are cancelled with it.
+    started: bool
+    fail_fast: bool
+}
+
+const RUN_SIGNAL: str = "@run/"
+const WAITER_SIGNAL: str = "@waiter/"
+const CANCEL_SIGNAL: str = "@cancel"
+
+/// The longest id of a run. A child has the id of its parent and more, so this also bounds how
+/// deep they go.
+const ID_BYTES: u64 = 64
+
+/// Whether a signal of this name is one of the engine's own, which nobody else may send.
+pub fn is_reserved_signal(name: str) -> bool {
+    name == CANCEL_SIGNAL || name.starts_with(RUN_SIGNAL) || name.starts_with(WAITER_SIGNAL)
+}
+
+pub fn run_signal(run_id: str) -> str { "$RUN_SIGNAL$run_id" }
+pub fn waiter_signal(run_id: str) -> str { "$WAITER_SIGNAL$run_id" }
+
+/// The runs that wait for the one these signals are of.
+pub fn waiters_of(signals: [SignalRecord]) -> Vec<str> {
+    let out: Vec<str> = []
+    for signal in signals {
+        if signal.name.starts_with(WAITER_SIGNAL) { out.push(signal.name[WAITER_SIGNAL.len()..signal.name.len()].clone()) }
+    }
+    out
+}
+
+pub fn RunStatus.is_over(status: RunStatus) -> bool { status == .Completed || status == .Failed || status == .Cancelled }
+
+fn group_of(step: StepRecord) -> Option<Group> {
+    if step.kind != .WaitSignal || step.input_json.is_empty() { return .None }
+    decode_json<Group>(step.input_json)
+}
+
+/// How many runs a wait is for, and whether the first failure ends it. `.None` for other steps.
+pub fn StepRecord.waits_for(step: StepRecord) -> Option<(u64, bool)> {
+    if step.status != .Waiting { return .None }
+    match group_of(step) {
+        .Some(group) => .Some((group.ids.len(), group.fail_fast))
+        .None => .None
+    }
+}
+
+/// The runs this one started and still waits for.
+pub fn children_waited_for(steps: [StepRecord]) -> Vec<str> {
+    let out: Vec<str> = []
+    for step in steps {
+        if step.status != .Waiting && step.status != .Cancelled { continue }
+        if group_of(step) is .Some(group) && group.started { for id in group.ids { out.push(id.clone()) } }
+    }
+    out
+}
+
+fn ended_in(signals: [SignalRecord], id: str) -> Option<(u64, Ended)> {
+    let name = run_signal(id)
+    for signal in signals {
+        if signal.name == name && decode_json<Ended>(signal.payload_json) is .Some(ended) { return .Some((signal.id, ended.clone())) }
+    }
+    .None
+}
+
+/// Whether a run that waits has what it waits for, so that it must go on: the runs of its last
+/// step are over, or it is being cancelled.
+pub fn is_answered(steps: [StepRecord], signals: [SignalRecord]) -> bool {
+    if signals.any({ signal => signal.name == CANCEL_SIGNAL }) && undo_mark(steps) is .None { return true }
+    for step in steps {
+        if step.status != .Waiting { continue }
+        let .Some(group) = group_of(step) else { continue }
+        let there: u64 = 0
+        let failed = false
+        for id in group.ids {
+            if ended_in(signals, id) is .Some(found) {
+                there += 1
+                if found.1.status != .Completed { failed = true }
+            }
+        }
+        if there == group.ids.len() || (failed && group.fail_fast) { return true }
+    }
+    false
+}
+
+/// A run that waited is `Pending` when it is answered. False when it goes on waiting.
+pub fn Engine.wake_answered(mut e: Engine, run_id: str, now_ms: i64) -> bool fails { WorkflowError } {
+    let run = e.store.load(run_id)?
+    if run.status != .Waiting || !is_answered(run.steps, e.store.signals_for_run(run_id)) { return false }
+    let awake = run.clone()
+    awake.status = .Pending
+    awake.wake_at = .None
+    awake.updated_at = now_ms
+    let _ = e.store.save(awake, run.version)?
+    e.store.push_event(event_for(run_id, .RunResumed, run.current_step, "what it waited for is over", now_ms))
+    true
+}
+
+// ---- what a workflow calls ----
+
+/// Run another workflow and wait for what it answers. This run uses nothing meanwhile. The
+/// workflow fails when the other one does; `wait_for_run` and `all_settled` do not.
+///
+/// ```blood
+/// let parcel = ctx.child<Order, Parcel>("ship", order)?
+/// ```
+pub fn WorkflowCtx.child<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, workflow: str, input: In) -> Out fails { WorkflowError } {
+    let id = "${ctx.run_id}.${ctx.seq}"
+    ctx.child_named<In, Out>(id, workflow, input)?
+}
+
+/// `child` with an id of your own. When there is a run of that id, that is the one waited for:
+/// `start_child_named` and later this start it once.
+pub fn WorkflowCtx.child_named<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, id: str, workflow: str, input: In) -> Out fails { WorkflowError } {
+    let ended = ctx.await_started("child:$workflow", workflow, [id.clone()], [std.json.encode(input)], false)?
+    value_of<Out>(ended[0])?
+}
+
+/// Start another workflow and go on without waiting for it. Answers its id. It is not cancelled
+/// with this run.
+pub fn WorkflowCtx.start_child<In: std.Json>(mut ctx: WorkflowCtx, workflow: str, input: In) -> str fails { WorkflowError } {
+    let id = "${ctx.run_id}.${ctx.seq}"
+    ctx.start_child_named<In>(id, workflow, input)?
+}
+
+/// `start_child` with an id of your own, once for each id.
+pub fn WorkflowCtx.start_child_named<In: std.Json>(mut ctx: WorkflowCtx, id: str, workflow: str, input: In) -> str fails { WorkflowError } {
+    check_child(id, workflow)?
+    let seq = ctx.seq
+    let name = "start:$workflow"
+    if ctx.recorded(name)?.is_none() {
+        ctx.record(name, seq, std.json.encode(id))
+        ctx.commands.push(.Start { id: id.clone(), workflow: workflow.clone(), input_json: std.json.encode(input), watch: false })
+    }
+    id.clone()
+}
+
+/// Run a workflow once for each input, all at the same time, and wait for all of them. The answers
+/// come in the order of the inputs. When some failed, this workflow fails and says which.
+///
+/// ```blood
+/// let thumbs = ctx.all<Photo, Thumb>("resize", photos)?
+/// ```
+pub fn WorkflowCtx.all<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, workflow: str, inputs: [In]) -> Vec<Out> fails { WorkflowError } {
+    ctx.all_with<In, Out>(workflow, inputs, Fan {})?
+}
+
+/// `all` with a limit of how many go at once, or that stops at the first failure.
+pub fn WorkflowCtx.all_with<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, workflow: str, inputs: [In], fan: Fan) -> Vec<Out> fails { WorkflowError } {
+    let ended = ctx.await_fan("all:$workflow", workflow, encoded<In>(inputs), fan)?
+    values_of<Out>(workflow, ended)?
+}
+
+/// `all` that does not fail when a run does: one `Settled` for each input, in their order.
+pub fn WorkflowCtx.all_settled<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, workflow: str, inputs: [In]) -> Vec<Settled<Out>> fails { WorkflowError } {
+    ctx.all_settled_with<In, Out>(workflow, inputs, 0)?
+}
+
+/// `all_settled` with at most `at_once` runs at the same time.
+pub fn WorkflowCtx.all_settled_with<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, workflow: str, inputs: [In], at_once: u64) -> Vec<Settled<Out>> fails { WorkflowError } {
+    let ended = ctx.await_fan("all:$workflow", workflow, encoded<In>(inputs), Fan { at_once })?
+    let out: Vec<Settled<Out>> = []
+    for one in ended { out.push(settled_of<Out>(one)?) }
+    out
+}
+
+/// Wait for any run to be over, not only one this workflow started. A failed one is answered as
+/// `Settled.Failed`. Fails when there is no such run.
+pub fn WorkflowCtx.wait_for_run<Out: std.Json>(mut ctx: WorkflowCtx, run_id: str) -> Settled<Out> fails { WorkflowError } {
+    let .Some(ended) = ctx.await_runs("run:$run_id", [run_id.clone()], [], false, .None)? else {
+        // Recorded as timed out: the body had a time limit here when it ran.
+        fail WorkflowError.InvalidInput { message: "run '$run_id' was waited for with a time limit" }
+    }
+    settled_of<Out>(ended[0])?
+}
+
+/// `wait_for_run` for at most `timeout_ms`: `.None` when the run is not over by then.
+pub fn WorkflowCtx.wait_for_run_within<Out: std.Json>(mut ctx: WorkflowCtx, run_id: str, timeout_ms: i64) -> Option<Settled<Out>> fails { WorkflowError } {
+    let limit = if timeout_ms > 0 { timeout_ms } else { 0 }
+    match ctx.await_runs("run:$run_id", [run_id.clone()], [], false, .Some(ctx.clock_ms + limit))? {
+        .Some(ended) => .Some(settled_of<Out>(ended[0])?)
+        .None => .None
+    }
+}
+
+// ---- steps somebody else does ----
+// A step for another process, another app or a program in another language is a run of a workflow
+// with one step, so it is handed out, retried, kept and shown as any other.
+
+/// The name a remote step is stored and claimed under.
+pub fn step_workflow(step: str) -> str { "step:$step" }
+
+/// What a remote step is given.
+@derive(std.Json, Eq, Show)
+pub struct RemoteInput {
+    pub policy: StepPolicy
+    pub input_json: str
+}
+
+/// A step that a worker of `step_workflow(step)` does, wherever it is. This run uses nothing
+/// meanwhile. The worker answers with `remote_step`.
+///
+/// ```blood
+/// let text = ctx.call<Scan, str>("read_scan", scan)?
+/// ```
+pub fn WorkflowCtx.call<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, step: str, input: In) -> Out fails { WorkflowError } {
+    ctx.call_with<In, Out>(step, StepPolicy.default(), input)?
+}
+
+/// `call`, tried again by the worker as `policy` says.
+pub fn WorkflowCtx.call_with<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, step: str, policy: StepPolicy, input: In) -> Out fails { WorkflowError } {
+    let id = "${ctx.run_id}.${ctx.seq}"
+    let given = std.json.encode(RemoteInput { policy, input_json: std.json.encode(input) })
+    let ended = ctx.await_started("call:$step", step_workflow(step), [id], [given], false)?
+    value_of<Out>(ended[0])?
+}
+
+/// `call` once for each input, as `all_with` does for workflows.
+pub fn WorkflowCtx.call_all<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, step: str, policy: StepPolicy, inputs: [In], fan: Fan) -> Vec<Out> fails { WorkflowError } {
+    let given: Vec<str> = []
+    for input in inputs { given.push(std.json.encode(RemoteInput { policy, input_json: std.json.encode(input) })) }
+    let ended = ctx.await_fan("call:$step", step_workflow(step), given, fan)?
+    values_of<Out>(step, ended)?
+}
+
+/// The workflow of a remote step: `work` does it, tried again as who asked for it said.
+///
+/// ```blood
+/// store.work_claim<artery.durable.RemoteInput, std.json.Value>(claim, { mut ctx, given =>
+///     try artery.durable.remote_step<Scan, str, ScanError>(mut ctx, given, { scan => try read(scan) })
+/// })
+/// ```
+pub fn remote_step<In: std.Json, Out: std.Json + std.Storable, E>(mut ctx: WorkflowCtx, given: RemoteInput, work: In -> Result<Out, E>) -> std.json.Value fails { WorkflowError } {
+    let .Some(input) = decode_json<In>(given.input_json) else {
+        fail WorkflowError.InvalidInput { message: "that is not the input of '${ctx.workflow}'" }
+    }
+    let name: str = if ctx.workflow.starts_with("step:") { ctx.workflow[5..ctx.workflow.len()].clone() } else { ctx.workflow.clone() }
+    let out = ctx.attempt<Out, E>(name, given.policy, { => work(input) })?
+    let .Some(value) = decode_json<std.json.Value>(std.json.encode(out)) else {
+        fail WorkflowError.InvalidInput { message: "the answer of '$name' is not JSON" }
+    }
+    value
+}
+
+// ---- the one wait under all of them ----
+
+fn encoded<In: std.Json>(inputs: [In]) -> Vec<str> {
+    let out: Vec<str> = []
+    for input in inputs { out.push(std.json.encode(input)) }
+    out
+}
+
+fn check_child(id: str, workflow: str) fails { WorkflowError } {
+    if workflow.is_empty() { fail WorkflowError.InvalidInput { message: "a workflow has a name" } }
+    if id.is_empty() || id.len() > ID_BYTES || id.contains("\0") {
+        fail WorkflowError.InvalidInput { message: "the id of a run has 1 to $ID_BYTES bytes, and '$id' has ${id.len()}: give the child one of its own" }
+    }
+}
+
+fn WorkflowCtx.await_started(mut ctx: WorkflowCtx, name: str, workflow: str, ids: [str], inputs: [str], fail_fast: bool) -> Vec<Ended> fails { WorkflowError } {
+    let starts: Vec<Command> = []
+    for i in 0..ids.len() {
+        check_child(ids[i], workflow)?
+        starts.push(.Start { id: ids[i].clone(), workflow: workflow.clone(), input_json: inputs[i].clone(), watch: true })
+    }
+    let .Some(ended) = ctx.await_runs(name, ids, starts, fail_fast, .None)? else {
+        fail WorkflowError.InvalidInput { message: "'$name' has no answer recorded" }
+    }
+    ended
+}
+
+/// One wait for each part of `fan.at_once` runs. No input is no wait.
+fn WorkflowCtx.await_fan(mut ctx: WorkflowCtx, name: str, workflow: str, inputs: [str], fan: Fan) -> Vec<Ended> fails { WorkflowError } {
+    let out: Vec<Ended> = []
+    let part = if fan.at_once == 0 { inputs.len() } else { fan.at_once }
+    let at: u64 = 0
+    while at < inputs.len() {
+        let end = std.num.min(at + part, inputs.len())
+        let ids: Vec<str> = []
+        for i in at..end { ids.push("${ctx.run_id}.${ctx.seq}.$i") }
+        let failed = false
+        for ended in ctx.await_started(name, workflow, ids, inputs[at..end], fan.fail_fast)? {
+            if ended.status != .Completed { failed = true }
+            out.push(ended.clone())
+        }
+        // The caller fails with these: the rest is not started.
+        if failed && fan.fail_fast { return out }
+        at = end
+    }
+    out
+}
+
+/// How each of `ids` ended, in their order, or `.None` after `deadline`. A wait that timed out is
+/// recorded as completed with no output, as one for a signal.
+fn WorkflowCtx.await_runs(mut ctx: WorkflowCtx, name: str, ids: [str], starts: [Command], fail_fast: bool, deadline: Option<i64>) -> Option<Vec<Ended>> fails { WorkflowError } {
+    ctx.check_stopped()?
+    let seq = ctx.seq
+    ctx.seq += 1
+    if ids.any({ id => id == ctx.run_id }) { fail WorkflowError.InvalidInput { message: "a run cannot wait for itself" } }
+    let .Some(i) = find_step_index(ctx.steps, seq) else {
+        let step = new_step_record(seq, name, .WaitSignal, .Waiting, ctx.clock_ms)
+        step.input_json = std.json.encode(Group { ids: ids.to_vec(), started: !starts.is_empty(), fail_fast })
+        step.wake_at = deadline
+        ctx.steps.push(step)
+        for start in starts { ctx.commands.push(start.clone()) }
+        if starts.is_empty() { for id in ids { ctx.commands.push(.Watch { run_id: id.clone() }) } }
+        ctx.suspended_kind = "runs"
+        ctx.suspended_name = name.clone()
+        fail WorkflowError.Suspended { wake_at: deadline }
+    }
+    if ctx.steps[i].kind != .WaitSignal || ctx.steps[i].name != name {
+        fail WorkflowError.NonDeterministic { seq, expected: ctx.steps[i].name.clone(), actual: name.clone() }
+    }
+    if ctx.steps[i].status == .Completed {
+        if ctx.steps[i].output_json.is_empty() { return .None }
+        let .Some(ended) = decode_json<Vec<Ended>>(ctx.steps[i].output_json) else {
+            fail WorkflowError.InvalidInput { message: "invalid answers of runs at seq $seq" }
+        }
+        return .Some(ended)
+    }
+    if ctx.steps[i].status == .Cancelled { fail WorkflowError.Cancelled }
+    let found: Vec<Ended> = []
+    let used: Vec<u64> = []
+    let left: Vec<str> = []
+    let failed = false
+    for id in ids {
+        match ended_in(ctx.signals, id) {
+            .Some(one) => {
+                used.push(one.0)
+                if one.1.status != .Completed { failed = true }
+                found.push(one.1.clone())
+            }
+            .None => {
+                left.push(id.clone())
+                found.push(Ended { run_id: id.clone(), status: .Cancelled, output_json: "", error: "stopped, because another one failed" })
+            }
+        }
+    }
+    let until = ctx.steps[i].wake_at
+    let timed_out = match until { .Some(at) => ctx.clock_ms >= at, .None => false }
+    if left.is_empty() || (failed && fail_fast) {
+        for id in used { ctx.consumed_signal_ids.push(id) }
+        for id in left { ctx.commands.push(.Cancel { run_id: id.clone(), undo: true }) }
+        ctx.steps[i].output_json = std.json.encode(found)
+    } else if !timed_out {
+        ctx.suspended_kind = "runs"
+        ctx.suspended_name = name.clone()
+        fail WorkflowError.Suspended { wake_at: until }
+    }
+    ctx.steps[i].status = .Completed
+    ctx.steps[i].finished_at = ctx.clock_ms
+    ctx.unsaved = true
+    if ctx.steps[i].output_json.is_empty() { .None } else { .Some(found) }
+}
+
+fn ended_badly(ended: Ended) -> WorkflowError {
+    if ended.missing { return .Fatal { message: "run '${ended.run_id}' was not found" } }
+    let what: str = if ended.status == .Cancelled { "was cancelled" } else { "failed" }
+    let why: str = if ended.error.is_empty() || ended.error == "cancelled" { "" } else { ": ${ended.error.replace("fatal: ", "")}" }
+    .Fatal { message: "run '${ended.run_id}' $what$why" }
+}
+
+fn decoded<Out: std.Json>(ended: Ended) -> Out fails { WorkflowError } {
+    let .Some(value) = decode_json<Out>(ended.output_json) else {
+        fail WorkflowError.InvalidInput { message: "run '${ended.run_id}' answered something of another type" }
+    }
+    value
+}
+
+fn value_of<Out: std.Json>(ended: Ended) -> Out fails { WorkflowError } {
+    if ended.status != .Completed { fail ended_badly(ended) }
+    decoded<Out>(ended)?
+}
+
+fn settled_of<Out: std.Json>(ended: Ended) -> Settled<Out> fails { WorkflowError } {
+    if ended.missing { fail ended_badly(ended) }
+    if ended.status != .Completed { return .Failed { run_id: ended.run_id.clone(), status: ended.status, error: ended.error.clone() } }
+    .Done { run_id: ended.run_id.clone(), value: decoded<Out>(ended)? }
+}
+
+/// The answers, or a failure that names up to three of the runs that failed.
+fn values_of<Out: std.Json>(workflow: str, all: [Ended]) -> Vec<Out> fails { WorkflowError } {
+    let bad: u64 = 0
+    let named: Vec<str> = []
+    for one in all {
+        if one.status == .Completed || one.error == "stopped, because another one failed" { continue }
+        bad += 1
+        if named.len() < 3 { named.push(WorkflowError.message(ended_badly(one)).replace("fatal: ", "")) }
+    }
+    if bad > 0 {
+        let more: str = if bad > 3 { "; and ${bad - 3} more" } else { "" }
+        fail WorkflowError.Fatal { message: "$bad of ${all.len()} runs of '$workflow' did not complete: ${std.text.join(named, "; ")}$more" }
+    }
+    let out: Vec<Out> = []
+    for one in all { out.push(decoded<Out>(one)?) }
+    out
+}
+
+// ---- in memory ----
+
+/// Do what a turn of `run_id` asked of other runs, and tell the runs that waited for it when it is
+/// over. Every function of the engine that ends or executes a run calls it.
+fn Engine.follow(mut e: Engine, run_id: str, commands: [Command], now_ms: i64) needs { artery.diagnostics.Events } fails { WorkflowError } {
+    for command in commands {
+        match command {
+            .Start { id, workflow, input_json, watch } => {
+                if e.store.find(id) is .None {
+                    let run = e.store.create_as(id, workflow, input_json, now_ms)
+                    emit_started(run, false, now_ms)
+                }
+                if watch { e.watch(run_id, id, now_ms)? }
+            }
+            .Watch { run_id: other } => e.watch(run_id, other, now_ms)?
+            .Cancel { run_id: other, undo } => {
+                if e.store.find(other) is .Some(_) {
+                    let _ = if undo { e.cancel_undoing(other, now_ms)? } else { e.cancel(other, now_ms)? }
+                }
+            }
+        }
+    }
+    let run = e.store.load(run_id)?
+    if run.status.is_over() {
+        for waiter in waiters_of(e.store.signals_for_run(run_id)) {
+            e.tell(waiter, Ended.of(run), now_ms)?
+        }
+        e.store.forget_waiters(run_id)
+    } else {
+        let _ = e.wake_answered(run_id, now_ms)?
+    }
+}
+
+/// The runs that a cancelled one started and waits for are cancelled, and who waits for it is told.
+fn Engine.follow_cancel(mut e: Engine, run_id: str, undo: bool, now_ms: i64) needs { artery.diagnostics.Events } fails { WorkflowError } {
+    let stops: Vec<Command> = []
+    for id in children_waited_for(e.store.load(run_id)?.steps) { stops.push(.Cancel { run_id: id.clone(), undo }) }
+    e.follow(run_id, stops, now_ms)?
+}
+
+fn Engine.watch(mut e: Engine, waiter: str, run_id: str, now_ms: i64) fails { WorkflowError } {
+    match e.store.find(run_id) {
+        .None => e.tell(waiter, Ended.of_missing(run_id), now_ms)?
+        .Some(run) => if run.status.is_over() {
+            e.tell(waiter, Ended.of(run), now_ms)?
+        } else {
+            let _ = e.store.buffer_signal(run_id, waiter_signal(waiter), "null", now_ms)
+        }
+    }
+}
+
+/// Leave how a run ended with one that waits for it, which goes on when that was all.
+pub fn Engine.tell(mut e: Engine, waiter: str, ended: Ended, now_ms: i64) fails { WorkflowError } {
+    let .Some(run) = e.store.find(waiter) else { return }
+    if run.status.is_over() { return }
+    let _ = e.store.buffer_signal(waiter, run_signal(ended.run_id), std.json.encode(ended), now_ms)
+    let _ = e.wake_answered(waiter, now_ms)?
+}

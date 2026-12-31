@@ -1,0 +1,142 @@
+namespace artery.durable
+
+// Undoing what a workflow did, when it fails for good or is cancelled. The body says how with
+// `errdefer`, which Blood runs in reverse. But the body also stops to be saved, to wait and to be
+// tried again, and none of those is a failure to undo. So `undo` only notes that there is something
+// to undo; once the failure is known to be the end, it is recorded, saved, and the body is replayed
+// up to the same place, where this time each `undo` does its work, one saved after another.
+
+/// The name of the record that says a run is being undone. Its output is the failure.
+const UNDO_MARK: str = "undo"
+
+/// Where the undoing of a run begins, and why.
+fn undo_mark(steps: [StepRecord]) -> Option<(u64, WorkflowError)> {
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if step.input_json != UNDO_MARK || step.name != UNDO_MARK { continue }
+        if decode_json<WorkflowError>(step.output_json) is .Some(why) { return .Some((i, why.clone())) }
+    }
+    .None
+}
+
+/// Whether what this run did was undone, or is being. It cannot be tried again.
+pub fn RunRecord.is_undone(run: RunRecord) -> bool { undo_mark(run.steps).is_some() }
+
+/// Undo a step that completed, if this workflow later fails for good or is cancelled with
+/// `cancel_undoing`. Write it right after the step, with `errdefer`:
+///
+/// ```blood
+/// let seat = ctx.attempt("reserve_seat", policy, { => try reserve(trip) })?
+/// errdefer ctx.undo("release_seat", { => try release(seat) })
+/// let paid = ctx.attempt("charge", policy, { => try charge(trip) })?
+/// ```
+///
+/// The last thing done is undone first. Each is tried up to 5 times, a second and then longer
+/// apart. One that still fails does not stop the others, and the error of the run names it. It can
+/// happen twice after a crash, as a step.
+pub fn WorkflowCtx.undo<T, E>(mut ctx: WorkflowCtx, name: str, work: () -> Result<T, E>) {
+    ctx.undo_with<T, E>(name, StepPolicy.exponential(5, 1000, 60_000, false), work)
+}
+
+/// `undo`, tried again as `policy` says.
+pub fn WorkflowCtx.undo_with<T, E>(mut ctx: WorkflowCtx, name: str, policy: StepPolicy, work: () -> Result<T, E>) {
+    if !ctx.undoing {
+        ctx.has_undo = true
+        return
+    }
+    // The turn stopped inside of an undo before this one.
+    if ctx.yielded || ctx.undo_wake.is_some() { return }
+    let .Some(mark) = undo_mark(ctx.steps) else { return }
+    ctx.undone += 1
+    let seq = mark.0 + ctx.undone
+    let known = find_step_index(ctx.steps, seq)
+    let at: u64 = match known {
+        .Some(i) => {
+            if ctx.steps[i].status == .Completed || (ctx.steps[i].status == .Failed && !attempts_left(ctx.steps[i])) { return }
+            i
+        }
+        .None => ctx.steps.len()
+    }
+    if ctx.new_steps_left is .Some(left) {
+        if left == 0 {
+            ctx.yielded = true
+            return
+        }
+        ctx.new_steps_left = .Some(left - 1)
+    }
+    ctx.ran_step = true
+    if at == ctx.steps.len() { ctx.steps.push(new_step_record(seq, name, .Step, .Running, ctx.clock_ms)) }
+    ctx.steps[at].attempt += 1
+    ctx.steps[at].status = .Running
+    ctx.steps[at].input_json = "undo:step"
+    ctx.steps[at].max_attempts = policy.max_attempts
+    ctx.steps[at].retryable = policy.retryable
+    ctx.steps[at].backoff_ms = policy.backoff_ms
+    ctx.steps[at].backoff_max_ms = policy.backoff_max_ms
+    ctx.steps[at].jitter = policy.jitter
+    ctx.steps[at].started_at = ctx.clock_ms
+    ctx.events.push(ctx_event(ctx.run_id, ctx.clock_ms, .StepStarted, name, "undo"))
+    let done = match work() { .Ok(_) => true, .Err(_) => false }
+    ctx.steps[at].finished_at = ctx.clock_ms
+    if done {
+        ctx.steps[at].status = .Completed
+        ctx.steps[at].output_json = "null"
+        ctx.steps[at].error = ""
+        ctx.events.push(ctx_event(ctx.run_id, ctx.clock_ms, .StepCompleted, name, "undone"))
+        return
+    }
+    ctx.steps[at].status = .Failed
+    ctx.steps[at].error = "could not be undone"
+    ctx.events.push(ctx_event(ctx.run_id, ctx.clock_ms, .StepFailed, name, "could not be undone"))
+    if attempts_left(ctx.steps[at]) {
+        ctx.undo_wake = .Some(ctx.clock_ms + backoff_delay(ctx.steps[at].attempt, policy, retry_seed(ctx.run_id, seq)))
+        ctx.suspended_kind = "undo"
+        ctx.suspended_name = name.clone()
+    }
+}
+
+/// Whether the body stopped for good: not to be saved, to wait or to try a step again.
+fn ends_badly(ctx: WorkflowCtx, outcome: Result<str, WorkflowError>) -> bool {
+    match outcome {
+        .Ok(_) => false
+        .Err(err) => !ctx.yielded && !(err is .Suspended { .. }) && retry_target(ctx, outcome) is .None
+    }
+}
+
+/// Record that the run is over but for what is to be undone.
+fn WorkflowCtx.mark_undo(mut ctx: WorkflowCtx, why: WorkflowError) {
+    let mark = new_step_record(ctx.steps.len(), UNDO_MARK, .Step, .Completed, ctx.clock_ms)
+    mark.input_json = UNDO_MARK.clone()
+    mark.output_json = std.json.encode(why)
+    mark.finished_at = ctx.clock_ms
+    if ctx.last_failed_seq is .Some(seq) && find_step_index(ctx.steps, seq) is .Some(i) {
+        ctx.steps[i].error = match why { .StepFailed { message, .. } => message.clone(), _ => WorkflowError.message(why) }
+    }
+    ctx.steps.push(mark)
+}
+
+/// The names of what could not be undone.
+fn not_undone(steps: [StepRecord]) -> Vec<str> {
+    let out: Vec<str> = []
+    for step in steps { if step.input_json == "undo:step" && step.status == .Failed { out.push(step.name.clone()) } }
+    out
+}
+
+/// Cancel a run, undoing first what it did: it goes on as if its next step had failed with
+/// `Cancelled`. A run that has nothing to undo is just cancelled. `cancel` never undoes.
+pub fn Engine.cancel_undoing(mut e: Engine, run_id: str, now_ms: i64) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
+    let result = e.cancel_run_undoing(run_id, now_ms)?
+    if result.status == .Cancelled { e.follow_cancel(run_id, true, now_ms)? }
+    result
+}
+
+/// `cancel_undoing` of the run alone, for a store that keeps the other runs elsewhere.
+pub fn Engine.cancel_run_undoing(mut e: Engine, run_id: str, now_ms: i64) -> RunResult needs { artery.diagnostics.Events } fails { WorkflowError } {
+    let run = e.store.load(run_id)?
+    if run.status == .Failed { return e.cancel_run(run_id, now_ms)? }
+    if run.status.is_over() || run.is_undone() { return RunResult.from_run(run) }
+    if run.status == .Pending && run.steps.is_empty() { return e.cancel_run(run_id, now_ms)? }
+    let _ = e.store.buffer_signal(run_id, CANCEL_SIGNAL, "null", now_ms)
+    let _ = e.wake_answered(run_id, now_ms)?
+    RunResult.from_run(e.store.load(run_id)?)
+}

@@ -1,0 +1,354 @@
+namespace artery.durable.sql
+
+// Every workflow of these tests, by its name, over a table of what had an effect: it is there after
+// a process died, as the world is.
+
+@derive(Copy)
+struct No {}
+
+fn effect(what: str) -> Result<str, No> needs { sql.Db } {
+    match try sql"INSERT INTO effects (what) VALUES ($what)".exec() {
+        .Ok(_) => .Ok(what.clone())
+        // A process that is dead has no effect.
+        .Err(_) => .Err(No {})
+    }
+}
+
+fn undo_effect(what: str) -> Result<(), No> needs { sql.Db } {
+    match effect("undo $what") { .Ok(_) => .Ok(()), .Err(problem) => .Err(problem) }
+}
+
+@derive(sql.Row)
+struct EffectRow { what: str }
+
+fn effects() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for row in sql"SELECT what FROM effects ORDER BY id".query_as<EffectRow>()? { out.push(row.what.clone()) }
+    out
+}
+
+fn count_of(of: [str], what: str) -> u64 {
+    let count: u64 = 0
+    for one in of { if one == what { count += 1 } }
+    count
+}
+
+fn prepare_effects() needs { sql.Db } fails { sql.Error } {
+    prepare_db()?
+    sql.exec_script("DROP TABLE IF EXISTS effects")?
+    sql.exec_script(match sql.Db.dialect() {
+        .Postgres => "CREATE TABLE effects (id BIGSERIAL PRIMARY KEY, what TEXT NOT NULL)"
+        .Mysql => "CREATE TABLE effects (id BIGINT AUTO_INCREMENT PRIMARY KEY, what VARCHAR(100) NOT NULL)"
+        _ => "CREATE TABLE effects (id INTEGER PRIMARY KEY, what TEXT NOT NULL)"
+    })?
+}
+
+fn ship(mut ctx: artery.durable.WorkflowCtx, order: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let policy = artery.durable.StepPolicy.default()
+    let _ = ctx.attempt<str, No>("pack", policy, { => effect("pack $order") })?
+    if order % 10 == 7 { fail artery.durable.WorkflowError.Fatal { message: "no $order" } }
+    "parcel $order"
+}
+
+fn buy(mut ctx: artery.durable.WorkflowCtx, order: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = ctx.attempt<str, No>("take", artery.durable.StepPolicy.default(), { => effect("take $order") })?
+    ctx.child<u64, str>("ship", order)?
+}
+
+fn ship_many(mut ctx: artery.durable.WorkflowCtx, count: u64) -> u64 needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = sql.Db.dialect()
+    let orders: Vec<u64> = []
+    for i in 0..count { orders.push(i) }
+    let good: u64 = 0
+    for one in ctx.all_settled_with<u64, str>("ship", orders, 20)? { if one is .Done { .. } { good += 1 } }
+    good
+}
+
+/// Fails at the end when `input` is 1, waits when it is 2.
+fn trip(mut ctx: artery.durable.WorkflowCtx, input: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let policy = artery.durable.StepPolicy.default()
+    let _ = ctx.attempt<str, No>("seat", policy, { => effect("seat") })?
+    errdefer ctx.undo<(), No>("free", { => undo_effect("seat") })
+    let _ = ctx.attempt<str, No>("charge", policy, { => effect("charge") })?
+    errdefer ctx.undo<(), No>("refund", { => undo_effect("charge") })
+    if input == 2 { let _ = ctx.child<u64, str>("stay", 1)? }
+    ctx.step<str, artery.durable.WorkflowError>("board", { =>
+        if input == 1 { fail artery.durable.WorkflowError.StepFailed { step: "board", message: "closed" } }
+        "gone"
+    })?
+}
+
+fn stay(mut ctx: artery.durable.WorkflowCtx, _input: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = ctx.attempt<str, No>("hotel", artery.durable.StepPolicy.default(), { => effect("hotel") })?
+    errdefer ctx.undo<(), No>("leave", { => undo_effect("hotel") })
+    ctx.wait_for_signal<str>("never")?
+}
+
+fn asks(mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = sql.Db.dialect()
+    ctx.call<u64, u64>("double", input)?
+}
+
+fn sees(mut ctx: artery.durable.WorkflowCtx, id: str) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = sql.Db.dialect()
+    match ctx.wait_for_run<std.json.Value>(id)? {
+        .Done { .. } => "done"
+        .Failed { status, .. } => "$status".replace("RunStatus.", "")
+    }
+}
+
+fn do_claim(store: SqlStore, claim: Claim) -> artery.durable.RunResult
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    match claim.workflow {
+        "ship" => store.run_claimed_with<u64, str>(claim, { mut ctx, input => try ship(mut ctx, input) })?
+        "buy" => store.run_claimed_with<u64, str>(claim, { mut ctx, input => try buy(mut ctx, input) })?
+        "many" => store.run_claimed_with<u64, u64>(claim, { mut ctx, input => try ship_many(mut ctx, input) })?
+        "trip" => store.run_claimed_with<u64, str>(claim, { mut ctx, input => try trip(mut ctx, input) })?
+        "stay" => store.run_claimed_with<u64, str>(claim, { mut ctx, input => try stay(mut ctx, input) })?
+        "asks" => store.run_claimed_with<u64, u64>(claim, { mut ctx, input => try asks(mut ctx, input) })?
+        "sees" => store.run_claimed_with<str, str>(claim, { mut ctx, input => try sees(mut ctx, input) })?
+        "step:double" => store.run_claimed_with<artery.durable.RemoteInput, std.json.Value>(claim, { mut ctx, given =>
+            try artery.durable.remote_step<u64, u64, No>(mut ctx, given, { n => .Ok(n * 2) })
+        })?
+        _ => fail StoreError.Corrupt
+    }
+}
+
+/// Execute what is due until nothing is. Answers how many claims that took.
+fn work_off(store: SqlStore) -> u64
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let count: u64 = 0
+    loop {
+        let claims = store.claim_due("w", 5, 30_000)?
+        if claims.is_empty() { return count }
+        for claim in claims {
+            count += 1
+            assert count < 2000
+            let _ = do_claim(store, claim)?
+        }
+    }
+}
+
+fn outcome(store: SqlStore, id: str) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    match store.get_run(id)? {
+        .Some(run) => "${run.status} ${run.output_json}${run.error}".replace("RunStatus.", "")
+        .None => "none"
+    }
+}
+
+/// Nothing the engine leaves for itself outlives what it was for.
+fn check_nothing_is_left() needs { sql.Db } fails { sql.Error } {
+    let left: Vec<str> = []
+    for row in sql"SELECT run_id, name AS data FROM durable_signals WHERE name LIKE '@waiter/%' OR name LIKE '@run/%'".query_as<DataRow>()? { left.push("${row.run_id} ${row.data}") }
+    for row in sql"SELECT id AS run_id, status AS data FROM durable_runs WHERE status IN ('completed', 'failed', 'cancelled') AND due_at IS NOT NULL".query_as<DataRow>()? { left.push("${row.run_id} ${row.data} due") }
+    assert left == []
+    assert sql"SELECT COUNT(*) FROM durable_signals WHERE name LIKE '@waiter/%' OR name LIKE '@run/%'".scalar<u64>()? == 0
+    assert sql"SELECT COUNT(*) FROM durable_runs WHERE status IN ('completed', 'failed', 'cancelled') AND due_at IS NOT NULL".scalar<u64>()? == 0
+}
+
+fn check_children_remote_steps_and_waits() -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let buys = store.start<u64>("buy", 3, now_ms())?
+    let asked = store.start<u64>("asks", 21, now_ms())?
+    let fails_ = store.start<u64>("buy", 7, now_ms())?
+    let _ = work_off(store)?
+    assert outcome(store, buys)? == "Completed \"parcel 3\""
+    assert outcome(store, "$buys.1")? == "Completed \"parcel 3\""
+    assert outcome(store, asked)? == "Completed 42"
+    assert outcome(store, fails_)? == "Failed fatal: run '$fails_.1' failed: no 7"
+    // Any run, over or not, and one there is not.
+    let over = store.start<str>("sees", buys, now_ms())?
+    let failed = store.start<str>("sees", fails_, now_ms())?
+    let missing = store.start<str>("sees", "run-999", now_ms())?
+    let long = store.start<u64>("stay", 1, now_ms())?
+    let waits = store.start<str>("sees", long, now_ms())?
+    let _ = work_off(store)?
+    assert outcome(store, over)? == "Completed \"done\""
+    assert outcome(store, failed)? == "Completed \"Failed\""
+    assert outcome(store, missing)? == "Failed fatal: run 'run-999' was not found"
+    assert outcome(store, waits)? == "Waiting "
+    let _ = store.cancel(long, now_ms())?
+    let _ = work_off(store)?
+    assert outcome(store, waits)? == "Completed \"Cancelled\""
+    check_nothing_is_left()?
+}
+
+test "children, remote steps and waits for a run" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_children_remote_steps_and_waits()? }
+}
+
+fn check_a_fan_wakes_its_parent_once_for_each_part() -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let id = store.start<u64>("many", 50, now_ms())?
+    // Fifty children, the parent, and it again after 20, 20 and 10.
+    assert work_off(store)? == 54
+    assert outcome(store, id)? == "Completed 45"
+    assert effects()?.len() == 50
+    check_nothing_is_left()?
+}
+
+test "a fan wakes its parent once for each part" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_a_fan_wakes_its_parent_once_for_each_part()? }
+}
+
+fn check_undoing() -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let bad = store.start<u64>("trip", 1, now_ms())?
+    let _ = work_off(store)?
+    assert outcome(store, bad)? == "Failed step 'board' failed: closed"
+    assert effects()? == ["seat", "charge", "undo charge", "undo seat"]
+    let again = try { let _ = store.retry(bad, now_ms())?; true } catch { artery.durable.WorkflowError.Conflict { .. } => false, _ => ? }
+    assert !again
+    let long = store.start<u64>("trip", 2, now_ms())?
+    let _ = work_off(store)?
+    assert effects()?.len() == 7
+    let _ = store.cancel_undoing(long, now_ms())?
+    let _ = work_off(store)?
+    assert outcome(store, long)? == "Cancelled cancelled"
+    assert outcome(store, "$long.2")? == "Cancelled cancelled"
+    let after = effects()?
+    assert after.len() == 10
+    assert count_of(after, "undo hotel") == 1
+    assert count_of(after, "undo seat") == 2
+    // `cancel` takes the child too, and undoes nothing.
+    let gone = store.start<u64>("trip", 2, now_ms())?
+    let _ = work_off(store)?
+    let _ = store.cancel(gone, now_ms())?
+    assert work_off(store)? == 0
+    assert outcome(store, "$gone.2")? == "Cancelled cancelled"
+    assert effects()?.len() == 13
+    check_nothing_is_left()?
+}
+
+test "undoing" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_undoing()? }
+}
+
+/// The process dies at every place it can, and another one takes over.
+fn check_a_process_that_dies_anywhere_leaves_no_parent_waiting() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let store = SqlStore.new()
+    for workflow in ["buy", "many", "trip"] {
+        let input: u64 = if workflow == "many" { 3 } else { 1 }
+        let whole = false
+        for commits in 0u64..80 {
+            prepare_effects()?
+            let id = store.start<u64>(workflow, input, now_ms())?
+            let died = provide { DieAfter(commits) } {
+                try { let _ = work_off(store)?; false } catch { sql.Error.Transaction => true, StoreError.LeaseLost { .. } | StoreError.Busy { .. } => true, _ => ? }
+            }
+            for _ in 0..4 {
+                past_lease()
+                let _ = work_off(store)?
+            }
+            let all = effects()?
+            let said = outcome(store, id)?
+            match workflow {
+                "buy" => {
+                    assert said == "Completed \"parcel 1\""
+                    assert count_of(all, "take 1") >= 1 && count_of(all, "take 1") <= 2
+                    assert count_of(all, "pack 1") >= 1 && all.len() <= 3
+                }
+                "many" => {
+                    assert said == "Completed 3"
+                    assert all.len() >= 3 && all.len() <= 4
+                }
+                _ => {
+                    assert said.starts_with("Failed")
+                    // Whatever was done was undone, at most one step twice.
+                    assert (count_of(all, "seat") > 0) == (count_of(all, "undo seat") > 0)
+                    assert (count_of(all, "charge") > 0) == (count_of(all, "undo charge") > 0)
+                    assert all.len() <= 5
+                }
+            }
+            check_nothing_is_left()?
+            assert store.list_runs(artery.durable.RunFilter.with_status(.Waiting))?.is_empty()
+            if !died {
+                whole = true
+                break
+            }
+        }
+        assert whole
+    }
+}
+
+test "a process that dies anywhere leaves no parent waiting" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_a_process_that_dies_anywhere_leaves_no_parent_waiting()? }
+}
+
+fn work_until_quiet(name: str) -> u64 needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let store = SqlStore.new()
+    let executed: u64 = 0
+    let quiet: u64 = 0
+    while quiet < 60 {
+        let claims: Vec<Claim> = (try store.claim_due(name, 3, 30_000)).ok() ?? []
+        if claims.is_empty() {
+            quiet += 1
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        quiet = 0
+        for claim in claims {
+            let done: Option<artery.durable.RunResult> = try do_claim(store, claim)
+            if done.is_some() { executed += 1 }
+        }
+    }
+    executed
+}
+
+/// Parents and children of many workers at once, some cancelled in the middle.
+fn check_many_workers_and_families() -> ()
+    needs { sql.Db, std.sys.Clock, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let fans: Vec<str> = []
+    for _ in 0..4 { fans.push(store.start<u64>("many", 40, now_ms())?) }
+    let buys: Vec<str> = []
+    for i in 0u64..30 { buys.push(store.start<u64>("buy", i * 10 + 1, now_ms())?) }
+    let trips: Vec<str> = []
+    for _ in 0..10 { trips.push(store.start<u64>("trip", 2, now_ms())?) }
+    scope {
+        let a = fork { work_until_quiet("a") }
+        let b = fork { work_until_quiet("b") }
+        let c = fork { work_until_quiet("c") }
+        let d = fork {
+            for i in 0..trips.len() {
+                std.sys.Clock.sleep(std.time.millis(8))
+                let _: Option<artery.durable.RunResult> = if i % 2 == 0 { try store.cancel_undoing(trips[i], now_ms()) } else { try store.cancel(trips[i], now_ms()) }
+            }
+        }
+        d.join_ok()
+        assert a.join_ok() + b.join_ok() + c.join_ok() > 0
+    }
+    let _ = work_off(store)?
+    for id in fans { assert outcome(store, id)? == "Completed 36" }
+    for id in buys { assert outcome(store, id)?.starts_with("Completed") }
+    for id in trips { assert outcome(store, id)? == "Cancelled cancelled" }
+    assert store.list_runs(artery.durable.RunFilter.with_status(.Waiting))?.is_empty()
+    let all = effects()?
+    // Every step of a run that nobody cancelled once: 160 of the fans, 60 of the buys.
+    let packs: u64 = 0
+    for one in all { if one.starts_with("pack ") || one.starts_with("take ") { packs += 1 } }
+    assert packs == 220
+    check_nothing_is_left()?
+}
+
+test "many workers and families" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { std.sys.Random.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_many_workers_and_families()? }
+    }
+}
