@@ -1,0 +1,241 @@
+namespace artery.durable
+
+// What a run is started with, what is written on it to find it again, events that many runs may
+// wait for, and going on as a new run with an empty history.
+
+/// Something to find a run by: `Attribute { name: "customer", value: "42" }`.
+@derive(std.Json, Eq, Show)
+pub struct Attribute {
+    pub name: str
+    pub value: str
+}
+
+/// At most `limit` runs with this `key` go at the same time. The others wait their turn, the ones of
+/// a higher priority first and then in the order they were started.
+@derive(std.Json, Eq, Show)
+pub struct Queue {
+    /// Of every workflow: `"customer:42"` started with two workflows is one queue.
+    pub key: str
+    pub limit: u32 = 1
+    /// Refuse a start when this many already wait. 0 refuses whatever cannot begin now.
+    pub max_waiting: Option<u64> = .None
+}
+
+/// How a run is started. Every field has a default: `StartOptions { priority: 5 }`.
+@derive(std.Json, Eq, Show)
+pub struct StartOptions {
+    /// Started again with the same key, the answer is the first run.
+    pub key: str = ""
+    pub tags: Vec<str> = []
+    pub attributes: Vec<Attribute> = []
+    /// Of the runs that are due, the ones of a higher priority begin first. 0 to 1000.
+    pub priority: u32 = 0
+    /// Not before this moment, in epoch milliseconds.
+    pub at: Option<i64> = .None
+    pub queue: Option<Queue> = .None
+}
+
+pub const MAX_PRIORITY: u32 = 1000
+/// The most tags and attributes a run is started with, together.
+pub const MAX_LABELS: u64 = 50
+
+/// What a wait for an event records as its input.
+@derive(std.Json, Eq, Show)
+struct EventWait {
+    event: str
+    matching: Vec<Attribute>
+    /// The number of the event it was answered with, for the next wait not to take it again.
+    taken: u64 = 0
+}
+
+fn event_wait_of(step: StepRecord) -> Option<EventWait> {
+    if step.kind != .WaitSignal || !step.name.starts_with("on:") { return .None }
+    decode_json<EventWait>(step.input_json)
+}
+
+/// The numbers of the events this run already had.
+pub fn events_taken(steps: [StepRecord]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for step in steps { if event_wait_of(step) is .Some(wait) && wait.taken > 0 { out.push(wait.taken) } }
+    out
+}
+
+fn is_about(payload_json: str, matching: [Attribute]) -> bool {
+    if matching.is_empty() { return true }
+    let .Some(payload) = decode_json<Map<str, std.json.Value>>(payload_json) else { return false }
+    for one in matching {
+        let .Some(found) = payload.lookup(one.name) else { return false }
+        let text = std.json.encode(found)
+        if text != one.value && text != std.json.encode(one.value) { return false }
+    }
+    true
+}
+
+/// Wait for an event that somebody publishes with `artery.durable.publish`, and answer its payload.
+/// `matching` names fields of the payload and what they must be, so that a run hears only of its own:
+///
+/// ```blood
+/// let paid = ctx.wait_for_event<Paid>("payment.settled", [Attribute { name: "order", value: "$order" }])?
+/// ```
+///
+/// One that was published since this run was started counts too, unless this run already had it.
+pub fn WorkflowCtx.wait_for_event<T: std.Json>(mut ctx: WorkflowCtx, event: str, matching: [Attribute]) -> T fails { WorkflowError } {
+    let seq = ctx.seq
+    let .Some(payload) = ctx.await_event(event, matching, .None)? else {
+        // Recorded as timed out: the body had a time limit here when it ran.
+        fail WorkflowError.InvalidInput { message: "invalid event payload JSON at seq $seq" }
+    }
+    signal_payload<T>(payload, seq)?
+}
+
+/// `wait_for_event` for at most `timeout_ms`: `.None` when none came in that time.
+pub fn WorkflowCtx.wait_for_event_within<T: std.Json>(mut ctx: WorkflowCtx, event: str, matching: [Attribute], timeout_ms: i64) -> Option<T> fails { WorkflowError } {
+    let seq = ctx.seq
+    let limit = if timeout_ms > 0 { timeout_ms } else { 0 }
+    match ctx.await_event(event, matching, .Some(ctx.clock_ms + limit))? {
+        .Some(payload) => .Some(signal_payload<T>(payload, seq)?)
+        .None => .None
+    }
+}
+
+fn WorkflowCtx.await_event(mut ctx: WorkflowCtx, event: str, matching: [Attribute], deadline: Option<i64>) -> Option<str> fails { WorkflowError } {
+    ctx.check_stopped()?
+    let name = "on:$event"
+    let seq = ctx.seq
+    ctx.seq += 1
+    ctx.suspended_kind = "event"
+    ctx.suspended_name = name.clone()
+    let .Some(i) = find_step_index(ctx.steps, seq) else {
+        let step = new_step_record(seq, name, .WaitSignal, .Waiting, ctx.clock_ms)
+        step.input_json = std.json.encode(EventWait { event: event.clone(), matching: matching.to_vec() })
+        step.wake_at = deadline
+        ctx.steps.push(step)
+        ctx.commands.push(.Listen { event: event.clone() })
+        fail WorkflowError.Suspended { wake_at: deadline }
+    }
+    if ctx.steps[i].kind != .WaitSignal || ctx.steps[i].name != name {
+        fail WorkflowError.NonDeterministic { seq, expected: ctx.steps[i].name.clone(), actual: name.clone() }
+    }
+    if ctx.steps[i].status == .Cancelled { fail WorkflowError.Cancelled }
+    if ctx.steps[i].status != .Completed {
+        let until = ctx.steps[i].wake_at
+        let over = match until { .Some(at) => ctx.clock_ms >= at, .None => false }
+        if !over { fail WorkflowError.Suspended { wake_at: until } }
+        ctx.steps[i].status = .Completed
+        ctx.steps[i].finished_at = ctx.clock_ms
+        ctx.unsaved = true
+    }
+    if ctx.steps[i].output_json.is_empty() { .None } else { .Some(ctx.steps[i].output_json.clone()) }
+}
+
+/// Give an event to a run. True when it waited for it, and is `Pending` now.
+pub fn Engine.offer(mut e: Engine, run_id: str, event: str, number: u64, payload_json: str, now_ms: i64) -> bool fails { WorkflowError } {
+    let run = e.store.load(run_id)?
+    if run.status != .Waiting || run.steps.is_empty() { return false }
+    let last = run.steps.len() - 1
+    if run.steps[last].status != .Waiting { return false }
+    let .Some(wait) = event_wait_of(run.steps[last]) else { return false }
+    if wait.event != event || !is_about(payload_json, wait.matching) { return false }
+    let awake = run.clone()
+    awake.steps[last].status = .Completed
+    awake.steps[last].output_json = payload_json.clone()
+    awake.steps[last].finished_at = now_ms
+    awake.steps[last].input_json = std.json.encode(EventWait { taken: number, ..wait.clone() })
+    awake.status = .Pending
+    awake.wake_at = .None
+    awake.updated_at = now_ms
+    let _ = e.store.save(awake, run.version)?
+    e.store.push_event(event_for(run_id, .SignalDelivered, event, "event", now_ms))
+    e.store.push_event(event_for(run_id, .RunResumed, event, "event", now_ms))
+    true
+}
+
+/// Whether a run waits for this event now.
+pub fn is_listening(steps: [StepRecord], event: str) -> bool {
+    if steps.is_empty() { return false }
+    let last = steps[steps.len() - 1]
+    if last.status != .Waiting { return false }
+    match event_wait_of(last) { .Some(wait) => wait.event == event, .None => false }
+}
+
+/// Publish an event to the runs of this engine that wait for it now. Answers how many did.
+pub fn Engine.publish<P: std.Json>(mut e: Engine, event: str, payload: P, now_ms: i64) -> u64 fails { WorkflowError } {
+    let ids: Vec<str> = []
+    for run in e.store.runs { ids.push(run.id.clone()) }
+    let count: u64 = 0
+    for id in ids { if e.offer(id, event, 0, std.json.encode(payload), now_ms)? { count += 1 } }
+    count
+}
+
+// ---- finding runs ----
+
+/// Write an attribute on this run, in place of what it was, for `RunsWanted.attributes` to find it.
+/// It is written once, in the commit before the next step.
+pub fn WorkflowCtx.set_attribute(mut ctx: WorkflowCtx, name: str, value: str) fails { WorkflowError } {
+    ctx.label("attribute:$name", name, value)?
+}
+
+pub fn WorkflowCtx.add_tag(mut ctx: WorkflowCtx, tag: str) fails { WorkflowError } {
+    ctx.label("tag:$tag", "tag", tag)?
+}
+
+fn WorkflowCtx.label(mut ctx: WorkflowCtx, step: str, name: str, value: str) fails { WorkflowError } {
+    let seq = ctx.seq
+    if ctx.recorded(step)?.is_none() {
+        ctx.record(step, seq, std.json.encode(value))
+        ctx.commands.push(.Label { name: name.clone(), value: value.clone() })
+    }
+}
+
+// ---- changing a workflow while runs of it go on ----
+
+/// Whether this run takes the new code of a change: `if ctx.patched("two_taxes")? { .. } else { .. }`.
+/// A run that is already past this place in the old code answers false, always, and any other true.
+/// Remove the old code once no run needs it.
+pub fn WorkflowCtx.patched(mut ctx: WorkflowCtx, change: str) -> bool fails { WorkflowError } {
+    let name = "patch:$change"
+    if find_step_index(ctx.steps, ctx.seq) is .Some(i) && ctx.steps[i].name != name { return false }
+    let seq = ctx.seq
+    if ctx.recorded(name)?.is_none() { ctx.record(name, seq, "true") }
+    true
+}
+
+// ---- going on with an empty history ----
+
+const CONTINUED: str = "continued:"
+
+/// End this run and go on as a new one of the same workflow, with `input` and nothing recorded: for a
+/// workflow that loops, whose history would grow without end. Nothing after it runs.
+///
+/// ```blood
+/// if round == 100 { return ctx.continue_as_new<Totals, Totals>(totals)? }
+/// ```
+///
+/// The new run is `run-7~2`, then `run-7~3`. It takes over the signals nobody read, the tags, the
+/// priority, the place in a queue and whoever waits for this run. What this run could undo stays done.
+pub fn WorkflowCtx.continue_as_new<In: std.Json, Out>(mut ctx: WorkflowCtx, input: In) -> Out fails { WorkflowError } {
+    ctx.check_stopped()?
+    let id = next_run_id(ctx.run_id)
+    if id.len() > ID_BYTES { fail WorkflowError.InvalidInput { message: "the id '$id' is longer than $ID_BYTES bytes" } }
+    ctx.commands.push(.Continue { id: id.clone(), input_json: std.json.encode(input) })
+    ctx.continued = true
+    fail WorkflowError.Suspended { wake_at: .None }
+}
+
+/// `run-7` is followed by `run-7~2`, and that by `run-7~3`.
+fn next_run_id(id: str) -> str {
+    let at: u64 = id.find("~") ?? id.len()
+    if at == id.len() { return "$id~2" }
+    let number = std.num.parse_u64(id[at + 1..id.len()]) ?? 1
+    "${id[0..at]}~${number + 1}"
+}
+
+/// The run that goes on for this one, when it ended with `continue_as_new`.
+pub fn continued_as(current_step: str) -> Option<str> {
+    if current_step.starts_with(CONTINUED) { .Some(current_step[CONTINUED.len()..current_step.len()].clone()) } else { .None }
+}
+
+fn continues(commands: [Command]) -> Option<str> {
+    for command in commands { if command is .Continue { id, .. } { return .Some(id.clone()) } }
+    .None
+}
