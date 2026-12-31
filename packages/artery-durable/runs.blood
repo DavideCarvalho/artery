@@ -19,12 +19,22 @@ pub service Runs {
 pub enum Question {
     /// With a `key`, the same key gives the run of the first. `""` is none.
     Start { workflow: str, input_json: str, key: str }
+    /// `Start` with more to say.
+    StartWith { workflow: str, input_json: str, options: StartOptions }
     Signal { run_id: str, name: str, payload_json: str }
+    /// Give an event to every run that waits for it.
+    Publish { event: str, payload_json: str }
     Cancel { run_id: str }
     /// Cancel a run, undoing first what it did.
     CancelUndoing { run_id: str }
     /// Try a failed run again, from the step that failed.
     Retry { run_id: str }
+    /// Start another run like this one, with another input.
+    RetryWith { run_id: str, input_json: str }
+    /// Leave a letter with the run of a key, which begins with this input when there is none.
+    Send { workflow: str, key: str, input_json: str, payload_json: str }
+    /// A signal that is refused, and not kept, when the run does not wait for it.
+    Update { run_id: str, name: str, payload_json: str }
     Run { run_id: str }
     Runs { wanted: RunsWanted }
     Schedules
@@ -35,16 +45,19 @@ pub enum Question {
 
 @derive(std.Json, Eq, Show)
 pub enum Answer {
-    /// To `Start`, and to `RunSchedule`.
+    /// To `Start`, `StartWith`, `RetryWith`, `RunSchedule`, and to `Send`: the run that has the letter.
     Started { run_id: str }
     Signalled { outcome: SignalOutcome }
+    /// To `Publish`: how many runs were waiting for it.
+    Published { runs: u64 }
     /// To `Cancel` and `Retry`: how the run is now.
     Now { run: RunResult }
     /// `None` when there is no such run.
     Run { found: Option<RunDetail> }
     Runs { page: RunsPage }
     Schedules { list: Vec<ScheduleLine> }
-    /// To the questions about one schedule: whether there is one of that name.
+    /// To the questions about one schedule: whether there is one of that name. To `Update`: whether the
+    /// run took it.
     Done { found: bool }
 }
 
@@ -68,6 +81,9 @@ pub struct RunsWanted {
     pub before: str = ""
     /// Up to `PAGE_LIMIT`.
     pub limit: u64 = 50
+    /// Only runs with this tag, and with all these attributes.
+    pub tag: str = ""
+    pub attributes: Vec<Attribute> = []
 }
 
 /// A run in a list. It has neither the input nor the output.
@@ -108,6 +124,8 @@ pub struct RunCounts {
 pub struct RunDetail {
     pub run: RunRecord
     pub events: Vec<EngineEvent>
+    pub tags: Vec<str> = []
+    pub attributes: Vec<Attribute> = []
 }
 
 /// A schedule, as a dashboard shows it.
@@ -138,6 +156,30 @@ pub fn start_once<In: std.Json>(workflow: str, input: In, key: str) -> str needs
     }
 }
 
+/// `start` with tags, a priority, a time to begin, or a queue where only so many go at once:
+///
+/// ```blood
+/// let queue = artery.durable.Queue { key: "customer:${order.customer}" }
+/// let id = artery.durable.start_with("ship", order, artery.durable.StartOptions { priority: 5, queue: .Some(queue) })?
+/// ```
+///
+/// Fails `TooMany` when the queue takes no more.
+pub fn start_with<In: std.Json>(workflow: str, input: In, options: StartOptions) -> str needs { Runs } fails { artery.Failure } {
+    match Runs.ask(.StartWith { workflow: workflow.clone(), input_json: std.json.encode(input), options: options.clone() })? {
+        .Started { run_id } => run_id.clone()
+        _ => fail artery.Failure.Broken
+    }
+}
+
+/// Publish an event: every run that waits for it with `ctx.wait_for_event` goes on. Answers how many
+/// did. When it fails, publish again: a run that already had it does not wait for it any more.
+pub fn publish<P: std.Json>(event: str, payload: P) -> u64 needs { Runs } fails { artery.Failure } {
+    match Runs.ask(.Publish { event: event.clone(), payload_json: std.json.encode(payload) })? {
+        .Published { runs } => runs
+        _ => fail artery.Failure.Broken
+    }
+}
+
 /// Tell a run something it waits for, or will.
 pub fn signal<P: std.Json>(run_id: str, name: str, payload: P) -> SignalOutcome needs { Runs } fails { artery.Failure } {
     match Runs.ask(.Signal { run_id: run_id.clone(), name: name.clone(), payload_json: std.json.encode(payload) })? {
@@ -160,6 +202,56 @@ fn now_of(question: Question) -> RunResult needs { Runs } fails { artery.Failure
         .Now { run } => run.clone()
         _ => fail artery.Failure.Broken
     }
+}
+
+/// Start another run like a failed one, with an input that is right this time. Answers its id. The failed one
+/// stays as it is.
+pub fn retry_with<In: std.Json>(run_id: str, input: In) -> str needs { Runs } fails { artery.Failure } {
+    started(.RetryWith { run_id: run_id.clone(), input_json: std.json.encode(input) })?
+}
+
+/// Leave a letter with the run of `key`, which reads it with `ctx.receive`. When there is none, it is
+/// started with `first` as its input. Answers the id of the run.
+pub fn send<In: std.Json, P: std.Json>(workflow: str, key: str, first: In, payload: P) -> str needs { Runs } fails { artery.Failure } {
+    started(.Send { workflow: workflow.clone(), key: key.clone(), input_json: std.json.encode(first), payload_json: std.json.encode(payload) })?
+}
+
+fn started(question: Question) -> str needs { Runs } fails { artery.Failure } {
+    match Runs.ask(question)? {
+        .Started { run_id } => run_id.clone()
+        _ => fail artery.Failure.Broken
+    }
+}
+
+/// Start a run once for `key`, and give it a signal, whether it is new or not. Answers its id.
+pub fn start_and_signal<In: std.Json, P: std.Json>(workflow: str, input: In, key: str, name: str, payload: P) -> str needs { Runs } fails { artery.Failure } {
+    let id = start_once<In>(workflow, input, key)?
+    let _ = signal<P>(id, name, payload)?
+    id
+}
+
+/// Give a value to a run that waits for it in `ctx.on_update`. False when it does not, and then nothing is
+/// kept. Check the value before: this is where a wrong one can still be answered to who sent it.
+pub fn update<P: std.Json>(run_id: str, name: str, payload: P) -> bool needs { Runs } fails { artery.Failure } {
+    match Runs.ask(.Update { run_id: run_id.clone(), name: update_signal(name), payload_json: std.json.encode(payload) })? {
+        .Done { found } => found
+        _ => fail artery.Failure.Broken
+    }
+}
+
+/// The work of `ctx.task` is done, and this is its result.
+pub fn complete_task<T: std.Json>(run_id: str, name: str, result: T) -> SignalOutcome needs { Runs } fails { artery.Failure } {
+    signal<TaskEnd>(run_id, task_signal(name), TaskEnd { ok: true, output_json: std.json.encode(result), error: "" })?
+}
+
+/// The work of `ctx.task` cannot be done: its workflow fails there.
+pub fn fail_task(run_id: str, name: str, error: str) -> SignalOutcome needs { Runs } fails { artery.Failure } {
+    signal<TaskEnd>(run_id, task_signal(name), TaskEnd { ok: false, output_json: "null", error: error.clone() })?
+}
+
+/// Let a run go on from `ctx.breakpoint(label)`.
+pub fn resume_from(run_id: str, label: str) -> SignalOutcome needs { Runs } fails { artery.Failure } {
+    signal<bool>(run_id, "breakpoint:$label", true)?
 }
 
 pub fn find_run(run_id: str) -> Option<RunRecord> needs { Runs } fails { artery.Failure } {

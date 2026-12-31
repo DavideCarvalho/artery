@@ -8,6 +8,8 @@ pub enum StoreError {
     Busy { run_id: str }
     /// The run was claimed by somebody else or cancelled: nothing more was written.
     LeaseLost { run_id: str }
+    /// The queue of `start_with` takes no more runs.
+    QueueFull { key: str }
     /// A stored row is not in the expected format.
     Corrupt
 }
@@ -153,7 +155,7 @@ fn insert_run(workflow: str, input_json: str, now_ms: i64, key: str) -> str
                 artery.durable.emit_run_started(run, now_ms)
                 let status = status_name(run.status)
                 let stored_key: Option<str> = if key.is_empty() { .None } else { .Some(key.clone()) }
-                let due = due_at(run, .None)
+                let due: Option<i64> = .Some(run.updated_at)
                 let _ = sql"INSERT INTO durable_runs (id, ordinal, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, due_at, event_count, signal_count, pruning) VALUES (${run.id}, $ordinal, $workflow, $status, $input_json, '', '', '', $now_ms, $now_ms, NULL, 0, ${run.version}, $stored_key, 0, '', NULL, $due, 0, 0, 0)".exec()?
                 run.id.clone()
             }
@@ -179,6 +181,16 @@ pub fn SqlStore.signal<P: std.Json>(s: SqlStore, run_id: str, name: str, payload
 }
 
 fn deliver(owner: Option<str>, run_id: str, name: str, payload_json: str, now_ms: i64) -> artery.durable.SignalOutcome
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let outcome = deliver_to(owner, run_id, name, payload_json, now_ms)?
+    if outcome != .Stale { return outcome }
+    // It may have gone on as a new run.
+    let next = latest_of(run_id)?
+    if next == run_id { return outcome }
+    deliver(owner, next, name, payload_json, now_ms)?
+}
+
+fn deliver_to(owner: Option<str>, run_id: str, name: str, payload_json: str, now_ms: i64) -> artery.durable.SignalOutcome
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     provide { artery.orm.Atomic() } {
         if !lock_run(run_id)? {
@@ -265,7 +277,7 @@ pub fn SqlStore.events(_s: SqlStore, run_id: str) -> Vec<artery.durable.EngineEv
 pub fn SqlStore.list_runs(_s: SqlStore, filter: artery.durable.RunFilter) -> Vec<artery.durable.RunRecord>
     needs { sql.Db } fails { sql.Error, StoreError } {
     let where_ = run_conditions(filter)
-    let rows = sql"SELECT id, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, event_count, signal_count FROM durable_runs $where_ ORDER BY ordinal".query_as<RunRow>()?
+    let rows = sql"SELECT id, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, event_count, signal_count, priority, slot_key, slot_state FROM durable_runs $where_ ORDER BY ordinal".query_as<RunRow>()?
     let steps = sql"SELECT run_id, data FROM durable_steps WHERE run_id IN (SELECT id FROM durable_runs $where_) ORDER BY run_id, seq".query_as<DataRow>()?
     with_steps(rows, steps)?
 }
@@ -301,7 +313,8 @@ fn with_steps(rows: [RunRow], steps: [DataRow]) -> Vec<artery.durable.RunRecord>
     out
 }
 
-/// Delete a run with its steps, signals and events. Five queries.
+/// Delete a run with its steps, signals, events and tags. A run that has its turn in a queue keeps the
+/// next one waiting: cancel it first. Six queries.
 pub fn SqlStore.delete_run(_s: SqlStore, run_id: str) -> bool
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
     artery.orm.again_when_busy({ => try remove_run(run_id) })?
@@ -313,6 +326,7 @@ fn remove_run(run_id: str) -> bool needs { sql.Db, artery.diagnostics.Events } f
             let _ = sql"DELETE FROM durable_steps WHERE run_id = $run_id".exec()?
             let _ = sql"DELETE FROM durable_signals WHERE run_id = $run_id".exec()?
             let _ = sql"DELETE FROM durable_events WHERE run_id = $run_id".exec()?
+            let _ = sql"DELETE FROM durable_labels WHERE run_id = $run_id".exec()?
             let _ = sql"DELETE FROM durable_runs WHERE id = $run_id".exec()?
             true
         } else {
@@ -322,7 +336,7 @@ fn remove_run(run_id: str) -> bool needs { sql.Db, artery.diagnostics.Events } f
 }
 
 /// Delete finished runs last updated at or before `before_ms`, as `Engine.prune`.
-/// Five queries, however many runs there are.
+/// Published events of that age go too. Seven queries, however many runs there are.
 pub fn SqlStore.prune(_s: SqlStore, before_ms: i64) -> u64
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
     artery.orm.again_when_busy({ => try remove_finished(before_ms) })?
@@ -336,8 +350,10 @@ fn remove_finished(before_ms: i64) -> u64 needs { sql.Db, artery.diagnostics.Eve
             let _ = sql"DELETE FROM durable_steps WHERE run_id IN (SELECT id FROM durable_runs WHERE pruning = 1)".exec()?
             let _ = sql"DELETE FROM durable_signals WHERE run_id IN (SELECT id FROM durable_runs WHERE pruning = 1)".exec()?
             let _ = sql"DELETE FROM durable_events WHERE run_id IN (SELECT id FROM durable_runs WHERE pruning = 1)".exec()?
+            let _ = sql"DELETE FROM durable_labels WHERE run_id IN (SELECT id FROM durable_runs WHERE pruning = 1)".exec()?
             let _ = sql"DELETE FROM durable_runs WHERE pruning = 1".exec()?
         }
+        let _ = sql"DELETE FROM durable_published WHERE created_at <= $before_ms".exec()?
         marked.to_u64()
     }
 }

@@ -1,0 +1,364 @@
+namespace artery.durable.sql
+
+@derive(std.Json)
+struct Paid { order: u64, who: str }
+
+/// One step, and fails when `n` ends in 7.
+fn plain(mut ctx: artery.durable.WorkflowCtx, n: u64) -> u64 needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = ctx.attempt<str, No>("work", artery.durable.StepPolicy.default(), { => effect("work $n") })?
+    if n % 10 == 7 { fail artery.durable.WorkflowError.Fatal { message: "no $n" } }
+    n
+}
+
+/// In and out, with a wait between, so that others could come in.
+fn guarded(mut ctx: artery.durable.WorkflowCtx, n: u64) -> u64 needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let policy = artery.durable.StepPolicy.default()
+    let _ = ctx.attempt<str, No>("in", policy, { => effect("in $n") })?
+    ctx.sleep(5)?
+    let _ = ctx.attempt<str, No>("out", policy, { => effect("out $n") })?
+    n
+}
+
+fn pays(mut ctx: artery.durable.WorkflowCtx, order: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = ctx.attempt<str, No>("ask", artery.durable.StepPolicy.default(), { => effect("ask $order") })?
+    ctx.set_attribute("stage", "asked")?
+    let paid = ctx.wait_for_event<Paid>("paid", [artery.durable.Attribute { name: "order", value: "$order" }])?
+    ctx.set_attribute("stage", "paid")?
+    ctx.add_tag("done")?
+    paid.who
+}
+
+/// Two of the same event, and a third that does not come.
+fn twice(mut ctx: artery.durable.WorkflowCtx, _n: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = sql.Db.dialect()
+    let a = ctx.wait_for_event<Paid>("paid", [])?
+    let b = ctx.wait_for_event<Paid>("paid", [])?
+    let c = ctx.wait_for_event_within<Paid>("paid", [], 1000)?
+    "${a.who} ${b.who} ${c.is_none()}"
+}
+
+/// Goes on as a new run until 0, hearing one signal in each but the last.
+fn rounds(mut ctx: artery.durable.WorkflowCtx, left: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = ctx.attempt<str, No>("round", artery.durable.StepPolicy.default(), { => effect("round $left") })?
+    if left == 0 { return "over" }
+    let _ = ctx.wait_for_signal<u64>("next")?
+    ctx.continue_as_new<u64, str>(left - 1)?
+}
+
+fn asks_rounds(mut ctx: artery.durable.WorkflowCtx, n: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = sql.Db.dialect()
+    ctx.child_named<u64, str>("game", "rounds", n)?
+}
+
+fn do_option(store: SqlStore, claim: Claim) -> artery.durable.RunResult
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    match claim.workflow {
+        "plain" => store.run_claimed_with<u64, u64>(claim, { mut ctx, n => try plain(mut ctx, n) })?
+        "guarded" => store.run_claimed_with<u64, u64>(claim, { mut ctx, n => try guarded(mut ctx, n) })?
+        "pays" => store.run_claimed_with<u64, str>(claim, { mut ctx, n => try pays(mut ctx, n) })?
+        "twice" => store.run_claimed_with<u64, str>(claim, { mut ctx, n => try twice(mut ctx, n) })?
+        "rounds" => store.run_claimed_with<u64, str>(claim, { mut ctx, n => try rounds(mut ctx, n) })?
+        "asks_rounds" => store.run_claimed_with<u64, str>(claim, { mut ctx, n => try asks_rounds(mut ctx, n) })?
+        "stay" => store.run_claimed_with<u64, str>(claim, { mut ctx, n => try stay(mut ctx, n) })?
+        _ => fail StoreError.Corrupt
+    }
+}
+
+/// One claim at a time, so that the order is the order of the queue.
+fn work_options(store: SqlStore) -> u64
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let count: u64 = 0
+    loop {
+        let claims = store.claim_due("w", 1, 30_000)?
+        if claims.is_empty() { return count }
+        count += 1
+        assert count < 1000
+        let _ = do_option(store, claims[0])?
+    }
+}
+
+fn queue_of(key: str, limit: u32) -> artery.durable.StartOptions {
+    artery.durable.StartOptions { queue: .Some(artery.durable.Queue { key: key.clone(), limit }) }
+}
+
+fn check_no_turn_is_left() needs { sql.Db } fails { sql.Error } {
+    assert sql"SELECT COUNT(*) FROM durable_runs WHERE slot_state <> 0 AND status IN ('completed', 'failed', 'cancelled')".scalar<u64>()? == 0
+    assert sql"SELECT COUNT(*) FROM durable_runs WHERE slot_state = 1".scalar<u64>()? == 0
+    check_nothing_is_left()?
+}
+
+fn check_priorities_times_tags_and_attributes() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError, artery.Failure } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let now = now_ms()
+    let vip = artery.durable.StartOptions { priority: 5, tags: ["vip", "vip"], attributes: [artery.durable.Attribute { name: "customer", value: "42" }], key: "one" }
+    let _ = store.start<u64>("plain", 1, now)?
+    let _ = store.start_with<u64>("plain", 2, artery.durable.StartOptions { priority: 1 }, now)?
+    let third = store.start_with<u64>("plain", 3, vip, now)?
+    let later = store.start_with<u64>("plain", 4, artery.durable.StartOptions { priority: 9, at: .Some(now + 60_000) }, now)?
+    assert store.start_with<u64>("plain", 3, vip, now)? == third
+    assert work_options(store)? == 3
+    assert effects()? == ["work 3", "work 2", "work 1"]
+    std.sys.Clock.Test.advance(std.time.seconds(61))
+    assert work_options(store)? == 1
+    assert outcome(store, later)? == "Completed 4"
+    let labels = store.labels(third)?
+    assert labels.0 == ["vip"] && labels.1.len() == 1
+    provide { SqlRuns(store) } {
+        assert artery.durable.list_runs(artery.durable.RunsWanted { tag: "vip" })?.runs.len() == 1
+        assert artery.durable.list_runs(artery.durable.RunsWanted { tag: "vip", attributes: [artery.durable.Attribute { name: "customer", value: "42" }] })?.runs[0].id == third
+        assert artery.durable.list_runs(artery.durable.RunsWanted { tag: "vip", attributes: [artery.durable.Attribute { name: "customer", value: "43" }] })?.runs.is_empty()
+        assert artery.durable.list_runs(artery.durable.RunsWanted {})?.runs.len() == 4
+        let _ = artery.durable.start_with<u64>("plain", 5, artery.durable.StartOptions { tags: ["web"], key: "web" })?
+        assert artery.durable.start_with<u64>("plain", 5, artery.durable.StartOptions { key: "web" })? == "run-5"
+        let much: Option<str> = try artery.durable.start_with<u64>("plain", 5, artery.durable.StartOptions { priority: 1001 })
+        assert much.is_none()
+    }
+    // An id of its own.
+    let named = artery.durable.StartOptions { id: "order:7" }
+    assert store.start_with<u64>("plain", 8, named, now)? == "order:7" && store.start_with<u64>("plain", 9, named, now)? == "order:7"
+    for bad in ["run-3", "a~1", "x".repeat(65)] {
+        let made = try { let _ = store.start_with<u64>("plain", 1, artery.durable.StartOptions { id: bad.clone() }, now)?; true } catch { artery.durable.WorkflowError.InvalidInput { .. } => false, _ => ? }
+        assert !made
+    }
+    // Another app's are its own, by the same names.
+    let theirs = store.answer_for("shop", .StartWith { workflow: "plain", input_json: "1", options: artery.durable.StartOptions { tags: ["vip"], key: "web" } })?
+    assert theirs == .Started { run_id: "run-7" }
+    assert store.prune(now_ms() + 1)? >= 4
+    assert sql"SELECT COUNT(*) FROM durable_labels WHERE run_id = $third".scalar<u64>()? == 0
+    assert store.delete_run("run-7")?
+}
+
+test "priorities, times, tags and attributes" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_priorities_times_tags_and_attributes()? }
+}
+
+fn check_a_queue_lets_so_many_go_at_once() -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let ids: Vec<str> = []
+    for i in 0u64..6 { ids.push(store.start_with<u64>("stay", i, queue_of("a", 2), now_ms())?) }
+    let first = store.start_with<u64>("stay", 9, artery.durable.StartOptions { priority: 1, ..queue_of("a", 2) }, now_ms())?
+    assert work_options(store)? == 2
+    assert store.queue_now("a")? == QueueNow { limit: 2, running: 2, waiting: 5 }
+    // Of another queue, and of none.
+    let _ = store.start_with<u64>("plain", 1, queue_of("b", 1), now_ms())?
+    assert work_options(store)? == 1
+    // One that ends lets the first of the line in: the one of a higher priority.
+    let _ = store.cancel(ids[0], now_ms())?
+    assert work_options(store)? == 1
+    assert outcome(store, first)? == "Waiting " && outcome(store, ids[2])? == "Pending "
+    // One that waits for its turn can be cancelled, and is skipped.
+    let _ = store.cancel(ids[2], now_ms())?
+    let _ = store.cancel_undoing(ids[1], now_ms())?
+    assert work_options(store)? == 2
+    assert outcome(store, ids[1])? == "Cancelled cancelled" && outcome(store, ids[3])? == "Waiting "
+    store.set_queue_limit("a", 3, now_ms())?
+    assert work_options(store)? == 1
+    let full = try { let _ = store.start_with<u64>("stay", 1, artery.durable.StartOptions { queue: .Some(artery.durable.Queue { key: "a", limit: 3, max_waiting: .Some(1) }) }, now_ms())?; false } catch { StoreError.QueueFull { .. } => true, _ => ? }
+    assert full
+    let _ = store.cancel(first, now_ms())?
+    for i in 3u64..6 { let _ = store.cancel(ids[i], now_ms())? }
+    assert store.queue_now("a")? == QueueNow { limit: 3, running: 0, waiting: 0 }
+    // A failure gives the turn up, and one that is tried again gets in line again.
+    let bad = store.start_with<u64>("plain", 7, queue_of("c", 1), now_ms())?
+    let after = store.start_with<u64>("stay", 8, queue_of("c", 1), now_ms())?
+    let _ = work_options(store)?
+    assert outcome(store, after)? == "Waiting "
+    let _ = store.retry(bad, now_ms())?
+    assert store.queue_now("c")? == QueueNow { limit: 1, running: 1, waiting: 1 }
+    assert work_options(store)? == 0
+    let _ = store.cancel(after, now_ms())?
+    assert work_options(store)? == 1
+    check_no_turn_is_left()?
+}
+
+test "a queue lets so many go at once" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_a_queue_lets_so_many_go_at_once()? }
+}
+
+fn check_events_reach_who_waits_for_them() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let old = store.publish<Paid>("paid", Paid { order: 1, who: "before it all" }, now_ms())?
+    assert old == 0
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    let one = store.start<u64>("pays", 1, now_ms())?
+    let two = store.start<u64>("pays", 2, now_ms())?
+    let _ = work_options(store)?
+    assert outcome(store, one)? == "Waiting "
+    assert store.publish<Paid>("other", Paid { order: 1, who: "no" }, now_ms())? == 0
+    assert store.publish<Paid>("paid", Paid { order: 1, who: "ana" }, now_ms())? == 1
+    let _ = work_options(store)?
+    assert outcome(store, one)? == "Completed \"ana\"" && outcome(store, two)? == "Waiting "
+    let labels = store.labels(one)?
+    assert labels.0 == ["done"] && labels.1 == [artery.durable.Attribute { name: "stage", value: "paid" }]
+    // One that is published before the run gets to its wait counts too.
+    let early = store.start<u64>("pays", 3, now_ms())?
+    assert store.publish<Paid>("paid", Paid { order: 3, who: "bia" }, now_ms())? == 0
+    let _ = work_options(store)?
+    assert outcome(store, early)? == "Completed \"bia\""
+    // The same one never twice.
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    let both = store.start<u64>("twice", 0, now_ms())?
+    assert store.publish<Paid>("paid", Paid { order: 8, who: "x" }, now_ms())? == 0
+    let _ = work_options(store)?
+    assert outcome(store, both)? == "Waiting "
+    assert store.publish<Paid>("paid", Paid { order: 8, who: "y" }, now_ms())? == 1
+    let _ = work_options(store)?
+    std.sys.Clock.Test.advance(std.time.seconds(2))
+    let _ = work_options(store)?
+    assert outcome(store, both)? == "Completed \"x y true\""
+    assert store.publish<Paid>("paid", Paid { order: 2, who: "z" }, now_ms())? == 1
+    let _ = work_options(store)?
+    assert sql"SELECT COUNT(*) FROM durable_labels WHERE name = '@event'".scalar<u64>()? == 0
+    let _ = store.prune(now_ms())?
+    assert sql"SELECT COUNT(*) FROM durable_published".scalar<u64>()? == 0
+    check_nothing_is_left()?
+}
+
+test "events reach who waits for them" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_events_reach_who_waits_for_them()? }
+}
+
+fn check_a_run_goes_on_as_a_new_one() -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let parent = store.start<u64>("asks_rounds", 3, now_ms())?
+    let _ = work_options(store)?
+    for _ in 0..3 {
+        let _ = store.signal<u64>("game", "next", 1, now_ms())?
+        let _ = work_options(store)?
+    }
+    assert outcome(store, parent)? == "Completed \"over\""
+    assert effects()? == ["round 3", "round 2", "round 1", "round 0"]
+    assert store.latest_run("game")? == "game~3"
+    let .Some(first) = store.get_run("game")? else { assert false; return }
+    assert first.status == .Completed && first.current_step == "continued:game~1"
+    // It keeps its turn, its tags and its signals, and is cancelled by its first id.
+    let options = artery.durable.StartOptions { tags: ["t"], ..queue_of("g", 1) }
+    let id = store.start_with<u64>("rounds", 9, options, now_ms())?
+    let next = store.start_with<u64>("plain", 1, queue_of("g", 1), now_ms())?
+    let _ = store.signal<u64>(id, "next", 1, now_ms())?
+    let _ = store.signal<u64>(id, "later", 1, now_ms())?
+    let _ = work_options(store)?
+    assert outcome(store, "$id~1")? == "Waiting " && outcome(store, next)? == "Pending "
+    assert store.labels("$id~1")?.0 == ["t"]
+    assert sql"SELECT COUNT(*) FROM durable_signals WHERE run_id = ${"$id~1"}".scalar<u64>()? == 1
+    assert store.cancel(id, now_ms())?.status == .Cancelled
+    let _ = work_options(store)?
+    assert outcome(store, next)? == "Completed 1"
+    let _ = sql"DELETE FROM durable_signals WHERE name = 'later'".exec()?
+    check_no_turn_is_left()?
+}
+
+test "a run goes on as a new one" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_a_run_goes_on_as_a_new_one()? }
+}
+
+fn check_a_process_that_dies_anywhere_keeps_no_turn() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let store = SqlStore.new()
+    let whole = false
+    for commits in 0u64..90 {
+        prepare_effects()?
+        let ids: Vec<str> = []
+        for n in [1u64, 7, 3] { ids.push(store.start_with<u64>("plain", n, queue_of("q", 1), now_ms())?) }
+        let game = store.start_with<u64>("rounds", 1, queue_of("q", 1), now_ms())?
+        let pays_ = store.start<u64>("pays", 5, now_ms())?
+        let _ = store.signal<u64>(game, "next", 1, now_ms())?
+        let died = provide { DieAfter(commits) } {
+            try { let _ = work_options(store)?; let _ = store.publish<Paid>("paid", Paid { order: 5, who: "p" }, now_ms())?; let _ = work_options(store)?; false } catch { sql.Error.Transaction => true, StoreError.LeaseLost { .. } | StoreError.Busy { .. } => true, _ => ? }
+        }
+        for _ in 0..8 {
+            past_lease()
+            let _ = work_options(store)?
+        }
+        if died { let _ = store.publish<Paid>("paid", Paid { order: 5, who: "p" }, now_ms())? }
+        let _ = work_options(store)?
+        assert outcome(store, ids[0])? == "Completed 1" && outcome(store, ids[1])? == "Failed fatal: no 7" && outcome(store, ids[2])? == "Completed 3"
+        assert outcome(store, store.latest_run(game)?)? == "Completed \"over\""
+        assert outcome(store, pays_)? == "Completed \"p\""
+        assert effects()?.len() <= 7
+        check_no_turn_is_left()?
+        if !died {
+            whole = true
+            break
+        }
+    }
+    assert whole
+}
+
+test "a process that dies anywhere keeps no turn" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_a_process_that_dies_anywhere_keeps_no_turn()? }
+}
+
+fn options_until_quiet(name: str) needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let store = SqlStore.new()
+    let quiet: u64 = 0
+    while quiet < 80 {
+        let claims: Vec<Claim> = (try store.claim_due(name, 2, 30_000)).ok() ?? []
+        if claims.is_empty() {
+            quiet += 1
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        quiet = 0
+        for claim in claims { let _: Option<artery.durable.RunResult> = try do_option(store, claim) }
+    }
+}
+
+fn check_queues_and_events_with_many_workers() -> ()
+    needs { sql.Db, std.sys.Clock, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let all: Vec<str> = []
+    for n in 0u64..45 { all.push(store.start_with<u64>("guarded", n, queue_of("k${n % 3}", 2), now_ms())?) }
+    for n in 100u64..140 { all.push(store.start<u64>("pays", n, now_ms())?) }
+    scope {
+        let a = fork { options_until_quiet("a") }
+        let b = fork { options_until_quiet("b") }
+        let c = fork { options_until_quiet("c") }
+        // While the runs begin to listen.
+        let d = fork {
+            for n in 100u64..140 {
+                let _: Option<u64> = try store.publish<Paid>("paid", Paid { order: n, who: "w$n" }, now_ms())
+                std.sys.Clock.sleep(std.time.millis(3))
+            }
+        }
+        d.join_ok()
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+    }
+    let _ = work_options(store)?
+    for id in all { assert outcome(store, id)?.starts_with("Completed") }
+    // Never more than two of one queue inside.
+    let inside: Vec<i64> = [0, 0, 0]
+    for what in effects()? {
+        let parts = what.split(" ")
+        let n: u64 = std.num.parse_u64(parts[1]) ?? 0
+        if parts[0] == "in" { inside[n % 3] += 1 }
+        if parts[0] == "out" { inside[n % 3] -= 1 }
+        if n < 45 { assert inside[n % 3] <= 2 && inside[n % 3] >= 0 }
+    }
+    check_no_turn_is_left()?
+}
+
+test "queues and events with many workers" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { std.sys.Random.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_queues_and_events_with_many_workers()? }
+    }
+}

@@ -42,7 +42,8 @@ pub fn SqlStore.answer_for(s: SqlStore, app: str, question: artery.durable.Quest
             let message: str = if question is .Retry { .. } { "only a failed run that was not undone can be tried again" } else { "the run does not allow this now" }
             fail artery.Failure.Conflict { message }
         }
-        artery.durable.WorkflowError.InvalidInput { .. } => fail unprocessable("the run cannot take this")
+        artery.durable.WorkflowError.InvalidInput { message } => fail unprocessable(if question is .StartWith { .. } | .Publish { .. } | .Send { .. } { message } else { "the run cannot take this" })
+        StoreError.QueueFull { .. } => fail artery.Failure.TooMany { message: "too many runs wait in this queue" }
         artery.durable.WorkflowError.StepFailed { .. }
             | artery.durable.WorkflowError.Fatal { .. }
             | artery.durable.WorkflowError.Suspended { .. }
@@ -107,16 +108,40 @@ fn check_json(text: str) fails { artery.Failure } {
     if !is_json(text) { fail unprocessable("that is not JSON") }
 }
 
+fn check_key(key: str) fails { artery.Failure } {
+    if longer_than(key, KEY_LETTERS) || key.contains("\0") { fail unprocessable("the key is too long or has a NUL") }
+    // `@..` are the keys of other apps, and `schedule:..` those of schedules.
+    if key.starts_with("@") || key.starts_with("schedule:") {
+        fail unprocessable("a key does not start with @ or schedule:")
+    }
+}
+
 fn check_question(app: str, question: artery.durable.Question) fails { artery.Failure } {
     match question {
         .Start { workflow, input_json, key } => {
             check_workflow(app, workflow)?
             check_json(input_json)?
-            if longer_than(key, KEY_LETTERS) || key.contains("\0") { fail unprocessable("the key is too long or has a NUL") }
-            // `@..` are the keys of other apps, and `schedule:..` those of schedules.
-            if key.starts_with("@") || key.starts_with("schedule:") {
-                fail unprocessable("a key does not start with @ or schedule:")
-            }
+            check_key(key)?
+        }
+        .StartWith { workflow, input_json, options } => {
+            check_workflow(app, workflow)?
+            check_json(input_json)?
+            check_key(options.key)?
+            if options.queue is .Some(queue) && queue.key.starts_with("@") { fail unprocessable("a queue does not start with @") }
+        }
+        .RetryWith { input_json, .. } => check_json(input_json)?
+        .Send { workflow, input_json, payload_json, .. } => {
+            check_workflow(app, workflow)?
+            check_json(input_json)?
+            check_json(payload_json)?
+        }
+        .Update { name, payload_json, .. } => {
+            if !name.starts_with("update:") || longer_than(name, SIGNAL_CHARS) { fail unprocessable("that is not an update") }
+            check_json(payload_json)?
+        }
+        .Publish { event, payload_json } => {
+            if event.is_empty() || event.starts_with("@") { fail unprocessable("an event has a name, and it does not start with @") }
+            check_json(payload_json)?
         }
         .Signal { name, payload_json, .. } => {
             if name.is_empty() || longer_than(name, SIGNAL_CHARS) || name.contains("\0") {
@@ -144,6 +169,21 @@ fn answer_checked(s: SqlStore, app: str, question: artery.durable.Question) -> a
             }
             artery.durable.Answer.Started { run_id: start_for(app, new_run, input_json)? }
         }
+        .StartWith { workflow, input_json, options } => {
+            let own = options.clone()
+            if !own.key.is_empty() { own.key = artery.durable.stored_name(app, own.key) }
+            if own.queue is .Some(queue) { own.queue = .Some(artery.durable.Queue { key: artery.durable.stored_name(app, queue.key), ..queue.clone() }) }
+            let id = start_options(artery.durable.stored_name(app, workflow), input_json, own, now_ms())?
+            if !own.key.is_empty() { check_mine(app, id)? }
+            artery.durable.Answer.Started { run_id: id }
+        }
+        .RetryWith { run_id, input_json } => {
+            check_mine(app, run_id)?
+            artery.durable.Answer.Started { run_id: start_like(run_id, input_json, now_ms())? }
+        }
+        .Send { workflow, key, input_json, payload_json } => artery.durable.Answer.Started { run_id: send_stored(app, workflow, key, input_json, payload_json, now_ms())? }
+        .Update { run_id, name, payload_json } => artery.durable.Answer.Done { found: update_stored(.Some(app.clone()), run_id, name, payload_json, now_ms())? }
+        .Publish { event, payload_json } => artery.durable.Answer.Published { runs: publish_stored(artery.durable.stored_name(app, event), event, payload_json, now_ms())? }
         .Signal { run_id, name, payload_json } => {
             if !may_be_id(run_id) { fail artery.durable.WorkflowError.NotFound { what: "run" } }
             let now = now_ms()
@@ -241,14 +281,17 @@ fn start_for(app: str, new_run: NewRun, input_json: str) -> str
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, KeyTaken } {
     let id = start_stored(new_run.workflow, input_json, now_ms(), new_run.key)?
     // The program's own `start_with_key` takes any key, another app's among them.
-    if !new_run.key.is_empty() {
-        let mine = match workflow_of(id)? {
-            .Some(found) => belongs(app, found)
-            .None => false
-        }
-        if !mine { fail KeyTaken {} }
-    }
+    if !new_run.key.is_empty() { check_mine(app, id)? }
     id
+}
+
+/// The run a key gave is of this app.
+fn check_mine(app: str, id: str) needs { sql.Db } fails { sql.Error, KeyTaken } {
+    let mine = match workflow_of(id)? {
+        .Some(found) => belongs(app, found)
+        .None => false
+    }
+    if !mine { fail KeyTaken {} }
 }
 
 fn retried_run(owner: Option<str>, run_id: str, now_ms: i64) -> artery.durable.RunResult
@@ -264,7 +307,9 @@ fn retried_run(owner: Option<str>, run_id: str, now_ms: i64) -> artery.durable.R
 
 fn make_due(owner: Option<str>, run_id: str, now_ms: i64) -> artery.durable.RunResult
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let queue: str = sql"SELECT slot_key AS name FROM durable_runs WHERE id = $run_id".scalar_opt<str>()? ?? ""
     provide { artery.orm.Atomic() } {
+        if !queue.is_empty() { lock_queue(queue, .None, .None)? }
         if !lock_run(run_id)? {
             fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" }
         }
@@ -287,8 +332,12 @@ fn make_due(owner: Option<str>, run_id: str, now_ms: i64) -> artery.durable.RunR
             detail: "tried again"
             at_ms: now_ms
         })
-        let held = Held { fence: loaded.held.fence + 1, lease_owner: "", lease_until: .None, event_count: loaded.held.event_count, signal_count: loaded.held.signal_count }
+        let held = Held { fence: loaded.held.fence + 1, lease_owner: "", lease_until: .None, ..loaded.held.copy_of() }
+        // It gave up its turn when it failed.
+        let again_in_line = !queue.is_empty() && held.slot_state != HAS_TURN
+        if again_in_line { held.slot_state = WAITS_FOR_TURN }
         save(mut loaded, run_id, held, true)?
+        if again_in_line { admit(queue, now_ms)? }
         artery.durable.RunResult.from_run(saved)
     }
 }
@@ -338,7 +387,8 @@ fn read_detail(app: str, run_id: str) -> Option<artery.durable.RunDetail>
     run.workflow = own_name(app, run.workflow)
     run.idempotency_key = own_name(app, run.idempotency_key)
     let events = SqlStore.new().events(run_id)?
-    .Some(artery.durable.RunDetail { run, events })
+    let labels = SqlStore.new().labels(run_id)?
+    .Some(artery.durable.RunDetail { run, events, tags: labels.0.clone(), attributes: labels.1.clone() })
 }
 
 @derive(sql.Row)
@@ -380,6 +430,7 @@ fn page_of_runs(app: str, wanted: artery.durable.RunsWanted) -> artery.durable.R
         }
         .None => sql.frag("")
     }
+    let by_status = sql"$by_status ${labelled(wanted)}"
     let more = limit + 1
     let rows = if !wanted.workflow.is_empty() {
         let stored = artery.durable.stored_name(app, wanted.workflow)

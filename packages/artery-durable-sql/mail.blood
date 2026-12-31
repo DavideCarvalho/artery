@@ -1,0 +1,304 @@
+namespace artery.durable.sql
+
+// Letters, answers, triggers, steps that are done with their effect, and runs that take too long.
+
+/// The commit of a turn that writes to other runs locks all of them first, in the order of their ids:
+/// one that asks and one that answers do so at the same moment.
+fn lock_in_order(own: str, commands: [artery.durable.Command]) needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    for command in commands {
+        match command {
+            .Send { id, .. } => ids.push(latest_of(id)?)
+            .Reply { run_id, .. } => ids.push(run_id.clone())
+            _ => {}
+        }
+    }
+    if ids.is_empty() { return }
+    ids.push(own.clone())
+    ids.sort_by { a, b => a.cmp(b) }
+    for id in ids { let _ = lock_run(id)? }
+}
+
+/// Give a run a signal of the engine's own. False when there is no such run of `app`, or it is over.
+fn hand_over_signal(run_id: str, app: Option<str>, name: Option<str>, payload: str, now: i64) -> bool
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    if !lock_run(run_id)? { return false }
+    let .Some(row) = run_row(run_id)? else { return false }
+    if app is .Some(key) && !belongs(key, row.workflow) { return false }
+    match name {
+        // A letter: as many as there come, in the order of their numbers.
+        .None => { let _ = leave_signal(run_id, row.signal_count, artery.durable.mail_signal(row.signal_count + 1), payload, now)? }
+        .Some(one) => {
+            if status_of(row.status)?.is_over() { return false }
+            let loaded = load(run_id)?
+            let _ = loaded.engine.hand_signal(run_id, one, payload, now)?
+            save(mut loaded, run_id, loaded.held.copy_of(), false)?
+            return true
+        }
+    }
+    if row.status == "waiting" {
+        let loaded = load(run_id)?
+        if loaded.engine.wake_answered(run_id, now)? { save(mut loaded, run_id, loaded.held.copy_of(), false)? }
+    }
+    true
+}
+
+/// Leave a letter with the run `id`, or the one that goes on for it. A mailbox that is over, but for one that
+/// failed, begins again as a new run. Call inside a transaction. Answers the run that has the letter.
+fn send_letter(id: str, app: Option<str>, workflow: str, input_json: str, letter: artery.durable.Letter, now: i64) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let to = latest_of(id)?
+    let known: Option<RunRow> = if lock_run(to)? { run_row(to)? } else { .None }
+    if known is .Some(row) {
+        if row.workflow != workflow { fail artery.durable.WorkflowError.InvalidInput { message: "'$id' is a run of another workflow" } }
+        if row.status == "completed" || row.status == "cancelled" {
+            let next = artery.durable.next_run_id(to)
+            let step = "continued:$next"
+            let _ = sql"UPDATE durable_runs SET current_step = $step WHERE id = $to".exec()?
+            to = next
+            let _ = start_children("", [Child { id: to.clone(), workflow: workflow.clone(), input_json: input_json.clone(), watch: false }], now)?
+        }
+    } else {
+        let _ = start_children("", [Child { id: to.clone(), workflow: workflow.clone(), input_json: input_json.clone(), watch: false }], now)?
+    }
+    let _ = hand_over_signal(to, app, .None, std.json.encode(letter), now)?
+    to
+}
+
+/// Leave a letter with the run of `key`, which reads it with `ctx.receive`: see `artery.durable.send`.
+pub fn SqlStore.send<In: std.Json, P: std.Json>(_s: SqlStore, workflow: str, key: str, first: In, payload: P, now_ms: i64) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    send_stored("", workflow, key, std.json.encode(first), std.json.encode(payload), now_ms)?
+}
+
+fn send_stored(app: str, workflow: str, key: str, input_json: str, payload_json: str, now: i64) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let id = artery.durable.mailbox_id(workflow, key)
+    if key.is_empty() || !may_be_id(id) || artery.durable.is_counted_id(id) { fail artery.durable.WorkflowError.InvalidInput { message: "a workflow and a key have at most $RUN_ID_BYTES bytes together" } }
+    let stored = artery.durable.stored_name(app, workflow)
+    let owner: Option<str> = if app.is_empty() { .None } else { .Some(app.clone()) }
+    let letter = artery.durable.Letter { payload_json: payload_json.clone() }
+    // Two first letters at the same moment: the second finds the run that the first began.
+    let tries: u64 = 1
+    loop {
+        let sent = retried<Result<str, sql.Error>>({ => try {
+            Result<Result<str, sql.Error>, sql.Error>.Ok(.Ok(send_once(id, owner, stored, input_json, letter, now)?))
+        } catch {
+            sql.Error.Busy => .Err(.Busy)
+            sql.Error.Transaction => .Err(.Transaction)
+            sql.Error.UniqueViolation => .Ok(.Err(.UniqueViolation))
+            _ => ?
+        } })?
+        match sent {
+            .Ok(to) => return to.clone()
+            .Err(problem) => {
+                if tries == 5 { fail problem }
+                tries += 1
+            }
+        }
+    }
+}
+
+fn send_once(id: str, app: Option<str>, workflow: str, input_json: str, letter: artery.durable.Letter, now: i64) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    provide { artery.orm.Atomic() } { send_letter(id, app, workflow, input_json, letter, now)? }
+}
+
+/// Give a value to a run that waits for it in `ctx.on_update(name)`. False when it does not.
+pub fn SqlStore.update<P: std.Json>(_s: SqlStore, run_id: str, name: str, payload: P, now_ms: i64) -> bool
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    update_stored(.None, run_id, artery.durable.update_signal(name), std.json.encode(payload), now_ms)?
+}
+
+fn update_stored(owner: Option<str>, run_id: str, name: str, payload_json: str, now: i64) -> bool
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let to = latest_of(run_id)?
+    retried<bool>({ => try {
+        Result<bool, sql.Error>.Ok(update_once(owner, to, name, payload_json, now)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+}
+
+fn update_once(owner: Option<str>, run_id: str, name: str, payload_json: str, now: i64) -> bool
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    provide { artery.orm.Atomic() } {
+        if !lock_run(run_id)? { fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" } }
+        check_owner(owner, run_id)?
+        let loaded = load(run_id)?
+        let run = loaded.engine.store.load(run_id)?
+        let waits = run.status == .Waiting && run.steps.any({ step => step.kind == .WaitSignal && step.status == .Waiting && step.name == name })
+        if waits {
+            let _ = loaded.engine.signal_json(run_id, name, payload_json, now)?
+            save(mut loaded, run_id, loaded.held.copy_of(), false)?
+        }
+        waits
+    }
+}
+
+/// Start another run like `run_id` with another input: of the same workflow, with its tags, attributes and
+/// priority. Answers its id.
+pub fn SqlStore.retry_with<In: std.Json>(_s: SqlStore, run_id: str, input: In, now_ms: i64) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    start_like(run_id, std.json.encode(input), now_ms)?
+}
+
+fn start_like(run_id: str, input_json: str, now: i64) -> str
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let .Some(row) = run_row(run_id)? else { fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" } }
+    let labels = SqlStore.new().labels(run_id)?
+    let queue: Option<artery.durable.Queue> = match sql"SELECT most, rate, every_ms, opened_at, began FROM durable_queues WHERE name = ${row.slot_key}".query_opt<QueueRow>()? {
+        .Some(one) => .Some(artery.durable.Queue {
+            key: row.slot_key.clone()
+            limit: one.most.to_u32()
+            rate: if one.every_ms > 0 { .Some(artery.durable.Rate { count: one.rate.to_u32(), every_ms: one.every_ms }) } else { .None }
+        })
+        .None => .None
+    }
+    start_options(row.workflow, input_json, artery.durable.StartOptions { tags: labels.0.clone(), attributes: labels.1.clone(), priority: row.priority.to_u32(), queue }, now)?
+}
+
+/// Cancel every run that is not over and that `wanted` finds, undoing what they did when `undo` says so.
+/// Answers how many. `wanted.before` and `wanted.limit` are not looked at.
+pub fn SqlStore.cancel_all(_s: SqlStore, wanted: artery.durable.RunsWanted, undo: bool, now_ms: i64) -> u64
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let count: u64 = 0
+    for status in [artery.durable.RunStatus.Pending, artery.durable.RunStatus.Running, artery.durable.RunStatus.Waiting] {
+        if wanted.status is .Some(only) && only != status { continue }
+        let before = ""
+        loop {
+            let page = page_of_runs("", artery.durable.RunsWanted { status: .Some(status), before, limit: artery.durable.PAGE_LIMIT, ..wanted.clone() })?
+            for run in page.runs {
+                let _ = stop_with(.None, run.id, now_ms, undo)?
+                count += 1
+            }
+            if page.next.is_empty() { break }
+            before = page.next.clone()
+        }
+    }
+    count
+}
+
+// ---- steps that are done with their effect ----
+
+/// Record a step as done in the transaction that has its effect: both are there after a crash, or neither. For
+/// work in the same database, which then happens exactly once.
+///
+/// ```blood
+/// let mark = ctx.next_step("debit")
+/// let left = ctx.attempt<i64, sql.Error>("debit", policy, { => try debit(claim, mark, account) })?
+///
+/// fn debit(claim: Claim, mark: artery.durable.StepMark, account: i64) -> i64 needs { sql.Db, .. } fails { sql.Error } {
+///     provide { artery.orm.Atomic() } {
+///         let _ = sql"UPDATE accounts SET cents = cents - 100 WHERE id = $account".exec()?
+///         let left = sql"SELECT cents FROM accounts WHERE id = $account".scalar<i64>()?
+///         artery.durable.sql.keep_step<i64>(claim, mark, left)?
+///         left
+///     }
+/// }
+/// ```
+///
+/// Fails `Transaction` when another worker has the run by now: then the effect is taken back too.
+pub fn keep_step<T: std.Json>(claim: Claim, mark: artery.durable.StepMark, output: T) needs { sql.Db } fails { sql.Error } {
+    if !lock_run(mark.run_id)? { fail sql.Error.Transaction }
+    let run_id = mark.run_id.clone()
+    let mine = sql"SELECT COUNT(*) FROM durable_runs WHERE id = $run_id AND fence = ${claim.fence} AND status = 'running'".scalar<u64>()? == 1
+    if !mine { fail sql.Error.Transaction }
+    let data = std.json.encode(mark.done(std.json.encode(output)))
+    let _ = sql"DELETE FROM durable_steps WHERE run_id = $run_id AND seq = ${mark.seq}".exec()?
+    let _ = sql"INSERT INTO durable_steps (run_id, seq, data) VALUES ($run_id, ${mark.seq}, $data)".exec()?
+}
+
+// ---- triggers ----
+
+/// What an event does although no run waits for it.
+@derive(std.Json, Eq, Show)
+pub struct Trigger {
+    pub event: str
+    pub workflow: str
+    /// Fields of the payload, and what they must be.
+    pub matching: Vec<artery.durable.Attribute> = []
+    /// The field of the payload whose value is the key of a mailbox. Empty: each event starts a run.
+    pub key_field: str = ""
+    /// The input of a mailbox that begins, as JSON.
+    pub first_json: str = "null"
+}
+
+/// Start `workflow` for each event, with the payload as its input. Give it to `Worker.triggers`:
+/// `[artery.durable.sql.on_event("payment.settled", "send_receipt")]`.
+pub fn on_event(event: str, workflow: str) -> Trigger { Trigger { event: event.clone(), workflow: workflow.clone() } }
+
+/// Only for events whose payload has these.
+pub fn Trigger.only(move t: Trigger, name: str, value: str) -> Trigger {
+    t.matching.push(artery.durable.Attribute { name: name.clone(), value: value.clone() })
+    t
+}
+
+/// In place of a run for each event, one for each value of `field`, which reads the events as letters. With
+/// `ctx.receive_many` it takes them some at a time.
+pub fn Trigger.by<In: std.Json>(move t: Trigger, field: str, first: In) -> Trigger {
+    t.key_field = field.clone()
+    t.first_json = std.json.encode(first)
+    t
+}
+
+/// Keep a trigger for whoever publishes, whatever process that is.
+pub fn SqlStore.note_trigger(_s: SqlStore, trigger: Trigger) needs { sql.Db } fails { sql.Error } {
+    let data = std.json.encode(trigger)
+    let again = if sql.Db.dialect() is .Mysql { sql"ON DUPLICATE KEY UPDATE data = $data" } else { sql"ON CONFLICT (event, workflow) DO UPDATE SET data = excluded.data" }
+    let _ = sql"INSERT INTO durable_triggers (event, workflow, data) VALUES (${trigger.event}, ${trigger.workflow}, $data) $again".exec()?
+}
+
+/// An event does not start this workflow any more. Taking a trigger out of `Worker.triggers` is not enough:
+/// another worker may still have it.
+pub fn SqlStore.forget_trigger(_s: SqlStore, event: str, workflow: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM durable_triggers WHERE event = $event AND workflow = $workflow".exec()? == 1
+}
+
+fn start_triggered(event: str, payload_json: str, now: i64) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let count: u64 = 0
+    for row in sql"SELECT workflow AS run_id, data FROM durable_triggers WHERE event = $event ORDER BY workflow".query_as<DataRow>()? {
+        let .Some(trigger) = artery.durable.decode_json<Trigger>(row.data) else { continue }
+        if !artery.durable.is_about(payload_json, trigger.matching) { continue }
+        if trigger.key_field.is_empty() {
+            let _ = insert_run(trigger.workflow, payload_json, now, "")?
+            count += 1
+            continue
+        }
+        let .Some(key) = artery.durable.text_of(payload_json, trigger.key_field) else { continue }
+        let id = artery.durable.mailbox_id(trigger.workflow, key)
+        if key.is_empty() || !may_be_id(id) { continue }
+        let sent: Option<str> = try { Option<str>.Some(send_letter(id, .None, trigger.workflow, trigger.first_json, artery.durable.Letter { payload_json: payload_json.clone() }, now)?) } catch {
+            sql.Error.Busy => fail sql.Error.Busy
+            sql.Error.Transaction => fail sql.Error.Transaction
+            sql.Error.UniqueViolation => fail sql.Error.Busy
+            _ => .None
+        }
+        if sent.is_some() { count += 1 }
+    }
+    count
+}
+
+// ---- runs that take too long ----
+
+@derive(sql.Row)
+struct ExpiredRow { id: str }
+
+/// Cancel the runs that were to be over by now, undoing what they did. Workers do it every second. Answers
+/// how many. One query when there are none.
+pub fn SqlStore.expire(_s: SqlStore, now_ms: i64) -> u64
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let count: u64 = 0
+    for row in sql"SELECT id FROM durable_runs WHERE expires_at <= $now_ms ORDER BY expires_at LIMIT 100".query_as<ExpiredRow>()? {
+        let status = stop_with(.None, row.id, now_ms, true)?.status
+        if !(status == .Completed || status == .Failed) {
+            count += 1
+            artery.diagnostics.emit("durable", "run_expired", .Some(now_ms.to_u64())) { => [artery.diagnostics.text("run", row.id)] }
+        }
+        // Only now: a process that dies before it cancels it leaves it to be found again.
+        let _ = sql"UPDATE durable_runs SET expires_at = NULL WHERE id = ${row.id}".exec()?
+    }
+    count
+}
