@@ -7,9 +7,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-orm" }, caps: [.Clock] }
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.31.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.31.0", path: "packages/artery-orm" }, caps: [.Clock] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.31.0", path: "packages/artery-diagnostics" } }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     grants: [
@@ -182,7 +182,9 @@ The server tests create and drop tables named `live_*`. Also read by them:
 `ARTERY_MYSQL_CA` (path of the authority's PEM; a certificate of another authority is
 expected beside it as `<path>.other`), `ARTERY_MYSQL_NATIVE` (password of an account
 `artery_native` using `mysql_native_password`), and an account `artery_open` with no password
-must exist. The test of full `caching_sha2_password` needs `RELOAD`, to make the server
+must exist. Both need `SELECT` on the database of the address. On MySQL without TLS the address needs
+`allow-public-key-retrieval=true`, or the client refuses to send a password before the server can
+say it is wrong. The test of full `caching_sha2_password` needs `RELOAD`, to make the server
 forget passwords.
 
 The protocol was written from the MySQL and MariaDB documentation. Checked against both

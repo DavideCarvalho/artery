@@ -1,0 +1,366 @@
+namespace artery.durable
+
+// Every workflow of these tests, by its name, as a worker would have them.
+struct World {
+    /// What had an effect, in order.
+    done: Vec<str>
+    /// `ship` and `resize` fail for these.
+    bad: Vec<u64>
+    /// How many more times an undo fails.
+    stuck: u32
+}
+
+fn world() -> World { World { done: [], bad: [], stuck: 0 } }
+
+@derive(Copy)
+struct No {}
+
+fn World.does(mut w: World, what: str) -> Result<str, No> {
+    w.done.push(what.clone())
+    .Ok(what.clone())
+}
+
+fn World.undoes(mut w: World, what: str) -> Result<(), No> {
+    if w.stuck > 0 {
+        w.stuck -= 1
+        return .Err(No {})
+    }
+    w.done.push("undo $what")
+    .Ok(())
+}
+
+fn World.ship(mut w: World, mut ctx: WorkflowCtx, order: u64) -> str fails { WorkflowError } {
+    let policy = StepPolicy.default()
+    let _ = ctx.attempt<str, No>("pack", policy, { => w.does("pack $order") })?
+    if w.bad.contains(order) { fail WorkflowError.Fatal { message: "no $order" } }
+    "parcel $order"
+}
+
+fn World.buy(mut w: World, mut ctx: WorkflowCtx, order: u64) -> str fails { WorkflowError } {
+    let _ = ctx.step<u64, WorkflowError>("take", { => order })?
+    let parcel = ctx.child<u64, str>("ship", order)?
+    "$parcel for $order"
+}
+
+fn World.many(mut w: World, mut ctx: WorkflowCtx, count: u64) -> str fails { WorkflowError } {
+    let _ = w.done.len()
+    let orders: Vec<u64> = []
+    for i in 0..count { orders.push(i) }
+    let out = ctx.all_with<u64, str>("ship", orders, Fan { at_once: 4 })?
+    std.text.join(out, ",")
+}
+
+fn World.careful(mut w: World, mut ctx: WorkflowCtx, count: u64) -> str fails { WorkflowError } {
+    let _ = w.done.len()
+    let orders: Vec<u64> = []
+    for i in 0..count { orders.push(i) }
+    let good: u64 = 0
+    let bad: u64 = 0
+    for one in ctx.all_settled<u64, str>("ship", orders)? {
+        match one {
+            .Done { .. } => { good += 1 }
+            .Failed { .. } => { bad += 1 }
+        }
+    }
+    "$good good, $bad bad"
+}
+
+fn World.hasty(mut w: World, mut ctx: WorkflowCtx, count: u64) -> str fails { WorkflowError } {
+    let _ = w.done.len()
+    let orders: Vec<u64> = []
+    for i in 0..count { orders.push(i) }
+    std.text.join(ctx.all_with<u64, str>("ship", orders, Fan { fail_fast: true })?, ",")
+}
+
+/// Takes a seat, charges for it, and waits to be told to go. `bad` has 1 when the last step fails.
+fn World.trip(mut w: World, mut ctx: WorkflowCtx, input: u64) -> str fails { WorkflowError } {
+    let policy = StepPolicy.default()
+    let _ = ctx.attempt<str, No>("seat", policy, { => w.does("seat") })?
+    errdefer ctx.undo<(), No>("free_seat", { => w.undoes("seat") })
+    let _ = ctx.attempt<str, No>("charge", policy, { => w.does("charge") })?
+    errdefer ctx.undo<(), No>("refund", { => w.undoes("charge") })
+    if input == 7 { let _ = ctx.wait_for_signal<u64>("go")? }
+    if input == 8 { let _ = ctx.child<u64, str>("slow", 1)? }
+    ctx.step_with<str, WorkflowError>("board", StepPolicy.retrying(2, 100), { =>
+        if w.bad.contains(input) { fail WorkflowError.StepFailed { step: "board", message: "gate closed" } }
+        "gone"
+    })?
+}
+
+fn World.slow(mut w: World, mut ctx: WorkflowCtx, _input: u64) -> str fails { WorkflowError } {
+    let policy = StepPolicy.default()
+    let _ = ctx.attempt<str, No>("slowly", policy, { => w.does("slowly") })?
+    errdefer ctx.undo<(), No>("unslow", { => w.undoes("slowly") })
+    ctx.wait_for_signal<str>("never")?
+}
+
+fn World.watcher(mut w: World, mut ctx: WorkflowCtx, id: str) -> str fails { WorkflowError } {
+    let _ = w.done.len()
+    match ctx.wait_for_run_within<str>(id, 1000)? {
+        .None => "gave up"
+        .Some(ended) => match ended {
+            .Done { value, .. } => "saw $value"
+            .Failed { status, error, .. } => "saw $status $error"
+        }
+    }
+}
+
+fn World.asks(mut w: World, mut ctx: WorkflowCtx, input: u64) -> u64 fails { WorkflowError } {
+    let _ = w.done.len()
+    ctx.call_with<u64, u64>("double", StepPolicy.retrying(3, 10), input)?
+}
+
+fn World.sends(mut w: World, mut ctx: WorkflowCtx, input: u64) -> str fails { WorkflowError } {
+    let _ = w.done.len()
+    let id = ctx.start_child<u64>("ship", input)?
+    let named = ctx.start_child_named<u64>("mine", "ship", 50)?
+    let last = ctx.child_named<u64, str>("mine", "ship", 50)?
+    "$id $named $last"
+}
+
+/// Run everything that is due until nothing is. Answers how many turns that took.
+fn World.go(mut w: World, mut e: Engine, now: i64) -> u64 needs { artery.diagnostics.Events } fails { WorkflowError } {
+    let turns: u64 = 0
+    loop {
+        let due = e.tick(now)
+        if due.is_empty() { return turns }
+        for action in due {
+            // One of these may have been cancelled by the one before.
+            if e.load_run(action.run_id)?.status != .Pending { continue }
+            turns += 1
+            assert turns < 500
+            let id = action.run_id
+            let _ = match action.workflow {
+                "ship" => e.run_with<u64, str>(id, now, { mut ctx, input => try w.ship(mut ctx, input) })?
+                "buy" => e.run_with<u64, str>(id, now, { mut ctx, input => try w.buy(mut ctx, input) })?
+                "many" => e.run_with<u64, str>(id, now, { mut ctx, input => try w.many(mut ctx, input) })?
+                "careful" => e.run_with<u64, str>(id, now, { mut ctx, input => try w.careful(mut ctx, input) })?
+                "hasty" => e.run_with<u64, str>(id, now, { mut ctx, input => try w.hasty(mut ctx, input) })?
+                "trip" => e.run_with<u64, str>(id, now, { mut ctx, input => try w.trip(mut ctx, input) })?
+                "slow" => e.run_with<u64, str>(id, now, { mut ctx, input => try w.slow(mut ctx, input) })?
+                "watcher" => e.run_with<str, str>(id, now, { mut ctx, input => try w.watcher(mut ctx, input) })?
+                "asks" => e.run_with<u64, u64>(id, now, { mut ctx, input => try w.asks(mut ctx, input) })?
+                "sends" => e.run_with<u64, str>(id, now, { mut ctx, input => try w.sends(mut ctx, input) })?
+                "step:double" => e.run_with<RemoteInput, std.json.Value>(id, now, { mut ctx, given =>
+                    try remote_step<u64, u64, No>(mut ctx, given, { n =>
+                        w.done.push("double")
+                        if w.done.len() < 2 { .Err(No {}) } else { .Ok(n * 2) }
+                    })
+                })?
+                _ => {
+                    assert false
+                    RunResult.from_run(e.load_run(id)?)
+                }
+            }
+        }
+    }
+}
+
+fn Engine.answer(e: Engine, id: str) -> str fails { WorkflowError } {
+    let run = e.load_run(id)?
+    "${run.status} ${run.output_json}${run.error}".replace("RunStatus.", "")
+}
+
+test "a child runs once and its parent goes on with what it answers" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        let id = e.start<u64>("buy", 3, 0)
+        assert w.go(mut e, 0)? == 3
+        assert e.answer(id)? == "Completed \"parcel 3 for 3\""
+        assert e.answer("run-1.1")? == "Completed \"parcel 3\""
+        assert w.done == ["pack 3"]
+        assert e.store.signals.is_empty()
+    }
+}
+
+test "a parent fails with its child, and says why" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        w.bad = [3]
+        let id = e.start<u64>("buy", 3, 0)
+        let _ = w.go(mut e, 0)?
+        assert e.answer(id)? == "Failed fatal: run 'run-1.1' failed: no 3"
+    }
+}
+
+test "all runs one for each input, in parts, and answers in their order" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        let id = e.start<u64>("many", 10, 0)
+        // Ten children, and the parent once at first and once after each part of four.
+        assert w.go(mut e, 0)? == 14
+        assert e.answer(id)? == "Completed \"parcel 0,parcel 1,parcel 2,parcel 3,parcel 4,parcel 5,parcel 6,parcel 7,parcel 8,parcel 9\""
+        assert e.start<u64>("many", 0, 0) == "run-2"
+        assert w.go(mut e, 0)? == 1
+        assert e.answer("run-2")? == "Completed \"\""
+    }
+}
+
+test "all_settled counts what failed, all names it, and fail_fast stops the rest" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        w.bad = [1, 3]
+        let _ = e.start<u64>("careful", 5, 0)
+        let _ = w.go(mut e, 0)?
+        assert e.answer("run-1")? == "Completed \"3 good, 2 bad\""
+        let _ = e.start<u64>("many", 4, 0)
+        let _ = w.go(mut e, 0)?
+        assert e.answer("run-2")? == "Failed fatal: 2 of 4 runs of 'ship' did not complete: run 'run-2.0.1' failed: no 1; run 'run-2.0.3' failed: no 3"
+        w.bad = [0]
+        let before = w.done.len()
+        let _ = e.start<u64>("hasty", 5, 0)
+        let _ = w.go(mut e, 0)?
+        assert e.answer("run-3")? == "Failed fatal: 1 of 5 runs of 'ship' did not complete: run 'run-3.0.0' failed: no 0"
+        assert e.load_run("run-3.0.4")?.status.is_over()
+        assert w.done.len() - before <= 5
+    }
+}
+
+test "any run can be waited for, also one that is over, that is not there or that takes too long" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        let ship = e.start<u64>("ship", 9, 0)
+        let _ = e.start<str>("watcher", ship, 0)
+        let _ = w.go(mut e, 0)?
+        assert e.answer("run-2")? == "Completed \"saw parcel 9\""
+        let _ = e.start<str>("watcher", ship, 0)
+        let _ = e.start<str>("watcher", "run-99", 0)
+        let _ = w.go(mut e, 0)?
+        assert e.answer("run-3")? == "Completed \"saw parcel 9\""
+        assert e.answer("run-4")? == "Failed fatal: run 'run-99' was not found"
+        let _ = e.start<u64>("slow", 1, 0)
+        let _ = e.start<str>("watcher", "run-5", 0)
+        let _ = w.go(mut e, 0)?
+        assert e.load_run("run-6")?.status == .Waiting
+        let _ = w.go(mut e, 1000)?
+        assert e.answer("run-6")? == "Completed \"gave up\""
+        let _ = e.start<str>("watcher", "run-5", 1000)
+        let _ = w.go(mut e, 1000)?
+        let _ = e.cancel("run-5", 1000)?
+        let _ = w.go(mut e, 1000)?
+        assert e.answer("run-7")? == "Completed \"saw Cancelled cancelled\""
+    }
+}
+
+test "a remote step is a run of its own, tried again as the caller says" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        let id = e.start<u64>("asks", 21, 0)
+        let _ = w.go(mut e, 0)?
+        assert e.load_run(id)?.status == .Waiting
+        let _ = w.go(mut e, 10)?
+        assert e.answer(id)? == "Completed 42"
+        assert w.done == ["double", "double"]
+    }
+}
+
+test "a child that is only started is not waited for, and one of the same id starts once" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        let id = e.start<u64>("sends", 4, 0)
+        let _ = w.go(mut e, 0)?
+        assert e.answer(id)? == "Completed \"run-1.0 mine parcel 50\""
+        assert w.done == ["pack 4", "pack 50"]
+    }
+}
+
+test "what was done is undone in reverse when the workflow fails for good, not before" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        w.bad = [1]
+        let id = e.start<u64>("trip", 1, 0)
+        let _ = w.go(mut e, 0)?
+        // The last step is tried again: nothing is undone yet.
+        assert e.load_run(id)?.status == .Waiting
+        assert w.done == ["seat", "charge"]
+        let _ = w.go(mut e, 100)?
+        assert w.done == ["seat", "charge", "undo charge", "undo seat"]
+        assert e.answer(id)? == "Failed step 'board' failed: gate closed"
+        assert e.load_run(id)?.is_undone()
+        // It is over: running it again changes nothing.
+        assert e.resume_with<u64, str>(id, 200, { mut ctx, input => try w.trip(mut ctx, input) })?.status == .Failed
+        assert w.done.len() == 4
+    }
+}
+
+test "a workflow that completes undoes nothing" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        let _ = e.start<u64>("trip", 7, 0)
+        let _ = w.go(mut e, 0)?
+        assert w.done == ["seat", "charge"]
+        let _ = e.signal<u64>("run-1", "go", 1, 5)?
+        let _ = w.go(mut e, 5)?
+        assert e.answer("run-1")? == "Completed \"gone\""
+        assert w.done == ["seat", "charge"]
+    }
+}
+
+test "an undo that fails is tried again, and one that never works is named" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        w.bad = [1]
+        w.stuck = 2
+        let _ = e.start<u64>("trip", 1, 0)
+        let _ = w.go(mut e, 0)?
+        let _ = w.go(mut e, 100)?
+        assert e.load_run("run-1")?.status == .Waiting
+        let _ = w.go(mut e, 100_000)?
+        let _ = w.go(mut e, 200_000)?
+        assert w.done == ["seat", "charge", "undo charge", "undo seat"]
+        w.stuck = 5
+        let _ = e.start<u64>("trip", 1, 200_000)
+        for i in 0i64..12 { let _ = w.go(mut e, 200_000 + i * 100_000)? }
+        assert e.answer("run-2")? == "Failed step 'board' failed: gate closed; could not undo: refund"
+        assert w.done[w.done.len() - 1] == "undo seat"
+    }
+}
+
+test "cancelling can undo, also in the children" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let w = world()
+        let _ = e.start<u64>("trip", 7, 0)
+        let _ = w.go(mut e, 0)?
+        let _ = e.cancel_undoing("run-1", 1)?
+        let _ = w.go(mut e, 1)?
+        assert w.done == ["seat", "charge", "undo charge", "undo seat"]
+        assert e.answer("run-1")? == "Cancelled cancelled"
+        let _ = e.start<u64>("trip", 8, 1)
+        let _ = w.go(mut e, 1)?
+        let _ = e.cancel_undoing("run-2", 2)?
+        let _ = w.go(mut e, 2)?
+        assert e.answer("run-2")? == "Cancelled cancelled"
+        assert e.answer("run-2.2")? == "Cancelled cancelled"
+        assert w.done[4..w.done.len()] == ["seat", "charge", "slowly", "undo charge", "undo seat", "undo slowly"]
+        // Without undoing, the child goes with its parent and nothing is undone.
+        let _ = e.start<u64>("trip", 8, 2)
+        let _ = w.go(mut e, 2)?
+        let count = w.done.len()
+        let _ = e.cancel("run-3", 3)?
+        assert w.go(mut e, 3)? == 0
+        assert e.answer("run-3.2")? == "Cancelled cancelled"
+        assert w.done.len() == count
+    }
+}
+
+test "the signals of the engine are its own" {
+    provide { artery.diagnostics.Events.Silent } {
+        let e = Engine.new()
+        let _ = e.start<u64>("buy", 1, 0)
+        for name in ["@cancel", "@run/run-1.1", "@waiter/run-9"] {
+            let sent = try { let _ = e.signal<u64>("run-1", name, 1, 0)?; true } catch { WorkflowError.InvalidInput { .. } => false, _ => true }
+            assert !sent
+        }
+    }
+}

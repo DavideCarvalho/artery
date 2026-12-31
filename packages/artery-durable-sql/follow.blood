@@ -1,0 +1,330 @@
+namespace artery.durable.sql
+
+// Runs that wait for others, and the runs a workflow starts.
+//
+// What a turn asks of other runs is written in the commit of the turn: a child exists if and only
+// if its parent recorded that it waits for it. Who waits for a run is a signal of that run, so the
+// commit that ends it knows whom to tell. That is done just after, each in a transaction of its own,
+// and until then the ended run stays due: when this process dies in between, a worker finds it.
+//
+// A transaction that locks two runs locks the one that waits first. The one that is waited for never
+// locks who waits for it in its own.
+
+/// How long after its end a run whose waiters were not told is handed out for that.
+const TELL_AFTER_MS: i64 = 5000
+/// The rows of one statement.
+const FOLLOW_ROWS: u64 = 250
+
+/// `due_at`, but a run that is over is due while somebody waits to be told.
+fn due_of(loaded: Loaded, run: artery.durable.RunRecord, held: Held) -> Option<i64> {
+    if run.status.is_over() && !artery.durable.waiters_of(loaded.engine.store.signals).is_empty() {
+        return .Some(run.updated_at + TELL_AFTER_MS)
+    }
+    due_at(run, held.lease_until)
+}
+
+/// Whether something of these has to be in the commit of the turn.
+fn asks_in_commit(commands: [artery.durable.Command]) -> bool {
+    commands.any { command => !(command is .Cancel { .. }) }
+}
+
+/// What to do once a turn is committed.
+struct After {
+    /// Who waits for the run, when it is over.
+    tell: Vec<str>
+    ended: Option<artery.durable.Ended>
+    /// The runs to cancel, and whether to undo what they did.
+    stop: Vec<(str, bool)>
+}
+
+fn After.nothing() -> After { After { tell: [], ended: .None, stop: [] } }
+
+fn after_turn(run: artery.durable.RunRecord, signals: [artery.durable.SignalRecord], commands: [artery.durable.Command]) -> After {
+    let stop: Vec<(str, bool)> = []
+    for command in commands {
+        if command is .Cancel { run_id, undo } { stop.push((run_id.clone(), undo)) }
+    }
+    if !run.status.is_over() { return After { tell: [], ended: .None, stop } }
+    After { tell: artery.durable.waiters_of(signals), ended: .Some(artery.durable.Ended.of(run)), stop }
+}
+
+/// Tell and cancel. A failure here is not one of the run, whose end is committed: whoever was not
+/// told is told by the worker that finds the run due.
+fn follow_up(after: After, now: i64) needs { sql.Db, artery.diagnostics.Events } {
+    for one in after.stop { let _: Option<()> = try stop_child(one.0, one.1, now) }
+    if after.ended is .Some(ended) && !after.tell.is_empty() { let _: Option<()> = try tell_all(ended, after.tell, now) }
+}
+
+fn stop_child(run_id: str, undo: bool, now: i64)
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let _ = stop_with(.None, run_id, now, undo)?
+}
+
+fn tell_all(ended: artery.durable.Ended, waiters: [str], now: i64)
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    for i in 0..waiters.len() {
+        // The last one to be told ends it: the run is not due any more.
+        let last = i + 1 == waiters.len()
+        if one_statement() {
+            let waits = tell_at_once(waiters[i], ended, now)?
+            // In a statement of its own, which sees what others wrote until the run was locked: of two
+            // that end at the same moment, the second one sees both. Until it is known that the run
+            // goes on waiting, or it was made due, this one stays to be told again after a crash.
+            if goes_on_waiting(waiters[i], ended, waits, last)? { continue }
+        }
+        retried<()>({ => try {
+            Result<(), sql.Error>.Ok(tell_one(waiters[i], ended, last, now)?)
+        } catch {
+            sql.Error.Busy => .Err(.Busy)
+            sql.Error.Transaction => .Err(.Transaction)
+            _ => ?
+        } })?
+    }
+}
+
+/// Leave the signal of `tell_one`, where one statement can hold it. Answers whether the run waits.
+fn tell_at_once(waiter: str, ended: artery.durable.Ended, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let name = artery.durable.run_signal(ended.run_id)
+    let payload = std.json.encode(ended)
+    sql"WITH one AS (UPDATE durable_runs SET signal_count = signal_count + 1 WHERE id = $waiter AND status IN ('pending', 'running', 'waiting') AND NOT EXISTS (SELECT 1 FROM durable_signals WHERE run_id = $waiter AND name = $name) RETURNING id, signal_count), put AS (INSERT INTO durable_signals (run_id, id, name, payload, created_at) SELECT id, signal_count, $name, $payload, $now FROM one ON CONFLICT DO NOTHING) SELECT COUNT(*) FROM durable_runs WHERE id = $waiter AND status = 'waiting'".scalar<u64>()? == 1
+}
+
+/// Whether a run that was told is not to be woken by it: it does not wait, or not only for this.
+/// Then, and when nobody else is left to tell, the run that ended is done with.
+fn goes_on_waiting(waiter: str, ended: artery.durable.Ended, waits: bool, last: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if waits && ended.status != .Completed { return false }
+    let id = ended.run_id.clone()
+    let more = if waits {
+        sql"SELECT 1 WHERE (SELECT COUNT(*) FROM durable_signals WHERE run_id = $waiter AND name LIKE '@run/%') < (SELECT CAST(SUBSTRING(SUBSTR(data, 1, 1500) FROM '\"max_attempts\":([0-9]+)') AS BIGINT) FROM durable_steps WHERE run_id = $waiter ORDER BY seq DESC LIMIT 1)"
+    } else {
+        sql"SELECT 1"
+    }
+    let done = if last {
+        sql", told AS (UPDATE durable_runs SET due_at = NULL, lease_owner = '', lease_until = NULL WHERE id = $id AND status IN ('completed', 'failed', 'cancelled') AND EXISTS (SELECT 1 FROM more)), gone AS (DELETE FROM durable_signals WHERE run_id = $id AND name LIKE '@waiter/%' AND EXISTS (SELECT 1 FROM more))"
+    } else {
+        sql.frag("")
+    }
+    sql"WITH more AS ($more) $done SELECT COUNT(*) FROM more".scalar<u64>()? == 1
+}
+
+/// Leave how a run ended with one that waits, and make it due when that was all it waited for.
+fn tell_one(waiter: str, ended: artery.durable.Ended, last: bool, now: i64)
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    provide { artery.orm.Atomic() } {
+        if lock_run(waiter)? {
+            let row = sql"SELECT id, status, signal_count FROM durable_runs WHERE id = $waiter".query_one<BriefRow>()?
+            if !status_of(row.status)?.is_over() {
+                let _ = leave_signal(row.id, row.signal_count, artery.durable.run_signal(ended.run_id), std.json.encode(ended), now)?
+                if row.status == "waiting" && may_be_answered(waiter, ended.status == .Completed)? {
+                    let loaded = load(waiter)?
+                    if loaded.engine.wake_answered(waiter, now)? { save(mut loaded, waiter, loaded.held.copy_of(), false)? }
+                }
+            }
+        }
+        if last && lock_run(ended.run_id)? {
+            let id = ended.run_id.clone()
+            let _ = sql"DELETE FROM durable_signals WHERE run_id = $id AND name LIKE '@waiter/%'".exec()?
+            let _ = sql"UPDATE durable_runs SET due_at = NULL, lease_owner = '', lease_until = NULL WHERE id = $id AND status IN ('completed', 'failed', 'cancelled')".exec()?
+        }
+    }
+}
+
+@derive(sql.Row)
+struct BriefRow {
+    id: str
+    status: str
+    signal_count: u64
+}
+
+/// Buffer a signal of the engine's own, once. Call with the run locked.
+fn leave_signal(run_id: str, count: u64, name: str, payload: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT COUNT(*) FROM durable_signals WHERE run_id = $run_id AND name = $name".scalar<u64>()? > 0 { return false }
+    let id = count + 1
+    let _ = sql"INSERT INTO durable_signals (run_id, id, name, payload, created_at) VALUES ($run_id, $id, $name, $payload, $now)".exec()?
+    let _ = sql"UPDATE durable_runs SET signal_count = $id WHERE id = $run_id".exec()?
+    true
+}
+
+@derive(sql.Row)
+struct WaitRow {
+    head: str
+    there: u64
+}
+
+/// Whether what a run waits for may be all there, without reading it: the many children of one run
+/// end one by one, and each asks. A wait has how many runs it is for as its `max_attempts`, which
+/// comes before anything long in the record. A run that waits does it in its last step.
+fn may_be_answered(run_id: str, went_well: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if !went_well { return true }
+    let row = sql"SELECT SUBSTR(data, 1, 1500) AS head, (SELECT COUNT(*) FROM durable_signals WHERE run_id = $run_id AND name LIKE '@run/%') AS there FROM durable_steps WHERE run_id = $run_id ORDER BY seq DESC LIMIT 1".query_opt<WaitRow>()?
+    let .Some(found) = row else { return false }
+    let mark = "\"max_attempts\":"
+    let .Some(at) = (try found.head.find(mark)).ok() else { return true }
+    let end = at + mark.len()
+    while end < found.head.len() && found.head.byte(end) >= 48 && found.head.byte(end) <= 57 { end += 1 }
+    found.there >= (std.num.parse_u64(found.head[at + mark.len()..end]) ?? 0)
+}
+
+/// The commands of a turn that belong to its commit. `loaded` is the run that asks, locked and saved;
+/// it is saved again when what it waits for is already there. `app` is whose worker asks, and
+/// `.None` this app itself.
+fn follow_in_commit(mut loaded: Loaded, run_id: str, app: Option<str>, commands: [artery.durable.Command], now: i64)
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let starts: Vec<Child> = []
+    let watched: Vec<str> = []
+    for command in commands {
+        match command {
+            .Start { id, workflow, input_json, watch } => {
+                if !may_be_id(id) || artery.durable.is_counted_id(id) { fail artery.durable.WorkflowError.InvalidInput { message: "a child cannot have this id" } }
+                starts.push(Child { id: id.clone(), workflow: child_workflow(app, workflow)?, input_json: input_json.clone(), watch })
+            }
+            .Watch { run_id: other } => watched.push(other.clone())
+            .Cancel { .. } => {}
+        }
+    }
+    let at: u64 = 0
+    while at < starts.len() {
+        let end = std.num.min(at + FOLLOW_ROWS, starts.len())
+        for id in start_children(run_id, starts[at..end], now)? { watched.push(id.clone()) }
+        at = end
+    }
+    for id in watched { watch_one(mut loaded, run_id, app, id, now)? }
+    if loaded.engine.wake_answered(run_id, now)? || !watched.is_empty() {
+        save(mut loaded, run_id, loaded.held.copy_of(), false)?
+    }
+}
+
+struct Child {
+    id: str
+    workflow: str
+    input_json: str
+    watch: bool
+}
+
+/// The name a child is stored under. The worker of another app starts runs of that app only.
+fn child_workflow(app: Option<str>, workflow: str) -> str fails { artery.durable.WorkflowError } {
+    let stored: str = match app {
+        .Some(key) => {
+            if workflow.starts_with("@") { fail artery.durable.WorkflowError.InvalidInput { message: "a workflow of a worker does not start with @" } }
+            artery.durable.stored_name(key, workflow)
+        }
+        .None => workflow.clone()
+    }
+    if longer_than(stored, WORKFLOW_CHARS) { fail artery.durable.WorkflowError.InvalidInput { message: "the name of the workflow is too long" } }
+    stored
+}
+
+@derive(sql.Row)
+struct FoundRun { id: str }
+
+/// Create the children there are not yet, each with its parent waiting. Answers the watched ones
+/// that were there already.
+fn start_children(parent: str, children: [Child], now: i64) -> Vec<str>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let ids: Vec<sql.Query> = []
+    for child in children { ids.push(sql"${child.id}") }
+    let known: Set<str> = Set.new()
+    for row in sql"SELECT id FROM durable_runs WHERE id IN (${sql.join_queries(ids.view_of(), ", ")})".query_as<FoundRun>()? { let _ = known.insert(row.id.clone()) }
+    let count: u64 = 0
+    for child in children { if !known.contains(child.id) { count += 1 } }
+    let there: Vec<str> = []
+    for child in children { if known.contains(child.id) && child.watch { there.push(child.id.clone()) } }
+    if count == 0 { return there }
+    let _ = sql"UPDATE durable_counters SET value = value + $count WHERE name = 'run'".exec()?
+    let ordinal = sql"SELECT value FROM durable_counters WHERE name = 'run'".scalar<u64>()? - count
+    let runs: Vec<sql.Query> = []
+    let waits: Vec<sql.Query> = []
+    let waiter = artery.durable.waiter_signal(parent)
+    let engine = artery.durable.Engine.new()
+    let status = status_name(.Pending)
+    for child in children {
+        if known.contains(child.id) { continue }
+        ordinal += 1
+        let run = engine.store.create_as(child.id, child.workflow, child.input_json, now)
+        artery.durable.emit_run_started(run, now)
+        let signals: u64 = if child.watch { 1 } else { 0 }
+        runs.push(sql"(${child.id}, $ordinal, ${child.workflow}, $status, ${child.input_json}, '', '', '', $now, $now, NULL, 0, ${run.version}, NULL, 0, '', NULL, $now, 0, $signals, 0)")
+        if child.watch { waits.push(sql"(${child.id}, 1, $waiter, 'null', $now)") }
+    }
+    let _ = sql"INSERT INTO durable_runs (id, ordinal, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, due_at, event_count, signal_count, pruning) VALUES ${sql.join_queries(runs.view_of(), ", ")}".exec()?
+    if !waits.is_empty() { let _ = sql"INSERT INTO durable_signals (run_id, id, name, payload, created_at) VALUES ${sql.join_queries(waits.view_of(), ", ")}".exec()? }
+    there
+}
+
+/// Have a run tell this one how it ends, or note how it did. Locks it, after the one that waits.
+fn watch_one(mut loaded: Loaded, waiter: str, app: Option<str>, run_id: str, now: i64)
+    needs { sql.Db } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let found: Option<RunRow> = if lock_run(run_id)? { run_row(run_id)? } else { .None }
+    let seen: Option<RunRow> = match found {
+        .Some(row) => {
+            let theirs = match app { .Some(key) => belongs(key, row.workflow), .None => true }
+            if theirs { .Some(row.clone()) } else { .None }
+        }
+        .None => .None
+    }
+    match seen {
+        .None => loaded.engine.tell(waiter, artery.durable.Ended.of_missing(run_id), now)?
+        .Some(row) => {
+            let run = record_of(row, [])?
+            if run.status.is_over() {
+                loaded.engine.tell(waiter, artery.durable.Ended.of(run), now)?
+            } else {
+                let _ = leave_signal(row.id, row.signal_count, artery.durable.waiter_signal(waiter), "null", now)?
+            }
+        }
+    }
+}
+
+// ---- cancelling ----
+
+/// Cancel a run and undo what it did: see `artery.durable.WorkflowCtx.undo`. A worker does that, so
+/// the run is cancelled a moment later. The runs it started and waits for go with it. A run that
+/// has not begun is cancelled at once.
+pub fn SqlStore.cancel_undoing(_s: SqlStore, run_id: str, now_ms: i64) -> artery.durable.RunResult
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    stop_with(.None, run_id, now_ms, true)?
+}
+
+struct Stopped {
+    result: artery.durable.RunResult
+    after: After
+}
+
+fn stop_with(owner: Option<str>, run_id: str, now_ms: i64, undo: bool) -> artery.durable.RunResult
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let stopped = retried<Stopped>({ => try {
+        Result<Stopped, sql.Error>.Ok(stop_run(owner, run_id, now_ms, undo)?)
+    } catch {
+        sql.Error.Busy => .Err(.Busy)
+        sql.Error.Transaction => .Err(.Transaction)
+        _ => ?
+    } })?
+    follow_up(stopped.after, now_ms)
+    stopped.result.clone()
+}
+
+fn stop_run(owner: Option<str>, run_id: str, now_ms: i64, undo: bool) -> Stopped
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    provide { artery.orm.Atomic() } {
+        if !lock_run(run_id)? {
+            fail artery.durable.WorkflowError.NotFound { what: "run '$run_id'" }
+        }
+        check_owner(owner, run_id)?
+        let loaded = load(run_id)?
+        let before = loaded.engine.store.load(run_id)?
+        let result = if undo { loaded.engine.cancel_run_undoing(run_id, now_ms)? } else { loaded.engine.cancel_run(run_id, now_ms)? }
+        let run = loaded.engine.store.load(run_id)?
+        let after = After.nothing()
+        if run.status == .Cancelled && before.status != .Cancelled {
+            let held = Held { fence: loaded.held.fence + 1, lease_owner: "", lease_until: .None, event_count: loaded.held.event_count, signal_count: loaded.held.signal_count }
+            save(mut loaded, run_id, held, false)?
+            let stops: Vec<artery.durable.Command> = []
+            for id in artery.durable.children_waited_for(run.steps) { stops.push(.Cancel { run_id: id.clone(), undo }) }
+            after = after_turn(run, loaded.engine.store.signals, stops)
+        } else if undo && !run.status.is_over() {
+            // Whoever executes it keeps it, and sees this when it commits.
+            save(mut loaded, run_id, loaded.held.copy_of(), false)?
+        }
+        Stopped { result, after }
+    }
+}

@@ -1,5 +1,5 @@
 A page at `/telescope/durable` for the workflow runs of an app: how many are in each status, one
-run with its steps and events, and its schedules. From it you can cancel a run, try a failed one
+run with its steps and events, and its schedules. A step that waits for other runs links to them. From it you can cancel a run, with or without undoing what it did, try a failed one
 again, send a signal, and pause, resume or start a schedule.
 
 ```blood
@@ -70,7 +70,7 @@ All under `/telescope/durable`. `?app=` picks another app.
 | `GET api/runs?status=&workflow=&before=&limit=` | a page of runs and the counts. No input or output |
 | `GET api/run?id=` | one run with its steps, events, inputs and outputs |
 | `GET api/schedules` | the schedules |
-| `POST api/cancel?id=`, `POST api/retry?id=` | cancel, or try a failed run again |
+| `POST api/cancel?id=`, `POST api/undo?id=`, `POST api/retry?id=` | cancel, cancel and undo, or try a failed run again |
 | `POST api/signal?id=&name=` | send a signal. The body is the payload, as JSON |
 | `POST api/schedule?name=&do=` | `do` is `pause`, `resume` or `run` |
 

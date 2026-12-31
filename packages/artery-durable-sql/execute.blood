@@ -455,6 +455,7 @@ struct Opened {
     begun: Begun
     signals: Vec<artery.durable.SignalRecord>
     held: Held
+    after: After
 }
 
 /// The first transaction of a turn. Five queries and the writes.
@@ -481,11 +482,11 @@ fn open_once<In: std.Json>(claim: Claim, is_resume: bool) -> Opened
         match loaded.engine.open_turn<In>(claim.run_id, now, is_resume)? {
             .Closed(result) => {
                 save(mut loaded, claim.run_id, released(loaded), false)?
-                Opened { begun: .Ended(result.clone()), signals: [], held: loaded.held.copy_of() }
+                Opened { begun: .Ended(result.clone()), signals: [], held: loaded.held.copy_of(), after: after_turn(loaded.engine.store.load(claim.run_id)?, loaded.engine.store.signals, []) }
             }
             .Open(running) => {
                 save(mut loaded, claim.run_id, renewed(claim, loaded, now), false)?
-                Opened { begun: .Going(running.clone()), signals: loaded.engine.store.signals.clone(), held: loaded.held.copy_of() }
+                Opened { begun: .Going(running.clone()), signals: loaded.engine.store.signals.clone(), held: loaded.held.copy_of(), after: After.nothing() }
             }
         }
     }
@@ -496,6 +497,7 @@ struct Slice {
     result: artery.durable.RunResult
     /// The run and its signals to go on with, when the turn is not over.
     next: Option<Next>
+    after: After
 }
 
 struct Next {
@@ -528,14 +530,24 @@ fn take_late_signal(mut turn: artery.durable.Turn, run: artery.durable.RunRecord
 fn commit(claim: Claim, run: artery.durable.RunRecord, mut turn: artery.durable.Turn, stopping: bool) -> Slice
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
-    // A commit that lost a deadlock is written again: the step has already happened.
-    retried<Slice>({ => try {
-        Result<Slice, sql.Error>.Ok(commit_once(claim, run, mut turn, stopping)?)
-    } catch {
-        sql.Error.Busy => .Err(.Busy)
-        sql.Error.Transaction => .Err(.Transaction)
-        _ => ?
-    } })?
+    // A commit that lost a deadlock is written again: the step has already happened. Two workflows
+    // may also start a child of the same name, or wait for each other, at the same moment.
+    let tries: u64 = 1
+    let alone = !asks_in_commit(turn.ctx.commands)
+    loop {
+        let done = retried<Result<Slice, sql.Error>>({ => try {
+            Result<Result<Slice, sql.Error>, sql.Error>.Ok(.Ok(commit_once(claim, run, mut turn, stopping)?))
+        } catch {
+            sql.Error.Busy => if alone || tries == 5 { .Err(.Busy) } else { .Ok(.Err(.Busy)) }
+            sql.Error.Transaction => if alone || tries == 5 { .Err(.Transaction) } else { .Ok(.Err(.Transaction)) }
+            sql.Error.UniqueViolation => if alone || tries == 5 { .Err(.UniqueViolation) } else { .Ok(.Err(.UniqueViolation)) }
+            _ => ?
+        } })?
+        match move done {
+            .Ok(slice) => return move slice
+            .Err(_) => { tries += 1 }
+        }
+    }
 }
 
 fn commit_once(claim: Claim, run: artery.durable.RunRecord, mut turn: artery.durable.Turn, stopping: bool) -> Slice
@@ -565,12 +577,15 @@ fn commit_once(claim: Claim, run: artery.durable.RunRecord, mut turn: artery.dur
         let goes_on = yielded && !stopping
         let held = if goes_on { renewed(claim, loaded, now) } else { released(loaded) }
         save(mut loaded, claim.run_id, held, true)?
+        let commands = artery.durable.commands_of(turn)
+        follow_in_commit(mut loaded, claim.run_id, .None, commands, now)?
+        let after = after_turn(loaded.engine.store.load(claim.run_id)?, loaded.engine.store.signals, commands)
         let next: Option<Next> = if goes_on {
             .Some(Next { run: loaded.engine.store.load(claim.run_id)?, signals: loaded.engine.store.signals.clone(), held: loaded.held.copy_of() })
         } else {
             .None
         }
-        Slice { result, next }
+        Slice { result, next, after }
     }
 }
 
@@ -585,7 +600,10 @@ fn SqlStore.execute<In: std.Json, Out: std.Json>(
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     let opened = open<In>(claim, is_resume)?
     let run: artery.durable.RunRecord = match opened.begun {
-        .Ended(result) => return result.clone()
+        .Ended(result) => {
+            follow_up(opened.after, now_ms())
+            return result.clone()
+        }
         .Going(running) => running.clone()
     }
     let signals = opened.signals.clone()
@@ -603,6 +621,7 @@ fn SqlStore.execute<In: std.Json, Out: std.Json>(
             .Some(done) => done
             .None => commit(claim, run, mut turn, halt)?
         }
+        follow_up(slice.after, now_ms())
         match slice.next {
             .Some(next) => {
                 run = next.run.clone()

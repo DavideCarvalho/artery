@@ -78,6 +78,7 @@ fn hand_out(app: str, worker: str, workflows: [str], lease_ms: i64) -> artery.du
         }
         // Whether the input is what the workflow takes, the worker finds out.
         let opened = open<std.json.Value>(claim, false)?
+        follow_up(opened.after, now_ms())
         if opened.begun is .Going(run) {
             return .Work { assignment: assigned(claim, run, opened.signals) }
         }
@@ -93,17 +94,24 @@ fn take_report(app: str, progress: artery.durable.Progress) -> artery.durable.Wo
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     if progress.lease_ms < 1000 || progress.lease_ms > artery.durable.MAX_LEASE_MS { fail artery.durable.WorkflowError.InvalidInput { message: "not a lease" } }
-    retried<artery.durable.WorkAnswer>({ => try {
-        Result<artery.durable.WorkAnswer, sql.Error>.Ok(report_once(app, progress)?)
+    let reported = retried<Reported>({ => try {
+        Result<Reported, sql.Error>.Ok(report_once(app, progress)?)
     } catch {
         sql.Error.Busy => .Err(.Busy)
         sql.Error.Transaction => .Err(.Transaction)
         _ => ?
     } })?
+    follow_up(reported.after, now_ms())
+    move reported.answer
+}
+
+struct Reported {
+    answer: artery.durable.WorkAnswer
+    after: After
 }
 
 /// As `commit_once`, over what the database has and not what the worker says it had.
-fn report_once(app: str, progress: artery.durable.Progress) -> artery.durable.WorkAnswer
+fn report_once(app: str, progress: artery.durable.Progress) -> Reported
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     let now = now_ms()
@@ -117,9 +125,9 @@ fn report_once(app: str, progress: artery.durable.Progress) -> artery.durable.Wo
         if progress.is_written(run) {
             // Its answer was lost. What it did is there, so only say again how things are.
             if held_by_it && run.status == .Running && !progress.stopping {
-                return .Work { assignment: assigned(claim, run, loaded.engine.store.signals) }
+                return Reported { answer: .Work { assignment: assigned(claim, run, loaded.engine.store.signals) }, after: After.nothing() }
             }
-            return .Over { run: artery.durable.RunResult.from_run(run) }
+            return Reported { answer: .Over { run: artery.durable.RunResult.from_run(run) }, after: After.nothing() }
         }
         // Given back or never this worker's: the fence alone would let it write.
         if !held_by_it || run.status != .Running { fail StoreError.LeaseLost { run_id: claim.run_id.clone() } }
@@ -129,10 +137,17 @@ fn report_once(app: str, progress: artery.durable.Progress) -> artery.durable.Wo
         let result = loaded.engine.close_turn(run, turn, now)?
         let held = if goes_on { renewed(claim, loaded, now) } else { released(loaded) }
         save(mut loaded, claim.run_id, held, true)?
-        if goes_on {
+        let commands = artery.durable.commands_of(turn)
+        for command in commands {
+            if command is .Cancel { run_id, .. } && !is_of(app, run_id)? { fail artery.durable.WorkflowError.InvalidInput { message: "it cancels a run that is not of its app" } }
+        }
+        follow_in_commit(mut loaded, claim.run_id, .Some(app.clone()), commands, now)?
+        let after = after_turn(loaded.engine.store.load(claim.run_id)?, loaded.engine.store.signals, commands)
+        let answer: artery.durable.WorkAnswer = if goes_on {
             .Work { assignment: assigned(claim, loaded.engine.store.load(claim.run_id)?, loaded.engine.store.signals) }
         } else {
             .Over { run: result }
         }
+        Reported { answer, after }
     }
 }

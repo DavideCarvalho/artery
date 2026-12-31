@@ -36,7 +36,7 @@ fn save_at_once(mut loaded: Loaded, id: str, seen: Held, held: Held, progressed:
         if !kept.contains(old) { used.push(sql"$old") }
     }
     let status = status_name(run.status)
-    let due = due_at(run, held.lease_until)
+    let due = due_of(loaded, run, held)
     let reset: i64 = if progressed { 1 } else { 0 }
     let update = sql"UPDATE durable_runs SET status = $status, output = ${run.output_json}, error = ${run.error}, current_step = ${run.current_step}, updated_at = ${run.updated_at}, wake_at = ${run.wake_at}, attempts = ${run.attempts}, version = ${run.version}, fence = ${held.fence}, lease_owner = ${held.lease_owner}, lease_until = ${held.lease_until}, due_at = $due, event_count = $count, stalls = CASE WHEN $reset = 1 THEN 0 ELSE stalls END WHERE id = $id AND fence = ${seen.fence} AND event_count = ${seen.event_count} AND signal_count = ${seen.signal_count}"
     let wrote: bool = if single {
@@ -94,6 +94,13 @@ fn open_at_once<In: std.Json>(claim: Claim, is_resume: bool) -> Option<Opened>
     let now = now_ms()
     let .Some(row) = run_row(claim.run_id)? else { return .None }
     if row.fence != claim.fence { return .None }
+    // A worker is given a run that is over only to tell who waits for it. A direct call may try a
+    // failed one again.
+    if claim.worker != "direct" && status_of(row.status)?.is_over() {
+        let run = record_of(row, [])?
+        let waiters = artery.durable.waiters_of(signals_of(claim.run_id)?)
+        return .Some(Opened { begun: .Ended(artery.durable.RunResult.from_run(run)), signals: [], held: loaded_of(row, false, false)?.held.copy_of(), after: After { tell: waiters, ended: .Some(artery.durable.Ended.of(run)), stop: [] } })
+    }
     // A run that never had a turn has no steps, and one that never got a signal has none.
     let loaded = loaded_of(row, row.attempts > 0, row.signal_count > 0)?
     let seen = loaded.held.copy_of()
@@ -106,8 +113,8 @@ fn open_at_once<In: std.Json>(claim: Claim, is_resume: bool) -> Option<Opened>
     let _ = told.store.insert(before)?
     let _ = told.open_turn<In>(claim.run_id, now, is_resume)?
     .Some(match begun {
-        .Closed(result) => Opened { begun: .Ended(result.clone()), signals: [], held: loaded.held.copy_of() }
-        .Open(running) => Opened { begun: .Going(running.clone()), signals: loaded.engine.store.signals.clone(), held: loaded.held.copy_of() }
+        .Closed(result) => Opened { begun: .Ended(result.clone()), signals: [], held: loaded.held.copy_of(), after: after_turn(loaded.engine.store.load(claim.run_id)?, loaded.engine.store.signals, []) }
+        .Open(running) => Opened { begun: .Going(running.clone()), signals: loaded.engine.store.signals.clone(), held: loaded.held.copy_of(), after: After.nothing() }
     })
 }
 
@@ -115,6 +122,8 @@ fn open_at_once<In: std.Json>(claim: Claim, is_resume: bool) -> Option<Opened>
 fn commit_at_once(claim: Claim, run: artery.durable.RunRecord, turn: artery.durable.Turn, signals: [artery.durable.SignalRecord], seen: Held, stopping: bool) -> Option<Slice>
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, artery.durable.WorkflowError } {
+    let commands = artery.durable.commands_of(turn)
+    if asks_in_commit(commands) { return .None }
     let now = now_ms()
     let engine = artery.durable.Engine.new()
     let _ = engine.store.insert(run)?
@@ -134,7 +143,8 @@ fn commit_at_once(claim: Claim, run: artery.durable.RunRecord, turn: artery.dura
     } else {
         .None
     }
-    .Some(Slice { result, next })
+    let after = after_turn(loaded.engine.store.load(claim.run_id)?, loaded.engine.store.signals, commands)
+    .Some(Slice { result, next, after })
 }
 
 /// `insert_run` without a key, for any number of runs, in one statement. Ids in the order given.
