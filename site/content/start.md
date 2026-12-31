@@ -5,7 +5,7 @@ batteries included. Controllers, an ORM, pages, jobs, cache, mail and API docs, 
 [ten libraries](/docs/modules/#group-libraries) that come with it, such as AuthKit for accounts and
 Telescope for telemetry. All written in Blood, released together and made to work together.
 
-> **Early pre-alpha.** Artery works on Blood 0.0.22 to 0.0.25, and inherits its young
+> **Early pre-alpha.** Artery works on Blood 0.0.28, and inherits its young
 > cryptography: `artery.hash`, `artery.encryption` and `artery.crypto` sit on
 > `std.crypto`, which is unaudited. Do not use them to protect production
 > secrets yet.
@@ -94,17 +94,17 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.crypto"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.login"], caps: [.Clock, .Random] }
-        Grant { via: ["artery.all", "artery.mail.terminal"], caps: [.Stdio] }
-        Grant { via: ["artery.all", "artery.telescope.ui"], caps: [.Clock] }
-        Grant { via: ["artery.all", "artery.web"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.orm"], caps: [.Clock] }
-        Grant { via: ["artery.all", "artery.orm", "sql"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.authkit"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-authkit" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.chat"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-chat" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.crypto"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-crypto" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.encryption"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-encryption" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.hash"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-hash" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-login" }, caps: [.Clock, .Random] }
+        Grant { via: ["artery.all", "artery.mail.terminal"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-mail-terminal" }, caps: [.Stdio] }
+        Grant { via: ["artery.all", "artery.telescope.ui"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-telescope-ui" }, caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.web"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-web" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.orm"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-orm" }, caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.orm", "sql"], source: .Blood, caps: [.Clock] }
     ]
 }
 ```
@@ -478,7 +478,7 @@ packages/             one Blood package per module
 examples/blog/        a blog API that uses many modules together
 examples/tour/        the code shown on the landing page
 site/                 this site — landing page + docs, zero dependencies
-PORTING.md            Blood 0.0.22 rules and pitfalls used while building Artery
+PORTING.md            Blood rules and pitfalls used while building Artery
 ```
 
 Every package is self-contained: `package.blood` (name and version), the
@@ -500,7 +500,7 @@ blood test packages/artery-lock         # one module
 blood test --engine vm packages/...     # VM engine (no clang needed)
 ```
 
-`package.lock` is made with Blood 0.0.22. With another version, run `blood pkg lock` first.
+`package.lock` is made with Blood 0.0.28. With another version, run `blood pkg lock` first.
 
 Test suites that touch host cryptography or shared state are refused by the VM
 engine (`host effects require native execution`) and run natively. The module
@@ -552,4 +552,4 @@ network access. From a terminal with Blood installed: `blood guide`,
 Pick what your app needs from [Built-in modules](/docs/modules/), then read
 [App](/docs/modules/app/) to link them. If you are porting or adding a
 module, [PORTING.md](https://github.com/DavideCarvalho/artery/blob/main/PORTING.md)
-records the Blood 0.0.22 rules that keep the workspace green.
+records the Blood rules that keep the workspace green.

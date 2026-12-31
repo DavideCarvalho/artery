@@ -18,7 +18,7 @@ is missing.
 namespace otlpmin
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks } {
         // OTEL_EXPORTER_OTLP_ENDPOINT and friends. Without them nothing is sent.
         let otel = artery.telescope.otlp.Exporter.new(artery.telescope.otlp.Config.from_env())
         defer otel.release()
@@ -27,7 +27,7 @@ pub fn main() -> u8 {
     }
 }
 
-fn listen(otel: artery.telescope.otlp.Exporter) needs { std.sys.Host, std.tasks.Tasks } {
+fn listen(otel: artery.telescope.otlp.Exporter) needs { tls.Tls, std.sys.Host, std.tasks.Tasks } {
     try {
         artery.server.serve_many(3333, artery.server.Options {}, artery.server.Crew {}, { _ => () }, { seat => work(seat, otel) })?
     } catch {
@@ -95,7 +95,7 @@ Four places. Each thread function also takes `otel: artery.telescope.otlp.Export
 3. Calls to other services, after the client:
 
    ```blood
-   provide { http.DnsLookup, http.ClientFetch(config), artery.telescope.otlp.Calls(artery.telescope.otlp.Current.here()) } { .. }
+   provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(config), artery.telescope.otlp.Calls(artery.telescope.otlp.Current.here()) } { .. }
    ```
 4. `workers.blood`: the same `Collect`, and each job inside `job`:
 

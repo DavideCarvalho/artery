@@ -13,7 +13,7 @@ let config = artery.media.s3.Config.aws("eu-west-1", "my-bucket", keys)
 //           artery.media.s3.Config.r2(account_id, "my-bucket", keys)
 //           artery.media.s3.Config.minio("http://127.0.0.1:9000", "my-bucket", keys)
 config.check()?
-provide { http.DnsLookup, http.ClientFetch(config.client()), artery.media.s3.S3Disk(config) } { .. }
+provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(config.client()), artery.media.s3.S3Disk(config) } { .. }
 ```
 
 The thread that does this needs `std.sys.Net`, `Poll`, `Dns`, `TlsRoots`, `Random` and `Clock`.
@@ -21,9 +21,9 @@ The thread that does this needs `std.sys.Net`, `Poll`, `Dns`, `TlsRoots`, `Rando
 ```
 Dep { name: "artery.media.s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-Grant { via: ["http", "schedule"], caps: [.Clock] }
-Grant { via: ["http", "tls"], caps: [.Fs] }
-Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ```
 
 Blood's TLS is early and unaudited, and speaks 1.3 only.

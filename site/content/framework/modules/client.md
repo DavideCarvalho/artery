@@ -166,7 +166,7 @@ path that was sent, the query, a header or a body.
 ```blood
 let apis = artery.client.Apis.new([artery.client.Settings.new("github", "https://api.github.com")])
 defer apis.release()
-provide { artery.client.Names, http.ClientFetch(apis.transport()) } {
+provide { tls.Unaudited, artery.client.Names, http.ClientFetch(apis.transport()) } {
     provide { artery.client.Calls.Live(apis.share()) } {
         provide { GitHub.Remote } { .. }
     }

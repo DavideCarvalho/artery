@@ -1,6 +1,6 @@
 # artery.payments
 
-A self-contained Blood 0.0.22 port of the core of `@adonis-agora/payments` (AdonisJS / TypeScript):
+A self-contained Blood port of the core of `@adonis-agora/payments` (AdonisJS / TypeScript):
 money arithmetic, billing domain records, an in-memory billing store, a provider-agnostic `Gateway`
 service with a deterministic in-memory gateway, managed subscription lifecycles, metered billing and
 Standard Webhooks signature verification.

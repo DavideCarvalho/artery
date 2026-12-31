@@ -3,7 +3,7 @@ the database the test provides.
 
 ```blood
 test "a post is written" {
-    provide { sql.sqlite.Memory, Testing } {
+    provide { std.sys.Random.Fixed, sql.sqlite.Memory, Testing } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
         let client = artery.testing.Client.new()
         client.as_user("ana@example.com")?

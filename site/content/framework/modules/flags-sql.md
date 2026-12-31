@@ -13,11 +13,11 @@ Package {
         Dep { name: "artery.flags", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-flags" } }
         Dep { name: "artery.flags.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-flags-sql" }, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["artery.flags.sql", "artery.orm"], caps: [.Clock] }
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["artery.flags.sql", "artery.orm"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-orm" }, caps: [.Clock] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
 ```
@@ -186,8 +186,8 @@ Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho
 and to its `grants`:
 
 ```blood
-Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
-Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+Grant { via: ["artery.mysql", "tls"], source: .Blood, caps: [.Fs] }
+Grant { via: ["artery.mysql", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ```
 
 and remove the grant `via: ["artery.flags.sql", "artery.orm"]`: Blood refuses a grant for a package the

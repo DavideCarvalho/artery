@@ -33,7 +33,7 @@ the landing page + documentation site live in `site/`.
 - Repository: **https://github.com/DavideCarvalho/artery**
 
 Blood is an early pre-alpha systems language (`https://blood-lang.org`,
-`github.com/anomalyco/blood`, toolchain `0.0.22` to `0.0.25`). Each module here is a
+`github.com/anomalyco/blood`, toolchain `0.0.28`). Each module here is a
 self-contained Blood package: synchronous core, explicit `now_ms: u64` clocks,
 caller-supplied randomness, in-memory stores behind traits, typed errors, and
 sibling tests that run under `blood test`. Nothing depends on Node, Adonis IoC,
@@ -60,7 +60,7 @@ blood pkg add github:DavideCarvalho/artery@v0.29.0 --name artery.lock --path pac
 
 ```text
 workspace.blood              Workspace { members: ["packages/*"] }
-PORTING.md                   Playbook + Blood 0.0.22 rules and pitfalls
+PORTING.md                   Playbook + Blood rules and pitfalls
 packages/
   artery/                    artery                     controllers and inputs: routes, rules, answers and /docs
   artery-all/                artery.all                 every module in one package
@@ -199,7 +199,7 @@ blood test packages/artery-lock                # one module
 blood test --engine vm packages/artery-lock    # one module (no clang needed)
 ```
 
-`workspace.blood` pins Blood 0.0.25 and `package.lock` is made with it; an older `blood` offers to
+`workspace.blood` pins Blood 0.0.28 and `package.lock` is made with it; an older `blood` offers to
 fetch it. To use the one you have: `export BLOOD_TOOLCHAIN=local`, then `blood pkg lock`.
 
 If `/tmp` is under pressure, point the native linker's temp files elsewhere:

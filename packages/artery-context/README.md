@@ -1,6 +1,6 @@
 # artery.context (Blood port)
 
-Blood 0.0.22 port of `@adonis-agora/context` (`packages/core/src/*.ts`) from
+Blood port of `@adonis-agora/context` (`packages/core/src/*.ts`) from
 `adonis-context`.
 
 Package: `artery.context` · namespace: `artery.context` · version: `0.29.0`.

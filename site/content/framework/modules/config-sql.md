@@ -45,8 +45,8 @@ Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho
 `artery.server`, add:
 
 ```blood
-Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
-Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+Grant { via: ["artery.mysql", "tls"], source: .Blood, caps: [.Fs] }
+Grant { via: ["artery.mysql", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ```
 
 Then:

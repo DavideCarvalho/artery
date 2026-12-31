@@ -1,6 +1,6 @@
 # artery.flags
 
-Self-contained Blood 0.0.22 port of the AdonisJS/Agora `artery-flags` core engine:
+Self-contained Blood port of the AdonisJS/Agora `artery-flags` core engine:
 deterministic bucketing, the ruleset model with JSON round-trips, the fail-closed
 evaluation engine, regex safety/matching and ruleset validation. Depends only on `artery.diagnostics`,
 `artery.mcp` (for its tools) and `std`, no FFI, no `let mut`, no `dbg`.

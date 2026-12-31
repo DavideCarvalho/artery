@@ -1,6 +1,6 @@
 # artery-sail (Blood port)
 
-A Blood 0.0.22 port of the pure configuration, compose, port, proxy, dotenv and
+A Blood port of the pure configuration, compose, port, proxy, dotenv and
 stack-information core of Adonis Sail (`@adonisjs/sail`).
 
 ## Source

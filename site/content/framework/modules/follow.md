@@ -26,7 +26,7 @@ reaches the apps that listen to the others.
 ## The app that follows
 
 ```blood
-provide { artery.client.Names, http.Client.Reactor(artery.follow.transport(fleet)) } {
+provide { tls.Unaudited, artery.client.Names, http.Client.Reactor(artery.follow.transport(fleet)) } {
     artery.follow.follow(fleet, artery.follow.Options {}, { => seat.closing() }, { => look() })
 }
 ```

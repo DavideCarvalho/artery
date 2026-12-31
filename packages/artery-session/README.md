@@ -2,7 +2,7 @@
 
 Sessions that every process shares and that survive a restart: [`artery.state`](../artery-state).
 
-A Blood 0.0.22 port of the session core from [`@adonisjs/session`](https://github.com/adonisjs/session) (v7 / current TypeScript source).
+A Blood port of the session core from [`@adonisjs/session`](https://github.com/adonisjs/session) (v7 / current TypeScript source).
 
 It implements the values store, the flash lifecycle (`__flash__` bucket), the `Session` object, a synchronous `MemoryStore`, the `SessionManager`, and the cookie/payload codecs. It is synchronous and pure: every time-sensitive operation takes an explicit `now_ms: u64`; nothing reads the wall clock.
 

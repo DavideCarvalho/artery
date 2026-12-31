@@ -13,8 +13,8 @@ Package {
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     grants: [
-        Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
-        Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["artery.mysql", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["artery.mysql", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -49,13 +49,13 @@ fn write_and_read() needs { sql.Db, std.sys.Clock, std.sys.Stdio, artery.diagnos
 }
 
 fn run(url: str)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, artery.diagnostics.Events }
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, artery.diagnostics.Events }
     fails { sql.Error, artery.mysql.Error, artery.orm.MigrationRefused, artery.orm.Rejected } {
     provide { artery.mysql.Open(artery.mysql.Config.from_url(url)?) } { write_and_read()? }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, artery.diagnostics.Events.Silent } {
+    provide { tls.Unaudited, std.sys.Host, artery.diagnostics.Events.Silent } {
         let url = std.sys.Env.var("DATABASE_URL") ?? ""
         let ran: Option<()> = try run(url)
         if ran.is_some() { 0 } else { 1 }

@@ -1,7 +1,7 @@
 # artery.authkit
 
 Pure, adapter-free cryptographic and protocol primitives ported from
-`@adonis-agora/authkit` (TypeScript) to Blood 0.0.22.
+`@adonis-agora/authkit` (TypeScript) to Blood.
 
 - Package name: `artery.authkit`
 - Namespace: `artery.authkit`

@@ -19,17 +19,17 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.login"], caps: [.Clock, .Random] }
-        Grant { via: ["artery.all", "artery.mail.terminal"], caps: [.Stdio] }
-        Grant { via: ["artery.all", "artery.telescope.ui"], caps: [.Clock] }
-        Grant { via: ["artery.all", "artery.crypto"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.web"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.orm"], caps: [.Clock] }
-        Grant { via: ["artery.all", "artery.orm", "sql"], caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.authkit"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-authkit" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.chat"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-chat" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.login"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-login" }, caps: [.Clock, .Random] }
+        Grant { via: ["artery.all", "artery.mail.terminal"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-mail-terminal" }, caps: [.Stdio] }
+        Grant { via: ["artery.all", "artery.telescope.ui"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-telescope-ui" }, caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.crypto"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-crypto" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.encryption"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-encryption" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.hash"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-hash" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.web"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-web" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.orm"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-orm" }, caps: [.Clock] }
+        Grant { via: ["artery.all", "artery.orm", "sql"], source: .Blood, caps: [.Clock] }
     ]
 }
 ```

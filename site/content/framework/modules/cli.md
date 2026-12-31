@@ -95,6 +95,24 @@ It also writes `pages/types.ts`, and adds a link above the `artery:nav` comment 
 in Vue and Svelte a field cannot be named like something the form has (`data`, `errors`,
 `delete`, `processing`, ...); `make:controller` writes JSON routes only.
 
+### An app made before 0.30
+
+Artery 0.30 needs Blood 0.0.28, where TLS is a service that a program gives once. In an app made by
+an older release:
+
+1. Install Blood 0.0.28 (`blood update`) and set every Artery tag in `package.blood` to `v0.30.0`.
+2. In `package.blood`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`, and on PostgreSQL
+   `Dep { name: "crypto", source: .Blood }`. On SQLite, `sql.sqlite` also asks for `.Random`.
+3. Delete the `grants` and run `blood pkg lock`: it writes out the ones to put there, which now say
+   their `source`.
+4. In `main.blood`, `provide { std.sys.Host, .. }` becomes `provide { tls.Unaudited, std.sys.Host, .. }`,
+   with `crypto.Unaudited` before it on PostgreSQL.
+5. Run `blood check`. Each function it names gets `tls.Tls` in its `needs` (on PostgreSQL,
+   `crypto.Crypto` too), and a test with `sql.sqlite.Memory` gets `std.sys.Random.Fixed`.
+
+**Give `tls.Unaudited` in `main` alone.** Given again in a function, it compiles, but connections that
+threads share then fail over TLS.
+
 ### An app made before 0.14
 
 While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that

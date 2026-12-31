@@ -172,10 +172,10 @@ Package {
         Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["artery.server", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["artery.server", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["artery.server", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["artery.server", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["artery.server", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["artery.server", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["artery.server", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["artery.server", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```

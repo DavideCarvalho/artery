@@ -13,15 +13,15 @@ Package {
         Dep { name: "artery.payments.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-payments-sql" }, caps: [.Clock] }
         Dep { name: "artery.payments.stripe", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-payments-stripe" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["artery.payments.sql", "artery.orm"], caps: [.Clock] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["artery.payments.sql", "artery.orm"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-orm" }, caps: [.Clock] }
     ]
 }
 ```
@@ -72,7 +72,7 @@ fn webhook(store: artery.payments.sql.SqlStore, config: artery.payments.stripe.C
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), artery.diagnostics.Events.Silent } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), artery.diagnostics.Events.Silent } {
         let key = std.sys.Env.var_non_empty("STRIPE_SECRET_KEY") ?? ""
         let secret = std.sys.Env.var_non_empty("STRIPE_WEBHOOK_SECRET") ?? ""
         let config = artery.payments.stripe.Config {

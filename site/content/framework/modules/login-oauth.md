@@ -101,15 +101,15 @@ Package {
         Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["artery.login", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery.login", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery.login.oauth", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["artery.login", "artery.authkit"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-authkit" }, caps: [.Random] }
+        Grant { via: ["artery.login", "artery.hash"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-hash" }, caps: [.Random] }
+        Grant { via: ["artery.login.oauth", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
 ```
@@ -201,7 +201,7 @@ struct Setup {
 
 /// One thread of the server. `hashing` is shared by all of them.
 fn work(seat: artery.server.Seat, setup: Setup, hashing: std.sync.Semaphore)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
 {
     // Opening fails `Busy` while another thread is opening the same file.
     for _ in 0..100 {
@@ -216,7 +216,7 @@ fn work(seat: artery.server.Seat, setup: Setup, hashing: std.sync.Semaphore)
 }
 
 fn attend(seat: artery.server.Seat, setup: Setup, hashing: std.sync.Semaphore)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
     fails { sql.Error }
 {
     let security = artery.login.SecurityConfig {}
@@ -236,7 +236,7 @@ fn attend(seat: artery.server.Seat, setup: Setup, hashing: std.sync.Semaphore)
     }
 }
 
-fn set_up(database: str) -> () needs { std.sys.Host } fails { sql.Error } {
+fn set_up(database: str) -> () needs { tls.Tls, std.sys.Host } fails { sql.Error } {
     provide { sql.sqlite.Open(database, sql.sqlite.OpenOptions {}) } {
         let all = artery.login.sql.migrations(1, .Sqlite)
         // 2: the next number this app has not used.
@@ -246,7 +246,7 @@ fn set_up(database: str) -> () needs { std.sys.Host } fails { sql.Error } {
 }
 
 pub fn main() -> u8 fails { sql.Error } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks } {
         let port = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000).to_u16()
         let setup = Setup {
             database: std.sys.Env.var("DATABASE") ?? "app.db"

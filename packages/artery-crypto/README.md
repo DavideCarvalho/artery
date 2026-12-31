@@ -32,7 +32,7 @@ It concerns you if you call `encrypt`, `rewrap`, `generate_data_key` or `Envelop
 and a process has started more than once (or runs more than once) with one seed. Then:
 
 1. Update, and let the package draw random bytes: `caps: [.Random]` in its `Dep`, or, with
-   `artery.all`, `Grant { via: ["artery.all", "artery.crypto"], caps: [.Random] }`. The compiler asks for
+   `artery.all`, `Grant { via: ["artery.all", "artery.crypto"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-crypto" }, caps: [.Random] }`. The compiler asks for
    `needs { std.sys.Random }` where those are called.
 2. Make a key under a new name, and move each stored message to it: `rewrap(old, ciphertext, .Some(new), ..)`.
    Old messages still open. Encrypt again, with a new data key, what an old data key protected.
