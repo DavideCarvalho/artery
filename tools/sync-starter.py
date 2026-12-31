@@ -99,13 +99,14 @@ def grants_for(starter_manifest):
     """
     workspace = without_comments((ROOT / "workspace.blood").read_text(encoding="utf-8"))
     blood_grants = []
-    for via, caps in re.findall(r"Grant\s*\{\s*via:\s*\[([^\]]*)\],\s*caps:\s*\[([^\]]*)\]", workspace):
+    for via, caps in re.findall(r"Grant\s*\{\s*via:\s*\[([^\]]*)\],\s*source:\s*\.Blood,\s*caps:\s*\[([^\]]*)\]", workspace):
         blood_grants.append((re.findall(r'"([^"]+)"', via), caps.strip()))
 
     # `http` takes `tls` and `tls.io`. workspace.blood cannot grant them: members list both
-    # themselves (`artery.login.oauth`, `artery.mysql`).
+    # themselves (`artery.login.oauth`, `artery.mysql`). The same for `pg`, in two examples.
     blood_grants.append((["http", "tls"], ".Fs"))
     blood_grants.append((["http", "tls.io"], ".Fs, .Net"))
+    blood_grants.append((["sql.pg", "pg"], ".Clock, .Fs, .Net, .Random"))
 
     found = {}
 
@@ -142,6 +143,13 @@ def grants_for(starter_manifest):
     return sorted((way, ", ".join(sorted(caps))) for way, caps in single.values())
 
 
+def source_of(name):
+    """Where the package a grant is for comes from: the same as in a `Dep`, without the version."""
+    if not is_artery(name):
+        return ".Blood"
+    return '.Git { url: "https://github.com/DavideCarvalho/artery.git", path: "%s" }' % folder_of(name)
+
+
 def with_grants(manifest):
     if re.search(r"(?m)^\s*grants:", manifest):
         raise Stale("the starter's package.blood already has `grants`; this script writes them")
@@ -149,7 +157,7 @@ def with_grants(manifest):
     if not grants:
         return manifest
     lines = [
-        "        Grant { via: [%s], caps: [%s] }" % (", ".join(json.dumps(part) for part in via), caps)
+        "        Grant { via: [%s], source: %s, caps: [%s] }" % (", ".join(json.dumps(part) for part in via), source_of(via[-1]), caps)
         for via, caps in grants
     ]
     end = manifest.rstrip().rfind("}")
@@ -196,6 +204,7 @@ SERVERS = {
     "postgres": {
         "folder": POSTGRES,
         "deps": [
+            'Dep { name: "crypto", source: .Blood }',
             'Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }',
             'Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }',
         ],
