@@ -203,9 +203,8 @@ a file that only your program writes, never for one that somebody sent you.
 ### Load, leaving and stopping
 
 - Past `threads` busy and `waiting` waiting, a request is answered 503 with `Retry-After: 1`. A
-  waiting request whose client leaves gives up its place and never reaches the site.
-- A client that closes its sending side while its request is being answered counts as gone and
-  gets nothing. `serve` answers it. Browsers, `curl` and proxies do not do this.
+  waiting request whose connection breaks gives up its place and never reaches the site. A client
+  that only closed its sending side may still be reading, so it is answered.
 - On a stop, no new request is read; open ones have `drain_ms`; then clients are cut, `write`
   answers false, and the function returns once every thread is done. A handler that blocks
   forever without writing blocks the stop. A second Ctrl+C then ends the process.
