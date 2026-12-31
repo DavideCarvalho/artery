@@ -359,7 +359,8 @@ A run that is already past that place in the old code keeps to it. New ones take
 A workflow that loops goes on as a new run before its history is long, for each step replays all before it:
 
 ```blood
-fn watch(mut ctx: WorkflowCtx, totals: Totals) -> Totals fails { WorkflowError } {
+fn watch(mut ctx: WorkflowCtx, start: Totals) -> Totals fails { WorkflowError } {
+    let totals = start.clone()
     for _ in 0..100 {
         let sale = ctx.wait_for_signal<Sale>("sale")?
         totals.cents += sale.cents
