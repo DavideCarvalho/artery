@@ -72,6 +72,11 @@ The central app does not believe a worker: a report may add steps and finish tho
 One that changes a finished step, another run, or a run it no longer holds is refused, and nothing
 of it is written.
 
+A workflow of a worker has children, remote steps and undoing as any. The runs it starts, watches
+and cancels are of its own app: one of another app is answered as one that is not there. Ids given
+with `child_named` are shared by every app of the central database, so put the name of yours in
+them.
+
 ## The central app
 
 ```blood

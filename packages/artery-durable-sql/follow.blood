@@ -62,64 +62,107 @@ fn stop_child(run_id: str, undo: bool, now: i64)
 
 fn tell_all(ended: artery.durable.Ended, waiters: [str], now: i64)
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
-    for waiter in waiters {
+    for i in 0..waiters.len() {
+        // The last one to be told ends it: the run is not due any more.
+        let last = i + 1 == waiters.len()
+        if one_statement() {
+            let waits = tell_at_once(waiters[i], ended, now)?
+            // In a statement of its own, which sees what others wrote until the run was locked: of two
+            // that end at the same moment, the second one sees both. Until it is known that the run
+            // goes on waiting, or it was made due, this one stays to be told again after a crash.
+            if goes_on_waiting(waiters[i], ended, waits, last)? { continue }
+        }
         retried<()>({ => try {
-            Result<(), sql.Error>.Ok(tell_one(waiter, ended, now)?)
+            Result<(), sql.Error>.Ok(tell_one(waiters[i], ended, last, now)?)
         } catch {
             sql.Error.Busy => .Err(.Busy)
             sql.Error.Transaction => .Err(.Transaction)
             _ => ?
         } })?
     }
-    artery.orm.again_when_busy({ => try told(ended.run_id) })?
 }
 
-/// Everybody was told: the run is not due any more.
-fn told(run_id: str) needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
-    provide { artery.orm.Atomic() } {
-        if lock_run(run_id)? {
-            let _ = sql"DELETE FROM durable_signals WHERE run_id = $run_id AND name LIKE '@waiter/%'".exec()?
-            let _ = sql"UPDATE durable_runs SET due_at = NULL, lease_owner = '', lease_until = NULL WHERE id = $run_id AND status IN ('completed', 'failed', 'cancelled')".exec()?
-        }
+/// Leave the signal of `tell_one`, where one statement can hold it. Answers whether the run waits.
+fn tell_at_once(waiter: str, ended: artery.durable.Ended, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let name = artery.durable.run_signal(ended.run_id)
+    let payload = std.json.encode(ended)
+    sql"WITH one AS (UPDATE durable_runs SET signal_count = signal_count + 1 WHERE id = $waiter AND status IN ('pending', 'running', 'waiting') AND NOT EXISTS (SELECT 1 FROM durable_signals WHERE run_id = $waiter AND name = $name) RETURNING id, signal_count), put AS (INSERT INTO durable_signals (run_id, id, name, payload, created_at) SELECT id, signal_count, $name, $payload, $now FROM one ON CONFLICT DO NOTHING) SELECT COUNT(*) FROM durable_runs WHERE id = $waiter AND status = 'waiting'".scalar<u64>()? == 1
+}
+
+/// Whether a run that was told is not to be woken by it: it does not wait, or not only for this.
+/// Then, and when nobody else is left to tell, the run that ended is done with.
+fn goes_on_waiting(waiter: str, ended: artery.durable.Ended, waits: bool, last: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if waits && ended.status != .Completed { return false }
+    let id = ended.run_id.clone()
+    let more = if waits {
+        sql"SELECT 1 WHERE (SELECT COUNT(*) FROM durable_signals WHERE run_id = $waiter AND name LIKE '@run/%') < (SELECT CAST(SUBSTRING(SUBSTR(data, 1, 1500) FROM '\"max_attempts\":([0-9]+)') AS BIGINT) FROM durable_steps WHERE run_id = $waiter ORDER BY seq DESC LIMIT 1)"
+    } else {
+        sql"SELECT 1"
     }
+    let done = if last {
+        sql", told AS (UPDATE durable_runs SET due_at = NULL, lease_owner = '', lease_until = NULL WHERE id = $id AND status IN ('completed', 'failed', 'cancelled') AND EXISTS (SELECT 1 FROM more)), gone AS (DELETE FROM durable_signals WHERE run_id = $id AND name LIKE '@waiter/%' AND EXISTS (SELECT 1 FROM more))"
+    } else {
+        sql.frag("")
+    }
+    sql"WITH more AS ($more) $done SELECT COUNT(*) FROM more".scalar<u64>()? == 1
 }
 
-/// Leave how a run ended with one that waits, and make it due when that was all it waited for. The
-/// many children of one run end one by one, so its steps and answers are read only when they may be
-/// all there.
-fn tell_one(waiter: str, ended: artery.durable.Ended, now: i64)
+/// Leave how a run ended with one that waits, and make it due when that was all it waited for.
+fn tell_one(waiter: str, ended: artery.durable.Ended, last: bool, now: i64)
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     provide { artery.orm.Atomic() } {
-        if !lock_run(waiter)? { return }
-        let .Some(row) = run_row(waiter)? else { return }
-        if status_of(row.status)?.is_over() { return }
-        if leave_signal(row, artery.durable.run_signal(ended.run_id), std.json.encode(ended), now)? && row.status == "waiting" {
-            wake_if_answered(waiter, ended.status == .Completed, now)?
+        if lock_run(waiter)? {
+            let row = sql"SELECT id, status, signal_count FROM durable_runs WHERE id = $waiter".query_one<BriefRow>()?
+            if !status_of(row.status)?.is_over() {
+                let _ = leave_signal(row.id, row.signal_count, artery.durable.run_signal(ended.run_id), std.json.encode(ended), now)?
+                if row.status == "waiting" && may_be_answered(waiter, ended.status == .Completed)? {
+                    let loaded = load(waiter)?
+                    if loaded.engine.wake_answered(waiter, now)? { save(mut loaded, waiter, loaded.held.copy_of(), false)? }
+                }
+            }
+        }
+        if last && lock_run(ended.run_id)? {
+            let id = ended.run_id.clone()
+            let _ = sql"DELETE FROM durable_signals WHERE run_id = $id AND name LIKE '@waiter/%'".exec()?
+            let _ = sql"UPDATE durable_runs SET due_at = NULL, lease_owner = '', lease_until = NULL WHERE id = $id AND status IN ('completed', 'failed', 'cancelled')".exec()?
         }
     }
+}
+
+@derive(sql.Row)
+struct BriefRow {
+    id: str
+    status: str
+    signal_count: u64
 }
 
 /// Buffer a signal of the engine's own, once. Call with the run locked.
-fn leave_signal(row: RunRow, name: str, payload: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    if sql"SELECT COUNT(*) FROM durable_signals WHERE run_id = ${row.id} AND name = $name".scalar<u64>()? > 0 { return false }
-    let id = row.signal_count + 1
-    let _ = sql"INSERT INTO durable_signals (run_id, id, name, payload, created_at) VALUES (${row.id}, $id, $name, $payload, $now)".exec()?
-    let _ = sql"UPDATE durable_runs SET signal_count = $id WHERE id = ${row.id}".exec()?
+fn leave_signal(run_id: str, count: u64, name: str, payload: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT COUNT(*) FROM durable_signals WHERE run_id = $run_id AND name = $name".scalar<u64>()? > 0 { return false }
+    let id = count + 1
+    let _ = sql"INSERT INTO durable_signals (run_id, id, name, payload, created_at) VALUES ($run_id, $id, $name, $payload, $now)".exec()?
+    let _ = sql"UPDATE durable_runs SET signal_count = $id WHERE id = $run_id".exec()?
     true
 }
 
-fn wake_if_answered(run_id: str, went_well: bool, now: i64)
-    needs { sql.Db } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
-    // A run that waits does it in its last step.
-    let last = sql"SELECT run_id, data FROM durable_steps WHERE run_id = $run_id ORDER BY seq DESC LIMIT 1".query_opt<DataRow>()?
-    let .Some(found) = last else { return }
-    let .Some(wait) = step_of(found.data)?.waits_for() else { return }
-    if went_well || !wait.1 {
-        let there = sql"SELECT COUNT(*) FROM durable_signals WHERE run_id = $run_id AND name LIKE '@run/%'".scalar<u64>()?
-        if there < wait.0 { return }
-    }
-    let loaded = load(run_id)?
-    if loaded.engine.wake_answered(run_id, now)? { save(mut loaded, run_id, loaded.held.copy_of(), false)? }
+@derive(sql.Row)
+struct WaitRow {
+    head: str
+    there: u64
+}
+
+/// Whether what a run waits for may be all there, without reading it: the many children of one run
+/// end one by one, and each asks. A wait has how many runs it is for as its `max_attempts`, which
+/// comes before anything long in the record. A run that waits does it in its last step.
+fn may_be_answered(run_id: str, went_well: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if !went_well { return true }
+    let row = sql"SELECT SUBSTR(data, 1, 1500) AS head, (SELECT COUNT(*) FROM durable_signals WHERE run_id = $run_id AND name LIKE '@run/%') AS there FROM durable_steps WHERE run_id = $run_id ORDER BY seq DESC LIMIT 1".query_opt<WaitRow>()?
+    let .Some(found) = row else { return false }
+    let mark = "\"max_attempts\":"
+    let .Some(at) = (try found.head.find(mark)).ok() else { return true }
+    let end = at + mark.len()
+    while end < found.head.len() && found.head.byte(end) >= 48 && found.head.byte(end) <= 57 { end += 1 }
+    found.there >= (std.num.parse_u64(found.head[at + mark.len()..end]) ?? 0)
 }
 
 /// The commands of a turn that belong to its commit. `loaded` is the run that asks, locked and saved;
@@ -226,7 +269,7 @@ fn watch_one(mut loaded: Loaded, waiter: str, app: Option<str>, run_id: str, now
             if run.status.is_over() {
                 loaded.engine.tell(waiter, artery.durable.Ended.of(run), now)?
             } else {
-                let _ = leave_signal(row, artery.durable.waiter_signal(waiter), "null", now)?
+                let _ = leave_signal(row.id, row.signal_count, artery.durable.waiter_signal(waiter), "null", now)?
             }
         }
     }
