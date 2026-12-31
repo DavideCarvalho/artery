@@ -316,7 +316,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **103 packages** | **2,778** | **1,706, 1,072 refused** | **0** | |
+| **Total** | **103 packages** | **2,779** | **1,706, 1,073 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
