@@ -15,6 +15,7 @@ explicit `now_ms: i64` to every time-dependent operation and drive progress with
 - `durable.blood` — implementation (`namespace artery.durable`)
 - `links.blood` — children, fans, remote steps and waits for a run
 - `undo.blood` — undoing
+- `events.blood` — start options, events, tags, `patched` and `continue_as_new`
 - `durable_tests.blood` — 48 tests
 - `README.md` — this file
 
@@ -241,6 +242,75 @@ ends `failed` with the error of the ticket.
 - A run that was undone cannot be retried: start another.
 - A run that is given up, because it keeps killing its workers, is not undone.
 
+### How a run is started
+
+```blood
+let options = artery.durable.StartOptions {
+    key: "order-${order.id}"
+    tags: ["vip"]
+    attributes: [artery.durable.Attribute { name: "customer", value: "${order.customer}" }]
+    priority: 5
+    queue: .Some(artery.durable.Queue { key: "customer:${order.customer}", limit: 2 })
+}
+let id = artery.durable.start_with("ship", order, options)?
+```
+
+| Option | What it does |
+| --- | --- |
+| `key` | The same key answers the first run, as `start_once` |
+| `priority` | 0 to 1000. Of the runs that are due, the higher begin first. A steady flow of them keeps the lower ones waiting |
+| `at` | The run begins at this moment, in epoch milliseconds |
+| `queue` | At most `limit` runs of one `key` go at once, whatever their workflow. The others wait in line. `max_waiting` refuses a start when the line is that long: `Some(0)` never waits |
+| `tags`, `attributes` | To find it: `list_runs(RunsWanted { tag: "vip", attributes: [..] })`. A workflow writes its own with `ctx.add_tag` and `ctx.set_attribute` |
+
+- A run keeps its place in the queue while it sleeps or waits, until it is over. One that fails gives it
+  up, and gets in line again when it is retried.
+- The limit is the one of the last start. `store.set_queue_limit` changes it before that.
+
+### Events
+
+A signal is for one run. An event is for whoever waits for it:
+
+```blood
+let paid = ctx.wait_for_event<Paid>("payment.settled", [Attribute { name: "order", value: "$order" }])?
+```
+
+```blood
+let heard = artery.durable.publish("payment.settled", Paid { order: 42, cents: 9900 })?
+```
+
+`matching` names fields of the payload and their values. An event published since the run was started
+counts, also when the run gets to its wait later. `wait_for_event_within` gives up after a time.
+
+### Workflows that change, and that never end
+
+`ctx.patched` lets new code in while old runs go on:
+
+```blood
+if ctx.patched("two_taxes")? {
+    let _ = ctx.step<u64, WorkflowError>("taxes", { => both(order) })?
+} else {
+    let _ = ctx.step<u64, WorkflowError>("tax", { => one(order) })?
+}
+```
+
+A run that is already past that place in the old code keeps to it. New ones take the new code.
+
+A workflow that loops goes on as a new run before its history is long, for each step replays all before it:
+
+```blood
+fn watch(mut ctx: WorkflowCtx, totals: Totals) -> Totals fails { WorkflowError } {
+    for _ in 0..100 {
+        let sale = ctx.wait_for_signal<Sale>("sale")?
+        totals.cents += sale.cents
+    }
+    ctx.continue_as_new<Totals, Totals>(totals)?
+}
+```
+
+`run-7` is followed by `run-7~2`, which has the signals nobody read, the tags, the place in the queue and
+whoever waits for the first. `signal`, `cancel` and `ctx.wait_for_run` take the first id and find the last run.
+
 Semantics:
 
 - **Positional checkpoints**: sequence numbers start at 0 per execution turn
@@ -351,8 +421,7 @@ delivered/buffered.
 - **Explicit `now_ms`** everywhere instead of `Date`/clock reads, and
   deterministic seeded jitter instead of `Math.random`.
 - **Store**: only the in-memory run store with version CAS is provided; there
-  is no transactional step wrapper (`ctx.transaction`), event triggers /
-  `publishEvent`, `race`, or step event/log streaming.
+  is no transactional step wrapper (`ctx.transaction`), workflows started by an event, `race`, or step event/log streaming.
 - **Undoing**: TypeScript gives each step its `compensate`. Here it is `errdefer ctx.undo(..)`.
 - **Step timeout**: not implemented (synchronous in-process closures cannot be
   preempted).
@@ -426,7 +495,7 @@ not: the engine publishes a turn's steps when the workflow body returns.
 | `run_started` | A run was created, or a turn resumed it | `run`, `workflow`, `resumed` |
 | `step_completed` | A step ran and its result was recorded (not on replay) | `run`, `workflow`, `step`, `attempt` |
 | `step_failed` | A step ran and failed | `run`, `workflow`, `step`, `attempt`, `will_retry` |
-| `run_waiting` | A run parked | `run`, `workflow`, `reason` (`signal`, `runs`, `timer`, `retry`), `step`, `wake_at` (absent for signals) |
+| `run_waiting` | A run parked | `run`, `workflow`, `reason` (`signal`, `event`, `runs`, `timer`, `retry`), `step`, `wake_at` (absent for signals) |
 | `signal_received` | A signal reached a run that was waiting for it | `run`, `workflow`, `signal` |
 | `run_completed` | A run finished | `run`, `workflow` |
 | `run_failed` | A run failed or was cancelled | `run`, `workflow`, `reason`, `cancelled` |

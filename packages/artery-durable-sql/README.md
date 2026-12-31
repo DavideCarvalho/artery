@@ -712,6 +712,25 @@ answers two versions.
 
 0.7.0 processes keep working on an upgraded database, so they can be replaced one at a time.
 
+## Upgrading to 0.32.0
+
+There is a migration: four columns on `durable_runs` and three tables. **Run it before the new processes
+start**; the old ones go on working on the new tables. `migrations(first, dialect)` answers three versions now.
+
+- If `migrations` is the last thing in your list, nothing changes in your code.
+- **If other migrations follow it, do not use `migrations`**: their version numbers would move and `sql.migrate`
+  would refuse. Keep the first two where they are and add the new one at the end:
+
+  ```blood
+  let all: Vec<sql.Migration> = [artery.durable.sql.first_migration(1, dialect), artery.durable.sql.upgrade_migration(2)]
+  // ... your others, with the versions they always had, then:
+  all.push(artery.durable.sql.options_migration(9, dialect))
+  ```
+
+  On MySQL the second is `artery.durable.sql.migrations(1, dialect)[1]`.
+
+Replace every worker before you start runs in a queue or publish events.
+
 ## Upgrading to 0.31.0
 
 The tables are the same. **Replace every worker before you start a workflow that has children or
@@ -785,7 +804,7 @@ a crash repeats up to the 10 steps since the last commit.
 | Function | What it does |
 | --- | --- |
 | `migrations(first, dialect)`, `MIGRATION_COUNT` | The tables, for `sql.migrate` (MySQL: `artery.orm.migrate`) |
-| `first_migration(version, dialect)`, `upgrade_migration(version)` | The same two, one by one |
+| `first_migration(version, dialect)`, `upgrade_migration(version)`, `options_migration(version, dialect)` | The same three, one by one |
 | `work(config, handle)`, `work_with_jobs(config, handle, job)` | The worker loop; answers `Worked` |
 | `work_claim(claim, body)` | `run_claimed_with` that stops between steps when `Stop` is requested |
 | `Worker`, `Job`, `Worked` | Settings and counts of the loop |
@@ -793,6 +812,10 @@ a crash repeats up to the 10 steps since the last commit.
 | `Role`, `Role.parse(value)`, `RoleError` | What a process does |
 | `SqlStore.new()`, `with_step_budget(n)`, `with_lease(ms)` | Budget 1 and a 30 s lease unless said otherwise |
 | `start`, `start_with_key` | Create a `pending` run; one run per key, also when raced |
+| `start_with(workflow, input, options, now_ms)` | With a priority, a time, tags or a queue. Fails `QueueFull` |
+| `queue_now(key)`, `set_queue_limit(key, limit, now_ms)` | How a queue is, and changing it |
+| `publish(event, payload, now_ms)` | Give an event to the runs that wait for it |
+| `labels(run_id)`, `latest_run(run_id)` | Tags and attributes; the run that goes on for this one |
 | `start_all(runs, now_ms)`, `RunToStart` | Create many runs in one go |
 | `work_many(threads, config, attend)`, `Seat`, `Stop.At(seat)` | [Many runs at once](#many-runs-at-once) |
 | `get_event<T>(run_id, key)` | The last value a run published |
@@ -835,6 +858,8 @@ others because it needs the table of schedules. Inputs are not shown.
 `durable_runs`, `durable_steps`, `durable_signals`, `durable_events` and `durable_counters`
 (the next run number, which every `start` locks until it commits). With schedules, also
 `durable_schedules`.
+0.32.0 added `durable_labels` (tags, attributes, and who waits for an event), `durable_queues` (their
+limits) and `durable_published` (events, until `prune`).
 
 ## Tests
 
@@ -859,4 +884,4 @@ run made up for it), and every run completed.
 
 ## Missing
 
-Priorities and concurrency limits for a workflow. Stopping cannot interrupt a step.
+Workflows started by an event, and limits by time (so many a minute). Stopping cannot interrupt a step.
