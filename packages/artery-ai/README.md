@@ -198,7 +198,7 @@ fn answer() -> str needs { artery.ai.Model } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { tls.Unaudited, std.sys.Host } {
         let args = std.os.args()
         let claude = args.len() > 0 && args[0] == "claude"
         let key: str = std.sys.Env.var_non_empty(if claude { "ANTHROPIC_API_KEY" } else { "OPENAI_API_KEY" }) ?? ""
@@ -355,7 +355,7 @@ on top of it, and reads the key from wherever it keeps secrets:
 
 ```blood
 pub fn main() -> u8 {
-    provide { http.Client.Host } {
+    provide { tls.Unaudited, http.Client.Host } {
         let key = std.sys.Env.var_non_empty("CHAT_API_KEY") ?? ""
         provide { ChatModel("https://chat.example/v1/chat/completions", "a-model", key) } {
             let request = artery.ai.ModelRequest.chat("be brief", [artery.ai.Message.user("hi")], [])

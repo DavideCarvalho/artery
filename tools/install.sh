@@ -27,6 +27,14 @@ newest() {
         head -n 1
 }
 
+# Whether Blood $1 cannot build an Artery that is worked on with Blood $2. Before 0.0.28 an older
+# Blood could.
+too_old() {
+    [ -n "$2" ] && [ "$1" != "$2" ] &&
+        [ "$(printf '%s\n' 0.0.28 "$2" | sort -V | head -n 1)" = 0.0.28 ] &&
+        [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
+}
+
 install_artery() {
     set -eu
     repository=https://github.com/DavideCarvalho/artery.git
@@ -55,6 +63,12 @@ install_artery() {
         fail "cannot clone the tag $version of $repository"
     [ -f "$work/artery/packages/artery-cli/package.blood" ] ||
         fail "$version has no command line; it came after that release"
+
+    here=$(BLOOD_TOOLCHAIN=local blood --version 2>/dev/null | sed -n 's/^blood \([0-9.]*\).*/\1/p' | head -n 1)
+    wanted=$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' "$work/artery/workspace.blood" | head -n 1)
+    if [ -n "$here" ] && too_old "$here" "$wanted"; then
+        fail "Artery $version needs Blood $wanted, and this is $here. Run \`blood update\`, or install the last Artery for it: sh install.sh 0.29.0"
+    fi
 
     say "Building (this takes a while)"
     # The repository pins the Blood it is worked on with. Build with the one that is here.

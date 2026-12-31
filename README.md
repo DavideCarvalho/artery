@@ -33,7 +33,7 @@ the landing page + documentation site live in `site/`.
 - Repository: **https://github.com/DavideCarvalho/artery**
 
 Blood is an early pre-alpha systems language (`https://blood-lang.org`,
-`github.com/anomalyco/blood`, toolchain `0.0.22` to `0.0.25`). Each module here is a
+`github.com/anomalyco/blood`, toolchain `0.0.28`). Each module here is a
 self-contained Blood package: synchronous core, explicit `now_ms: u64` clocks,
 caller-supplied randomness, in-memory stores behind traits, typed errors, and
 sibling tests that run under `blood test`. Nothing depends on Node, Adonis IoC,
@@ -53,14 +53,14 @@ artery make:crud Post title:str body:str published:bool
 Artery, whole or one module, to a project you have:
 
 ```sh
-blood pkg add github:DavideCarvalho/artery@v0.29.0 --name artery.lock --path packages/artery-lock
+blood pkg add github:DavideCarvalho/artery@v0.30.0 --name artery.lock --path packages/artery-lock
 ```
 
 ## Layout
 
 ```text
 workspace.blood              Workspace { members: ["packages/*"] }
-PORTING.md                   Playbook + Blood 0.0.22 rules and pitfalls
+PORTING.md                   Playbook + Blood rules and pitfalls
 packages/
   artery/                    artery                     controllers and inputs: routes, rules, answers and /docs
   artery-all/                artery.all                 every module in one package
@@ -199,7 +199,7 @@ blood test packages/artery-lock                # one module
 blood test --engine vm packages/artery-lock    # one module (no clang needed)
 ```
 
-`workspace.blood` pins Blood 0.0.25 and `package.lock` is made with it; an older `blood` offers to
+`workspace.blood` pins Blood 0.0.28 and `package.lock` is made with it; an older `blood` offers to
 fetch it. To use the one you have: `export BLOOD_TOOLCHAIN=local`, then `blood pkg lock`.
 
 If `/tmp` is under pressure, point the native linker's temp files elsewhere:
@@ -284,7 +284,7 @@ which includes every test that records events.
 | AI | `artery.ai` | 30 | 17, 13 refused | 0 | provider SDKs (network) |
 | Agent | `artery.agent` | 65 | 37, 28 refused | 0 | provider SDKs (network), HTTP routes, UI |
 | Sail | `artery.sail` | 29 | 26, 3 refused | 0 | Docker execution, CLI commands, HTTP proxy runtime |
-| Server | `artery.server` | 32 | 7, 25 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
+| Server | `artery.server` | 33 | 7, 26 refused | 0 | TLS, HTTP/2, streamed uploads, compression, sockets answered by other threads |
 | ORM | `artery.orm` | 114 | 13, 101 refused | 0 | pivot extras, grouped counts, row locks, changing a column's type |
 | MySQL and MariaDB | `artery.mysql` | 23 | 6, 17 refused | 0 | IPv6, compression, cursors, older servers than 8.4 and 11.4 |
 | Config in SQL | `artery.config.sql` | 16 | 1, 15 refused | 0 | tenant keys |
@@ -316,7 +316,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **103 packages** | **2,778** | **1,706, 1,072 refused** | **0** | |
+| **Total** | **103 packages** | **2,779** | **1,706, 1,073 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.

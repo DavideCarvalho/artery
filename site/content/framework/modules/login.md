@@ -183,24 +183,24 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery" } }
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-http" } }
-        Dep { name: "artery.login", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-login" }, caps: [.Clock, .Random] }
-        Dep { name: "artery.login.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-login-sql" }, caps: [.Clock, .Random] }
-        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-mail" } }
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery" } }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.http", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-http" } }
+        Dep { name: "artery.login", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-login" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.login.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-login-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-mail" } }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["artery.login", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery.login", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery.server", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["artery.server", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["artery.server", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["artery.server", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["artery.login", "artery.authkit"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-authkit" }, caps: [.Random] }
+        Grant { via: ["artery.login", "artery.hash"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-hash" }, caps: [.Random] }
+        Grant { via: ["artery.server", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["artery.server", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["artery.server", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["artery.server", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
 ```

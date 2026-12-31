@@ -15,21 +15,21 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-all" }
             caps: [.Clock, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["artery.all", "artery.authkit"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.chat"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.crypto"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.encryption"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.hash"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.web"], caps: [.Random] }
-        Grant { via: ["artery.all", "artery.orm"], caps: [.Clock] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["artery.all", "artery.authkit"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-authkit" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.chat"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-chat" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.crypto"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-crypto" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.encryption"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-encryption" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.hash"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-hash" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.web"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-web" }, caps: [.Random] }
+        Grant { via: ["artery.all", "artery.orm"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-orm" }, caps: [.Clock] }
     ]
 }
 ```
@@ -44,13 +44,13 @@ Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
 Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
 ```
 
-with `Grant { via: ["sql.pg", "tls"], caps: [.Fs] }` and
-`Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }`. Then provide
+with `Grant { via: ["sql.pg", "tls"], source: .Blood, caps: [.Fs] }` and
+`Grant { via: ["sql.pg", "pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }`. Then provide
 `sql.pg.Open(config)`, and pass `.Postgres` to `create_table` and the other migrations.
 
 `provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) }` around your program
 opens a file. Tests use
-`sql.sqlite.Memory`, after a clock: `provide { std.sys.Clock.Test, sql.sqlite.Memory }`.
+`sql.sqlite.Memory`, after a clock: `provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory }`.
 
 ## MySQL and MariaDB
 
@@ -471,7 +471,7 @@ rename). `fresh` leaves what `raw` made that is not a table or a view, such as a
 
 ```blood
 test "the table posts has what Post needs" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
         let _ = artery.orm.migrate(migrations(.Sqlite))?
         assert artery.orm.check_model<Post>()? == ""
     }

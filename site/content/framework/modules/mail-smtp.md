@@ -7,14 +7,14 @@ It is not part of the `artery` package, because it needs the network. `package.b
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-mail" } }
-        Dep { name: "artery.mail.smtp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-mail-smtp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "artery.mail", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-mail" } }
+        Dep { name: "artery.mail.smtp", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-mail-smtp" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -24,25 +24,27 @@ Package {
 ```blood
 namespace app
 
-fn main()
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
-    let password = std.sys.Env.var_non_empty("SMTP_PASSWORD") ?? ""
-    let config = artery.mail.smtp.Config.new("smtp.example.com", "app@example.com")
-        .with_login("app@example.com", password)
-    // Finds a wrong host, certificate or password now rather than at the first message.
-    if config.check_connection() is .Some(problem) {
-        std.sys.Stdio.eprintln("mail: $problem")
-    }
-
-    provide { artery.mail.smtp.Smtp(config) } {
-        let message = artery.mail.Message {
-            to: [artery.mail.Address.new("ana@example.com")],
-            subject: "Confirm your e-mail",
-            text: "Open https://example.com/auth/confirm?token=abc",
+pub fn main() {
+    // TLS once, for the whole program.
+    provide { tls.Unaudited, std.sys.Host } {
+        let password = std.sys.Env.var_non_empty("SMTP_PASSWORD") ?? ""
+        let config = artery.mail.smtp.Config.new("smtp.example.com", "app@example.com")
+            .with_login("app@example.com", password)
+        // Finds a wrong host, certificate or password now rather than at the first message.
+        if config.check_connection() is .Some(problem) {
+            std.sys.Stdio.eprintln("mail: $problem")
         }
-        match (try artery.mail.Mailer.send(message)) {
-            .Ok(id) => std.sys.Stdio.eprintln("accepted $id")
-            .Err(error) => std.sys.Stdio.eprintln("not sent: $error")
+
+        provide { artery.mail.smtp.Smtp(config) } {
+            let message = artery.mail.Message {
+                to: [artery.mail.Address.new("ana@example.com")],
+                subject: "Confirm your e-mail",
+                text: "Open https://example.com/auth/confirm?token=abc",
+            }
+            match (try artery.mail.Mailer.send(message)) {
+                .Ok(id) => std.sys.Stdio.eprintln("accepted $id")
+                .Err(error) => std.sys.Stdio.eprintln("not sent: $error")
+            }
         }
     }
 }
@@ -54,7 +56,7 @@ thread's layers. That function has to declare what the layer uses, or Blood refu
 
 ```blood
 fn attend(seat: artery.server.Seat, config: artery.mail.smtp.Config)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
 ```
 
 Each message has its own connection, and `send` returns only when the server has answered: put

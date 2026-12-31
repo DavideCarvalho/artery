@@ -8,23 +8,23 @@ Package {
     deps: [
         Dep {
             name: "artery.authz"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-authz" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-authz" }
         }
         Dep {
             name: "artery.authz.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-authz-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-authz-sql" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-diagnostics" }
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["artery.authz.sql", "artery.orm"], caps: [.Clock] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["artery.authz.sql", "artery.orm"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-orm" }, caps: [.Clock] }
     ]
 }
 ```
@@ -132,15 +132,15 @@ Provide [`artery.mysql`](../artery-mysql) in place of `sql.sqlite.Open`, and mak
 with `artery.orm.migrate` (`sql.migrate` refuses MySQL). To the `package.blood` above, add:
 
 ```blood
-Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-orm" }, caps: [.Clock] }
+Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-orm" }, caps: [.Clock] }
 ```
 
 and to its `grants`:
 
 ```blood
-Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
-Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+Grant { via: ["artery.mysql", "tls"], source: .Blood, caps: [.Fs] }
+Grant { via: ["artery.mysql", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ```
 
 and remove the grant `via: ["artery.authz.sql", "artery.orm"]`: Blood refuses a grant for a package the

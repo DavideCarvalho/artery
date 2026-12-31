@@ -4,7 +4,7 @@ It needs Git and Blood.
 
 ```sh
 sh tools/install.sh            # the newest release
-sh tools/install.sh 0.29.0     # that release
+sh tools/install.sh 0.30.0     # that release
 ```
 
 It builds from a fresh clone, puts `artery` in `~/.artery/bin` and prints the `PATH` line.
@@ -95,10 +95,43 @@ It also writes `pages/types.ts`, and adds a link above the `artery:nav` comment 
 in Vue and Svelte a field cannot be named like something the form has (`data`, `errors`,
 `delete`, `processing`, ...); `make:controller` writes JSON routes only.
 
+### An app made before 0.30
+
+Artery 0.30 needs Blood 0.0.28, where TLS is a service that a program gives once. In an app made by
+an older release:
+
+1. Install Blood 0.0.28 (`blood update`) and set every Artery tag in `package.blood` to `v0.30.0`.
+2. In `package.blood`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`, and on PostgreSQL
+   `Dep { name: "crypto", source: .Blood }`. On SQLite, `sql.sqlite` also asks for `.Random`.
+3. Delete the `grants` and run `blood pkg lock`: it prints the ones to put there, which now say their
+   `source`. Run it again after.
+4. Commit, then let this write the rest: `tls.Unaudited` in `main`, `tls.Tls` in the `needs` of what
+   reaches the network, and random numbers for the tests on SQLite.
+
+```sh
+perl -pi -e 's/needs \{ /needs { tls.Tls, / if /std\.sys\.(Host|TlsRoots)/;
+  s/provide \{ std\.sys\.Host/provide { tls.Unaudited, std.sys.Host/;
+  s/provide \{ (?=[^}]*sql\.sqlite\.Memory)/provide { std.sys.Random.Fixed, / unless /Random|Testing/' \
+  $(git ls-files '*.blood' ':!*package.blood')
+```
+
+   On PostgreSQL, run this after it:
+
+```sh
+perl -pi -e 's/\btls\.Tls, /crypto.Crypto, tls.Tls, /; s/\btls\.Unaudited, /crypto.Unaudited, tls.Unaudited, /' \
+  $(git ls-files '*.blood' ':!*package.blood')
+```
+
+5. Run `blood check`. If it still names a function, add what it says to its `needs`. A test that
+   `make:job` wrote before 0.30 may ask for `artery.client.Calls`: write `provide { sql.sqlite.Memory, Testing }`.
+
+**Give `tls.Unaudited` in `main` alone.** Given again in a function, it compiles, but connections that
+threads share then fail over TLS.
+
 ### An app made before 0.14
 
 While its Artery is older than 0.14, `make:crud` writes what it wrote before: JSON routes that
-list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.29.0` and run
+list the newest 50, and no pages. Set every Artery tag in `package.blood` to `v0.30.0` and run
 `blood pkg lock` first to get paging and search.
 
 The pages also need the words and the look of a new app. Make one beside yours (`artery new

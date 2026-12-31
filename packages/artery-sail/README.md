@@ -1,6 +1,6 @@
 # artery-sail (Blood port)
 
-A Blood 0.0.22 port of the pure configuration, compose, port, proxy, dotenv and
+A Blood port of the pure configuration, compose, port, proxy, dotenv and
 stack-information core of Adonis Sail (`@adonisjs/sail`).
 
 ## Source
@@ -8,7 +8,7 @@ stack-information core of Adonis Sail (`@adonisjs/sail`).
 - TypeScript package: `adonis-sail/packages/core`
   (`src/`, `test/`).
 - Blood package files:
-  - `package.blood` — package `artery.sail` (`version: "0.29.0"`).
+  - `package.blood` — package `artery.sail` (`version: "0.30.0"`).
   - `sail.blood` — implementation (`namespace artery.sail`).
   - `sail_tests.blood` — sibling tests (29 tests).
   - `README.md` — this file.

@@ -16,23 +16,23 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["artery.durable.sql", "artery.orm"], caps: [.Clock] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["artery.durable.sql", "artery.orm"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-orm" }, caps: [.Clock] }
     ]
 }
 ```
@@ -48,7 +48,7 @@ With `perform` as below:
 
 ```blood
 provide { std.sys.Clock.Live, artery.diagnostics.Events.Silent } {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = sql.migrate(artery.durable.sql.migrations(1, sql.Db.dialect()))?
         let _ = sql"CREATE TABLE charges (id TEXT PRIMARY KEY, order_id BIGINT NOT NULL)".exec()?
         let store = artery.durable.sql.SqlStore.new()
@@ -75,32 +75,32 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.orm"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-orm" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-orm" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.mysql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-mysql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-mysql" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     grants: [
-        Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
-        Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["artery.mysql", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["artery.mysql", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -134,13 +134,13 @@ fn start_and_work()
 }
 
 fn run(url: str)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, artery.diagnostics.Events, artery.durable.sql.Stop }
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, artery.diagnostics.Events, artery.durable.sql.Stop }
     fails { sql.Error, artery.mysql.Error, artery.orm.MigrationRefused } {
     provide { artery.mysql.Open(artery.mysql.Config.from_url(url)?) } { start_and_work()? }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, artery.diagnostics.Events.Silent, artery.durable.sql.Stop.Manual } {
+    provide { tls.Unaudited, std.sys.Host, artery.diagnostics.Events.Silent, artery.durable.sql.Stop.Manual } {
         let url = std.sys.Env.var("DATABASE_URL") ?? ""
         let ran: Option<()> = try run(url)
         if ran.is_some() { 0 } else { 1 }
@@ -281,7 +281,7 @@ for an API or a slow query holds up only its own run:
 ```blood
 /// One thread: it has the database and works until the program is asked to stop.
 fn attend(seat: artery.durable.sql.Seat, pool: sql.pg.Pool) -> artery.durable.sql.Worked
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     provide { sql.pg.Pooled(pool), artery.diagnostics.Events.Silent, artery.durable.sql.Stop.At(seat) } {
         seat.work(artery.durable.sql.SqlStore.new(), { claim => try perform(claim) })
     }
@@ -289,13 +289,13 @@ fn attend(seat: artery.durable.sql.Seat, pool: sql.pg.Pool) -> artery.durable.sq
 
 /// `pool` has a `max_size` of at least 8.
 fn work_on_many(pool: sql.pg.Pool) -> artery.durable.sql.Worked
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, artery.durable.sql.Stop } {
+    needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, artery.durable.sql.Stop } {
     let config = artery.durable.sql.Worker { name: "w1", workflows: ["order"], limit: 1 }
     artery.durable.sql.work_many(8, config, { seat => attend(seat, pool) })
 }
 ```
 
-`main` provides `std.tasks.PoolTasks`. Each thread is a worker of its own, `w1-1`, `w1-2` and so on.
+`main` provides `std.tasks.PoolTasks`, and `crypto.Unaudited` and `tls.Unaudited` once for all threads. Each thread is a worker of its own, `w1-1`, `w1-2` and so on.
 
 - **One pool for all the threads.** Where the database is a layer around the call, as SQLite is,
   `attend` may ask for `sql.Db` in its `needs` in place of a pool.

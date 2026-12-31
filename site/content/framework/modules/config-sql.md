@@ -36,8 +36,8 @@ Provide [`artery.mysql`](../artery-mysql) in place of `sql.sqlite.Open`, and mak
 with `artery.orm.migrate` (`sql.migrate` refuses MySQL). To the `package.blood` of [Server](/docs/modules/server/#install), add:
 
 ```blood
-Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-orm" }, caps: [.Clock] }
+Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-orm" }, caps: [.Clock] }
 ```
 
 `artery.mysql` needs `tls` with `.Fs` and
@@ -45,8 +45,8 @@ Dep { name: "artery.orm", source: .Git { url: "https://github.com/DavideCarvalho
 `artery.server`, add:
 
 ```blood
-Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
-Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+Grant { via: ["artery.mysql", "tls"], source: .Blood, caps: [.Fs] }
+Grant { via: ["artery.mysql", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ```
 
 Then:

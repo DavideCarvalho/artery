@@ -32,7 +32,7 @@ namespace fleetmin
 pub fn main() -> u8 {
     let app = artery.app.AppState.new(artery.app.AppConfig {})
     defer app.release()
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks } {
         // Without its variables nothing is sent, taken or read.
         let fleet = artery.telescope.fleet.Fleet.new(artery.telescope.fleet.Config.from_env())
         defer fleet.release()
@@ -41,7 +41,7 @@ pub fn main() -> u8 {
     }
 }
 
-fn listen(app: artery.app.AppState, fleet: artery.telescope.fleet.Fleet) needs { std.sys.Host, std.tasks.Tasks } {
+fn listen(app: artery.app.AppState, fleet: artery.telescope.fleet.Fleet) needs { tls.Tls, std.sys.Host, std.tasks.Tasks } {
     try {
         artery.server.serve_many(3333, artery.server.Options {}, artery.server.Crew {}, { _ => () }, { seat => work(seat, app, fleet) })?
     } catch {
@@ -51,7 +51,7 @@ fn listen(app: artery.app.AppState, fleet: artery.telescope.fleet.Fleet) needs {
 
 /// One thread of the server.
 fn work(seat: artery.server.Seat, app: artery.app.AppState, fleet: artery.telescope.fleet.Fleet)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
     provide { artery.diagnostics.Events.Silent, artery.server.Outlet.At(seat) } {
         provide { artery.app.App.Over(app) } {
             provide { Hello(fleet) } { seat.attend() }

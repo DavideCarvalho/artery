@@ -3,7 +3,7 @@ services are the same, so controllers do not change: only what you provide does.
 
 ```blood
 fn with_stores(seat: artery.server.Seat, settings: artery.redis.Settings)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, artery.diagnostics.Events } {
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, artery.diagnostics.Events } {
     provide { artery.redis.Redis.At(settings) } {
         provide { artery.state.redis.Cache.Redis, artery.state.redis.Limit.Redis, artery.state.redis.Lock.Redis, artery.state.redis.Sessions.Redis } {
             // your controllers, then `seat.attend()`

@@ -5,7 +5,7 @@ the WebSockets and event streams of all of them. Routes, rules and `publish` sta
 
 ```blood
 fn work(seat: artery.server.Seat, bus: artery.broadcast.redis.Bus)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if seat.number() == 0 {
         // One thread reads Redis: ask the crew for one more than answers requests.
         artery.broadcast.redis.follow(bus, { => seat.closing() }, { => seat.wake() })
@@ -19,7 +19,7 @@ and around `serve_live_many`, where `Broadcast.Memory` was:
 
 ```blood
 let bus = artery.broadcast.redis.Bus.new(settings, artery.broadcast.Config {}, artery.broadcast.redis.Options {})
-// provide { artery.broadcast.redis.Broadcast.Redis(bus), .. } { serve_live_many(..) }
+// provide { tls.Unaudited, artery.broadcast.redis.Broadcast.Redis(bus), .. } { serve_live_many(..) }
 bus.close()
 ```
 

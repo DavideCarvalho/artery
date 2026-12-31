@@ -16,14 +16,14 @@ It is not part of the `artery` package, because it needs the network. In `packag
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.ai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-ai" } }
-        Dep { name: "artery.ai.openai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-ai-openai" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.ai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-ai" } }
+        Dep { name: "artery.ai.openai", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-ai-openai" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -33,7 +33,7 @@ Package {
 ```blood
 /// One question, printed as it is written.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
         let key = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? ""
         provide { artery.ai.openai.OpenAI(artery.ai.openai.Config.new(key)) } {
             let request = artery.ai.ModelRequest.chat("Be brief.", [artery.ai.Message.user("Why is the sky blue?")], [])

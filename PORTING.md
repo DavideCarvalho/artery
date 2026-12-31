@@ -3,7 +3,7 @@
 Artery is a native **Blood** port of the AdonisJS packages and the Agora
 libraries kept under `adonis`.
 
-Read this before writing a package. It records the Blood 0.0.22 rules and pitfalls
+Read this before writing a package. It records the Blood rules and pitfalls
 that were verified while building the reference package `packages/artery-lock`.
 
 ## Reference package
@@ -77,6 +77,16 @@ Traps met by `artery.state`:
   `std.sys.Clock` since 0.0.20: bind the time, which is the same on both.
 - Opening SQLite, `sql.sqlite.Memory` too, needs `std.sys.Clock` since 0.0.20. Give a test a clock in
   the same `provide`, before the database.
+- Since 0.0.27 TLS and cryptography are services. What opens a connection says `needs { tls.Tls }`, and
+  for PostgreSQL `crypto.Crypto` too. **Provide them once, in `main` or the test, never in a helper**: the
+  layer owns the connections made under it, so a pool shared by threads that each provide their own
+  compiles, and then fails over TLS.
+- Since 0.0.27 SQLite needs `std.sys.Random`, `sql.sqlite.Memory` too: `std.sys.Random.Fixed` in a test.
+- Since 0.0.27 a `Grant` in `package.blood` or `workspace.blood` names its `source`, as a `Dep` does.
+- Since 0.0.26 a package lists every package it names, also one that came with another. A package a
+  member lists itself takes no grant.
+- Since 0.0.26 a generic value that is changed after a closure made it may need `T: std.Storable`.
+- Since 0.0.26 the HTTP reactor answers a client that closed only its sending side.
 - Since 0.0.22 a `priv` field cannot be read from another package, in its tests either.
 - A layer whose parameter holds a mutex or an atomic (`Broadcast.Redis(bus)`) is refused when the
   value is a local of the function that provides it: make the value, then call a function that
@@ -108,7 +118,7 @@ Every module publishes what it does through the `Events` service of
   `provide { artery.diagnostics.Events.Silent }`. Event tests use
   `Events.Recorded()` and `EventLog.drain()`, which need the native engine.
 
-## Blood 0.0.22 cheat sheet (verified)
+## Blood cheat sheet (verified)
 
 Traps: `region` is a keyword. `std.sync.Mutex` is linear, so a struct that holds one is too: keep
 it as state of a layer. An `assert` inside a `provide` whose layer holds a linear resource (a
@@ -205,7 +215,7 @@ pub fn use_it(x: u64) -> u64 fails { Err } { let a = checked(x)?; a + 1 }
 
 ## Package deliverable checklist
 
-- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.29.0"`)
+- [ ] `packages/<folder>/package.blood` (`name: "<namespace>"`, `version: "0.30.0"`)
 - [ ] implementation `.blood` file(s), `namespace` matching the package name
 - [ ] `<name>_tests.blood` with solid coverage (aim 10–30 tests)
 - [ ] `README.md`: source repo/files, ported API (signatures), behaviour notes,

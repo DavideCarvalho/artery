@@ -30,18 +30,18 @@ run `blood pkg lock`:
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["artery.server", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["artery.server", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["artery.server", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["artery.server", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["artery.config.sql", "artery.encryption"], caps: [.Random] }
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["artery.server", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["artery.server", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["artery.server", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["artery.server", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["artery.config.sql", "artery.encryption"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-encryption" }, caps: [.Random] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
 ```
@@ -203,9 +203,8 @@ a file that only your program writes, never for one that somebody sent you.
 ### Load, leaving and stopping
 
 - Past `threads` busy and `waiting` waiting, a request is answered 503 with `Retry-After: 1`. A
-  waiting request whose client leaves gives up its place and never reaches the site.
-- A client that closes its sending side while its request is being answered counts as gone and
-  gets nothing. `serve` answers it. Browsers, `curl` and proxies do not do this.
+  waiting request whose connection breaks gives up its place and never reaches the site. A client
+  that only closed its sending side may still be reading, so it is answered.
 - On a stop, no new request is read; open ones have `drain_ms`; then clients are cut, `write`
   answers false, and the function returns once every thread is done. A handler that blocks
   forever without writing blocks the stop. A second Ctrl+C then ends the process.

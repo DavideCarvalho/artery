@@ -16,19 +16,19 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-diagnostics" } }
-        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-queue" } }
-        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "artery.diagnostics", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-diagnostics" } }
+        Dep { name: "artery.queue", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-queue" } }
+        Dep { name: "artery.queue.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.30.0", path: "packages/artery-queue-sql" }, caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["artery.queue.sql", "artery.orm"], caps: [.Clock] }
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["artery.queue.sql", "artery.orm"], source: .Git { url: "https://github.com/DavideCarvalho/artery.git", path: "packages/artery-orm" }, caps: [.Clock] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -65,7 +65,7 @@ fn handle(mut claim: artery.queue.Claim) needs { http.Client } {
 }
 
 /// One thread of the workers, with a connection of its own.
-fn attend(seat: artery.queue.sql.Seat) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn attend(seat: artery.queue.sql.Seat) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     provide { artery.diagnostics.Events.Silent } {
         // A database that does not open leaves the function, which `run` then calls again.
         let _: Option<()> = try {
@@ -83,7 +83,7 @@ fn prepare() -> () needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fa
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
         try {
             provide { artery.diagnostics.Events.Silent } {
                 provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } { prepare()? }
@@ -332,7 +332,7 @@ queue and attempt, never the job's data or its error.
 ## Testing
 
 ```blood
-provide { std.sys.Clock.Test, artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
+provide { std.sys.Random.Fixed, std.sys.Clock.Test, artery.diagnostics.Events.Silent, sql.sqlite.Memory } {
     let _ = sql.migrate(artery.queue.sql.migrations(1, sql.Db.dialect()))?
     sign_up("ana@example.com")?
     let ran = artery.queue.sql.run_all_now({ mut claim => handle(mut claim) })?

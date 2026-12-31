@@ -19,7 +19,7 @@ moved, closes what it had, and comes back on the new one:
 while !seat.closing() {
     let now = database.now()
     let attended: Option<()> = try {
-        provide { sql.pg.Open(settings(now.address)?) } {
+        provide { crypto.Unaudited, tls.Unaudited, sql.pg.Open(settings(now.address)?) } {
             provide { App } { seat.attend_while({ => database.stays(now) }) }
         }
     }

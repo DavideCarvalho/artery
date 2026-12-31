@@ -5,7 +5,7 @@ client. Redis 7 or newer; tested on 8.0.5.
 
 ```blood
 fn with_redis(seat: artery.server.Seat)
-    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { tls.Tls, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let .Some(url) = std.sys.Env.var("REDIS_URL") else { return }
     let made: Result<artery.redis.Settings, artery.redis.Problem> = try artery.redis.Settings.new(url, "shop:", artery.redis.Options {})
     let .Ok(settings) = move made else { return }
@@ -14,6 +14,9 @@ fn with_redis(seat: artery.server.Seat)
     }
 }
 ```
+
+`main` gives `tls.Tls` once, for the whole program: `provide { tls.Unaudited, std.sys.Host, .. }`, or
+`tls.Disabled` when Redis is reached without TLS.
 
 ## Settings
 
