@@ -60,8 +60,8 @@ fn start_options(workflow: str, input_json: str, options: artery.durable.StartOp
     let labels = labels_from(options)?
     if options.priority > artery.durable.MAX_PRIORITY { fail artery.durable.WorkflowError.InvalidInput { message: "a priority is 0 to ${artery.durable.MAX_PRIORITY}" } }
     if options.queue is .Some(queue) {
-        if queue.key.is_empty() || longer_than(queue.key, LABEL_CHARS) || queue.key.contains("\0") || queue.limit == 0 {
-            fail artery.durable.WorkflowError.InvalidInput { message: "a queue has a key of 1 to $LABEL_CHARS characters and a limit of 1 or more" }
+        if queue.key.is_empty() || longer_than(queue.key, LABEL_CHARS) || queue.key.contains("\0") || queue.limit == 0 || (queue.rate is .Some(rate) && (rate.count == 0 || rate.every_ms < 1)) {
+            fail artery.durable.WorkflowError.InvalidInput { message: "a queue has a key of 1 to $LABEL_CHARS characters, and a limit and a rate of 1 or more" }
         }
     }
     let raced = retried<Result<str, sql.Error>>({ => try {
@@ -90,20 +90,14 @@ fn insert_with(workflow: str, input_json: str, options: artery.durable.StartOpti
     provide { artery.orm.Atomic() } {
         let known: Option<str> = if options.key.is_empty() { .None } else { run_with_key(options.key)? }
         if known is .Some(id) { return id.clone() }
-        let slot: u64 = match options.queue {
+        let waiting: u64 = match options.queue {
             .Some(queue) => {
-                lock_queue(queue.key, .Some(queue.limit))?
-                let has = in_queue(queue.key, HAS_TURN)?
-                let waiting = in_queue(queue.key, WAITS_FOR_TURN)?
-                if waiting == 0 && has < queue.limit.to_u64() {
-                    HAS_TURN
-                } else {
-                    if queue.max_waiting is .Some(most) && waiting >= most { fail StoreError.QueueFull { key: queue.key.clone() } }
-                    WAITS_FOR_TURN
-                }
+                lock_queue(queue.key, .Some(queue.limit), queue.rate)?
+                in_queue(queue.key, WAITS_FOR_TURN)?
             }
             .None => 0
         }
+        let slot: u64 = if options.queue.is_some() { WAITS_FOR_TURN } else { 0 }
         let _ = sql"UPDATE durable_counters SET value = value + 1 WHERE name = 'run'".exec()?
         let ordinal = sql"SELECT value FROM durable_counters WHERE name = 'run'".scalar<u64>()?
         let engine = artery.durable.Engine.new()
@@ -121,23 +115,31 @@ fn insert_with(workflow: str, input_json: str, options: artery.durable.StartOpti
         let held = Held { fence: 0, lease_owner: "", lease_until: .None, event_count: 0, signal_count: 0, priority, slot_key: key.clone(), slot_state: slot }
         let due = due_at(run, held)
         let status = status_name(run.status)
+        let expires: Option<i64> = match options.within_ms { .Some(ms) => .Some(now + ms), .None => .None }
         let stored_key: Option<str> = if options.key.is_empty() { .None } else { .Some(options.key.clone()) }
-        let _ = sql"INSERT INTO durable_runs (id, ordinal, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, due_at, event_count, signal_count, pruning, priority, slot_key, slot_state, slot_place) VALUES (${run.id}, $ordinal, $workflow, $status, $input_json, '', '', '', $now, $now, ${run.wake_at}, 0, ${run.version}, $stored_key, 0, '', NULL, $due, 0, 0, 0, $priority, $key, $slot, $place)".exec()?
+        let _ = sql"INSERT INTO durable_runs (id, ordinal, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, due_at, event_count, signal_count, pruning, priority, slot_key, slot_state, slot_place, expires_at) VALUES (${run.id}, $ordinal, $workflow, $status, $input_json, '', '', '', $now, $now, ${run.wake_at}, 0, ${run.version}, $stored_key, 0, '', NULL, $due, 0, 0, 0, $priority, $key, $slot, $place, $expires)".exec()?
         for one in labels { let _ = sql"INSERT INTO durable_labels (run_id, name, value) VALUES (${run.id}, ${one.0}, ${one.1})".exec()? }
+        if options.queue is .Some(queue) {
+            admit(queue.key, now)?
+            if queue.max_waiting is .Some(most) && waiting >= most && sql"SELECT slot_state FROM durable_runs WHERE id = ${run.id}".scalar<u64>()? == WAITS_FOR_TURN {
+                fail StoreError.QueueFull { key: queue.key.clone() }
+            }
+        }
         run.id.clone()
     }
 }
 
 // ---- queues ----
 
-/// Hold a queue for the rest of the transaction, with the limit of whoever started a run last.
-fn lock_queue(key: str, limit: Option<u32>) needs { sql.Db } fails { sql.Error } {
+/// Hold a queue for the rest of the transaction, with the limits of whoever started a run last.
+fn lock_queue(key: str, limit: Option<u32>, rate: Option<artery.durable.Rate>) needs { sql.Db } fails { sql.Error } {
     let .Some(most) = limit else {
         let _ = sql"UPDATE durable_queues SET most = most WHERE name = $key".exec()?
         return
     }
-    let again = if sql.Db.dialect() is .Mysql { sql"ON DUPLICATE KEY UPDATE most = $most" } else { sql"ON CONFLICT (name) DO UPDATE SET most = excluded.most" }
-    let _ = sql"INSERT INTO durable_queues (name, most) VALUES ($key, $most) $again".exec()?
+    let (count, every): (u32, i64) = match rate { .Some(one) => (one.count, one.every_ms), .None => (0, 0) }
+    let again = if sql.Db.dialect() is .Mysql { sql"ON DUPLICATE KEY UPDATE most = $most, rate = $count, every_ms = $every" } else { sql"ON CONFLICT (name) DO UPDATE SET most = excluded.most, rate = excluded.rate, every_ms = excluded.every_ms" }
+    let _ = sql"INSERT INTO durable_queues (name, most, rate, every_ms, opened_at, began) VALUES ($key, $most, $count, $every, 0, 0) $again".exec()?
 }
 
 fn in_queue(key: str, state: u64) -> u64 needs { sql.Db } fails { sql.Error } {
@@ -151,7 +153,7 @@ fn leave_queue(run_id: str, key: str, now: i64) needs { sql.Db, artery.diagnosti
 
 fn leave_once(run_id: str, key: str, now: i64) needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
     provide { artery.orm.Atomic() } {
-        lock_queue(key, .None)?
+        lock_queue(key, .None, .None)?
         let waited_for = sql"SELECT COUNT(*) FROM durable_signals WHERE run_id = $run_id AND name LIKE '@waiter/%'".scalar<u64>()? > 0
         // Who waits for it is told first. When that failed, the run stays due for it.
         let quiet = if waited_for { sql.frag("") } else { sql.frag(", due_at = NULL, lease_owner = '', lease_until = NULL") }
@@ -167,22 +169,57 @@ struct NextRow {
     priority: i64
 }
 
-/// Let runs of a queue begin while there is room. Call with the queue locked.
+@derive(Copy, sql.Row)
+struct QueueRow {
+    most: u64
+    rate: u64
+    every_ms: i64
+    opened_at: i64
+    began: u64
+}
+
+/// Let runs of a queue begin while there is room and time. Call with the queue locked.
 fn admit(key: str, now: i64) needs { sql.Db } fails { sql.Error } {
-    let most: u64 = sql"SELECT most FROM durable_queues WHERE name = $key".scalar_opt<u64>()? ?? 0
+    let .Some(queue) = sql"SELECT most, rate, every_ms, opened_at, began FROM durable_queues WHERE name = $key".query_opt<QueueRow>()? else { return }
     let has = in_queue(key, HAS_TURN)?
+    let limited = queue.every_ms > 0
+    // The time runs from the first that begins in it.
+    let fresh = limited && (queue.began == 0 || now >= queue.opened_at + queue.every_ms)
+    let opened = if fresh { now } else { queue.opened_at }
+    let began = if fresh { 0 } else { queue.began }
+    let before = began
     let lock = if sql.Db.dialect() is .Sqlite { sql.frag("") } else { sql.frag("FOR UPDATE") }
     // One that is cancelled at this moment is asked for again, as it then is.
     let misses: u64 = 0
-    while has < most && misses < 3 {
+    while has < queue.most && misses < 2 {
         let next = sql"SELECT id, wake_at, priority FROM durable_runs WHERE slot_key = $key AND slot_state = $WAITS_FOR_TURN ORDER BY slot_place LIMIT 1 $lock".query_opt<NextRow>()?
         let .Some(row) = next else {
             misses += 1
             continue
         }
+        if limited && began >= queue.rate {
+            // It is handed out when the time is over, and whoever takes it lets the line go on.
+            let _ = sql"UPDATE durable_runs SET due_at = ${opened + queue.every_ms} WHERE id = ${row.id}".exec()?
+            break
+        }
         let due = match row.wake_at { .Some(at) if at > now => at, _ => sooner(now, row.priority) }
         let _ = sql"UPDATE durable_runs SET slot_state = $HAS_TURN, due_at = $due WHERE id = ${row.id}".exec()?
         has += 1
+        began += 1
+    }
+    if limited && (fresh || began != before) { let _ = sql"UPDATE durable_queues SET opened_at = $opened, began = $began WHERE name = $key".exec()? }
+}
+
+/// A run was handed out only for its line to go on: the time that so few could begin in is over.
+fn move_line(claim: Claim, key: str, now: i64) needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    artery.orm.again_when_busy({ => try move_once(claim, key, now) })?
+}
+
+fn move_once(claim: Claim, key: str, now: i64) needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        lock_queue(key, .None, .None)?
+        let _ = sql"UPDATE durable_runs SET due_at = NULL, lease_owner = '', lease_until = NULL, stalls = 0 WHERE id = ${claim.run_id} AND fence = ${claim.fence} AND slot_state = $WAITS_FOR_TURN".exec()?
+        admit(key, now)?
     }
 }
 
@@ -208,7 +245,8 @@ pub fn SqlStore.set_queue_limit(_s: SqlStore, key: str, limit: u32, now_ms: i64)
 
 fn limit_once(key: str, limit: u32, now: i64) needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
     provide { artery.orm.Atomic() } {
-        lock_queue(key, .Some(limit))?
+        lock_queue(key, .None, .None)?
+        let _ = sql"UPDATE durable_queues SET most = $limit WHERE name = $key".exec()?
         admit(key, now)?
     }
 }
@@ -263,7 +301,7 @@ struct EventRow {
 struct ListenerRow { run_id: str }
 
 /// Give an event to every run that waits for it, and keep it for those of now that will. Answers how
-/// many had been waiting. `prune` forgets events as it does runs. Two queries, and as for a signal for
+/// many had been waiting, and how many a trigger started. `prune` forgets events as it does runs. Two queries, and as for a signal for
 /// each run.
 pub fn SqlStore.publish<P: std.Json>(_s: SqlStore, event: str, payload: P, now_ms: i64) -> u64
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
@@ -274,8 +312,9 @@ pub fn SqlStore.publish<P: std.Json>(_s: SqlStore, event: str, payload: P, now_m
 fn publish_stored(stored: str, event: str, payload_json: str, now: i64) -> u64
     needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     if event.is_empty() || longer_than(stored, LABEL_CHARS) || event.contains("\0") { fail artery.durable.WorkflowError.InvalidInput { message: "an event has a name of 1 to $LABEL_CHARS characters" } }
-    let number = artery.orm.again_when_busy({ => try keep_event(stored, payload_json, now) })?
-    let count: u64 = 0
+    let kept = artery.orm.again_when_busy({ => try keep_event(stored, payload_json, now) })?
+    let number = kept.0
+    let count = kept.1
     let last: str = ""
     loop {
         let rows = sql"SELECT run_id FROM durable_labels WHERE name = '@event' AND value = $stored AND run_id > $last ORDER BY run_id LIMIT 200".query_as<ListenerRow>()?
@@ -298,12 +337,13 @@ fn lock_events() needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE durable_counters SET value = value + 1 WHERE name = 'event'".exec()?
 }
 
-fn keep_event(stored: str, payload_json: str, now: i64) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+fn keep_event(stored: str, payload_json: str, now: i64) -> (u64, u64) needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
     provide { artery.orm.Atomic() } {
         lock_events()?
         let number = sql"SELECT value FROM durable_counters WHERE name = 'event'".scalar<u64>()?
         let _ = sql"INSERT INTO durable_published (id, name, payload, created_at) VALUES ($number, $stored, $payload_json, $now)".exec()?
-        number
+        // In the same commit, so that an event starts each of these once or is not there.
+        (number, start_triggered(stored, payload_json, now)?)
     }
 }
 
@@ -361,7 +401,8 @@ fn carry_over(mut loaded: Loaded, run_id: str, id: str, now: i64)
     let _ = sql"DELETE FROM durable_labels WHERE run_id = $run_id AND name = '@event'".exec()?
     let _ = sql"INSERT INTO durable_labels (run_id, name, value) SELECT $id, name, value FROM durable_labels WHERE run_id = $run_id".exec()?
     let due = sooner(now, held.priority)
-    let _ = sql"UPDATE durable_runs SET signal_count = ${held.signal_count}, priority = ${held.priority}, slot_key = ${held.slot_key}, slot_state = ${held.slot_state}, due_at = $due WHERE id = $id".exec()?
+    let expires = sql"SELECT expires_at FROM durable_runs WHERE id = $run_id".scalar_opt<i64>()?
+    let _ = sql"UPDATE durable_runs SET signal_count = ${held.signal_count}, priority = ${held.priority}, slot_key = ${held.slot_key}, slot_state = ${held.slot_state}, due_at = $due, expires_at = $expires WHERE id = $id".exec()?
     loaded.engine.store.signals = []
     loaded.signal_ids = []
     let left = loaded.held.copy_of()
@@ -373,7 +414,7 @@ fn carry_over(mut loaded: Loaded, run_id: str, id: str, now: i64)
 fn latest_of(run_id: str) -> str needs { sql.Db } fails { sql.Error } {
     let id = run_id.clone()
     loop {
-        let step = sql"SELECT current_step AS name FROM durable_runs WHERE id = $id AND status = 'completed'".query_opt<NameRow>()?
+        let step = sql"SELECT current_step AS name FROM durable_runs WHERE id = $id".query_opt<NameRow>()?
         let next: Option<str> = match step { .Some(row) => artery.durable.continued_as(row.name), .None => .None }
         match next {
             .Some(more) => { id = more.clone() }

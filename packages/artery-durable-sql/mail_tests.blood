@@ -1,0 +1,357 @@
+namespace artery.durable.sql
+
+@derive(std.Json)
+struct Change { item: str, count: u64 }
+
+/// Adds up letters, answers each with the sum, and goes on as a new run after three.
+fn counter(mut ctx: artery.durable.WorkflowCtx, first: u64) -> u64 needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let sum = first
+    for _ in 0..3 {
+        let letter = ctx.receive()?
+        let change = letter.read<Change>()?
+        let _ = ctx.attempt<str, No>("add", artery.durable.StepPolicy.default(), { => effect("${change.item} ${change.count}") })?
+        sum += change.count
+        ctx.set_event<u64>("sum", sum)?
+        ctx.reply<u64>(letter, sum)?
+    }
+    ctx.continue_as_new<u64, u64>(sum)?
+}
+
+/// Asks the counter `n % 2` to add `n`, and tells the other one without waiting.
+fn asker(mut ctx: artery.durable.WorkflowCtx, n: u64) -> u64 needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = sql.Db.dialect()
+    let sum = ctx.ask<u64, Change, u64>("counter", "c${n % 2}", 0, Change { item: "asked", count: n })?
+    ctx.send<u64, Change>("counter", "c${(n + 1) % 2}", 0, Change { item: "told", count: n })?
+    sum
+}
+
+/// Takes letters three at a time, or those of one second.
+fn batch(mut ctx: artery.durable.WorkflowCtx, _first: u64) -> u64 needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let letters = ctx.receive_many(3, 1000)?
+    let _ = ctx.attempt<str, No>("save", artery.durable.StepPolicy.default(), { => effect("batch ${letters.len()}") })?
+    letters.len()
+}
+
+fn outside(mut ctx: artery.durable.WorkflowCtx, n: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let text = ctx.task<str, No>("scan", artery.durable.StepPolicy.default(), { => match effect("scan $n") { .Ok(_) => .Ok(()), .Err(problem) => .Err(problem) } })?
+    ctx.breakpoint("look")?
+    let more = ctx.on_update<str>("title")?
+    "$text $more"
+}
+
+fn careful(mut ctx: artery.durable.WorkflowCtx, n: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let outcome = try risky(mut ctx, n)
+    ctx.or_rescue<u64, str>(move outcome, n, "fixer")?
+}
+
+fn risky(mut ctx: artery.durable.WorkflowCtx, n: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let policy = artery.durable.StepPolicy.default()
+    let _ = ctx.attempt<str, No>("before", policy, { => effect("before") })?
+    errdefer ctx.undo<(), No>("take_back", { => undo_effect("before") })
+    ctx.step_with<str, artery.durable.WorkflowError>("break", artery.durable.StepPolicy.retrying(2, 10), { =>
+        let _ = effect("break")
+        fail artery.durable.WorkflowError.StepFailed { step: "break", message: "no $n" }
+    })?
+}
+
+/// Mends what `n` says, and fails for 2.
+fn fixer(mut ctx: artery.durable.WorkflowCtx, given: artery.durable.Rescue) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = ctx.attempt<str, No>("fix", artery.durable.StepPolicy.default(), { => effect("fix ${given.input_json} ${given.error}") })?
+    if given.input_json == "2" { fail artery.durable.WorkflowError.Fatal { message: "nor can I" } }
+    "fixed"
+}
+
+fn hurried(mut ctx: artery.durable.WorkflowCtx, _n: u64) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let _ = sql.Db.dialect()
+    match ctx.child_within<u64, str>("stay", 1, 1000)? { .Some(_) => "stayed", .None => "left" }
+}
+
+fn debit(claim: Claim, mark: artery.durable.StepMark, by: u64) -> i64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let _ = sql"UPDATE accounts SET cents = cents - $by WHERE id = 1".exec()?
+        let left = sql"SELECT cents FROM accounts WHERE id = 1".scalar<i64>()?
+        keep_step<i64>(claim, mark, left)?
+        left
+    }
+}
+
+fn pay(mut ctx: artery.durable.WorkflowCtx, claim: Claim, n: u64) -> i64 needs { sql.Db, artery.diagnostics.Events } fails { artery.durable.WorkflowError } {
+    let last: i64 = 0
+    for _ in 0..3 {
+        let mark = ctx.next_step("debit")
+        last = ctx.attempt<i64, sql.Error>("debit", artery.durable.StepPolicy.retrying(5, 0), { => try debit(claim, mark, n) })?
+    }
+    last
+}
+
+fn do_mail(store: SqlStore, claim: Claim) -> artery.durable.RunResult
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    match claim.workflow {
+        "counter" => store.run_claimed_with<u64, u64>(claim, { mut ctx, n => try counter(mut ctx, n) })?
+        "asker" => store.run_claimed_with<u64, u64>(claim, { mut ctx, n => try asker(mut ctx, n) })?
+        "batch" => store.run_claimed_with<u64, u64>(claim, { mut ctx, n => try batch(mut ctx, n) })?
+        "outside" => store.run_claimed_with<u64, str>(claim, { mut ctx, n => try outside(mut ctx, n) })?
+        "careful" => store.run_claimed_with<u64, str>(claim, { mut ctx, n => try careful(mut ctx, n) })?
+        "fixer" => store.run_claimed_with<artery.durable.Rescue, str>(claim, { mut ctx, given => try fixer(mut ctx, given) })?
+        "hurried" => store.run_claimed_with<u64, str>(claim, { mut ctx, n => try hurried(mut ctx, n) })?
+        "pay" => store.run_claimed_with<u64, i64>(claim, { mut ctx, n => try pay(mut ctx, claim, n) })?
+        "receipt" => store.run_claimed_with<Paid, str>(claim, { mut ctx, paid => try receipt(mut ctx, paid) })?
+        _ => do_option(store, claim)?
+    }
+}
+
+fn receipt(mut ctx: artery.durable.WorkflowCtx, paid: Paid) -> str needs { sql.Db } fails { artery.durable.WorkflowError } {
+    ctx.attempt<str, No>("send", artery.durable.StepPolicy.default(), { => effect("receipt ${paid.order}") })?
+}
+
+fn work_mail(store: SqlStore) -> u64
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let count: u64 = 0
+    loop {
+        let claims = store.claim_due("w", 1, 30_000)?
+        if claims.is_empty() { return count }
+        count += 1
+        assert count < 1000
+        let _ = do_mail(store, claims[0])?
+    }
+}
+
+/// The sum of the counter now, through every run it went on as.
+fn sum_of(store: SqlStore, key: str) -> u64 needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, StoreError } {
+    let .Some(run) = store.get_run(store.latest_run("counter:$key")?)? else { return 0 }
+    run.get_event<u64>("sum") ?? (std.num.parse_u64(run.input_json) ?? 0)
+}
+
+fn check_letters_are_read_once_and_in_order() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    for i in 1u64..8 { assert store.send<u64, Change>("counter", "a", 0, Change { item: "x", count: i }, now_ms())?.starts_with("counter:a") }
+    let _ = work_mail(store)?
+    assert effects()? == ["x 1", "x 2", "x 3", "x 4", "x 5", "x 6", "x 7"]
+    assert sum_of(store, "a")? == 28
+    assert store.latest_run("counter:a")? == "counter:a~3"
+    // Two runs that ask, and tell the other counter.
+    let one = store.start<u64>("asker", 10, now_ms())?
+    let two = store.start<u64>("asker", 11, now_ms())?
+    let _ = work_mail(store)?
+    assert outcome(store, one)?.starts_with("Completed") && outcome(store, two)?.starts_with("Completed")
+    assert sum_of(store, "c0")? + sum_of(store, "c1")? == 42
+    // One that was cancelled begins again with the next letter.
+    let _ = store.cancel("counter:a", now_ms())?
+    assert store.send<u64, Change>("counter", "a", 100, Change { item: "y", count: 1 }, now_ms())? == "counter:a~4"
+    let _ = work_mail(store)?
+    assert sum_of(store, "a")? == 101
+    // Some at a time.
+    for i in 0u64..4 { let _ = store.send<u64, u64>("batch", "b", 0, i, now_ms())? }
+    let _ = work_mail(store)?
+    assert outcome(store, "batch:b")? == "Completed 3"
+    assert sql"SELECT COUNT(*) FROM durable_signals WHERE run_id = 'batch:b'".scalar<u64>()? == 1
+    let wrong = try { let _ = store.send<u64, u64>("plain", "x".repeat(70), 0, 1, now_ms())?; false } catch { artery.durable.WorkflowError.InvalidInput { .. } => true, _ => ? }
+    assert wrong
+}
+
+test "letters are read once and in order" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_letters_are_read_once_and_in_order()? }
+}
+
+fn check_tasks_updates_and_breakpoints() -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError, artery.Failure } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let id = store.start<u64>("outside", 1, now_ms())?
+    let bad = store.start<u64>("outside", 2, now_ms())?
+    provide { SqlRuns(store) } {
+        let _ = work_mail(store)?
+        assert !artery.durable.update<str>(id, "title", "too early")?
+        let _ = artery.durable.complete_task<str>(id, "scan", "words")?
+        let _ = artery.durable.fail_task(bad, "scan", "torn page")?
+        let _ = work_mail(store)?
+        assert outcome(store, bad)? == "Failed fatal: the task 'scan' failed: torn page"
+        let _ = artery.durable.resume_from(id, "look")?
+        let _ = work_mail(store)?
+        assert artery.durable.update<str>(id, "title", "and title")?
+        let _ = work_mail(store)?
+        assert outcome(store, id)? == "Completed \"words and title\""
+        let again = artery.durable.retry_with<u64>(bad, 5)?
+        let _ = work_mail(store)?
+        assert outcome(store, again)? == "Waiting "
+        assert effects()? == ["scan 1", "scan 2", "scan 5"]
+        assert artery.durable.start_and_signal<u64, u64>("rounds", 0, "r", "next", 1)? == artery.durable.start_and_signal<u64, u64>("rounds", 0, "r", "next", 1)?
+    }
+    assert store.cancel_all(artery.durable.RunsWanted { workflow: "outside" }, false, now_ms())? == 1
+    assert store.cancel_all(artery.durable.RunsWanted { workflow: "outside" }, false, now_ms())? == 0
+}
+
+test "tasks, updates and breakpoints" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_tasks_updates_and_breakpoints()? }
+}
+
+fn check_a_rescuer_ends_what_failed() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let good = store.start<u64>("careful", 1, now_ms())?
+    let _ = work_mail(store)?
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    let _ = work_mail(store)?
+    assert outcome(store, good)? == "Completed \"fixed\""
+    // The step that failed was tried twice as its policy says, and not once more.
+    assert effects()? == ["before", "break", "break", "fix 1 step 'break' failed: no 1"]
+    let bad = store.start<u64>("careful", 2, now_ms())?
+    let _ = work_mail(store)?
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    let _ = work_mail(store)?
+    assert outcome(store, bad)?.contains("nor can I") && outcome(store, bad)?.starts_with("Failed")
+    let all = effects()?
+    assert all[4..all.len()] == ["before", "break", "break", "fix 2 step 'break' failed: no 2", "undo before"]
+    check_nothing_is_left()?
+}
+
+test "a rescuer ends what failed" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_a_rescuer_ends_what_failed()? }
+}
+
+fn check_time_limits_and_rates() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let hurry = store.start<u64>("hurried", 1, now_ms())?
+    let slow = store.start_with<u64>("stay", 1, artery.durable.StartOptions { within_ms: .Some(5000) }, now_ms())?
+    let quick = store.start_with<u64>("plain", 1, artery.durable.StartOptions { within_ms: .Some(5000) }, now_ms())?
+    let _ = work_mail(store)?
+    std.sys.Clock.Test.advance(std.time.seconds(2))
+    let _ = work_mail(store)?
+    assert outcome(store, hurry)? == "Completed \"left\"" && outcome(store, "$hurry.0")? == "Cancelled cancelled"
+    assert store.expire(now_ms())? == 0
+    std.sys.Clock.Test.advance(std.time.seconds(4))
+    assert store.expire(now_ms())? == 1
+    let _ = work_mail(store)?
+    assert outcome(store, slow)? == "Cancelled cancelled" && outcome(store, quick)? == "Completed 1"
+    // Three in ten seconds, although each is over at once.
+    let count = effects()?.len()
+    let options = artery.durable.StartOptions { queue: .Some(artery.durable.Queue { key: "slowly", limit: 100, rate: .Some(artery.durable.Rate { count: 3, every_ms: 10_000 }) }) }
+    for n in 10u64..17 { let _ = store.start_with<u64>("plain", n * 10, options, now_ms())? }
+    for part in 1u64..4 {
+        let _ = work_mail(store)?
+        assert effects()?.len() == count + std.num.min<u64>(part * 3, 7)
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        assert work_mail(store)? == 0
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+    }
+    check_no_turn_is_left()?
+}
+
+test "time limits and rates" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_time_limits_and_rates()? }
+}
+
+fn check_events_start_runs() -> ()
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    store.note_trigger(on_event("paid", "receipt").only("who", "ana"))?
+    store.note_trigger(on_event("paid", "receipt").only("who", "ana"))?
+    store.note_trigger(on_event("paid", "batch").by<u64>("who", 0))?
+    assert store.publish<Paid>("paid", Paid { order: 1, who: "bia" }, now_ms())? == 1
+    assert store.publish<Paid>("paid", Paid { order: 2, who: "ana" }, now_ms())? == 2
+    for order in 3u64..5 { let _ = store.publish<Paid>("paid", Paid { order, who: "bia" }, now_ms())? }
+    let _ = work_mail(store)?
+    assert effects()? == ["batch 3", "receipt 2"]
+    assert store.forget_trigger("paid", "receipt")?
+    assert store.publish<Paid>("paid", Paid { order: 5, who: "ana" }, now_ms())? == 1
+}
+
+test "events start runs" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_events_start_runs()? }
+}
+
+/// The process dies at every place it can: money moves once, letters are read once or their step repeats.
+fn check_a_process_that_dies_anywhere_pays_once() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let store = SqlStore.new()
+    let whole = false
+    for commits in 0u64..120 {
+        prepare_effects()?
+        sql.exec_script("CREATE TABLE accounts (id BIGINT PRIMARY KEY, cents BIGINT NOT NULL)")?
+        let _ = sql"INSERT INTO accounts (id, cents) VALUES (1, 1000)".exec()?
+        let pays_ = store.start<u64>("pay", 10, now_ms())?
+        let asks_ = store.start<u64>("asker", 10, now_ms())?
+        let fixed = store.start<u64>("careful", 1, now_ms())?
+        let died = provide { DieAfter(commits) } {
+            try { let _ = work_mail(store)?; false } catch { sql.Error.Transaction => true, StoreError.LeaseLost { .. } | StoreError.Busy { .. } => true, _ => ? }
+        }
+        for _ in 0..6 {
+            past_lease()
+            let _ = work_mail(store)?
+        }
+        assert outcome(store, pays_)? == "Completed 970"
+        assert sql"SELECT cents FROM accounts WHERE id = 1".scalar<i64>()? == 970
+        assert outcome(store, asks_)? == "Completed 10"
+        assert sum_of(store, "c0")? == 10 && sum_of(store, "c1")? == 10
+        assert outcome(store, fixed)? == "Completed \"fixed\""
+        assert sql"SELECT COUNT(*) FROM durable_signals WHERE name LIKE '@%'".scalar<u64>()? == 0
+        if !died {
+            whole = true
+            break
+        }
+    }
+    assert whole
+}
+
+test "a process that dies anywhere pays once" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_a_process_that_dies_anywhere_pays_once()? }
+}
+
+fn mail_until_quiet(name: str) needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } {
+    let store = SqlStore.new()
+    let quiet: u64 = 0
+    while quiet < 80 {
+        let claims: Vec<Claim> = (try store.claim_due(name, 2, 30_000)).ok() ?? []
+        if claims.is_empty() {
+            quiet += 1
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        quiet = 0
+        for claim in claims { let _: Option<artery.durable.RunResult> = try do_mail(store, claim) }
+    }
+}
+
+fn check_many_ask_two_counters() -> ()
+    needs { sql.Db, std.sys.Clock, std.tasks.Tasks, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_effects()?
+    let store = SqlStore.new()
+    let ids: Vec<str> = []
+    for n in 1u64..61 { ids.push(store.start<u64>("asker", n, now_ms())?) }
+    scope {
+        let a = fork { mail_until_quiet("a") }
+        let b = fork { mail_until_quiet("b") }
+        let c = fork { mail_until_quiet("c") }
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+    }
+    past_the_end(store)?
+    for id in ids { assert outcome(store, id)?.starts_with("Completed") }
+    // Each number was added to both.
+    assert sum_of(store, "c0")? == 1830 && sum_of(store, "c1")? == 1830
+    assert effects()?.len() == 120
+}
+
+fn past_the_end(store: SqlStore) needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error, StoreError, artery.durable.WorkflowError } { let _ = work_mail(store)? }
+
+test "many ask two counters" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { std.sys.Random.Fixed, sql.sqlite.Memory, artery.diagnostics.Events.Silent } { check_many_ask_two_counters()? }
+    }
+}

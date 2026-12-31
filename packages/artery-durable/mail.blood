@@ -1,0 +1,279 @@
+namespace artery.durable
+
+// Letters to a run. A signal has a name, and one of each waits at most. Letters are many, and are read
+// in the order they came: a run that reads them one after another is an actor, the only one that touches
+// its state. Such a run is found by its workflow and a key, and begins with its first letter.
+
+const MAIL_SIGNAL: str = "@mail/"
+const REPLY_SIGNAL: str = "@reply/"
+
+/// A letter, as a run reads it.
+@derive(std.Json, Eq, Show)
+pub struct Letter {
+    pub payload_json: str
+    /// Who waits for an answer, and under what name.
+    pub reply_run: str = ""
+    pub reply_name: str = ""
+}
+
+/// The id of the run that has the letters of `key`.
+pub fn mailbox_id(workflow: str, key: str) -> str { "$workflow:$key" }
+
+pub fn mail_signal(number: u64) -> str { "$MAIL_SIGNAL$number" }
+pub fn is_mail(signal: str) -> bool { signal.starts_with(MAIL_SIGNAL) }
+
+/// The payload of a letter, for a caller that knows what is in it.
+pub fn Letter.read<T: std.Json>(l: Letter) -> T fails { WorkflowError } {
+    let .Some(value) = decode_json<T>(l.payload_json) else { fail WorkflowError.InvalidInput { message: "a letter is of another type" } }
+    value
+}
+
+/// Wait for the next letter.
+///
+/// ```blood
+/// fn cart(mut ctx: WorkflowCtx, start: Cart) -> Cart fails { WorkflowError } {
+///     let cart = start.clone()
+///     for _ in 0..200 {
+///         let letter = ctx.receive()?
+///         cart.apply(letter.read<Change>()?)
+///         ctx.set_event<Cart>("cart", cart)?
+///         ctx.reply<u64>(letter, cart.total())?
+///     }
+///     ctx.continue_as_new<Cart, Cart>(cart)?
+/// }
+/// ```
+pub fn WorkflowCtx.receive(mut ctx: WorkflowCtx) -> Letter fails { WorkflowError } {
+    let seq = ctx.seq
+    let .Some(letter) = ctx.await_letter(.None)? else {
+        // Recorded as timed out: the body had a time limit here when it ran.
+        fail WorkflowError.InvalidInput { message: "no letter is recorded at seq $seq" }
+    }
+    letter
+}
+
+/// `receive` for at most `timeout_ms`: `.None` when none came in that time.
+pub fn WorkflowCtx.receive_within(mut ctx: WorkflowCtx, timeout_ms: i64) -> Option<Letter> fails { WorkflowError } {
+    ctx.await_letter(.Some(ctx.clock_ms + (if timeout_ms > 0 { timeout_ms } else { 0 })))?
+}
+
+/// Wait for the first letter, and then for more: up to `most`, or until `within_ms` after the first.
+pub fn WorkflowCtx.receive_many(mut ctx: WorkflowCtx, most: u64, within_ms: i64) -> Vec<Letter> fails { WorkflowError } {
+    let out: Vec<Letter> = [ctx.receive()?]
+    let until = ctx.now_ms()? + within_ms
+    while out.len() < most {
+        match ctx.await_letter(.Some(until))? {
+            .Some(letter) => out.push(letter.clone())
+            .None => break
+        }
+    }
+    out
+}
+
+fn WorkflowCtx.await_letter(mut ctx: WorkflowCtx, deadline: Option<i64>) -> Option<Letter> fails { WorkflowError } {
+    ctx.check_stopped()?
+    let seq = ctx.seq
+    ctx.seq += 1
+    let i: u64 = match find_step_index(ctx.steps, seq) {
+        .Some(at) => {
+            if ctx.steps[at].kind != .WaitSignal || ctx.steps[at].name != "mail" {
+                fail WorkflowError.NonDeterministic { seq, expected: ctx.steps[at].name.clone(), actual: "mail" }
+            }
+            at
+        }
+        .None => {
+            let step = new_step_record(seq, "mail", .WaitSignal, .Waiting, ctx.clock_ms)
+            step.wake_at = deadline
+            ctx.steps.push(step)
+            ctx.steps.len() - 1
+        }
+    }
+    if ctx.steps[i].status == .Cancelled { fail WorkflowError.Cancelled }
+    if ctx.steps[i].status != .Completed {
+        let until = ctx.steps[i].wake_at
+        match next_letter(ctx.signals, ctx.consumed_signal_ids) {
+            .Some(found) => {
+                ctx.consumed_signal_ids.push(found.0)
+                ctx.steps[i].output_json = found.1.clone()
+            }
+            .None => {
+                if until is .None || ctx.clock_ms < (until ?? 0) {
+                    ctx.suspended_kind = "mail"
+                    ctx.suspended_name = "mail"
+                    fail WorkflowError.Suspended { wake_at: until }
+                }
+            }
+        }
+        ctx.steps[i].status = .Completed
+        ctx.steps[i].finished_at = ctx.clock_ms
+        ctx.unsaved = true
+    }
+    if ctx.steps[i].output_json.is_empty() { return .None }
+    let .Some(letter) = decode_json<Letter>(ctx.steps[i].output_json) else {
+        fail WorkflowError.InvalidInput { message: "invalid letter at seq $seq" }
+    }
+    .Some(letter)
+}
+
+/// The oldest letter not yet read, by the id of its signal.
+fn next_letter(signals: [SignalRecord], read: [u64]) -> Option<(u64, str)> {
+    let found: Option<(u64, str)> = .None
+    let least = std.u64.MAX
+    for signal in signals {
+        if !is_mail(signal.name) || signal.id >= least || read.any({ id => id == signal.id }) { continue }
+        least = signal.id
+        found = .Some((signal.id, signal.payload_json.clone()))
+    }
+    found
+}
+
+/// Whether the run waits for a letter, and has one.
+fn has_letter(steps: [StepRecord], signals: [SignalRecord]) -> bool {
+    if steps.is_empty() { return false }
+    let last = steps[steps.len() - 1]
+    last.kind == .WaitSignal && last.name == "mail" && last.status == .Waiting && next_letter(signals, []).is_some()
+}
+
+/// Send a letter to the run of `key`, which begins with `first` as its input when there is none. It is
+/// sent once, in the commit before the next step.
+pub fn WorkflowCtx.send<In: std.Json, P: std.Json>(mut ctx: WorkflowCtx, workflow: str, key: str, first: In, payload: P) -> () fails { WorkflowError } {
+    let seq = ctx.seq
+    let id = mailbox_id(workflow, key)
+    let name = "send:$id"
+    check_child(id, workflow)?
+    if ctx.recorded(name)?.is_none() {
+        ctx.record(name, seq, "null")
+        ctx.commands.push(.Send { id, workflow: workflow.clone(), input_json: std.json.encode(first), letter: Letter { payload_json: std.json.encode(payload) } })
+    }
+}
+
+/// `send`, and wait for what the run answers with `reply`.
+pub fn WorkflowCtx.ask<In: std.Json, P: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, workflow: str, key: str, first: In, payload: P) -> Out fails { WorkflowError } {
+    let seq = ctx.seq
+    let name = "$REPLY_SIGNAL$seq"
+    let id = mailbox_id(workflow, key)
+    check_child(id, workflow)?
+    if find_step_index(ctx.steps, seq) is .None {
+        ctx.check_stopped()?
+        ctx.commands.push(.Send { id, workflow: workflow.clone(), input_json: std.json.encode(first), letter: Letter { payload_json: std.json.encode(payload), reply_run: ctx.run_id.clone(), reply_name: name.clone() } })
+    }
+    let .Some(answer) = ctx.await_signal(name, .None)? else { fail WorkflowError.InvalidInput { message: "no answer is recorded at seq $seq" } }
+    signal_payload<Out>(answer, seq)?
+}
+
+/// Answer who sent a letter with `ask`. Nothing happens when nobody waits for one.
+pub fn WorkflowCtx.reply<T: std.Json>(mut ctx: WorkflowCtx, letter: Letter, answer: T) -> () fails { WorkflowError } {
+    let seq = ctx.seq
+    if ctx.recorded("reply")?.is_none() {
+        ctx.record("reply", seq, "null")
+        if !letter.reply_run.is_empty() {
+            ctx.commands.push(.Reply { run_id: letter.reply_run.clone(), name: letter.reply_name.clone(), payload_json: std.json.encode(answer) })
+        }
+    }
+}
+
+// ---- work that somebody outside finishes ----
+
+/// How a task of `ctx.task` ended.
+@derive(std.Json, Eq, Show)
+pub struct TaskEnd {
+    pub ok: bool
+    pub output_json: str
+    pub error: str
+}
+
+/// The signal that ends the task `name` of a run.
+pub fn task_signal(name: str) -> str { "task:$name" }
+
+/// Hand work to something that is not a worker, and wait until it calls `artery.durable.complete_task`
+/// or `fail_task` with the id of this run. `dispatch` is a step: it is tried again as `policy` says.
+///
+/// ```blood
+/// let text = ctx.task<str, QueueDown>("transcribe", policy, { => try Queue.push(ctx_run, audio) })?
+/// ```
+pub fn WorkflowCtx.task<T: std.Json, E>(mut ctx: WorkflowCtx, name: str, policy: StepPolicy, dispatch: () -> Result<(), E>) -> T fails { WorkflowError } {
+    let _ = ctx.attempt<bool, E>("dispatch:$name", policy, { =>
+        match dispatch() { .Ok(_) => .Ok(true), .Err(problem) => .Err(problem) }
+    })?
+    let seq = ctx.seq
+    let ended = ctx.wait_for_signal<TaskEnd>(task_signal(name))?
+    if !ended.ok { fail WorkflowError.Fatal { message: "the task '$name' failed: ${ended.error}" } }
+    signal_payload<T>(ended.output_json, seq)?
+}
+
+/// Stop here until somebody calls `artery.durable.resume_from(run_id, label)`, or sends the signal from the
+/// dashboard: to look at what a run did before it goes on.
+pub fn WorkflowCtx.breakpoint(mut ctx: WorkflowCtx, label: str) -> () fails { WorkflowError } {
+    let _ = ctx.wait_for_signal<std.json.Value>("breakpoint:$label")?
+}
+
+/// The signal of an update.
+pub fn update_signal(name: str) -> str { "update:$name" }
+
+/// Wait for `artery.durable.update(run_id, name, ..)`, which says at once whether this run was waiting: unlike
+/// a signal, one that comes too early is refused and not kept.
+pub fn WorkflowCtx.on_update<T: std.Json>(mut ctx: WorkflowCtx, name: str) -> T fails { WorkflowError } {
+    ctx.wait_for_signal<T>(update_signal(name))?
+}
+
+pub fn WorkflowCtx.on_update_within<T: std.Json>(mut ctx: WorkflowCtx, name: str, timeout_ms: i64) -> Option<T> fails { WorkflowError } {
+    ctx.wait_for_signal_within<T>(update_signal(name), timeout_ms)?
+}
+
+// ---- when it fails ----
+
+/// What a workflow that takes over from a failed one is given.
+@derive(std.Json, Eq, Show)
+pub struct Rescue {
+    pub run_id: str
+    pub workflow: str
+    pub input_json: str
+    pub error: str
+}
+
+/// Hand a failure to another workflow, and end with what it answers. `outcome` is the whole body:
+///
+/// ```blood
+/// fn import_file(mut ctx: WorkflowCtx, file: File) -> Report needs { .. } fails { WorkflowError } {
+///     let outcome = try read_all(mut ctx, file)
+///     ctx.or_rescue<File, Report>(move outcome, file, "fix_import")?
+/// }
+/// ```
+///
+/// Only a failure that ends the run: a step that is tried again, a wait or a cancel go on as they do.
+pub fn WorkflowCtx.or_rescue<In: std.Json, Out: std.Json>(mut ctx: WorkflowCtx, move outcome: Result<Out, WorkflowError>, input: In, workflow: str) -> Out fails { WorkflowError } {
+    let problem = match move outcome {
+        .Ok(value) => return value
+        .Err(problem) => problem
+    }
+    let waits = problem is .Suspended { .. } || problem is .Cancelled
+    let again = match ctx.last_failed_seq {
+        .Some(seq) if problem is .StepFailed { .. } => match find_step_index(ctx.steps, seq) { .Some(i) => attempts_left(ctx.steps[i]), .None => false }
+        _ => false
+    }
+    let mark = rescue_mark(ctx.steps)
+    if ctx.yielded || ctx.continued || ctx.undoing || waits || (again && mark is .None) { fail problem }
+    // The body is not run again past what failed: its error is recorded, and answers for it from now on.
+    ctx.failing = .None
+    match mark {
+        .Some(found) => { ctx.seq = found.0 + 1 }
+        .None => {
+            let seq = ctx.steps.len()
+            ctx.seq = seq + 1
+            ctx.record(RESCUE_MARK, seq, std.json.encode(problem))
+        }
+    }
+    let id = "${ctx.run_id}.${ctx.seq}"
+    ctx.child_named<Rescue, Out>(id, workflow, Rescue { run_id: ctx.run_id.clone(), workflow: ctx.workflow.clone(), input_json: std.json.encode(input), error: WorkflowError.message(problem) })?
+}
+
+const RESCUE_MARK: str = "rescue"
+
+/// Where a run was handed to a rescuer, and why.
+fn rescue_mark(steps: [StepRecord]) -> Option<(u64, WorkflowError)> {
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if step.kind != .Step || step.attempt != 0 || step.name != RESCUE_MARK { continue }
+        if decode_json<WorkflowError>(step.output_json) is .Some(why) { return .Some((i, why.clone())) }
+    }
+    .None
+}

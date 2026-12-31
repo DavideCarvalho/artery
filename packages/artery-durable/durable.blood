@@ -1058,7 +1058,7 @@ fn signal_payload<T: std.Json>(payload: str, seq: u64) -> T fails { WorkflowErro
 
 /// The payload of the signal, or `.None` after `deadline`. A wait that timed out is recorded
 /// as completed with no output, which no payload is: JSON is never empty.
-priv fn WorkflowCtx.await_signal(mut ctx: WorkflowCtx, name: str, deadline: Option<i64>) -> Option<str> fails { WorkflowError } {
+fn WorkflowCtx.await_signal(mut ctx: WorkflowCtx, name: str, deadline: Option<i64>) -> Option<str> fails { WorkflowError } {
     ctx.check_stopped()?
     let seq = ctx.seq
     ctx.seq += 1u64
@@ -1187,6 +1187,29 @@ pub fn WorkflowCtx.save(mut ctx: WorkflowCtx) -> () fails { WorkflowError } {
         ctx.yielded = true
         fail WorkflowError.Suspended { wake_at: .None }
     }
+}
+
+/// The place of the next step, for `artery.durable.sql.keep_step`.
+@derive(Eq, Show)
+pub struct StepMark {
+    pub run_id: str
+    pub seq: u64
+    pub name: str
+    pub at_ms: i64
+}
+
+/// The mark of the step that comes next, which will be called `name`.
+pub fn WorkflowCtx.next_step(ctx: WorkflowCtx, name: str) -> StepMark {
+    StepMark { run_id: ctx.run_id.clone(), seq: ctx.seq, name: name.clone(), at_ms: ctx.clock_ms }
+}
+
+/// The record of a step that was done, with its output.
+pub fn StepMark.done(m: StepMark, output_json: str) -> StepRecord {
+    let step = new_step_record(m.seq, m.name, .Step, .Completed, m.at_ms)
+    step.attempt = 1
+    step.output_json = output_json.clone()
+    step.finished_at = m.at_ms
+    step
 }
 
 /// Deterministic workflow time, checkpointed at its positional `seq`. The first
@@ -1378,7 +1401,7 @@ priv fn emit_unfinished(workflow: str, result: RunResult, ctx: WorkflowCtx, err:
     }
     artery.diagnostics.emit("durable", "run_waiting", event_time(now_ms)) { =>
         let fields = run_fields(result.run_id, workflow)
-        let reason = if err is .StepFailed { .. } { "retry" } else if ctx.suspended_kind == "signal" { "signal" } else if ctx.suspended_kind == "runs" { "runs" } else if ctx.suspended_kind == "event" { "event" } else if ctx.suspended_kind == "undo" { "retry" } else { "timer" }
+        let reason = if err is .StepFailed { .. } { "retry" } else if ctx.suspended_kind == "signal" { "signal" } else if ctx.suspended_kind == "runs" { "runs" } else if ctx.suspended_kind == "event" { "event" } else if ctx.suspended_kind == "mail" { "mail" } else if ctx.suspended_kind == "undo" { "retry" } else { "timer" }
         fields.push(artery.diagnostics.text("reason", reason))
         fields.push(artery.diagnostics.text("step", result.current_step))
         if result.wake_at is .Some(at) {
@@ -1636,7 +1659,9 @@ fn turn_ctx(run_id: str, workflow: str, steps: Vec<StepRecord>, signals: Vec<Sig
         commands: [],
         failing: match mark {
             .Some(found) => .Some(found.1.clone())
-            .None => if signals.any({ signal => signal.name == CANCEL_SIGNAL }) { .Some(WorkflowError.Cancelled) } else { .None }
+            .None => if signals.any({ signal => signal.name == CANCEL_SIGNAL }) { .Some(WorkflowError.Cancelled) } else {
+                match rescue_mark(steps) { .Some(found) => .Some(found.1.clone()), .None => .None }
+            }
         }
         has_undo: false,
         undoing: mark.is_some(),
@@ -1796,7 +1821,7 @@ priv fn Engine.handle_failure(
             let saved = e.store.save(run, run.version)?
             let detail: str = match ctx.suspended_kind {
                 "signal" => "waiting for signal '${ctx.suspended_name}'"
-                "runs" | "event" => "waiting for '${ctx.suspended_name}'"
+                "runs" | "event" | "mail" => "waiting for '${ctx.suspended_name}'"
                 "undo" => "'${ctx.suspended_name}' is undone again later"
                 _ => "sleeping"
             }
@@ -1954,6 +1979,17 @@ pub fn Engine.signal_json(
     now_ms: i64,
 ) -> SignalOutcome needs { artery.diagnostics.Events } fails { WorkflowError } {
     if is_reserved_signal(name) { fail WorkflowError.InvalidInput { message: "'$name' is a signal of the engine's own" } }
+    e.hand_signal(run_id, name, payload_json, now_ms)?
+}
+
+/// `signal_json` for the engine's own signals too.
+pub fn Engine.hand_signal(
+    mut e: Engine,
+    run_id: str,
+    name: str,
+    payload_json: str,
+    now_ms: i64,
+) -> SignalOutcome needs { artery.diagnostics.Events } fails { WorkflowError } {
     let run = e.store.load(run_id)?
     if run.status == RunStatus.Completed || run.status == RunStatus.Failed || run.status == RunStatus.Cancelled {
         return SignalOutcome.Stale
