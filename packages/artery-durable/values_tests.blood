@@ -1,0 +1,99 @@
+namespace artery.durable
+
+fn waits(mut ctx: WorkflowCtx, input: u64) -> str fails { WorkflowError } {
+    let _ = ctx.step<u64, WorkflowError>("before", { => input })?
+    match ctx.wait_for_signal_within<str>("approve", 1000)? {
+        .Some(who) => "approved by $who"
+        .None => "nobody"
+    }
+}
+
+test "a wait with a time limit ends without a signal when the time is over" {
+    provide { artery.diagnostics.Events.Silent } {
+        let engine = Engine.new()
+        let id = engine.start<u64>("waits", 1, 0)
+        let parked = engine.run_with<u64, str>(id, 0, { mut ctx, n => try waits(mut ctx, n) })?
+        assert parked.status == .Waiting && parked.wake_at == .Some(1000) && parked.current_step == "approve"
+        // Too early: left as it is.
+        assert engine.run_with<u64, str>(id, 999, { mut ctx, n => try waits(mut ctx, n) })? == parked
+        let done = engine.run_with<u64, str>(id, 1000, { mut ctx, n => try waits(mut ctx, n) })?
+        assert done.status == .Completed && done.output_json == "\"nobody\""
+        assert engine.signal<str>(id, "approve", "ana", 1001)? == .Stale
+    }
+}
+
+test "a signal in time answers a wait with a time limit, also the text null" {
+    provide { artery.diagnostics.Events.Silent } {
+        let engine = Engine.new()
+        let id = engine.start<u64>("waits", 1, 0)
+        let _ = engine.run_with<u64, str>(id, 0, { mut ctx, n => try waits(mut ctx, n) })?
+        assert engine.signal<str>(id, "approve", "ana", 500)? == .Delivered
+        let done = engine.run_with<u64, str>(id, 5000, { mut ctx, n => try waits(mut ctx, n) })?
+        assert done.output_json == "\"approved by ana\""
+
+        let empty = engine.start<u64>("null", 1, 0)
+        assert engine.signal<Option<u64>>(empty, "x", .None, 0)? == .Buffered
+        let answer = engine.run_with<u64, bool>(empty, 0, { mut ctx, _ => try { ctx.wait_for_signal_within<Option<u64>>("x", 0)?.is_some() } })?
+        assert answer.output_json == "true"
+    }
+}
+
+test "a wait of no time takes a signal that is there and does not suspend" {
+    provide { artery.diagnostics.Events.Silent } {
+        let engine = Engine.new()
+        let id = engine.start<u64>("look", 1, 0)
+        let done = engine.run_with<u64, bool>(id, 0, { mut ctx, _ => try { ctx.wait_for_signal_within<u64>("x", 0)?.is_none() } })?
+        assert done.status == .Completed && done.output_json == "true"
+    }
+}
+
+fn reports(mut ctx: WorkflowCtx, made: std.sync.Atomic<u64>) -> u64 fails { WorkflowError } {
+    let id = ctx.side_effect<u64>({ => made.fetch_add(1, .SeqCst) + 40 })?
+    ctx.set_event<u64>("progress", 10)?
+    let _ = ctx.wait_for_signal<u64>("go")?
+    ctx.set_event<u64>("progress", 90)?
+    ctx.set_event<str>("stage", "packing")?
+    id
+}
+
+test "a side effect is made once and the last value of an event is read" {
+    provide { artery.diagnostics.Events.Silent } {
+        let made = std.sync.Atomic.new<u64>(0)
+        let engine = Engine.new()
+        let id = engine.start<u64>("reports", 1, 0)
+        let _ = engine.run_with<u64, u64>(id, 0, { mut ctx, _ => try reports(mut ctx, made) })?
+        assert engine.load_run(id)?.get_event<u64>("progress") == .Some(10)
+        assert engine.load_run(id)?.get_event<str>("stage") == .None
+        let _ = engine.signal<u64>(id, "go", 1, 1)?
+        let done = engine.run_with<u64, u64>(id, 1, { mut ctx, _ => try reports(mut ctx, made) })?
+        assert done.output_json == "40" && made.load(.SeqCst) == 1
+        assert engine.load_run(id)?.get_event<u64>("progress") == .Some(90)
+        assert engine.load_run(id)?.get_event<str>("stage") == .Some("packing")
+        // Of another type: not there.
+        assert engine.load_run(id)?.get_event<u64>("stage") == .None
+    }
+}
+
+test "a workflow that puts a step where a value was is refused" {
+    provide { artery.diagnostics.Events.Silent } {
+        let engine = Engine.new()
+        let id = engine.start<u64>("moved", 1, 0)
+        let _ = engine.run_with<u64, u64>(id, 0, { mut ctx, _ => try { ctx.set_event<u64>("a", 1)?; ctx.wait_for_signal<u64>("go")? } })?
+        let _ = engine.signal<u64>(id, "go", 1, 1)?
+        let failed = engine.run_with<u64, u64>(id, 1, { mut ctx, _ => try { ctx.set_event<u64>("b", 1)?; ctx.wait_for_signal<u64>("go")? } })?
+        assert failed.status == .Failed && failed.error.contains("non-deterministic")
+    }
+}
+
+test "save stops a turn that has something to save, once" {
+    let store = MemoryRunStore.new()
+    let run = store.create("w", "1", 0, "")
+    let ctx = run_turn_with<u64, u64>(
+        run, [], 0, .Some(1),
+        { mut ctx, _ => try { ctx.save()?; ctx.set_event<u64>("a", 1)?; ctx.save()?; 7 } },
+    ).ctx
+    assert ctx.yielded && ctx.steps.len() == 1
+    run.steps = ctx.steps.clone()
+    let again = run_turn_with<u64, u64>(run, [], 0, .Some(1), { mut ctx, _ => try { ctx.save()?; ctx.set_event<u64>("a", 1)?; ctx.save()?; 7 } })
+    assert !again.ctx.yielded && again.outcome.is_ok()
+}

@@ -76,4 +76,4 @@ again, also while somebody else wrote. The text of Lexical was compared with tha
 
 ## Module layout
 
-Package `artery-yjs` (implementation in `.blood`, `blocks.blood`, `document.blood`, `html.blood`, `place.blood`, `restore.blood`, `wire.blood`, `yjs.blood`; tests in `document_tests.blood`, `yjs_tests.blood`).
+Package `artery-yjs` (implementation in `blocks.blood`, `document.blood`, `html.blood`, `place.blood`, `restore.blood`, `wire.blood`, `yjs.blood`; tests in `document_tests.blood`, `yjs_tests.blood`).

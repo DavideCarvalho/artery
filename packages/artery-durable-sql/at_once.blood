@@ -1,0 +1,212 @@
+namespace artery.durable.sql
+
+// What a turn did is written without reading the run again, on the condition that it is as it was
+// last seen: the same `fence` (nobody took it over or cancelled it) and the same counts (no signal
+// arrived). Otherwise nothing is written and the caller goes through a transaction that locks the
+// run and reads it. PostgreSQL does it in one statement, the others in a short transaction whose
+// first statement is the condition.
+
+fn one_statement() -> bool needs { sql.Db } { sql.Db.dialect() is .Postgres }
+
+/// Every write of `save`, if the run is still as `seen` says. False when nothing was written.
+fn save_at_once(mut loaded: Loaded, id: str, seen: Held, held: Held, progressed: bool) -> bool
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error, artery.durable.WorkflowError } {
+    let run = loaded.engine.store.load(id)?
+    let single = one_statement()
+    let steps: Vec<sql.Query> = []
+    for i in 0..run.steps.len() {
+        let step = run.steps[i]
+        let same = i < loaded.steps.len() && loaded.steps[i] == step
+        if !same {
+            let data = std.json.encode(step)
+            steps.push(if single { sql"(CAST(${step.seq} AS BIGINT), CAST($data AS TEXT))" } else { sql"($id, ${step.seq}, $data)" })
+        }
+    }
+    let count = seen.event_count
+    let events: Vec<sql.Query> = []
+    for event in loaded.engine.store.events {
+        count += 1
+        let data = std.json.encode(event)
+        events.push(if single { sql"(CAST($count AS BIGINT), CAST($data AS TEXT))" } else { sql"($id, $count, $data)" })
+    }
+    let kept: Vec<u64> = []
+    for signal in loaded.engine.store.signals { kept.push(signal.id) }
+    let used: Vec<sql.Query> = []
+    for old in loaded.signal_ids {
+        if !kept.contains(old) { used.push(sql"$old") }
+    }
+    let status = status_name(run.status)
+    let due = due_at(run, held.lease_until)
+    let reset: i64 = if progressed { 1 } else { 0 }
+    let update = sql"UPDATE durable_runs SET status = $status, output = ${run.output_json}, error = ${run.error}, current_step = ${run.current_step}, updated_at = ${run.updated_at}, wake_at = ${run.wake_at}, attempts = ${run.attempts}, version = ${run.version}, fence = ${held.fence}, lease_owner = ${held.lease_owner}, lease_until = ${held.lease_until}, due_at = $due, event_count = $count, stalls = CASE WHEN $reset = 1 THEN 0 ELSE stalls END WHERE id = $id AND fence = ${seen.fence} AND event_count = ${seen.event_count} AND signal_count = ${seen.signal_count}"
+    let wrote: bool = if single {
+        let write_steps = if steps.is_empty() { sql.frag("") } else {
+            sql", wrote_steps AS (INSERT INTO durable_steps (run_id, seq, data) SELECT mine.id, v.seq, v.data FROM mine, (VALUES ${sql.join_queries(steps.view_of(), ", ")}) AS v (seq, data) ON CONFLICT (run_id, seq) DO UPDATE SET data = excluded.data)"
+        }
+        let write_events = if events.is_empty() { sql.frag("") } else {
+            sql", wrote_events AS (INSERT INTO durable_events (run_id, id, data) SELECT mine.id, v.id, v.data FROM mine, (VALUES ${sql.join_queries(events.view_of(), ", ")}) AS v (id, data))"
+        }
+        let drop_signals = if used.is_empty() { sql.frag("") } else {
+            sql", used AS (DELETE FROM durable_signals USING mine WHERE durable_signals.run_id = mine.id AND durable_signals.id IN (${sql.join_queries(used.view_of(), ", ")}))"
+        }
+        sql"WITH mine AS ($update RETURNING id) $write_steps $write_events $drop_signals SELECT COUNT(*) FROM mine".scalar<u64>()? == 1
+    } else {
+        artery.orm.again_when_busy({ => try write_guarded(id, update, steps, events, used) })?
+    }
+    if !wrote { return false }
+    loaded.steps = run.steps.clone()
+    loaded.signal_ids = move kept
+    loaded.engine.store.events = []
+    loaded.held = Held { event_count: count, signal_count: seen.signal_count, ..held.copy_of() }
+    true
+}
+
+/// The statements of `save_at_once` where a statement cannot hold others.
+fn write_guarded(id: str, update: sql.Query, steps: [sql.Query], events: [sql.Query], used: [sql.Query]) -> bool
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        if update.exec()? != 1 {
+            false
+        } else {
+            if !steps.is_empty() {
+                let again = if sql.Db.dialect() is .Mysql {
+                    sql.frag("ON DUPLICATE KEY UPDATE data = VALUES(data)")
+                } else {
+                    sql.frag("ON CONFLICT (run_id, seq) DO UPDATE SET data = excluded.data")
+                }
+                let _ = sql"INSERT INTO durable_steps (run_id, seq, data) VALUES ${sql.join_queries(steps, ", ")} $again".exec()?
+            }
+            if !used.is_empty() {
+                let _ = sql"DELETE FROM durable_signals WHERE run_id = $id AND id IN (${sql.join_queries(used, ", ")})".exec()?
+            }
+            if !events.is_empty() {
+                let _ = sql"INSERT INTO durable_events (run_id, id, data) VALUES ${sql.join_queries(events, ", ")}".exec()?
+            }
+            true
+        }
+    }
+}
+
+/// `open` in up to four statements. `.None`: the run changed meanwhile, or is not ours.
+fn open_at_once<In: std.Json>(claim: Claim, is_resume: bool) -> Option<Opened>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    let now = now_ms()
+    let .Some(row) = run_row(claim.run_id)? else { return .None }
+    if row.fence != claim.fence { return .None }
+    // A run that never had a turn has no steps, and one that never got a signal has none.
+    let loaded = loaded_of(row, row.attempts > 0, row.signal_count > 0)?
+    let seen = loaded.held.copy_of()
+    let before = loaded.engine.store.load(claim.run_id)?
+    let begun = provide { artery.diagnostics.Events.Silent } { loaded.engine.open_turn<In>(claim.run_id, now, is_resume)? }
+    let held = if begun is .Open(_) { renewed(claim, loaded, now) } else { released(loaded) }
+    if !save_at_once(mut loaded, claim.run_id, seen, held, false)? { return .None }
+    // What happened is published once it is written.
+    let told = artery.durable.Engine.new()
+    let _ = told.store.insert(before)?
+    let _ = told.open_turn<In>(claim.run_id, now, is_resume)?
+    .Some(match begun {
+        .Closed(result) => Opened { begun: .Ended(result.clone()), signals: [], held: loaded.held.copy_of() }
+        .Open(running) => Opened { begun: .Going(running.clone()), signals: loaded.engine.store.signals.clone(), held: loaded.held.copy_of() }
+    })
+}
+
+/// `commit` without reading the run. `.None`: the run changed since the last one.
+fn commit_at_once(claim: Claim, run: artery.durable.RunRecord, turn: artery.durable.Turn, signals: [artery.durable.SignalRecord], seen: Held, stopping: bool) -> Option<Slice>
+    needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
+    fails { sql.Error, artery.durable.WorkflowError } {
+    let now = now_ms()
+    let engine = artery.durable.Engine.new()
+    let _ = engine.store.insert(run)?
+    engine.store.signals = signals.to_vec()
+    let signal_ids: Vec<u64> = []
+    for signal in signals { signal_ids.push(signal.id) }
+    let loaded = Loaded { engine, held: seen.copy_of(), steps: run.steps.clone(), signal_ids }
+    let result = provide { artery.diagnostics.Events.Silent } { loaded.engine.close_turn(run, turn, now)? }
+    let goes_on = turn.ctx.yielded && !stopping
+    let held = if goes_on { renewed(claim, loaded, now) } else { released(loaded) }
+    if !save_at_once(mut loaded, claim.run_id, seen, held, true)? { return .None }
+    let told = artery.durable.Engine.new()
+    let _ = told.store.insert(run)?
+    let _ = told.close_turn(run, turn, now)?
+    let next: Option<Next> = if goes_on {
+        .Some(Next { run: loaded.engine.store.load(claim.run_id)?, signals: loaded.engine.store.signals.clone(), held: loaded.held.copy_of() })
+    } else {
+        .None
+    }
+    .Some(Slice { result, next })
+}
+
+/// `insert_run` without a key, for any number of runs, in one statement. Ids in the order given.
+fn insert_at_once(runs: [RunToStart], now_ms: i64) -> Vec<str>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let count = runs.len()
+    let last = sql"UPDATE durable_counters SET value = value + $count WHERE name = 'run' RETURNING value"
+    let rows: Vec<sql.Query> = []
+    let drafts = drafts_of(runs, now_ms)
+    for i in 0..count {
+        let place = count - 1 - i
+        rows.push(sql"(CAST($place AS BIGINT), CAST(${runs[i].workflow} AS TEXT), CAST(${runs[i].input_json} AS TEXT))")
+    }
+    let status = status_name(drafts[0].status)
+    let due = due_at(drafts[0], .None)
+    let first = sql"WITH last AS ($last), made AS (INSERT INTO durable_runs (id, ordinal, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, due_at, event_count, signal_count, pruning) SELECT 'run-' || (last.value - v.place), last.value - v.place, v.workflow, $status, v.input, '', '', '', $now_ms, $now_ms, NULL, 0, ${drafts[0].version}, NULL, 0, '', NULL, $due, 0, 0, 0 FROM last, (VALUES ${sql.join_queries(rows.view_of(), ", ")}) AS v (place, workflow, input)) SELECT value - $count + 1 FROM last".scalar<u64>()?
+    announced(drafts, first, now_ms)
+}
+
+/// The same where a statement cannot hold others: one transaction of three.
+fn insert_together(runs: [RunToStart], now_ms: i64) -> Vec<str>
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    let count = runs.len()
+    let drafts = drafts_of(runs, now_ms)
+    let status = status_name(drafts[0].status)
+    let due = due_at(drafts[0], .None)
+    provide { artery.orm.Atomic() } {
+        // The counter row is locked until the commit, so ids follow commit order.
+        let _ = sql"UPDATE durable_counters SET value = value + $count WHERE name = 'run'".exec()?
+        let first = sql"SELECT value FROM durable_counters WHERE name = 'run'".scalar<u64>()? - count + 1
+        let rows: Vec<sql.Query> = []
+        for i in 0..count {
+            let ordinal = first + i
+            let id = "run-$ordinal"
+            rows.push(sql"($id, $ordinal, ${runs[i].workflow}, $status, ${runs[i].input_json}, '', '', '', $now_ms, $now_ms, NULL, 0, ${drafts[i].version}, NULL, 0, '', NULL, $due, 0, 0, 0)")
+        }
+        let _ = sql"INSERT INTO durable_runs (id, ordinal, workflow, status, input, output, error, current_step, created_at, updated_at, wake_at, attempts, version, idempotency_key, fence, lease_owner, lease_until, due_at, event_count, signal_count, pruning) VALUES ${sql.join_queries(rows.view_of(), ", ")}".exec()?
+        announced(drafts, first, now_ms)
+    }
+}
+
+fn drafts_of(runs: [RunToStart], now_ms: i64) -> Vec<artery.durable.RunRecord> {
+    let engine = artery.durable.Engine.new()
+    let out: Vec<artery.durable.RunRecord> = []
+    for run in runs { out.push(engine.store.create(run.workflow, run.input_json, now_ms, "")) }
+    out
+}
+
+fn announced(drafts: [artery.durable.RunRecord], first: u64, now_ms: i64) -> Vec<str> needs { artery.diagnostics.Events } {
+    let ids: Vec<str> = []
+    for i in 0..drafts.len() {
+        let run = artery.durable.RunRecord { id: "run-${first + i}", ..drafts[i].clone() }
+        artery.durable.emit_run_started(run, now_ms)
+        ids.push(run.id.clone())
+    }
+    ids
+}
+
+@derive(sql.Row)
+struct TakenRow {
+    id: str
+    workflow: str
+    fence: u64
+    attempts: u32
+    stalls: u32
+}
+
+/// `claim_once` for the runs of this app, in one statement. `.None` when a run of another app is
+/// among the oldest: then nothing was claimed, and its own workflows must be asked by name.
+fn claim_at_once(worker: str, limit: u64, now: i64, until: i64) -> Option<Vec<TakenRow>>
+    needs { sql.Db } fails { sql.Error } {
+    let rows = sql"WITH due AS (SELECT id, workflow, due_at, ordinal FROM durable_runs WHERE due_at <= $now ORDER BY due_at, ordinal LIMIT $limit FOR UPDATE SKIP LOCKED), others AS (SELECT COUNT(*) AS found FROM due WHERE workflow LIKE '@%'), taken AS (UPDATE durable_runs SET fence = durable_runs.fence + 1, lease_owner = $worker, lease_until = $until, due_at = $until, stalls = durable_runs.stalls + 1 FROM due, others WHERE durable_runs.id = due.id AND others.found = 0 RETURNING durable_runs.id, durable_runs.workflow, durable_runs.fence, durable_runs.attempts, durable_runs.stalls, due.due_at AS was_due, durable_runs.ordinal) SELECT id, workflow, fence, attempts, stalls FROM (SELECT id, workflow, fence, attempts, stalls, was_due, ordinal FROM taken UNION ALL SELECT '', '', 0, 0, 0, 0, 0 FROM others WHERE found > 0) AS all_of_them ORDER BY was_due, ordinal".query_as<TakenRow>()?
+    if rows.len() > 0 && rows[0].id.is_empty() { return .None }
+    .Some(rows)
+}

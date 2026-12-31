@@ -11,7 +11,7 @@ explicit `now_ms: i64` to every time-dependent operation and drive progress with
 
 ## Files
 
-- `package.blood` — package manifest (`artery.durable` `0.28.1`)
+- `package.blood` — package manifest (`artery.durable` `0.29.0`)
 - `durable.blood` — implementation (`namespace artery.durable`)
 - `durable_tests.blood` — 48 tests
 - `README.md` — this file
@@ -144,7 +144,26 @@ WorkflowCtx.attempt<T: std.Json, E>(mut ctx, name, policy, f: () -> Result<T, E>
 WorkflowCtx.sleep(mut ctx, duration_ms: i64) -> () fails { WorkflowError }
 WorkflowCtx.sleep_until(mut ctx, timestamp_ms: i64) -> () fails { WorkflowError }
 WorkflowCtx.wait_for_signal<T: std.Json>(mut ctx, name) -> T fails { WorkflowError }
+WorkflowCtx.wait_for_signal_within<T: std.Json>(mut ctx, name, timeout_ms: i64) -> Option<T> fails { WorkflowError }
 WorkflowCtx.now_ms(mut ctx) -> i64 fails { WorkflowError }
+WorkflowCtx.side_effect<T: std.Json>(mut ctx, make: () -> T) -> T fails { WorkflowError }
+WorkflowCtx.set_event<T: std.Json>(mut ctx, key, value: T) -> () fails { WorkflowError }
+WorkflowCtx.save(mut ctx) -> () fails { WorkflowError }
+```
+
+```blood
+/// Ask for an approval and go on without one after two days.
+fn publish(mut ctx: WorkflowCtx, post: u64) -> str fails { WorkflowError } {
+    // Made once: a replay gives the same number.
+    let ticket = ctx.side_effect<u64>({ => post * 31 })?
+    ctx.set_event<str>("stage", "waiting for approval")?
+    let answer = ctx.wait_for_signal_within<str>("approve", parse_duration("2d")?)?
+    ctx.set_event<str>("stage", "publishing")?
+    match answer {
+        .Some(who) => "ticket $ticket, approved by $who"
+        .None => "ticket $ticket, nobody answered"
+    }
+}
 ```
 
 Semantics:
@@ -176,6 +195,18 @@ Semantics:
   matching waiting checkpoint and moves the run to `pending` (`Delivered`), or
   buffers the payload (`Buffered`); a duplicate buffered name returns
   `Duplicate` and a terminal run returns `Stale`.
+- **Signals with a time limit**: `wait_for_signal_within` answers `.None` once
+  `timeout_ms` passed since the wait began, also after a restart. A signal that
+  comes later is buffered for the next wait of its name. `0` only looks whether
+  one is there.
+- **Side effects**: `side_effect` runs `make` once and records its value, for an
+  id or a random number. It has no retries: work with effects is a `step`.
+- **Published values**: `set_event` records a value under a key, which
+  `RunRecord.get_event<T>(key)` reads while the run goes on. The last one wins.
+  Both are recorded as steps with `attempt` 0, and publish no step event.
+- **Saving**: a store that commits as it goes has everything before a step saved
+  when the step starts. `save` asks for it earlier, for a body that does
+  something of its own between steps.
 - **Deterministic time**: `ctx.now_ms()` is a checkpointed `Now` step. Its
   first execution records `clock_ms`; replays return the recorded value even
   when the resumed wall time is later.
@@ -245,8 +276,7 @@ delivered/buffered.
   deterministic seeded jitter instead of `Math.random`.
 - **Store**: only the in-memory run store with version CAS is provided; there
   is no transactional step wrapper (`ctx.transaction`), event triggers /
-  `publishEvent`, child workflows, saga compensation, `all`/`race`, bound
-  signal timeouts, retries on remote dispatch, or step event/log streaming.
+  `publishEvent`, child workflows, saga compensation, `all`/`race`, retries on remote dispatch, or step event/log streaming.
 - **Step timeout**: not implemented (synchronous in-process closures cannot be
   preempted).
 - **Error messages**: step failures are surfaced as

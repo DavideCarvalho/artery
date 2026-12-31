@@ -16,15 +16,15 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.1", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.1", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.1", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -75,25 +75,25 @@ Package {
     deps: [
         Dep {
             name: "artery.diagnostics"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.1", path: "packages/artery-diagnostics" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-diagnostics" }
         }
         Dep {
             name: "artery.durable"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.1", path: "packages/artery-durable" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-durable" }
         }
         Dep {
             name: "artery.durable.sql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.1", path: "packages/artery-durable-sql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-durable-sql" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.orm"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.1", path: "packages/artery-orm" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-orm" }
             caps: [.Clock]
         }
         Dep {
             name: "artery.mysql"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.28.1", path: "packages/artery-mysql" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.29.0", path: "packages/artery-mysql" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -273,6 +273,54 @@ returns. Another worker can claim them at once, without waiting for a lease.
 
 `Stop.Manual` watches no signal: only `Stop.request()` stops.
 
+### Many runs at once
+
+`work` executes one run after another. `work_many` does it on several threads, so a step that waits
+for an API or a slow query holds up only its own run:
+
+```blood
+/// One thread: it has the database and works until the program is asked to stop.
+fn attend(seat: artery.durable.sql.Seat, pool: sql.pg.Pool) -> artery.durable.sql.Worked
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { sql.pg.Pooled(pool), artery.diagnostics.Events.Silent, artery.durable.sql.Stop.At(seat) } {
+        seat.work(artery.durable.sql.SqlStore.new(), { claim => try perform(claim) })
+    }
+}
+
+/// `pool` has a `max_size` of at least 8.
+fn work_on_many(pool: sql.pg.Pool) -> artery.durable.sql.Worked
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, artery.durable.sql.Stop } {
+    let config = artery.durable.sql.Worker { name: "w1", workflows: ["order"], limit: 1 }
+    artery.durable.sql.work_many(8, config, { seat => attend(seat, pool) })
+}
+```
+
+`main` provides `std.tasks.PoolTasks`. Each thread is a worker of its own, `w1-1`, `w1-2` and so on.
+
+- **One pool for all the threads.** Where the database is a layer around the call, as SQLite is,
+  `attend` may ask for `sql.Db` in its `needs` in place of a pool.
+- **SQLite has one writer**, so threads help there only while steps wait. Open the file once and
+  share it: a file opened many times is read again after each write of another.
+- While nothing is due the threads ask in turns, together as often as one worker.
+- Jobs and schedules are looked after by the first thread. A stop lets each finish its step.
+- With `limit: 1` no run waits behind another of the same thread.
+
+### Starting many runs
+
+Every start locks the counter of runs until it is committed, so starts of one database happen one
+at a time. `start_all` starts any number together, all or none, and answers their ids in order:
+
+```blood
+let runs: Vec<artery.durable.sql.RunToStart> = []
+for order in orders { runs.push(artery.durable.sql.RunToStart { workflow: "order", input_json: std.json.encode(order) }) }
+let ids = store.start_all(runs, artery.durable.sql.now_ms())?
+```
+
+### Progress while it runs
+
+What a workflow publishes with `ctx.set_event` is saved before its next step starts, and anyone
+can read it: `store.get_event<u64>(id, "percent")?`. It is one query and takes no lock.
+
 ### Other periodic work
 
 `work_with_jobs` runs `config.jobs` in the same loop, each at the start and then every
@@ -395,7 +443,7 @@ them and takes them on its next look.
 
 | Question | Queries | Index |
 | --- | --- | --- |
-| `Start` | 3, with a key 5 | key, id |
+| `Start` | 1 on PostgreSQL, 3 elsewhere; with a key 5 | key, id |
 | `Signal`, `Cancel`, `Retry` | 1 more than the store's own | id |
 | `Run` | 4 (SQLite), 5 | id |
 | `Runs` | the counts, the page, and 1 with `before` | see below |
@@ -609,7 +657,12 @@ MySQL or MariaDB). Workers may
 take different `workflows`; a backlog of one workflow costs the claims of the others nothing.
 Make sure every workflow has a worker: one that none takes waits forever.
 
-Tested with real processes: 3 starting and signalling 300 runs of 3 workflows, 5 workers with
+Since 0.29.0 a step is written another way, so this was tested again: 300 runs with steps, a sleep
+and a wait, 4 processes of 3 threads, one killed with `kill -9` every 0.2 to 0.7 seconds for 20
+seconds, on PostgreSQL, MySQL, MariaDB and SQLite. Every run completed, none twice, and only steps
+that were executing when their process died ran again.
+
+Before, with 0.8.0: 3 starting and signalling 300 runs of 3 workflows, 5 workers with
 different workflows, one of them stopped with SIGTERM or `kill -9` every 0.15 to 0.6 seconds, on
 SQLite and on PostgreSQL, also with PostgreSQL stopped for 4 seconds in the middle. Every run
 completed, no committed step ran again, no step ran in a worker of another workflow, repeated
@@ -637,7 +690,12 @@ answers two versions.
 ## How a run executes
 
 The workflow is replayed, at most `step_budget` new steps execute (1 by default), what they did
-is committed, and it is replayed again. No transaction is open while the workflow runs. A turn
+is committed, and it is replayed again. No transaction is open while the workflow runs.
+
+What a turn did is written on the condition that the run is as it was last seen: held by the same
+claim, with no new signal. On PostgreSQL that is one statement; on the others, a transaction of
+four or five. When the condition fails nothing is written, and the run is locked, read and written
+in a transaction, which takes the signal or refuses the claim. A turn
 that stopped only to be saved leaves the run `running`; it adds no run event, attempt or version,
 and the workflow cannot tell: even a body that swallows its steps' failures has its answer for
 that turn thrown away.
@@ -676,17 +734,17 @@ that turn thrown away.
 ### The cost of replay
 
 A run of `n` steps replays `n (n - 1) / 2` recorded steps (19,900 for 200) and commits `n` times.
-Measured once, native, trivial steps, on one machine:
+Measured with 0.29.0, native, trivial steps, the best of 5, on one machine:
 
 | 200 steps | replays | SQLite in memory | PostgreSQL on localhost |
 | --- | --- | --- | --- |
-| budget 1 | 200 | 117 ms | 471 ms |
-| budget 10 | 20 | 39 ms | 74 ms |
-| budget 50 | 4 | 35 ms | 40 ms |
-| budget 200 | 1 | 26 ms | 26 ms |
+| budget 1 | 200 | 60 ms | 282 ms |
+| budget 10 | 20 | 20 ms | 43 ms |
+| budget 50 | 4 | 17 ms | 21 ms |
+| budget 200 | 1 | 18 ms | 15 ms |
 | `artery.durable` in memory | 1 | under 1 ms | |
 
-With budget 1 on SQLite in memory, 400 steps took 257 ms and 800 took 562 ms. A database on
+A database on
 disk or across a network costs more per commit. `SqlStore.new().with_step_budget(10)` trades:
 a crash repeats up to the 10 steps since the last commit.
 
@@ -703,6 +761,9 @@ a crash repeats up to the 10 steps since the last commit.
 | `Role`, `Role.parse(value)`, `RoleError` | What a process does |
 | `SqlStore.new()`, `with_step_budget(n)`, `with_lease(ms)` | Budget 1 and a 30 s lease unless said otherwise |
 | `start`, `start_with_key` | Create a `pending` run; one run per key, also when raced |
+| `start_all(runs, now_ms)`, `RunToStart` | Create many runs in one go |
+| `work_many(threads, config, attend)`, `Seat`, `Stop.At(seat)` | [Many runs at once](#many-runs-at-once) |
+| `get_event<T>(run_id, key)` | The last value a run published |
 | `run`, `resume` | Execute one run; `Busy` while somebody holds it |
 | `claim_due(worker, limit, lease_ms)` | Claim runs of this app that are pending, due or abandoned |
 | `claim_due_for(worker, workflows, limit, lease_ms)` | The same, for the named workflows |
@@ -766,5 +827,5 @@ run made up for it), and every run completed.
 
 ## Missing
 
-Priorities, concurrency limits for a workflow and more than one run at a time in
-one process. Stopping cannot interrupt a step.
+Priorities, concurrency limits for a workflow and child workflows. Stopping cannot interrupt a
+step.

@@ -200,6 +200,15 @@ fn claim_once(worker: str, workflows: [str], limit: u64, lease_ms: i64) -> Vec<T
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events } fails { sql.Error } {
     let now = now_ms()
     let until = now + lease_ms
+    if workflows.is_empty() && one_statement() {
+        if claim_at_once(worker, limit, now, until)? is .Some(rows) {
+            let taken: Vec<Taking> = []
+            for row in rows {
+                taken.push(Taking { claim: Claim { run_id: row.id.clone(), workflow: row.workflow.clone(), worker: worker.clone(), fence: row.fence, lease_ms, attempts: row.attempts }, stalls: row.stalls })
+            }
+            return taken
+        }
+    }
     provide { artery.orm.Atomic() } {
         let due = due_rows(workflows, now, limit)?
         let taken: Vec<Taking> = []
@@ -441,12 +450,20 @@ enum Begun {
     Going(artery.durable.RunRecord)
 }
 
+/// A run ready for its turn, with its signals and what the database says of it.
+struct Opened {
+    begun: Begun
+    signals: Vec<artery.durable.SignalRecord>
+    held: Held
+}
+
 /// The first transaction of a turn. Five queries and the writes.
-fn open<In: std.Json>(claim: Claim, is_resume: bool) -> (Begun, Vec<artery.durable.SignalRecord>)
+fn open<In: std.Json>(claim: Claim, is_resume: bool) -> Opened
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
-    retried<(Begun, Vec<artery.durable.SignalRecord>)>({ => try {
-        Result<(Begun, Vec<artery.durable.SignalRecord>), sql.Error>.Ok(open_once<In>(claim, is_resume)?)
+    if open_at_once<In>(claim, is_resume)? is .Some(opened) { return move opened }
+    retried<Opened>({ => try {
+        Result<Opened, sql.Error>.Ok(open_once<In>(claim, is_resume)?)
     } catch {
         sql.Error.Busy => .Err(.Busy)
         sql.Error.Transaction => .Err(.Transaction)
@@ -454,7 +471,7 @@ fn open<In: std.Json>(claim: Claim, is_resume: bool) -> (Begun, Vec<artery.durab
     } })?
 }
 
-fn open_once<In: std.Json>(claim: Claim, is_resume: bool) -> (Begun, Vec<artery.durable.SignalRecord>)
+fn open_once<In: std.Json>(claim: Claim, is_resume: bool) -> Opened
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     let now = now_ms()
@@ -464,11 +481,11 @@ fn open_once<In: std.Json>(claim: Claim, is_resume: bool) -> (Begun, Vec<artery.
         match loaded.engine.open_turn<In>(claim.run_id, now, is_resume)? {
             .Closed(result) => {
                 save(mut loaded, claim.run_id, released(loaded), false)?
-                (Begun.Ended(result.clone()), [])
+                Opened { begun: .Ended(result.clone()), signals: [], held: loaded.held.copy_of() }
             }
             .Open(running) => {
                 save(mut loaded, claim.run_id, renewed(claim, loaded, now), false)?
-                (Begun.Going(running.clone()), loaded.engine.store.signals.clone())
+                Opened { begun: .Going(running.clone()), signals: loaded.engine.store.signals.clone(), held: loaded.held.copy_of() }
             }
         }
     }
@@ -478,7 +495,13 @@ fn open_once<In: std.Json>(claim: Claim, is_resume: bool) -> (Begun, Vec<artery.
 struct Slice {
     result: artery.durable.RunResult
     /// The run and its signals to go on with, when the turn is not over.
-    next: Option<(artery.durable.RunRecord, Vec<artery.durable.SignalRecord>)>
+    next: Option<Next>
+}
+
+struct Next {
+    run: artery.durable.RunRecord
+    signals: Vec<artery.durable.SignalRecord>
+    held: Held
 }
 
 /// The turn ends waiting for a signal that is already there: it arrived while the body
@@ -542,8 +565,8 @@ fn commit_once(claim: Claim, run: artery.durable.RunRecord, mut turn: artery.dur
         let goes_on = yielded && !stopping
         let held = if goes_on { renewed(claim, loaded, now) } else { released(loaded) }
         save(mut loaded, claim.run_id, held, true)?
-        let next: Option<(artery.durable.RunRecord, Vec<artery.durable.SignalRecord>)> = if goes_on {
-            .Some((loaded.engine.store.load(claim.run_id)?, loaded.engine.store.signals.clone()))
+        let next: Option<Next> = if goes_on {
+            .Some(Next { run: loaded.engine.store.load(claim.run_id)?, signals: loaded.engine.store.signals.clone(), held: loaded.held.copy_of() })
         } else {
             .None
         }
@@ -561,11 +584,12 @@ fn SqlStore.execute<In: std.Json, Out: std.Json>(
     needs { sql.Db, std.sys.Clock, artery.diagnostics.Events }
     fails { sql.Error, StoreError, artery.durable.WorkflowError } {
     let opened = open<In>(claim, is_resume)?
-    let run: artery.durable.RunRecord = match opened.0 {
+    let run: artery.durable.RunRecord = match opened.begun {
         .Ended(result) => return result.clone()
         .Going(running) => running.clone()
     }
-    let signals = opened.1.clone()
+    let signals = opened.signals.clone()
+    let seen = opened.held.copy_of()
     loop {
         if stopping() {
             let _ = s.release(claim)?
@@ -573,11 +597,17 @@ fn SqlStore.execute<In: std.Json, Out: std.Json>(
         }
         // Outside every transaction: this is where steps call the outside world.
         let turn = artery.durable.run_turn_with<In, Out>(run, signals, now_ms(), .Some(s.step_budget), body)
-        let slice = commit(claim, run, mut turn, stopping())?
+        let halt = stopping()
+        let quick = commit_at_once(claim, run, turn, signals, seen, halt)?
+        let slice = match move quick {
+            .Some(done) => done
+            .None => commit(claim, run, mut turn, halt)?
+        }
         match slice.next {
             .Some(next) => {
-                run = next.0.clone()
-                signals = next.1.clone()
+                run = next.run.clone()
+                signals = next.signals.clone()
+                seen = next.held.copy_of()
             }
             .None => return slice.result.clone()
         }
