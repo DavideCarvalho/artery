@@ -15,6 +15,7 @@ explicit `now_ms: i64` to every time-dependent operation and drive progress with
 - `durable.blood` — implementation (`namespace artery.durable`)
 - `links.blood` — children, fans, remote steps and waits for a run
 - `undo.blood` — undoing
+- `mail.blood` — letters, tasks, updates and rescue
 - `events.blood` — start options, events, tags, `patched` and `continue_as_new`
 - `durable_tests.blood` — 48 tests
 - `README.md` — this file
@@ -258,6 +259,7 @@ let id = artery.durable.start_with("ship", order, options)?
 | Option | What it does |
 | --- | --- |
 | `key` | The same key answers the first run, as `start_once` |
+| `id` | The id of the run, in place of the next `run-..`. The same id answers the first run too |
 | `priority` | 0 to 1000. Of the runs that are due, the higher begin first. A steady flow of them keeps the lower ones waiting |
 | `at` | The run begins at this moment, in epoch milliseconds |
 | `queue` | At most `limit` runs of one `key` go at once, whatever their workflow. The others wait in line. `max_waiting` refuses a start when the line is that long: `Some(0)` never waits |
@@ -265,7 +267,10 @@ let id = artery.durable.start_with("ship", order, options)?
 
 - A run keeps its place in the queue while it sleeps or waits, until it is over. One that fails gives it
   up, and gets in line again when it is retried.
-- The limit is the one of the last start. `store.set_queue_limit` changes it before that.
+- `rate: .Some(Rate { count: 10, every_ms: 60_000 })` in a queue lets ten begin in a minute, however soon they
+  end.
+- `within_ms` cancels the run, undoing what it did, when it is not over so long after its start.
+- The limits are those of the last start. `store.set_queue_limit` changes it before that.
 
 ### Events
 
@@ -281,6 +286,61 @@ let heard = artery.durable.publish("payment.settled", Paid { order: 42, cents: 9
 
 `matching` names fields of the payload and their values. An event published since the run was started
 counts, also when the run gets to its wait later. `wait_for_event_within` gives up after a time.
+
+To have an event start runs, give the workers a trigger: see
+[artery.durable.sql](../artery-durable-sql/README.md#events-that-start-runs).
+
+### One run for each key
+
+A signal has a name, and one of each name waits at most. Letters are many, and a run reads them one after
+another, in the order they came. Such a run is the only one that touches its state:
+
+```blood
+fn cart(mut ctx: WorkflowCtx, start: Cart) -> Cart fails { WorkflowError } {
+    let cart = start.clone()
+    for _ in 0..200 {
+        let letter = ctx.receive()?
+        cart.apply(letter.read<Change>()?)
+        ctx.set_event<Cart>("cart", cart)?
+        ctx.reply<u64>(letter, cart.total())?
+    }
+    ctx.continue_as_new<Cart, Cart>(cart)?
+}
+```
+
+- `artery.durable.send("cart", user, Cart {}, change)?` leaves a letter with the cart of `user`. When there is
+  none, it begins with `Cart {}`. In a workflow it is `ctx.send`, once.
+- `let total = ctx.ask<Cart, Change, u64>("cart", user, Cart {}, change)?` waits for the `reply`.
+- `ctx.receive_within` gives up after a time, and `ctx.receive_many(50, 5000)` takes up to 50, or those of
+  the 5 seconds after the first.
+- Its id is the workflow and the key, `cart:42`, at most 64 bytes together.
+
+### Work that somebody outside finishes
+
+| In the workflow | From outside |
+| --- | --- |
+| `ctx.task<T, E>("scan", policy, { => try send_out(id) })?` hands work out and waits | `artery.durable.complete_task(id, "scan", result)?`, `fail_task(id, "scan", why)?` |
+| `ctx.on_update<T>("address")?` waits for a value | `artery.durable.update(id, "address", new)?` answers whether the run was waiting. One that comes too early is not kept |
+| `ctx.breakpoint("after_import")?` waits for a person | `artery.durable.resume_from(id, "after_import")?`, or the signal in the dashboard |
+
+For a webhook, give the other side a [signed link](../artery-links/README.md) to a controller of yours, and
+send the signal or `complete_task` there: the signature says that whoever calls was given that run.
+
+### When it fails
+
+- `ctx.or_rescue` hands a failure to another workflow, and ends with what that one answers:
+
+  ```blood
+  fn import_file(mut ctx: WorkflowCtx, file: File) -> Report fails { WorkflowError } {
+      let outcome = try read_all(mut ctx, file)
+      ctx.or_rescue<File, Report>(move outcome, file, "fix_import")?
+  }
+  ```
+
+  The other workflow takes a `Rescue`, with the input and the error.
+- `artery.durable.retry(id)?` goes on from the step that failed, and `retry_with(id, input)?` starts another run
+  with an input that is right.
+- `ctx.child_within` and `ctx.call_within` give up on another run after a time, and cancel it.
 
 ### Workflows that change, and that never end
 
@@ -308,7 +368,7 @@ fn watch(mut ctx: WorkflowCtx, totals: Totals) -> Totals fails { WorkflowError }
 }
 ```
 
-`run-7` is followed by `run-7~2`, which has the signals nobody read, the tags, the place in the queue and
+`run-7` is followed by `run-7~1`, which has the signals nobody read, the tags, the place in the queue and
 whoever waits for the first. `signal`, `cancel` and `ctx.wait_for_run` take the first id and find the last run.
 
 Semantics:
@@ -421,7 +481,9 @@ delivered/buffered.
 - **Explicit `now_ms`** everywhere instead of `Date`/clock reads, and
   deterministic seeded jitter instead of `Math.random`.
 - **Store**: only the in-memory run store with version CAS is provided; there
-  is no transactional step wrapper (`ctx.transaction`), workflows started by an event, `race`, or step event/log streaming.
+  is no `race` and no step event/log streaming.
+- **`ctx.transaction`** is `artery.durable.sql.keep_step`. A workflow is given a version by its name, `ship@2`,
+  or changed in place with `ctx.patched`.
 - **Undoing**: TypeScript gives each step its `compensate`. Here it is `errdefer ctx.undo(..)`.
 - **Step timeout**: not implemented (synchronous in-process closures cannot be
   preempted).
@@ -433,7 +495,7 @@ delivered/buffered.
 
 Lucid/Postgres/Redis adapters and queues, BullMQ/transports, admission/singleton gates and queue backpressure, React UI, the Adonis
 IoC provider, OpenTelemetry/Telescope/diagnostics bridges, event triggers and
-fan-out subscribers, entities/webhooks, the ESLint plugin and
+fan-out subscribers, the ESLint plugin and
 Python/JS SDKs.
 
 ## The other packages
@@ -495,7 +557,7 @@ not: the engine publishes a turn's steps when the workflow body returns.
 | `run_started` | A run was created, or a turn resumed it | `run`, `workflow`, `resumed` |
 | `step_completed` | A step ran and its result was recorded (not on replay) | `run`, `workflow`, `step`, `attempt` |
 | `step_failed` | A step ran and failed | `run`, `workflow`, `step`, `attempt`, `will_retry` |
-| `run_waiting` | A run parked | `run`, `workflow`, `reason` (`signal`, `event`, `runs`, `timer`, `retry`), `step`, `wake_at` (absent for signals) |
+| `run_waiting` | A run parked | `run`, `workflow`, `reason` (`signal`, `event`, `mail`, `runs`, `timer`, `retry`), `step`, `wake_at` (absent for signals) |
 | `signal_received` | A signal reached a run that was waiting for it | `run`, `workflow`, `signal` |
 | `run_completed` | A run finished | `run`, `workflow` |
 | `run_failed` | A run failed or was cancelled | `run`, `workflow`, `reason`, `cancelled` |

@@ -337,12 +337,65 @@ test "a worker with no database hears events and goes on as a new run, whatever 
                     std.sys.Clock.sleep(std.time.millis(31_000))
                     let _ = go_hears()
                     let last = stored().latest_run(run_id)?
-                    assert last == "$run_id~2"
+                    assert last == "$run_id~1"
                     let .Some(run) = stored().get_run(last)? else { assert false; return }
                     assert run.output_json == "\"over\"" && run.workflow == "@billing/hears"
                     assert stored().labels(last)?.0 == ["round-0", "round-1"]
                     assert stored().queue_now("@billing/one")? == artery.durable.sql.QueueNow { limit: 1, running: 0, waiting: 0 }
                     assert Seen.list().len() <= before + 3
+                }
+            }
+        }
+    }
+}
+
+fn tally(mut ctx: artery.durable.WorkflowCtx, first: u64) -> u64 needs { Seen } fails { artery.durable.WorkflowError } {
+    let sum = first
+    for _ in 0..2 {
+        let letter = ctx.receive()?
+        sum += letter.read<u64>()?
+        ctx.set_event<u64>("sum", sum)?
+        ctx.reply<u64>(letter, sum)?
+    }
+    let _: u64 = ctx.step<u64, artery.durable.WorkflowError>("full", { => { Seen.did("full $sum"); sum } })?
+    sum
+}
+
+fn adds(mut ctx: artery.durable.WorkflowCtx, by: u64) -> u64 needs { Seen } fails { artery.durable.WorkflowError } {
+    let _: u64 = ctx.step<u64, artery.durable.WorkflowError>("ready", { => { Seen.did("adds $by"); by } })?
+    ctx.ask<u64, u64, u64>("tally", "a", 0, by)?
+}
+
+fn go_letters() -> Worked needs { artery.durable.WorkDesk, artery.durable.sql.Stop, artery.diagnostics.Events, std.sys.Clock, Seen } {
+    let worker = Worker { name: "w1", workflows: ["tally", "adds"], until_idle: true }
+    work(worker, { job =>
+        if job.run.workflow == "tally" { try execute<u64, u64>(worker, job, { mut ctx, n => try tally(mut ctx, n) }) } else { try execute<u64, u64>(worker, job, { mut ctx, n => try adds(mut ctx, n) }) }
+    })
+}
+
+test "workers with no database send letters and answer them once, whatever is lost" {
+    for at in 0u64..14 {
+        for how in [Loss.Answer, Loss.Question] {
+            provide { std.sys.Random.Fixed, artery.diagnostics.Events.Silent, std.sys.Clock.Test, artery.durable.sql.Stop.Manual, Seen.Kept, sql.sqlite.Memory } {
+                let _ = sql.migrate(artery.durable.sql.migrations(1, .Sqlite))?
+                provide { LossyDesk } {
+                    let now = artery.durable.sql.now_ms()
+                    let one = stored().start<u64>("@billing/adds", 3, now)?
+                    let two = stored().start<u64>("@billing/adds", 4, now)?
+                    Losing.lose(at, how)
+                    let _ = go_letters()
+                    Losing.lose(0, .Nothing)
+                    for _ in 0..3 {
+                        std.sys.Clock.sleep(std.time.millis(31_000))
+                        let _ = go_letters()
+                    }
+                    let .Some(a) = stored().get_run(one)? else { assert false; return }
+                    let .Some(b) = stored().get_run(two)? else { assert false; return }
+                    let .Some(sum) = stored().get_run("tally:a")? else { assert false; return }
+                    assert sum.output_json == "7" && sum.workflow == "@billing/tally"
+                    assert a.status == .Completed && b.status == .Completed && (a.output_json == "7" || b.output_json == "7")
+                    let theirs: Option<artery.durable.Answer> = try stored().answer_for("shop", .Send { workflow: "tally", key: "a", input_json: "0", payload_json: "1" })
+                    assert theirs.is_none()
                 }
             }
         }

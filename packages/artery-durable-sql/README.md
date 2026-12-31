@@ -341,6 +341,45 @@ let worker = artery.durable.sql.Worker { name: "render-1", workflows: [artery.du
 - A child costs about half more than a run nobody waits for: with 0.31.0, one worker and
   PostgreSQL on localhost, 5 ms a run of three steps and 7.5 ms a child, from 100 to 4,000 children.
 
+### A step that happens once
+
+A step may happen again when its process dies before it is saved. When its effect is in the same database,
+save both together:
+
+```blood
+fn debit(claim: artery.durable.sql.Claim, mark: artery.durable.StepMark, account: i64) -> i64
+    needs { sql.Db, artery.diagnostics.Events } fails { sql.Error } {
+    provide { artery.orm.Atomic() } {
+        let _ = sql"UPDATE accounts SET cents = cents - 100 WHERE id = $account".exec()?
+        let left = sql"SELECT cents FROM accounts WHERE id = $account".scalar<i64>()?
+        artery.durable.sql.keep_step<i64>(claim, mark, left)?
+        left
+    }
+}
+
+// In the workflow, which is given its claim:
+let mark = ctx.next_step("debit")
+let left = ctx.attempt<i64, sql.Error>("debit", policy, { => try debit(claim, mark, account) })?
+```
+
+### Events that start runs
+
+```blood
+let worker = artery.durable.sql.Worker {
+    name: "worker-1"
+    triggers: [
+        artery.durable.sql.on_event("payment.settled", "send_receipt").only("currency", "BRL")
+        artery.durable.sql.on_event("page.viewed", "count_views").by<u64>("page", 0)
+    ]
+}
+```
+
+- The first starts a run for each event, with the payload as its input, in the commit that keeps the event.
+- The second has one run for each `page`, which reads the events as letters: with `ctx.receive_many` it takes
+  them some at a time.
+- Triggers are kept in the database, so whoever publishes needs none. Taking one out of the code does not
+  remove it: call `store.forget_trigger(event, workflow)`.
+
 ### Progress while it runs
 
 What a workflow publishes with `ctx.set_event` is saved before its next step starts, and anyone
@@ -714,7 +753,7 @@ answers two versions.
 
 ## Upgrading to 0.32.0
 
-There is a migration: four columns on `durable_runs` and three tables. **Run it before the new processes
+There is a migration: five columns on `durable_runs` and four tables. **Run it before the new processes
 start**; the old ones go on working on the new tables. `migrations(first, dialect)` answers three versions now.
 
 - If `migrations` is the last thing in your list, nothing changes in your code.
@@ -735,8 +774,7 @@ Replace every worker before you start runs in a queue or publish events.
 
 The tables are the same. **Replace every worker before you start a workflow that has children or
 undoes**: an older worker does not know what the run waits for. In a fleet, update the central app
-first. Signal names that are `@cancel` or start with `@run/` or `@waiter/` are the engine's own now, and
-refused.
+first. Signal names that start with `@` are the engine's own now, and refused.
 
 ## How a run executes
 
@@ -815,6 +853,12 @@ a crash repeats up to the 10 steps since the last commit.
 | `start_with(workflow, input, options, now_ms)` | With a priority, a time, tags or a queue. Fails `QueueFull` |
 | `queue_now(key)`, `set_queue_limit(key, limit, now_ms)` | How a queue is, and changing it |
 | `publish(event, payload, now_ms)` | Give an event to the runs that wait for it |
+| `send(workflow, key, first, payload, now_ms)` | A letter to the run of a key |
+| `update(run_id, name, payload, now_ms)` | A value for a run that waits for it |
+| `retry_with(run_id, input, now_ms)`, `cancel_all(wanted, undo, now_ms)` | Another run like this one; cancel all that are found |
+| `keep_step(claim, mark, output)` | [A step that happens once](#a-step-that-happens-once) |
+| `on_event(event, workflow)`, `note_trigger`, `forget_trigger` | [Events that start runs](#events-that-start-runs) |
+| `expire(now_ms)` | Cancel the runs whose `within_ms` is over, as workers do every second |
 | `labels(run_id)`, `latest_run(run_id)` | Tags and attributes; the run that goes on for this one |
 | `start_all(runs, now_ms)`, `RunToStart` | Create many runs in one go |
 | `work_many(threads, config, attend)`, `Seat`, `Stop.At(seat)` | [Many runs at once](#many-runs-at-once) |
@@ -859,7 +903,7 @@ others because it needs the table of schedules. Inputs are not shown.
 (the next run number, which every `start` locks until it commits). With schedules, also
 `durable_schedules`.
 0.32.0 added `durable_labels` (tags, attributes, and who waits for an event), `durable_queues` (their
-limits) and `durable_published` (events, until `prune`).
+limits), `durable_published` (events, until `prune`) and `durable_triggers`.
 
 ## Tests
 
@@ -884,4 +928,4 @@ run made up for it), and every run completed.
 
 ## Missing
 
-Workflows started by an event, and limits by time (so many a minute). Stopping cannot interrupt a step.
+Stopping cannot interrupt a step.
