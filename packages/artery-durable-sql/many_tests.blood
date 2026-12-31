@@ -1,0 +1,160 @@
+namespace artery.durable.sql
+
+/// A step that waits and writes a row nobody else may write.
+fn visit(mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64
+    needs { sql.Db, std.sys.Clock } fails { artery.durable.WorkflowError } {
+    for i in 0u64..3 {
+        let key = ctx.step_key()
+        let _ = ctx.attempt<u64, sql.Error>("visit", artery.durable.StepPolicy.default(), { =>
+            std.sys.Clock.sleep(std.time.millis(5))
+            try insert_reservation(key, input + i)
+        })?
+    }
+    input
+}
+
+fn attend(seat: Seat) -> Worked
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock } {
+    let store = SqlStore.new()
+    provide { Stop.At(seat) } {
+        store.work_with_jobs(seat.worker, { claim =>
+            try store.work_claim<u64, u64>(claim, { mut ctx, input => try visit(mut ctx, input) })
+        }, { _ => .Some(()) })
+    }
+}
+
+fn check_many_threads_execute_each_step_once() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.tasks.Tasks, Stop }
+    fails { sql.Error } {
+    prepare_db()?
+    let _ = sql"CREATE TABLE reservations (id VARCHAR(64) PRIMARY KEY, item BIGINT NOT NULL)".exec()?
+    let store = SqlStore.new()
+    for i in 0u64..40 { let _ = store.start<u64>("visit", i, now_ms())? }
+    let config = Worker { name: "crew", limit: 2, poll_ms: 5, until_idle: true, jobs: [Job { name: "tick", every_ms: 3_600_000 }] }
+    let done = work_many(4, config, { seat => attend(seat) })
+    assert done.executed == 40 && done.failed == 0 && done.errors == 0
+    assert unfinished()? == 0 && count_reservations()? == 120
+    // The jobs of one worker, not of each thread.
+    assert done.jobs == 1
+}
+
+test "many threads execute each step once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, Stop.Manual } {
+        provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+            check_many_threads_execute_each_step_once()?
+        }
+    }
+}
+
+/// Asks the whole crew to stop when it has done a few.
+fn attend_a_few(seat: Seat, seen: std.sync.Atomic<u64>) -> Worked
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock } {
+    let store = SqlStore.new()
+    provide { Stop.At(seat) } {
+        store.work(seat.worker, { claim =>
+            if seen.fetch_add(1, .SeqCst) == 5 { Stop.request() }
+            try store.work_claim<u64, u64>(claim, { mut ctx, input => try visit(mut ctx, input) })
+        })
+    }
+}
+
+fn check_a_stop_ends_every_thread_and_leaves_no_run_held() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.tasks.Tasks, Stop }
+    fails { sql.Error } {
+    prepare_db()?
+    let _ = sql"CREATE TABLE reservations (id VARCHAR(64) PRIMARY KEY, item BIGINT NOT NULL)".exec()?
+    let store = SqlStore.new()
+    for i in 0u64..40 { let _ = store.start<u64>("visit", i, now_ms())? }
+    let seen = std.sync.Atomic.new<u64>(0)
+    let done = work_many(3, Worker { name: "crew", poll_ms: 5 }, { seat => attend_a_few(seat, seen) })
+    assert done.failed == 0 && done.errors == 0 && done.released > 0
+    assert unfinished()? > 0
+    assert sql"SELECT COUNT(*) FROM durable_runs WHERE lease_owner <> ''".scalar<u64>()? == 0
+    // The next crew goes on at once, and repeats no step.
+    let rest = work_many(3, Worker { name: "next", poll_ms: 5, until_idle: true }, { seat => attend(seat) })
+    assert rest.failed == 0 && unfinished()? == 0 && count_reservations()? == 120
+}
+
+test "a stop ends every thread and leaves no run held" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, Stop.Manual } {
+        provide { sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+            check_a_stop_ends_every_thread_and_leaves_no_run_held()?
+        }
+    }
+}
+
+fn progress(mut ctx: artery.durable.WorkflowCtx, _input: u64) -> u64
+    needs { sql.Db } fails { artery.durable.WorkflowError } {
+    let id = ctx.run_id.clone()
+    let store = SqlStore.new()
+    ctx.set_event<u64>("percent", 10)?
+    // A step sees what was published before it: it is saved first.
+    let seen = ctx.attempt<Option<u64>, sql.Error>("first", artery.durable.StepPolicy.default(), { => try seen_from_outside(store, id) })?
+    ctx.set_event<u64>("percent", 60)?
+    ctx.set_event<str>("note", "say \"event:percent\"")?
+    let later = ctx.attempt<Option<u64>, sql.Error>("second", artery.durable.StepPolicy.default(), { => try seen_from_outside(store, id) })?
+    (seen ?? 0) * 1000 + (later ?? 0)
+}
+
+fn seen_from_outside(store: SqlStore, id: str) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    let found: Option<Option<u64>> = try store.get_event<u64>(id, "percent")
+    found ?? .None
+}
+
+fn check_what_a_run_publishes_is_read_while_it_goes_on() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_db()?
+    let store = SqlStore.new()
+    let id = store.start<u64>("progress", 1, now_ms())?
+    assert store.get_event<u64>(id, "percent")? == .None
+    let done = store.run_with<u64, u64>(id, { mut ctx, input => try progress(mut ctx, input) })?
+    assert done.status == .Completed && done.output_json == "10060"
+    assert store.get_event<u64>(id, "percent")? == .Some(60)
+    assert store.get_event<str>(id, "note")? == .Some("say \"event:percent\"")
+    assert store.get_event<u64>(id, "other")? == .None && store.get_event<u64>("run-99", "percent")? == .None
+}
+
+test "what a run publishes is read while it goes on" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_what_a_run_publishes_is_read_while_it_goes_on()?
+    }
+}
+
+fn limited(mut ctx: artery.durable.WorkflowCtx, input: u64) -> u64 fails { artery.durable.WorkflowError } {
+    ctx.wait_for_signal_within<u64>("go", 1000)? ?? input
+}
+
+fn check_a_wait_with_a_time_limit_is_due_when_it_ends() -> ()
+    needs { sql.Db, artery.diagnostics.Events, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { sql.Error, StoreError, artery.durable.WorkflowError } {
+    prepare_db()?
+    let store = SqlStore.new()
+    let late = store.start<u64>("limited", 7, now_ms())?
+    let answered = store.start<u64>("limited", 7, now_ms())?
+    for id in [late.clone(), answered.clone()] {
+        assert store.run_with<u64, u64>(id, { mut ctx, input => try limited(mut ctx, input) })?.status == .Waiting
+    }
+    assert store.claim_due("w", 5, 60_000)?.is_empty()
+    assert store.signal<u64>(answered, "go", 9, now_ms())? == .Delivered
+    std.sys.Clock.Test.advance(std.time.seconds(2))
+    let claims = store.claim_due("w", 5, 60_000)?
+    assert claims.len() == 2
+    // Handed out, but its turn has not begun: the signal is still in time.
+    assert store.signal<u64>(late, "go", 9, now_ms())? == .Delivered
+    for claim in claims {
+        let done = store.run_claimed_with<u64, u64>(claim, { mut ctx, input => try limited(mut ctx, input) })?
+        assert done.status == .Completed
+        assert done.output_json == "9"
+    }
+    let nobody = store.start<u64>("limited", 7, now_ms())?
+    let _ = store.run_with<u64, u64>(nobody, { mut ctx, input => try limited(mut ctx, input) })?
+    std.sys.Clock.Test.advance(std.time.seconds(2))
+    assert store.run_with<u64, u64>(nobody, { mut ctx, input => try limited(mut ctx, input) })?.output_json == "7"
+}
+
+test "a wait with a time limit is due when it ends" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, artery.diagnostics.Events.Silent } {
+        check_a_wait_with_a_time_limit_is_due_when_it_ends()?
+    }
+}

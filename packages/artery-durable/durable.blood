@@ -966,6 +966,40 @@ pub fn WorkflowCtx.wait_for_signal<T: std.Json>(
     mut ctx: WorkflowCtx,
     name: str,
 ) -> T fails { WorkflowError } {
+    let seq = ctx.seq
+    let .Some(payload) = ctx.await_signal(name, .None)? else {
+        // Recorded as timed out: the body had a time limit here when it ran.
+        fail WorkflowError.InvalidInput { message: "invalid signal payload JSON at seq $seq" }
+    }
+    signal_payload<T>(payload, seq)?
+}
+
+/// `wait_for_signal` for at most `timeout_ms`: `.None` when no signal came in that time.
+/// A signal that comes later is buffered for the next wait of its name.
+pub fn WorkflowCtx.wait_for_signal_within<T: std.Json>(
+    mut ctx: WorkflowCtx,
+    name: str,
+    timeout_ms: i64,
+) -> Option<T> fails { WorkflowError } {
+    let seq = ctx.seq
+    let limit = if timeout_ms > 0 { timeout_ms } else { 0 }
+    match ctx.await_signal(name, .Some(ctx.clock_ms + limit))? {
+        .Some(payload) => .Some(signal_payload<T>(payload, seq)?)
+        .None => .None
+    }
+}
+
+priv fn signal_payload<T: std.Json>(payload: str, seq: u64) -> T fails { WorkflowError } {
+    let decoded = decode_json<T>(payload)
+    let .Some(value) = decoded else {
+        fail WorkflowError.InvalidInput { message: "invalid signal payload JSON at seq $seq" }
+    }
+    value
+}
+
+/// The payload of the signal, or `.None` after `deadline`. A wait that timed out is recorded
+/// as completed with no output, which no payload is: JSON is never empty.
+priv fn WorkflowCtx.await_signal(mut ctx: WorkflowCtx, name: str, deadline: Option<i64>) -> Option<str> fails { WorkflowError } {
     ctx.check_stopped()?
     let seq = ctx.seq
     ctx.seq += 1u64
@@ -976,38 +1010,124 @@ pub fn WorkflowCtx.wait_for_signal<T: std.Json>(
             fail WorkflowError.NonDeterministic { seq, expected: expected, actual: name.clone() }
         }
         if ctx.steps[i].status == StepStatus.Completed {
-            let decoded = decode_json<T>(ctx.steps[i].output_json.clone())
-            let out: T = match decoded {
-                .Some(v) => v
-                .None => fail WorkflowError.InvalidInput { message: "invalid signal payload JSON at seq $seq" }
-            }
-            return out
+            if ctx.steps[i].output_json.is_empty() { return .None }
+            return .Some(ctx.steps[i].output_json.clone())
         }
         if ctx.steps[i].status == StepStatus.Cancelled { fail WorkflowError.Cancelled }
+        let until = ctx.steps[i].wake_at
+        if until is .Some(at) && ctx.clock_ms >= at {
+            ctx.steps[i].status = StepStatus.Completed
+            ctx.steps[i].finished_at = ctx.clock_ms
+            ctx.unsaved = true
+            return .None
+        }
         ctx.suspended_kind = "signal"
         ctx.suspended_name = name.clone()
-        fail WorkflowError.Suspended { wake_at: .None }
+        fail WorkflowError.Suspended { wake_at: until }
     }
     let buffered = ctx.take_buffered_signal(name)
     if buffered is .Some(hit) {
-        let payload_json = hit.1
         let step = new_step_record(seq, name, StepKind.WaitSignal, StepStatus.Completed, ctx.clock_ms)
-        step.output_json = payload_json.clone()
+        step.output_json = hit.1.clone()
         step.finished_at = ctx.clock_ms
         ctx.steps.push(step)
         ctx.unsaved = true
-        let decoded = decode_json<T>(payload_json)
-        let out: T = match decoded {
-            .Some(v) => v
-            .None => fail WorkflowError.InvalidInput { message: "invalid signal payload JSON at seq $seq" }
-        }
-        return out
+        return .Some(hit.1.clone())
     }
     let step = new_step_record(seq, name, StepKind.WaitSignal, StepStatus.Waiting, ctx.clock_ms)
+    step.wake_at = deadline
+    if deadline is .Some(at) && ctx.clock_ms >= at {
+        step.status = StepStatus.Completed
+        step.finished_at = ctx.clock_ms
+        ctx.steps.push(step)
+        ctx.unsaved = true
+        return .None
+    }
     ctx.steps.push(step)
     ctx.suspended_kind = "signal"
     ctx.suspended_name = name.clone()
-    fail WorkflowError.Suspended { wake_at: .None }
+    fail WorkflowError.Suspended { wake_at: deadline }
+}
+
+/// A value made once and the same on every replay: an id, a random number, a setting.
+/// `make` should only make it. For work with effects use `step`, which is committed before
+/// the next one starts and can be retried.
+pub fn WorkflowCtx.side_effect<T: std.Json>(mut ctx: WorkflowCtx, make: () -> T) -> T fails { WorkflowError } {
+    let seq = ctx.seq
+    if ctx.recorded("side_effect")? is .Some(output) {
+        let .Some(value) = decode_json<T>(output) else {
+            fail WorkflowError.InvalidInput { message: "invalid side effect JSON at seq $seq" }
+        }
+        return value
+    }
+    let value = make()
+    ctx.record("side_effect", seq, std.json.encode(value))
+    value
+}
+
+/// Publish a named value of this run, such as its progress, for whoever reads the run while it
+/// goes on: see `RunRecord.get_event`. The last value of a key is the one read. It is saved
+/// before the next step starts.
+pub fn WorkflowCtx.set_event<T: std.Json>(mut ctx: WorkflowCtx, key: str, value: T) -> () fails { WorkflowError } {
+    let name = "event:$key"
+    let seq = ctx.seq
+    if ctx.recorded(name)?.is_none() {
+        ctx.record(name, seq, std.json.encode(value))
+    }
+}
+
+/// The last value the run published as `key`.
+pub fn RunRecord.get_event<T: std.Json>(run: RunRecord, key: str) -> Option<T> {
+    last_event<T>(run.steps, key)
+}
+
+/// `RunRecord.get_event` over the steps of a run, in order.
+pub fn last_event<T: std.Json>(steps: [StepRecord], key: str) -> Option<T> {
+    let name = "event:$key"
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        let step = steps[i]
+        if step.kind == StepKind.Step && step.attempt == 0 && step.name == name {
+            return decode_json<T>(step.output_json)
+        }
+    }
+    .None
+}
+
+// `side_effect` and `set_event` are steps nobody attempted: `attempt` is 0. They are not steps of
+// their own kind, so a process of an earlier version still reads the run.
+
+/// The output recorded at this place, which must be of `name`.
+priv fn WorkflowCtx.recorded(mut ctx: WorkflowCtx, name: str) -> Option<str> fails { WorkflowError } {
+    ctx.check_stopped()?
+    let seq = ctx.seq
+    ctx.seq += 1u64
+    let .Some(i) = find_step_index(ctx.steps, seq) else { return .None }
+    let step = ctx.steps[i]
+    if step.kind != StepKind.Step || step.name != name || step.attempt != 0 {
+        fail WorkflowError.NonDeterministic { seq, expected: step.name.clone(), actual: name.clone() }
+    }
+    .Some(step.output_json.clone())
+}
+
+priv fn WorkflowCtx.record(mut ctx: WorkflowCtx, name: str, seq: u64, output_json: str) {
+    let step = new_step_record(seq, name, StepKind.Step, StepStatus.Completed, ctx.clock_ms)
+    step.output_json = output_json.clone()
+    step.finished_at = ctx.clock_ms
+    ctx.steps.push(step)
+    ctx.unsaved = true
+}
+
+/// Save what the workflow did so far before going on. It is saved before the next step anyway:
+/// this is for a body that does something of its own between steps. In memory it does nothing,
+/// and neither does it after a step of this turn failed.
+pub fn WorkflowCtx.save(mut ctx: WorkflowCtx) -> () fails { WorkflowError } {
+    ctx.check_stopped()?
+    if ctx.new_steps_left.is_some() && !ctx.step_failed && (ctx.ran_step || ctx.unsaved) {
+        ctx.yielded = true
+        fail WorkflowError.Suspended { wake_at: .None }
+    }
 }
 
 /// Deterministic workflow time, checkpointed at its positional `seq`. The first
