@@ -298,3 +298,53 @@ test "what a worker asks of other runs stays within its app" {
         assert waits.status == .Waiting
     }
 }
+
+fn hears(mut ctx: artery.durable.WorkflowCtx, left: u64) -> str needs { Seen } fails { artery.durable.WorkflowError } {
+    let _: u64 = ctx.step<u64, artery.durable.WorkflowError>("ready", { => { Seen.did("ready $left"); left } })?
+    ctx.add_tag("round-$left")?
+    let paid = ctx.wait_for_event<Map<str, u64>>("paid", [artery.durable.Attribute { name: "left", value: "$left" }])?
+    if left == 0 { return "over" }
+    ctx.continue_as_new<u64, str>((paid.lookup("left") ?? 0) - 1)?
+}
+
+fn go_hears() -> Worked needs { artery.durable.WorkDesk, artery.durable.sql.Stop, artery.diagnostics.Events, std.sys.Clock, Seen } {
+    let worker = Worker { name: "w1", workflows: ["hears"], until_idle: true }
+    work(worker, { job => try execute<u64, str>(worker, job, { mut ctx, left => try hears(mut ctx, left) }) })
+}
+
+test "a worker with no database hears events and goes on as a new run, whatever is lost" {
+    provide { std.sys.Random.Fixed, artery.diagnostics.Events.Silent, std.sys.Clock.Test, artery.durable.sql.Stop.Manual, Seen.Kept, sql.sqlite.Memory } {
+        let _ = sql.migrate(artery.durable.sql.migrations(1, .Sqlite))?
+        provide { LossyDesk } {
+            for at in 0u64..8 {
+                for how in [Loss.Answer, Loss.Question] {
+                    let before = Seen.list().len()
+                    let started = stored().answer_for("billing", .StartWith { workflow: "hears", input_json: "1", options: artery.durable.StartOptions { queue: .Some(artery.durable.Queue { key: "one" }) } })?
+                    let .Started { run_id } = started else { assert false; return }
+                    Losing.lose(at, how)
+                    let _ = go_hears()
+                    Losing.lose(0, .Nothing)
+                    for left in [1u64, 0] {
+                        std.sys.Clock.sleep(std.time.millis(31_000))
+                        let _ = go_hears()
+                        // The same event of another app is not theirs.
+                        assert stored().answer_for("shop", .Publish { event: "paid", payload_json: "{\"left\":$left}" })? == .Published { runs: 0 }
+                        assert stored().answer_for("billing", .Publish { event: "paid", payload_json: "{\"left\":$left}" })? == .Published { runs: 1 }
+                        Losing.lose(at, how)
+                        let _ = go_hears()
+                        Losing.lose(0, .Nothing)
+                    }
+                    std.sys.Clock.sleep(std.time.millis(31_000))
+                    let _ = go_hears()
+                    let last = stored().latest_run(run_id)?
+                    assert last == "$run_id~2"
+                    let .Some(run) = stored().get_run(last)? else { assert false; return }
+                    assert run.output_json == "\"over\"" && run.workflow == "@billing/hears"
+                    assert stored().labels(last)?.0 == ["round-0", "round-1"]
+                    assert stored().queue_now("@billing/one")? == artery.durable.sql.QueueNow { limit: 1, running: 0, waiting: 0 }
+                    assert Seen.list().len() <= before + 3
+                }
+            }
+        }
+    }
+}

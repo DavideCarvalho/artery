@@ -14,7 +14,7 @@ Package {
     deps: [
         Dep {
             name: "artery.all"
-            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.31.0", path: "packages/artery-all" }
+            source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.32.0", path: "packages/artery-all" }
             caps: [.Clock, .Random, .Stdio]
         }
     ]
