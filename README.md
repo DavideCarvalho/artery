@@ -248,7 +248,7 @@ which includes every test that records events.
 | A library for several apps | `artery.fleet` | 5 | 4, 1 refused | 0 | brokers, apps of other Artery versions |
 | Following a central app | `artery.follow` | 3 | 3 | 0 | Redis or a queue between them |
 | Another database while it runs | `artery.swap` | 1 | 0, 1 refused | 0 | copying data |
-| Durable workflows | `artery.durable` | 79 | 69, 10 refused | 0 | external scheduler/queue drivers, IoC |
+| Durable workflows | `artery.durable` | 79 | 70, 9 refused | 0 | external scheduler/queue drivers, IoC |
 | Durable dashboard | `artery.durable.ui` | 10 | 10 | 0 | live updates without asking, charts |
 | Workflows of several apps | `artery.durable.fleet` | 9 | 1, 8 refused | 0 | TLS between machines, workers in other languages |
 | Cron expressions | `artery.cron` | 14 | 14 | 0 | seconds, the history of time zones |
@@ -316,7 +316,7 @@ which includes every test that records events.
 | Sign in with a provider | `artery.login.oauth` | 9 | 0, 9 refused | 0 | a run against Google or GitHub |
 | Passkeys | `artery.login.passkeys` | 38 | 21, 17 refused | 0 | attestation, a parent domain as RP ID, algorithms other than ES256 and RS256 |
 | Signed links | `artery.links` | 12 | 1, 11 refused | 0 | single use, withdrawing one link |
-| **Total** | **103 packages** | **2,798** | **1,718, 1,080 refused** | **0** | |
+| **Total** | **103 packages** | **2,798** | **1,719, 1,079 refused** | **0** | |
 
 Every module's `README.md` maps the public API, behaviour notes, deviations and
 the exact omitted surface.
