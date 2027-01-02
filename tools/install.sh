@@ -67,7 +67,9 @@ install_artery() {
     here=$(BLOOD_TOOLCHAIN=local blood --version 2>/dev/null | sed -n 's/^blood \([0-9.]*\).*/\1/p' | head -n 1)
     wanted=$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' "$work/artery/workspace.blood" | head -n 1)
     if [ -n "$here" ] && too_old "$here" "$wanted"; then
-        fail "Artery $version needs Blood $wanted, and this is $here. Run \`blood update\`, or install the last Artery for it: sh install.sh 0.29.0"
+        last=0.29.0
+        [ "$(printf '%s\n' 0.0.28 "$here" | sort -V | head -n 1)" = 0.0.28 ] && last=0.32.0
+        fail "Artery $version needs Blood $wanted, and this is $here. Run \`blood update\`, or install the last Artery for it: sh install.sh $last"
     fi
 
     say "Building (this takes a while)"

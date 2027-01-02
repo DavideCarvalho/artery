@@ -26,8 +26,8 @@ run `blood pkg lock`:
 Package {
     name: "app"
     deps: [
-        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.32.0", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.32.0", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
+        Dep { name: "artery.server", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.32.1", path: "packages/artery-server" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "artery.config.sql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", tag: "v0.32.1", path: "packages/artery-config-sql" }, caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
@@ -506,4 +506,4 @@ events. A driven stream does the same from `Last-Event-ID`, so its events should
 
 ## Module layout
 
-Package `artery-server` (implementation in `crew.blood`, `folder.blood`, `gateway.blood`, `live.blood`, `live_many.blood`, `server.blood`, `turns.blood`, `until.blood`; tests in `bytes_tests.blood`, `crew_tests.blood`, `folder_tests.blood`, `live_many_tests.blood`, `live_tests.blood`, `server_tests.blood`).
+Package `artery-server` (implementation in `crew.blood`, `folder.blood`, `gateway.blood`, `held.blood`, `live.blood`, `live_many.blood`, `server.blood`, `turns.blood`, `until.blood`; tests in `bytes_tests.blood`, `crew_tests.blood`, `folder_tests.blood`, `live_many_tests.blood`, `live_tests.blood`, `server_tests.blood`).

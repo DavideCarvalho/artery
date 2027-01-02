@@ -3,7 +3,7 @@
 Blood port of `@adonis-agora/context` (`packages/core/src/*.ts`) from
 `adonis-context`.
 
-Package: `artery.context` · namespace: `artery.context` · version: `0.32.0`.
+Package: `artery.context` · namespace: `artery.context` · version: `0.32.1`.
 
 The port keeps the core synchronous semantics: the per-request context value,
 W3C `traceparent` parsing/formatting with upstream preservation, W3C `baggage`

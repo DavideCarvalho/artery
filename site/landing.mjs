@@ -122,7 +122,7 @@ export function landingBody({ SITE, modules, tour, video, esc, codeBlock }) {
         <a class="btn btn-ghost" href="#libraries">See the libraries</a>
         ${video ? '<a class="btn btn-play" href="#film" data-play-film><svg viewBox="0 0 12 14" width="11" height="13" aria-hidden="true"><path d="M0 0l12 7-12 7z" fill="currentColor"/></svg>Watch the film</a>' : ''}
       </div>
-      <p class="hero-status">Early pre-alpha, for Blood 0.0.28. <a href="docs/start/#install-blood">Install Blood first</a></p>
+      <p class="hero-status">Early pre-alpha, for Blood 0.0.30. <a href="docs/start/#install-blood">Install Blood first</a></p>
     </div>
     <div class="hero-art" aria-hidden="true">
       <div class="hero-stage">
