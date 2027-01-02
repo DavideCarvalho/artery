@@ -102,13 +102,17 @@ in Vue and Svelte a field cannot be named like something the form has (`data`, `
 
 ### An app made with 0.30, 0.31 or 0.32.0
 
-Artery 0.32.1 needs Blood 0.0.30. Nothing in your code changes for it:
+Artery 0.32.1 needs Blood 0.0.30:
 
 1. Install Blood 0.0.30 (`blood update`), and put it where your app names 0.0.28: the `Dockerfile`, and
    `toolchain` if you have one.
 2. Set every Artery tag in `package.blood` to `v0.32.1` and run `blood pkg lock`.
 
-If your own code calls `std.os.from_raw`, Blood now asks for `std.os.Libc` there.
+Your code needs a change only in two cases:
+
+- It calls `Context.from_baggage`, which no longer takes the tenant and the user from the header. Where
+  the sender was authenticated, call `Context.from_trusted_baggage`.
+- It calls `std.os.from_raw`: Blood now asks for `std.os.Libc` there.
 
 ### An app made before 0.30
 
