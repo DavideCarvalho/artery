@@ -134,6 +134,7 @@ pub fn Context.to_baggage(cx: Context, keys: BaggageKeyMap) -> Option<str>
 pub fn Context.to_baggage_default(cx: Context) -> Option<str>
 pub fn Context.from_baggage(header: str, keys: BaggageKeyMap, traceparent: Option<str>, seed: u64) -> Context
 pub fn Context.from_baggage_default(header: str, traceparent: Option<str>, seed: u64) -> Context
+pub fn Context.from_trusted_baggage(header: str, keys: BaggageKeyMap, traceparent: Option<str>, seed: u64) -> Context
 ```
 
 Notes:
@@ -146,6 +147,9 @@ Notes:
 - `decode_user_ref` splits on the first colon (ids may contain colons), treats
   a colon-less token as `{ type: "user", id: token }`, and returns `None` for an
   empty token.
+- Anybody can write a `baggage` header, so `from_baggage` takes no tenant and no
+  user from it. Use `from_trusted_baggage` only for a sender the server has
+  authenticated.
 - Baggage carries no trace id: `from_baggage` seeds it from a valid `traceparent`
   argument when supplied, otherwise deterministically from `seed`.
 

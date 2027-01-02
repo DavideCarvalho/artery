@@ -1,8 +1,8 @@
 namespace artery.server
 
-/// One upgraded connection, owned by the loop. `fd` is closed by `shut_socket`.
+/// One upgraded connection, owned by the loop. `held` is closed by `shut_socket`.
 struct SocketPeer {
-    fd: i32
+    held: u64
     principal: str
     conn: artery.websocket.Conn
     /// Set once our side is shut: when to stop waiting for the peer to close its.
@@ -69,11 +69,11 @@ fn shut_socket(mut reactor: http.Reactor, transport: http.SocketTransport, mut p
     let .Some(peer) = move found else {
         return
     }
-    let held = std.os.from_raw(peer.fd)
-    reactor.unwatch_signal_fd(held.borrow())
-    let _ = std.os.into_raw(move held)
-    std.sys.Poll.deregister(mut poller, peer.fd) ?? ()
-    transport.close(peer.fd)
+    let _ = std.hot.try_with_box<std.os.Fd, ()>(peer.held, { fd =>
+        reactor.unwatch_signal_fd(fd.borrow())
+        std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+    })
+    close_held(transport, peer.held)
     artery.broadcast.forget(id)
     if peers.talks.remove(id) is .Some(talk) && talk.farewell {
         let request = talk.request.clone()
@@ -85,15 +85,17 @@ fn shut_socket(mut reactor: http.Reactor, transport: http.SocketTransport, mut p
     }
 }
 
-/// Watch `fd` for input, both to end the reactor's wait and to learn which socket it was.
-fn watch(mut reactor: http.Reactor, mut poller: std.sys.Poller, fd: i32, id: u64) -> bool needs { std.sys.Poll } {
-    let held = std.os.from_raw(fd)
-    defer { let _ = std.os.into_raw(move held) }
+/// Watch a socket for input, both to end the reactor's wait and to learn which socket it was.
+fn watch(mut reactor: http.Reactor, mut poller: std.sys.Poller, held: u64, id: u64) -> bool needs { std.sys.Poll } {
+    std.hot.try_with_box<std.os.Fd, bool>(held, { fd => watch_fd(mut reactor, mut poller, fd, id) }) ?? false
+}
+
+fn watch_fd(mut reactor: http.Reactor, mut poller: std.sys.Poller, fd: std.os.Fd, id: u64) -> bool needs { std.sys.Poll } {
     try {
         // The reactor has no "watch this for me" call; a signal descriptor is one it
         // wakes for and otherwise leaves alone, which is all that is needed.
-        reactor.watch_signal_fd(held.borrow())?
-        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
+        reactor.watch_signal_fd(fd.borrow())?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -103,7 +105,7 @@ fn watch(mut reactor: http.Reactor, mut poller: std.sys.Poller, fd: i32, id: u64
 /// Write what is queued, as far as the socket takes it. False when the socket failed.
 fn flush_socket(transport: http.SocketTransport, mut peer: SocketPeer, now_ms: u64) -> bool needs { std.sys.Net } {
     while peer.conn.queued() > 0 {
-        match transport.write(peer.fd, peer.conn.tx, peer.conn.sent) {
+        match write_held(transport, peer.held, peer.conn.tx, peer.conn.sent) {
             .Moved { n } => peer.conn.wrote(n, now_ms)
             .Blocked => {
                 peer.conn.stalled(now_ms)
@@ -447,12 +449,12 @@ fn take_bytes(live: Realtime, mut reactor: http.Reactor, transport: http.SocketT
 fn read_socket(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTransport, mut poller: std.sys.Poller, mut peers: Peers, id: u64, now_ms: u64) needs { Turns, Sockets, Inbox, artery.broadcast.Broadcast, artery.diagnostics.Events, std.sys.Net, std.sys.Poll } {
     let rx = std.bytes.Bytes.new()
     for _ in 0..8 {
-        let fd: i32 = match peers.sockets.get_view(id) {
-            .Some(peer) => peer.fd
+        let held: u64 = match peers.sockets.get_view(id) {
+            .Some(peer) => peer.held
             .None => return
         }
         rx.clear()
-        match transport.read(fd, mut rx) {
+        match read_held(transport, held, mut rx) {
             .Moved { n: _ } => take_bytes(live, mut reactor, transport, mut poller, mut peers, id, rx.view_of(), now_ms)
             .Blocked => return
             .Ended | .Failed => {
@@ -512,14 +514,14 @@ fn welcome(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTran
                     push_stream(mut reactor, transport, mut peers, id, out.view_of(), now_ms)
                 }
             }
-            .Upgraded { fd, early, topics, principal, after, talk } => {
+            .Upgraded { held, early, topics, principal, after, talk } => {
                 peers.next += 1
                 let id = peers.next
-                if !watch(mut reactor, mut poller, fd, id) {
-                    transport.close(fd)
+                if !watch(mut reactor, mut poller, held, id) {
+                    close_held(transport, held)
                     continue
                 }
-                peers.sockets.insert(id, SocketPeer { fd, principal: principal.clone(), conn: artery.websocket.Conn.new(live.socket, now_ms), linger_until: .None, floors: Map.new() })
+                peers.sockets.insert(id, SocketPeer { held, principal: principal.clone(), conn: artery.websocket.Conn.new(live.socket, now_ms), linger_until: .None, floors: Map.new() })
                 if reactor.is_draining() || peers.sockets.len() > live.max_sockets {
                     close_socket(mut peers, id, 1013, now_ms)
                     continue
@@ -672,7 +674,7 @@ fn settle(live: Realtime, mut reactor: http.Reactor, transport: http.SocketTrans
         // Our side is shut once everything is out; closing outright while the peer
         // is still sending would reset the connection and lose the close frame.
         if writable && peer.conn.finished() && peer.linger_until.is_none() {
-            transport.shutdown_write(peer.fd)
+            shut_held(transport, peer.held)
             peer.linger_until = .Some(now_ms + live.socket.close_ms)
         }
         let waited = match peer.linger_until {

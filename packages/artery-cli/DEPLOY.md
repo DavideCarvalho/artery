@@ -38,7 +38,7 @@ the address the app believes.
 
 ## With systemd
 
-The machine that builds needs Git, Blood 0.0.28, Clang 16 or newer and `lld`. The server needs
+The machine that builds needs Git, Blood 0.0.30, Clang 16 or newer (18 on arm64) and `lld`. The server needs
 Linux on x86-64 (Haswell or newer) or arm64, with a glibc no older than the builder's, and the
 system's certificates (`ca-certificates`) if the app connects anywhere with TLS.
 

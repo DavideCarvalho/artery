@@ -11,7 +11,7 @@ explicit `now_ms: i64` to every time-dependent operation and drive progress with
 
 ## Files
 
-- `package.blood` — package manifest (`artery.durable` `0.32.0`)
+- `package.blood` — package manifest (`artery.durable` `0.32.1`)
 - `durable.blood` — implementation (`namespace artery.durable`)
 - `links.blood` — children, fans, remote steps and waits for a run
 - `undo.blood` — undoing
